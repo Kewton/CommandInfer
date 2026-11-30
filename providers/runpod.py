@@ -1,0 +1,465 @@
+"""RunPod compute provider implementation with dead-man's switch protection."""
+
+from __future__ import annotations
+
+import atexit
+import logging
+import os
+import shlex
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+from providers.base import (
+    AuthenticationError,
+    ComputeProvider,
+    HealthCheckTimeoutError,
+    InstanceInfo,
+    InstanceStatus,
+    ProviderError,
+    ProvisionError,
+    TerminationError,
+    build_vllm_args,
+    load_model_config,
+)
+
+logger = logging.getLogger(__name__)
+
+RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
+RUNPOD_PROXY_URL_TEMPLATE = "https://{pod_id}-{port}.proxy.runpod.net"
+
+GPU_TYPE_ALIASES: dict[str, str] = {
+    "l40s": "NVIDIA L40S",
+    "nvidia l40s": "NVIDIA L40S",
+    "a6000": "NVIDIA RTX A6000",
+    "rtx a6000": "NVIDIA RTX A6000",
+    "nvidia rtx a6000": "NVIDIA RTX A6000",
+    "rtx 6000 ada": "NVIDIA RTX 6000 Ada Generation",
+    "nvidia rtx 6000 ada generation": "NVIDIA RTX 6000 Ada Generation",
+    "a100": "NVIDIA A100 80GB PCIe",
+    "a100-80gb": "NVIDIA A100 80GB PCIe",
+}
+
+DEFAULT_HOURLY_RATES_USD: dict[str, float] = {
+    "NVIDIA L40S": 0.79,
+    "NVIDIA RTX A6000": 0.49,
+    "NVIDIA RTX 6000 Ada Generation": 0.77,
+    "NVIDIA A100 80GB PCIe": 1.64,
+}
+
+_PROVISION_POD_MUTATION = """
+mutation ProvisionPod($input: PodFindAndDeployOnDemandInput!) {
+  podFindAndDeployOnDemand(input: $input) {
+    id
+    name
+    desiredStatus
+    costPerHr
+    imageName
+    machineId
+    runtime {
+      uptimeInSeconds
+      ports {
+        ip
+        isIpPublic
+        privatePort
+        publicPort
+        type
+      }
+    }
+  }
+}
+"""
+
+_GET_POD_QUERY = """
+query GetPod($input: PodFilter!) {
+  pod(input: $input) {
+    id
+    name
+    desiredStatus
+    costPerHr
+    runtime {
+      uptimeInSeconds
+      ports {
+        ip
+        isIpPublic
+        privatePort
+        publicPort
+        type
+      }
+    }
+  }
+}
+"""
+
+_TERMINATE_POD_MUTATION = """
+mutation TerminatePod($input: PodTerminateInput!) {
+  podTerminate(input: $input)
+}
+"""
+
+
+def resolve_gpu_type_id(gpu_type: str) -> str:
+    """Normalize friendly GPU names to RunPod GPU type IDs."""
+    return GPU_TYPE_ALIASES.get(gpu_type.strip().lower(), gpu_type.strip())
+
+
+def build_proxy_url(pod_id: str, port: int = 8000) -> str:
+    """Build the RunPod HTTP proxy URL for an exposed pod port."""
+    return RUNPOD_PROXY_URL_TEMPLATE.format(pod_id=pod_id, port=port)
+
+
+class RunPodProvider(ComputeProvider):
+    """RunPod GPU compute provider using the RunPod GraphQL API.
+
+    Safety features:
+    - Always calls ``podTerminate`` (never ``podStop``) to avoid ongoing disk charges.
+    - Supports a dead-man's switch via ``max_runtime_seconds`` and optional
+      ``idle_timeout_seconds`` that automatically terminates pods if forgotten.
+    - Optionally terminates any still-active pods when the Python process exits.
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        cloud_type: str = "SECURE",
+        max_runtime_seconds: float | None = 3600.0,
+        idle_timeout_seconds: float | None = None,
+        poll_interval: float = 5.0,
+        terminate_on_exit: bool = True,
+        api_url: str = RUNPOD_GRAPHQL_URL,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        resolved_key = api_key or os.environ.get("RUNPOD_API_KEY")
+        if not resolved_key:
+            raise AuthenticationError(
+                "RunPod API key is required. Pass api_key or set RUNPOD_API_KEY."
+            )
+
+        self._api_key = resolved_key
+        self._cloud_type = cloud_type
+        self._max_runtime_seconds = max_runtime_seconds
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._poll_interval = poll_interval
+        self._api_url = api_url
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.Client(timeout=30.0)
+
+        self._lock = threading.RLock()
+        self._instances: dict[str, InstanceInfo] = {}
+        self._max_runtime_timers: dict[str, threading.Timer] = {}
+        self._idle_timers: dict[str, threading.Timer] = {}
+        self._closed = False
+
+        if terminate_on_exit:
+            atexit.register(self.terminate_all)
+
+    def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        """Execute a RunPod GraphQL request and return the ``data`` payload."""
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            response = self._client.post(
+                self._api_url,
+                json={"query": query, "variables": variables},
+                headers=headers,
+            )
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"RunPod API request failed: {exc}") from exc
+
+        if response.status_code in (401, 403):
+            raise AuthenticationError(
+                f"RunPod API authentication failed (HTTP {response.status_code})."
+            )
+
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise ProviderError(
+                f"RunPod API returned HTTP {response.status_code}: {response.text}"
+            ) from exc
+
+        payload = response.json()
+        if payload.get("errors"):
+            messages = "; ".join(
+                str(err.get("message", err)) for err in payload["errors"]
+            )
+            raise ProviderError(f"RunPod GraphQL error: {messages}")
+
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise ProviderError(f"Unexpected RunPod GraphQL response: {payload}")
+        return data
+
+    def provision(
+        self,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+    ) -> InstanceInfo:
+        """Create and start a RunPod GPU pod with optional Network Volume mount."""
+        config = load_model_config(model_config)
+        runtime_cfg = config.get("runtime", {})
+        hardware_cfg = config.get("hardware", {})
+
+        gpu_type_id = resolve_gpu_type_id(gpu_type)
+        port = int(runtime_cfg.get("port", 8000))
+        image_name = str(runtime_cfg.get("image", "vllm/vllm-openai:latest"))
+        container_disk_gb = int(hardware_cfg.get("container_disk_gb", 20))
+        volume_mount_path = str(hardware_cfg.get("volume_mount_path", "/workspace"))
+        config_name = str(config.get("name", "model"))
+
+        vllm_args = build_vllm_args(config)
+        docker_args = shlex.join(vllm_args)
+
+        env_map: dict[str, str] = {
+            str(k): str(v) for k, v in (config.get("env") or {}).items()
+        }
+        if self._max_runtime_seconds is not None and self._max_runtime_seconds > 0:
+            env_map.setdefault(
+                "MAX_RUNTIME_SECONDS", str(int(self._max_runtime_seconds))
+            )
+        hf_token = os.environ.get("HF_TOKEN")
+        if hf_token:
+            env_map.setdefault("HF_TOKEN", hf_token)
+
+        pod_input: dict[str, Any] = {
+            "cloudType": self._cloud_type,
+            "gpuCount": 1,
+            "gpuTypeId": gpu_type_id,
+            "name": f"commandinfer-{config_name}-{int(time.time())}",
+            "imageName": image_name,
+            "ports": f"{port}/http",
+            "containerDiskInGb": container_disk_gb,
+            "volumeMountPath": volume_mount_path,
+            "dockerArgs": docker_args,
+            "env": [{"key": k, "value": v} for k, v in env_map.items()],
+        }
+
+        if volume_id:
+            pod_input["networkVolumeId"] = volume_id
+        else:
+            pod_input["volumeInGb"] = 0
+
+        try:
+            data = self._graphql(_PROVISION_POD_MUTATION, {"input": pod_input})
+        except ProviderError as exc:
+            raise ProvisionError(f"Failed to provision RunPod instance: {exc}") from exc
+
+        pod = data.get("podFindAndDeployOnDemand")
+        if not pod or not pod.get("id"):
+            raise ProvisionError(f"RunPod did not return a pod ID: {data}")
+
+        pod_id = str(pod["id"])
+        cost_per_hr = float(
+            pod.get("costPerHr")
+            or DEFAULT_HOURLY_RATES_USD.get(gpu_type_id, 0.0)
+        )
+        endpoint_url = build_proxy_url(pod_id, port=port)
+
+        instance = InstanceInfo(
+            instance_id=pod_id,
+            endpoint_url=endpoint_url,
+            provider="runpod",
+            gpu_type=gpu_type_id,
+            model_config=str(model_config),
+            hourly_cost_usd=cost_per_hr,
+            created_at=datetime.now(timezone.utc),
+            volume_id=volume_id,
+            status=InstanceStatus.STARTING,
+            metadata={
+                "pod_name": pod.get("name"),
+                "port": port,
+                "health_check_path": str(
+                    runtime_cfg.get("health_check_path", "/v1/models")
+                ),
+                "volume_mount_path": volume_mount_path,
+                "image": image_name,
+            },
+        )
+
+        with self._lock:
+            self._instances[pod_id] = instance
+            self._arm_deadman_timers(pod_id)
+
+        return instance
+
+    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+        """Poll ``/v1/models`` until HTTP 200 is returned and return the endpoint URL."""
+        with self._lock:
+            instance = self._instances.get(instance_id)
+
+        port = int(instance.metadata.get("port", 8000)) if instance else 8000
+        health_path = (
+            str(instance.metadata.get("health_check_path", "/v1/models"))
+            if instance
+            else "/v1/models"
+        )
+        endpoint_url = (
+            instance.endpoint_url
+            if instance
+            else build_proxy_url(instance_id, port=port)
+        )
+        health_url = f"{endpoint_url.rstrip('/')}/{health_path.lstrip('/')}"
+
+        deadline = time.monotonic() + timeout
+        last_error: str | None = None
+
+        while True:
+            try:
+                response = self._client.get(health_url, timeout=10.0)
+                if response.status_code == 200:
+                    with self._lock:
+                        if instance_id in self._instances:
+                            self._instances[instance_id].status = InstanceStatus.READY
+                            self._instances[instance_id].endpoint_url = endpoint_url
+                            self._reset_idle_timer(instance_id)
+                    return endpoint_url
+                last_error = f"HTTP {response.status_code}"
+            except httpx.HTTPError as exc:
+                last_error = str(exc)
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HealthCheckTimeoutError(
+                    f"RunPod instance {instance_id} did not become ready at {health_url} "
+                    f"within {timeout}s (last error: {last_error})"
+                )
+
+            time.sleep(min(self._poll_interval, remaining))
+
+    def get_cost_estimate(self, instance_id: str) -> float:
+        """Estimate cumulative USD cost using uptime and hourly rate."""
+        with self._lock:
+            instance = self._instances.get(instance_id)
+
+        uptime_seconds: float | None = None
+        hourly_rate = instance.hourly_cost_usd if instance else 0.0
+
+        try:
+            data = self._graphql(_GET_POD_QUERY, {"input": {"podId": instance_id}})
+            pod = data.get("pod") or {}
+            if pod.get("costPerHr") is not None:
+                hourly_rate = float(pod["costPerHr"])
+                if instance is not None:
+                    instance.hourly_cost_usd = hourly_rate
+            runtime = pod.get("runtime") or {}
+            if runtime.get("uptimeInSeconds") is not None:
+                uptime_seconds = float(runtime["uptimeInSeconds"])
+        except ProviderError:
+            if instance is None:
+                raise
+
+        if uptime_seconds is None:
+            if instance is None:
+                raise ProviderError(f"Unknown RunPod instance: {instance_id}")
+            elapsed = (datetime.now(timezone.utc) - instance.created_at).total_seconds()
+            uptime_seconds = max(0.0, elapsed)
+
+        return round((uptime_seconds / 3600.0) * hourly_rate, 6)
+
+    def terminate(self, instance_id: str) -> None:
+        """Permanently terminate the RunPod pod (never stops/pauses)."""
+        with self._lock:
+            self._cancel_timers(instance_id)
+            instance = self._instances.get(instance_id)
+            if instance is not None:
+                if instance.status == InstanceStatus.TERMINATED:
+                    return
+                instance.status = InstanceStatus.TERMINATING
+
+        try:
+            self._graphql(_TERMINATE_POD_MUTATION, {"input": {"podId": instance_id}})
+        except ProviderError as exc:
+            with self._lock:
+                if instance is not None:
+                    instance.status = InstanceStatus.ERROR
+            raise TerminationError(
+                f"Failed to terminate RunPod instance {instance_id}: {exc}"
+            ) from exc
+
+        with self._lock:
+            if instance is not None:
+                instance.status = InstanceStatus.TERMINATED
+
+    def record_activity(self, instance_id: str) -> None:
+        """Reset the idle watchdog timer for an active instance."""
+        with self._lock:
+            if instance_id in self._instances:
+                self._reset_idle_timer(instance_id)
+
+    def terminate_all(self) -> None:
+        """Best-effort termination of all tracked non-terminated instances."""
+        with self._lock:
+            active_ids = [
+                pod_id
+                for pod_id, info in self._instances.items()
+                if info.status not in (InstanceStatus.TERMINATED, InstanceStatus.TERMINATING)
+            ]
+
+        for pod_id in active_ids:
+            try:
+                self.terminate(pod_id)
+            except Exception:  # pragma: no cover - defensive cleanup path
+                logger.exception("Failed to terminate RunPod instance %s during cleanup", pod_id)
+
+    def close(self) -> None:
+        """Cancel timers, terminate active pods, and close owned HTTP client."""
+        if self._closed:
+            return
+        self._closed = True
+        self.terminate_all()
+        if self._owns_client:
+            self._client.close()
+
+    def _arm_deadman_timers(self, instance_id: str) -> None:
+        if self._max_runtime_seconds is not None and self._max_runtime_seconds > 0:
+            timer = threading.Timer(
+                self._max_runtime_seconds,
+                self._force_terminate,
+                args=(instance_id, "max_runtime_seconds exceeded"),
+            )
+            timer.daemon = True
+            timer.start()
+            self._max_runtime_timers[instance_id] = timer
+
+        self._reset_idle_timer(instance_id)
+
+    def _reset_idle_timer(self, instance_id: str) -> None:
+        existing = self._idle_timers.pop(instance_id, None)
+        if existing is not None:
+            existing.cancel()
+
+        if self._idle_timeout_seconds is not None and self._idle_timeout_seconds > 0:
+            timer = threading.Timer(
+                self._idle_timeout_seconds,
+                self._force_terminate,
+                args=(instance_id, "idle_timeout_seconds exceeded"),
+            )
+            timer.daemon = True
+            timer.start()
+            self._idle_timers[instance_id] = timer
+
+    def _cancel_timers(self, instance_id: str) -> None:
+        for registry in (self._max_runtime_timers, self._idle_timers):
+            timer = registry.pop(instance_id, None)
+            if timer is not None:
+                timer.cancel()
+
+    def _force_terminate(self, instance_id: str, reason: str) -> None:
+        logger.warning(
+            "Dead-man's switch triggered for RunPod instance %s (%s); terminating.",
+            instance_id,
+            reason,
+        )
+        try:
+            self.terminate(instance_id)
+        except Exception:  # pragma: no cover - background safeguard
+            logger.exception(
+                "Automatic termination failed for RunPod instance %s", instance_id
+            )

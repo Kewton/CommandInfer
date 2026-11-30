@@ -1,0 +1,247 @@
+"""Unit tests for model config loading, ComputeProvider base, and RunPodProvider."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from typing import Any
+
+import httpx
+import pytest
+
+from providers.base import (
+    AuthenticationError,
+    HealthCheckTimeoutError,
+    InstanceStatus,
+    build_vllm_args,
+    load_model_config,
+)
+from providers.runpod import RunPodProvider, build_proxy_url, resolve_gpu_type_id
+
+
+def test_load_qwen_config_and_build_vllm_args() -> None:
+    cfg = load_model_config("qwen3.8-27b")
+    assert cfg["model"]["id"] == "Qwen/Qwen3.8-27B"
+    assert cfg["hardware"]["volume_mount_path"] == "/workspace"
+    assert cfg["runtime"]["port"] == 8000
+
+    args = build_vllm_args(cfg)
+    assert "--model" in args and "Qwen/Qwen3.8-27B" in args
+    assert "--quantization" in args and "fp8" in args
+    assert "--enable-prefix-caching" in args
+    assert "--kv-cache-dtype" in args
+    assert args[args.index("--kv-cache-dtype") + 1] == "fp8"
+    assert args[args.index("--max-num-seqs") + 1] == "24"
+    assert args[args.index("--max-model-len") + 1] == "32768"
+
+
+def test_gpu_alias_and_proxy_url() -> None:
+    assert resolve_gpu_type_id("L40S") == "NVIDIA L40S"
+    assert resolve_gpu_type_id("RTX A6000") == "NVIDIA RTX A6000"
+    assert build_proxy_url("pod123", 8000) == "https://pod123-8000.proxy.runpod.net"
+
+
+def test_runpod_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
+    with pytest.raises(AuthenticationError):
+        RunPodProvider(terminate_on_exit=False)
+
+
+def test_runpod_lifecycle_provision_ready_cost_terminate() -> None:
+    captured_graphql: list[dict[str, Any]] = []
+    health_calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            assert request.headers["Authorization"] == "Bearer test-key"
+            body = json.loads(request.content.decode("utf-8"))
+            captured_graphql.append(body)
+            query = body["query"]
+
+            if "podFindAndDeployOnDemand" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "podFindAndDeployOnDemand": {
+                                "id": "pod_abc123",
+                                "name": body["variables"]["input"]["name"],
+                                "desiredStatus": "RUNNING",
+                                "costPerHr": 0.79,
+                                "imageName": body["variables"]["input"]["imageName"],
+                                "machineId": "machine_1",
+                                "runtime": None,
+                            }
+                        }
+                    },
+                )
+            if "GetPod" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "pod": {
+                                "id": "pod_abc123",
+                                "costPerHr": 0.79,
+                                "runtime": {"uptimeInSeconds": 1800},
+                            }
+                        }
+                    },
+                )
+            if "podTerminate" in query:
+                return httpx.Response(200, json={"data": {"podTerminate": None}})
+            raise AssertionError(f"Unexpected GraphQL query: {query}")
+
+        if request.url.path == "/v1/models":
+            health_calls["count"] += 1
+            if health_calls["count"] == 1:
+                return httpx.Response(503, text="starting")
+            return httpx.Response(200, json={"data": [{"id": "qwen3.8-27b"}]})
+
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        poll_interval=0.01,
+        max_runtime_seconds=3600,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+
+    instance = provider.provision(
+        gpu_type="L40S",
+        model_config="configs/qwen3.8-27b.yaml",
+        volume_id="vol_999",
+    )
+    assert instance.instance_id == "pod_abc123"
+    assert instance.endpoint_url == "https://pod_abc123-8000.proxy.runpod.net"
+    assert instance.openai_base_url == "https://pod_abc123-8000.proxy.runpod.net/v1"
+    assert instance.volume_id == "vol_999"
+
+    provision_input = captured_graphql[0]["variables"]["input"]
+    assert provision_input["gpuTypeId"] == "NVIDIA L40S"
+    assert provision_input["networkVolumeId"] == "vol_999"
+    assert provision_input["volumeMountPath"] == "/workspace"
+    assert provision_input["ports"] == "8000/http"
+    assert "--enable-prefix-caching" in provision_input["dockerArgs"]
+    env_dict = {item["key"]: item["value"] for item in provision_input["env"]}
+    assert env_dict["HF_HUB_ENABLE_HF_TRANSFER"] == "1"
+    assert env_dict["MAX_RUNTIME_SECONDS"] == "3600"
+
+    ready_url = provider.wait_until_ready(instance.instance_id, timeout=5)
+    assert ready_url == "https://pod_abc123-8000.proxy.runpod.net"
+    assert health_calls["count"] == 2
+    assert instance.status == InstanceStatus.READY
+
+    cost = provider.get_cost_estimate(instance.instance_id)
+    assert cost == pytest.approx(0.395, rel=1e-4)
+
+    provider.terminate(instance.instance_id)
+    assert instance.status == InstanceStatus.TERMINATED
+    assert "podTerminate" in captured_graphql[-1]["query"]
+    assert "podStop" not in captured_graphql[-1]["query"]
+
+    # Calling terminate a second time is idempotent and does not hit API again
+    count_before = len(captured_graphql)
+    provider.terminate(instance.instance_id)
+    assert len(captured_graphql) == count_before
+
+
+def test_runpod_wait_until_ready_timeout() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="not ready")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        poll_interval=0.01,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+
+    with pytest.raises(HealthCheckTimeoutError):
+        provider.wait_until_ready("pod_timeout", timeout=0.05)  # type: ignore[arg-type]
+
+
+def test_managed_instance_terminates_on_exception() -> None:
+    terminated_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            body = json.loads(request.content.decode("utf-8"))
+            if "podFindAndDeployOnDemand" in body["query"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "podFindAndDeployOnDemand": {
+                                "id": "pod_ctx",
+                                "name": "ctx",
+                                "desiredStatus": "RUNNING",
+                                "costPerHr": 0.79,
+                            }
+                        }
+                    },
+                )
+            if "podTerminate" in body["query"]:
+                terminated_ids.append(body["variables"]["input"]["podId"])
+                return httpx.Response(200, json={"data": {"podTerminate": None}})
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": []})
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        poll_interval=0.01,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with provider.managed_instance("L40S", "qwen3.8-27b", timeout=5) as inst:
+            assert inst.status == InstanceStatus.READY
+            raise RuntimeError("boom")
+
+    assert terminated_ids == ["pod_ctx"]
+
+
+def test_deadmans_switch_auto_terminates_pod() -> None:
+    terminated_event = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "podFindAndDeployOnDemand" in body["query"]:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "podFindAndDeployOnDemand": {
+                            "id": "pod_deadman",
+                            "name": "deadman",
+                            "desiredStatus": "RUNNING",
+                            "costPerHr": 0.79,
+                        }
+                    }
+                },
+            )
+        if "podTerminate" in body["query"]:
+            terminated_event.set()
+            return httpx.Response(200, json={"data": {"podTerminate": None}})
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        max_runtime_seconds=0.05,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+
+    instance = provider.provision("L40S", "qwen3.8-27b")
+    assert terminated_event.wait(timeout=2.0), "Dead-man's switch did not terminate pod"
+    # Give the callback a brief moment to update status
+    time.sleep(0.02)
+    assert instance.status == InstanceStatus.TERMINATED

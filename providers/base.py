@@ -1,0 +1,207 @@
+"""Common interfaces and models for compute providers."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+class ProviderError(Exception):
+    """Base exception for compute provider errors."""
+
+
+class AuthenticationError(ProviderError):
+    """Raised when provider API authentication fails or credentials are missing."""
+
+
+class ProvisionError(ProviderError):
+    """Raised when provisioning a GPU instance fails."""
+
+
+class HealthCheckTimeoutError(ProviderError):
+    """Raised when an instance fails to become ready within the timeout."""
+
+
+class TerminationError(ProviderError):
+    """Raised when terminating an instance fails."""
+
+
+class InstanceStatus(str, Enum):
+    """Lifecycle status of a compute instance."""
+
+    PROVISIONING = "provisioning"
+    STARTING = "starting"
+    READY = "ready"
+    TERMINATING = "terminating"
+    TERMINATED = "terminated"
+    ERROR = "error"
+
+
+@dataclass
+class InstanceInfo:
+    """Metadata and connection details for a provisioned GPU instance."""
+
+    instance_id: str
+    endpoint_url: str
+    provider: str
+    gpu_type: str
+    model_config: str
+    hourly_cost_usd: float = 0.0
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    volume_id: str | None = None
+    status: InstanceStatus = InstanceStatus.PROVISIONING
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def openai_base_url(self) -> str:
+        """Return the OpenAI-compatible /v1 base URL."""
+        return f"{self.endpoint_url.rstrip('/')}/v1"
+
+
+def load_model_config(model_config: str | Path) -> dict[str, Any]:
+    """Load a model configuration YAML by path or config name.
+
+    Accepts either a direct file path (e.g. ``configs/qwen3.8-27b.yaml``) or a
+    short config name (e.g. ``qwen3.8-27b``), resolving relative to the
+    repository's ``configs/`` directory if needed.
+    """
+    candidate = Path(model_config)
+    if not candidate.exists():
+        repo_configs = Path(__file__).resolve().parent.parent / "configs"
+        if candidate.suffix in {".yaml", ".yml"}:
+            candidate = repo_configs / candidate.name
+        else:
+            candidate = repo_configs / f"{candidate.name}.yaml"
+
+    if not candidate.exists():
+        raise FileNotFoundError(f"Model config file not found: {model_config}")
+
+    with candidate.open("r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+
+    if not isinstance(data, dict):
+        raise ValueError(f"Model config must be a YAML mapping: {candidate}")
+
+    return data
+
+
+def build_vllm_args(config: dict[str, Any]) -> list[str]:
+    """Build vLLM CLI arguments from a parsed model config dictionary."""
+    model_cfg = config.get("model", {})
+    runtime_cfg = config.get("runtime", {})
+    vllm_cfg = config.get("vllm", {})
+
+    model_id = model_cfg.get("id")
+    if not model_id:
+        raise ValueError("Model config is missing required 'model.id'")
+
+    args: list[str] = [
+        "--model",
+        str(model_id),
+        "--host",
+        "0.0.0.0",
+        "--port",
+        str(runtime_cfg.get("port", 8000)),
+    ]
+
+    served_name = model_cfg.get("served_model_name")
+    if served_name:
+        args.extend(["--served-model-name", str(served_name)])
+
+    quantization = model_cfg.get("quantization")
+    if quantization:
+        args.extend(["--quantization", str(quantization)])
+
+    if vllm_cfg.get("enable_prefix_caching", False):
+        args.append("--enable-prefix-caching")
+
+    if "kv_cache_dtype" in vllm_cfg and vllm_cfg["kv_cache_dtype"]:
+        args.extend(["--kv-cache-dtype", str(vllm_cfg["kv_cache_dtype"])])
+
+    if "max_num_seqs" in vllm_cfg and vllm_cfg["max_num_seqs"] is not None:
+        args.extend(["--max-num-seqs", str(vllm_cfg["max_num_seqs"])])
+
+    if "max_model_len" in vllm_cfg and vllm_cfg["max_model_len"] is not None:
+        args.extend(["--max-model-len", str(vllm_cfg["max_model_len"])])
+
+    if "gpu_memory_utilization" in vllm_cfg and vllm_cfg["gpu_memory_utilization"] is not None:
+        args.extend(["--gpu-memory-utilization", str(vllm_cfg["gpu_memory_utilization"])])
+
+    if "dtype" in vllm_cfg and vllm_cfg["dtype"]:
+        args.extend(["--dtype", str(vllm_cfg["dtype"])])
+
+    extra_args = vllm_cfg.get("extra_args") or []
+    args.extend(str(arg) for arg in extra_args)
+
+    return args
+
+
+class ComputeProvider(ABC):
+    """Abstract base class for cloud/local GPU compute providers.
+
+    All provider implementations must support lifecycle management with strict
+    termination semantics to prevent idle billing.
+    """
+
+    @abstractmethod
+    def provision(
+        self,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+    ) -> InstanceInfo:
+        """Create and start a GPU instance for the given model configuration.
+
+        Args:
+            gpu_type: Target GPU type identifier (e.g. ``"NVIDIA L40S"``).
+            model_config: Path or name of the model YAML config.
+            volume_id: Optional persistent network volume ID to mount at ``/workspace``.
+
+        Returns:
+            InstanceInfo containing the instance ID and OpenAI-compatible endpoint URL.
+        """
+
+    @abstractmethod
+    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+        """Poll ``/v1/models`` until HTTP 200 is returned and return the ready endpoint URL."""
+
+    @abstractmethod
+    def get_cost_estimate(self, instance_id: str) -> float:
+        """Calculate estimated cumulative cost (USD) from launch time and hourly rate."""
+
+    @abstractmethod
+    def terminate(self, instance_id: str) -> None:
+        """Permanently terminate the instance to stop all billing immediately.
+
+        Implementations MUST terminate (delete) rather than stop/pause the instance.
+        """
+
+    @contextmanager
+    def managed_instance(
+        self,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+        timeout: int = 180,
+    ) -> Iterator[InstanceInfo]:
+        """Provision, wait for readiness, and guarantee termination on exit."""
+        instance = self.provision(
+            gpu_type=gpu_type,
+            model_config=model_config,
+            volume_id=volume_id,
+        )
+        try:
+            ready_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
+            instance.endpoint_url = ready_url
+            instance.status = InstanceStatus.READY
+            yield instance
+        finally:
+            self.terminate(instance.instance_id)

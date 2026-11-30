@@ -1,0 +1,35 @@
+name: qwen3.8-27b
+description: "Qwen3.8-27B FP8 configuration optimized for 20-way concurrency with APC on L40S 48GB"
+
+model:
+  id: "Qwen/Qwen3.8-27B"
+  served_model_name: "qwen3.8-27b"
+  quantization: "fp8"
+  estimated_vram_gb: 28
+
+hardware:
+  recommended_gpu: "NVIDIA L40S"
+  min_vram_gb: 48
+  container_disk_gb: 20
+  volume_mount_path: "/workspace"
+
+runtime:
+  engine: "vllm"
+  image: "vllm/vllm-openai:latest"
+  port: 8000
+  health_check_path: "/v1/models"
+  startup_timeout_seconds: 180
+
+vllm:
+  enable_prefix_caching: true
+  kv_cache_dtype: "fp8"
+  max_num_seqs: 24
+  max_model_len: 32768
+  gpu_memory_utilization: 0.92
+  dtype: "auto"
+  extra_args: []
+
+env:
+  HF_HOME: "/workspace/huggingface"
+  HF_HUB_ENABLE_HF_TRANSFER: "1"
+  VLLM_LOGGING_LEVEL: "INFO"
