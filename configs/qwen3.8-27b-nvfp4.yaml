@@ -1,0 +1,43 @@
+name: qwen3.8-27b-nvfp4
+description: "nvidia/Qwen3.8-27B-NVFP4 configuration optimized for 40-120x concurrency 30k-context workloads on RTX PRO 6000 Blackwell 96GB"
+
+model:
+  # Pre-quantized NVFP4 checkpoint (~22GB on disk & VRAM); native Blackwell FP4 Tensor Core acceleration
+  id: "nvidia/Qwen3.8-27B-NVFP4"
+  served_model_name: "qwen3.8-27b-nvfp4"
+  # Auto-detected from checkpoint quantization_config (ModelOpt NVFP4)
+  quantization: null
+  estimated_vram_gb: 22
+
+hardware:
+  recommended_gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+  fallback_gpus:
+    - "NVIDIA B200"
+  min_vram_gb: 96
+  container_disk_gb: 45
+  volume_mount_path: "/workspace"
+
+runtime:
+  engine: "vllm"
+  image: "ghcr.io/kewton/commandinfer-vllm:latest"
+  port: 8000
+  health_check_path: "/v1/models"
+  startup_timeout_seconds: 240
+
+vllm:
+  enable_prefix_caching: true
+  kv_cache_dtype: "fp8"
+  max_num_seqs: 128
+  max_model_len: 40960
+  gpu_memory_utilization: 0.92
+  dtype: "auto"
+  # Qwen3.8 native Thinking (<think>) and Tool Calling parsers
+  enable_auto_tool_choice: true
+  tool_call_parser: "qwen3_coder"
+  reasoning_parser: "qwen3"
+  extra_args: []
+
+env:
+  HF_HOME: "/workspace/huggingface"
+  HF_XET_HIGH_PERFORMANCE: "1"
+  VLLM_LOGGING_LEVEL: "INFO"
