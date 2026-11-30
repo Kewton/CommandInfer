@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-download pre-quantized FP8 model weights onto a RunPod Network Volume.
+"""Pre-download pre-quantized (FP8 / NVFP4) model weights onto a RunPod Network Volume.
 
 Run this script once inside a RunPod Pod (with the Network Volume mounted at
 ``/workspace``) to populate ``/workspace/huggingface`` using ``hf_transfer``.
@@ -7,9 +7,10 @@ Subsequent GPU pods mounting the same Network Volume can boot without
 re-downloading model weights.
 
 Examples:
+    python scripts/download_models.py --config qwen3.8-27b-nvfp4
     python scripts/download_models.py --config qwen3.8-27b
     python scripts/download_models.py --all
-    python scripts/download_models.py --config qwen3.8-27b --dry-run
+    python scripts/download_models.py --config qwen3.8-27b-nvfp4 --dry-run
 """
 
 from __future__ import annotations
@@ -112,7 +113,7 @@ def download_model(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Pre-download CommandInfer FP8 models onto a RunPod Network Volume."
+        description="Pre-download CommandInfer pre-quantized (FP8 / NVFP4) models onto a RunPod Network Volume."
     )
     parser.add_argument(
         "--config",

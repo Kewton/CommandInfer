@@ -6,7 +6,7 @@ Subcommands:
     exec    Provision (or reuse) a pod, inject COMMANDINFER_* env vars, run a command, and terminate.
     status  Show tracked instance details, readiness, and estimated cumulative cost.
     down    Permanently terminate a pod (never stop) and remove it from local state.
-    bench   Run the 20-way concurrency throughput benchmark (Step 6).
+    bench   Run the multi-concurrency throughput benchmark (benchmarks/eval_throughput.py).
 """
 
 from __future__ import annotations
@@ -415,7 +415,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         bench_mod = importlib.import_module("benchmarks.eval_throughput")
     except ModuleNotFoundError:
         print(
-            "Benchmark module 'benchmarks/eval_throughput.py' is not implemented yet (Step 6).",
+            "Benchmark module 'benchmarks/eval_throughput.py' could not be imported.",
             file=sys.stderr,
         )
         return 1
@@ -584,7 +584,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser = subparsers.add_parser(
         "bench",
         add_help=False,
-        help="Run the 20-way concurrency benchmark (benchmarks/eval_throughput.py).",
+        help="Run the multi-concurrency throughput benchmark (benchmarks/eval_throughput.py).",
     )
     bench_parser.add_argument(
         "bench_args",

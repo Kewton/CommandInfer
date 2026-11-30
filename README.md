@@ -1,6 +1,6 @@
 # CommandInfer
 
-中規模オープンウェイト LLM をクラウド GPU 上で高並列（20多重）ホスティングし、**遊休課金ゼロ・低コスト**で OpenAI 互換 API（`/v1/chat/completions`）を提供する推論オーケストレーション基盤です。
+中規模オープンウェイト LLM をクラウド GPU 上で高並列（20〜120多重）ホスティングし、**遊休課金ゼロ・低コスト**で OpenAI 互換 API（`/v1/chat/completions`）を提供する推論オーケストレーション基盤です。
 
 自律型 AI エージェント基盤 **CommandAgent** の推論バックエンドとして設計されており、プロバイダ・アダプター層とクラウド非依存の推論ランタイム層を分離することで、RunPod を第 1 弾としつつマルチプロバイダへ拡張できる構成になっています。
 
@@ -11,52 +11,76 @@
   - コンテキストマネージャ（`managed_instance`）、`max_runtime_seconds` / `idle_timeout_seconds` デッドマンズスイッチ、`atexit` クリーンアップ、およびコンテナ側ウォッチドッグの多層安全機構を備えます。
   - 公開 Proxy URL 向けに Pod 起動ごとに `VLLM_API_KEY` を自動生成して Bearer 認証を有効化し、主 GPU 在庫切れ時は `fallback_gpus` へ自動フォールバックします。
 - **高並列・低コスト推論（vLLM 最適化）**
-  - Automatic Prefix Caching（`--enable-prefix-caching`）、FP8 KV キャッシュ（`--kv-cache-dtype fp8`）、`--max-num-seqs 24`、`--max-model-len 32768` を標準適用。
-  - RunPod Network Volume（`/workspace/huggingface`）へ **事前量子化済み FP8 チェックポイント** を永続化し、ディスク肥大化と起動時量子化ロスを排除します（コールドスタート目安：90〜180 秒）。
+  - Automatic Prefix Caching（`--enable-prefix-caching`）および FP8 KV キャッシュ（`--kv-cache-dtype fp8`）を標準適用し、モデル構成に応じて `max_model_len`（`40960` / `32768`）、`max_num_seqs`（`128` / `24`）、Blackwell 向けネイティブ MTP 投機デコード（`--speculative-config '{"method":"mtp","num_speculative_tokens":2}'`）を最適化します。
+  - RunPod Network Volume（`/workspace/huggingface`）へ **事前量子化済み FP8 / NVFP4 チェックポイント** を永続化し、ディスク肥大化と起動時量子化ロスを排除します（コールドスタート目安：90〜180 秒）。
 - **クラウド非依存の推論ランタイム**
   - `runtime/Dockerfile` と `runtime/entrypoint.sh` により、CLI 引数（`dockerArgs`）および環境変数ベースの両方で `vllm serve` を起動可能です。
 
-## 対応モデル設定（L40S 48GB 1枚前提）
+## 対応モデル設定
 
-| 設定ファイル | モデル（事前量子化 FP8） | VRAM 目安 | 用途・特記事項 |
-| :--- | :--- | :--- | :--- |
-| `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8` | 約 28GB | 実装・コード生成・CLI 自律操作のメイン基準（`qwen3_coder` / `qwen3` パーサー指定済み） |
-| `configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic` | 約 33GB | 日本語要件定義・仕様構造化（`llm-jp-vllm` による `llmjp4` 推論・ツール呼び出しパーサー指定済み） |
+全設定ファイルで `enable_prefix_caching: true`、`kv_cache_dtype: fp8`、`gpu_memory_utilization: 0.92`、および公開ランタイムイメージ `ghcr.io/kewton/commandinfer-vllm:latest` を共通適用しています。
+
+| 設定ファイル | モデル（事前量子化） | VRAM 目安 | 推奨 GPU（フォールバック） | vLLM 主要設定 | 用途・特記事項 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 40960`, `max_num_seqs: 128`, **MTP ON**（`num_speculative_tokens=2`） | Blackwell 向けの最速・最安構成（40〜120多重対応、`qwen3_coder` / `qwen3` パーサー指定済み） |
+| `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8`（FP8 / `qwen3.8-27b`） | 約 28GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`L40S` / `RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 40960`, `max_num_seqs: 128` | 実装・コード生成・CLI 自律操作の FP8 基準構成（Ada / Ampere 世代へのフォールバック可、`qwen3_coder` / `qwen3` パーサー指定済み） |
+| `configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic`（FP8-Dynamic / `llm-jp-4.1-33b-thinking`） | 約 34GB | `NVIDIA L40S` 48GB（`RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 32768`, `max_num_seqs: 24`, `trust_remote_code: true` | 日本語要件定義・仕様構造化（`llm-jp-vllm` による `llmjp4` 推論・ツール呼び出しパーサー指定済み） |
+
+## ベンチマーク・E2E 評価ハイライト
+
+- **実機スループット・コストベンチマーク**: [benchmarks/RESULTS.md](benchmarks/RESULTS.md)
+  - **`nvidia/Qwen3.8-27B-NVFP4` + MTP ON（RTX PRO 6000 Blackwell 96GB, `$2.69/hr`, 33.8k 入力 / 7.0k 出力）**: **40 多重（スイートスポット）** で出力 **`1,587.1 tok/s`**（総 `9,258.8 tok/s`）、APC ヒット率 **`96.9%`**、完了タスク単価 **`$0.003296/task`**（MTP OFF 比 +40.7% 高速・-28.9% 低コスト）。低並列（5〜10 多重）では単体 **`84〜98.6 tok/s`**。
+  - **NVFP4（MTP OFF）vs FP8**: 40〜100 多重全域で NVFP4 が +11〜19% 高速・最大 **120 多重**まで OOM ゼロ（`1,562.6 tok/s`, `$0.003347/task`、出力 100 万トークン換算 `$0.48`・入力込み）。
+  - **Blackwell 96GB vs L40S 48GB（FP8）**: 40 多重以上で RTX PRO 6000 Blackwell が速度 **3.6 倍**・完了タスク単価 **31% 安価**（80〜100 多重では L40S の半額）。
+- **CommandAgent × CommandInfer E2E 評価レポート**: [eval/evaluation_report.md](eval/evaluation_report.md)（評価計画: [eval/evaluation_plan.md](eval/evaluation_plan.md)）
+  - `nvidia/Qwen3.8-27B-NVFP4` × RTX PRO 6000 Blackwell 96GB で実機検証を実施。
+  - `commandinfer exec` 環境変数契約・シークレット非露出・`commandagent --doctor` 全項目 PASS、`--model-probe` で Executor **10/10**・Planner **1/1**・`malformed_tool_call_rate: 0%` を達成。
+  - 自己修復ループ **3/3 PASS**（37.61s、実測 APC `49.69%`）、6 並列エージェントバッチ **6/6 PASS**（26.30s、本番 120 多重換算単価 **`$0.00038/task`**）。あわせて RunPod 外部 Proxy の 100 秒非ストリーミング HTTP 524 制約および Classifier 64 トークン上限の課題を整理済み。
 
 ## リポジトリ構成
 
 ```text
 CommandInfer/
-├── providers/                  # クラウド別ライフサイクル制御（ComputeProvider 実装）
-│   ├── base.py                 # ComputeProvider 共通インターフェース・YAML 設定ローダ・vLLM 引数ビルダー
-│   └── runpod.py               # RunPod GraphQL API 実装（デッドマンズスイッチ付き）
-├── runtime/                    # クラウド非依存の推論エンジン起動定義
-│   ├── Dockerfile              # vLLM + hf_transfer + llm-jp-vllm プラグイン入り共通イメージ
-│   └── entrypoint.sh           # CLI 引数 / 環境変数から vllm serve を起動
-├── configs/                    # モデル別パラメータ定義（YAML）
-│   ├── qwen3.8-27b.yaml
-│   └── llm-jp-4.1-33b.yaml
-├── benchmarks/                 # 20〜100多重スループット・APC ヒット率・コスト計測
+├── .github/
+│   └── workflows/
+│       └── build-runtime.yml           # GHCR 向け linux/amd64 ランタイムイメージ自動ビルド・公開
+├── providers/                          # クラウド別ライフサイクル制御（ComputeProvider 実装）
+│   ├── base.py                         # ComputeProvider 共通インターフェース・YAML 設定ローダ・vLLM 引数ビルダー
+│   └── runpod.py                       # RunPod GraphQL API 実装（デッドマンズスイッチ付き）
+├── runtime/                            # クラウド非依存の推論エンジン起動定義
+│   ├── Dockerfile                      # vLLM + hf_transfer + llm-jp-vllm プラグイン入り共通イメージ
+│   └── entrypoint.sh                   # CLI 引数 / 環境変数から vllm serve を起動
+├── configs/                            # モデル別パラメータ定義（YAML）
+│   ├── qwen3.8-27b-nvfp4.yaml          # Qwen3.8-27B NVFP4 + MTP ON（Blackwell 96GB 推奨）
+│   ├── qwen3.8-27b.yaml                # Qwen3.8-27B FP8（Blackwell 96GB 推奨 / L40S 等へフォールバック）
+│   └── llm-jp-4.1-33b.yaml             # llm-jp-4.1-33b-thinking FP8-Dynamic（L40S 48GB 推奨）
+├── benchmarks/                         # 高並列スループット・APC ヒット率・コスト計測
 │   ├── eval_throughput.py
-│   ├── RESULTS.md              # 実機 GPU（RTX PRO 6000 Blackwell 96GB）実測レポート
-│   └── results/                # 実測 JSON ログ
-├── cli.py                      # CLI エントリポイント（up / exec / status / down / bench）
+│   ├── RESULTS.md                      # 実機 GPU（RTX PRO 6000 Blackwell / L40S）実測レポート
+│   └── results/                        # 実測 JSON ログ
+├── eval/                               # CommandAgent × CommandInfer E2E 結合・性能評価
+│   ├── evaluation_plan.md              # 評価計画・合格基準
+│   └── evaluation_report.md            # 実機 E2E 評価レポート
+├── cli.py                              # CLI エントリポイント（up / exec / status / down / bench）
 ├── docs/
-│   └── commandagent-integration.md  # CommandAgent 連携ガイド
+│   └── commandagent-integration.md     # CommandAgent 連携ガイド
 ├── examples/
-│   └── commandagent/config.toml     # CommandAgent 用 preset テンプレート
+│   └── commandagent/config.toml        # CommandAgent 用 preset テンプレート
 ├── scripts/
-│   └── download_models.py      # Network Volume への事前ダウンロードスクリプト
-├── tests/                      # ユニットテスト
+│   └── download_models.py              # Network Volume へのモデル事前ダウンロードスクリプト
+├── tests/                              # ユニットテスト
 │   ├── test_providers.py
-│   └── test_runtime.py
+│   ├── test_runtime.py
+│   ├── test_cli.py
+│   ├── test_benchmarks.py
+│   └── test_download_models.py
 ├── pyproject.toml
 └── LICENSE
 ```
 
 ## セットアップ
 
-Python 3.12 以上が必要です。
+Python 3.12 以上が必要です。パッケージをインストールすると `commandinfer` コマンドが利用できるようになります（`uv` 環境では `uv run commandinfer ...` でも実行できます）。
 
 ```bash
 # 依存パッケージのインストール（uv の場合）
@@ -66,14 +90,45 @@ uv sync
 pip install -e .
 ```
 
-RunPod を利用する場合は環境変数を設定してください。
+### 環境変数
+
+RunPod を利用する場合は以下の環境変数を設定してください。
 
 ```bash
-export RUNPOD_API_KEY="your-runpod-api-key"
-export HF_TOKEN="your-huggingface-token"   # gated モデル利用時
+export RUNPOD_API_KEY="your-runpod-api-key"       # 必須: RunPod API キー
+export RUNPOD_VOLUME_ID="<your-volume-id>"        # 任意: up / exec 時の --volume-id 既定値
+export HF_TOKEN="your-huggingface-token"          # 任意: gated モデル利用時
 ```
 
+### Network Volume へのモデル事前ダウンロード
+
+コールドスタート時のモデルダウンロード時間を省くため、あらかじめ RunPod Network Volume を `/workspace` にマウントした Pod 内で `scripts/download_models.py` を 1 度実行し、`/workspace/huggingface` へ重みを永続化しておくことを推奨します（内部で `hf_transfer` を有効化して高速ダウンロードします）。
+
+```bash
+# 特定のモデル設定のみ事前ダウンロード（例: NVFP4 モデル）
+python3 scripts/download_models.py --config qwen3.8-27b-nvfp4
+
+# 複数指定や configs/*.yaml の全モデル一括ダウンロード
+python3 scripts/download_models.py --config qwen3.8-27b-nvfp4 --config qwen3.8-27b
+python3 scripts/download_models.py --all
+
+# ダウンロード対象の確認（Hugging Face Hub へアクセスしないドライラン）
+python3 scripts/download_models.py --config qwen3.8-27b-nvfp4 --dry-run
+```
+
+保存先ディレクトリを変更したい場合は `--hf-home <dir>`（または環境変数 `HF_HOME`、既定値 `/workspace/huggingface`）を指定してください。
+
 ## 使い方
+
+### CLI サブコマンド一覧
+
+| サブコマンド | 概要 |
+| :--- | :--- |
+| `commandinfer exec` | オンデマンド起動 → `COMMANDINFER_*` 環境変数注入 → 任意コマンド実行 → 終了／中断時に必ず Terminate（`--reuse` / `--instance-id` で既存 Pod 再利用可） |
+| `commandinfer up` | GPU Pod を起動し `/v1/models` の準備完了まで待機、ローカル状態ファイル（`.commandinfer/instances.json`）に記録 |
+| `commandinfer status` | 追跡中 Pod の GPU 種別・推定累積コスト・OpenAI 互換 URL を表示 |
+| `commandinfer down` | 指定した Pod（1 台のみ追跡中なら ID 省略可、または `--all` で全件）を永久 Terminate（Stop しない）して状態から削除 |
+| `commandinfer bench` | `benchmarks/eval_throughput.py` による高並列スループット・APC ヒット率・コストベンチマークを実行 |
 
 ### CLI ワンショット実行（`commandinfer exec`・推奨）
 
@@ -81,11 +136,15 @@ Pod 起動 → 接続用環境変数の自動注入 → 任意コマンド実行
 
 ```bash
 # オンデマンド起動 → CommandAgent 実行 → 終了時に必ず Terminate
-python3 cli.py exec --config qwen3.8-27b --volume-id tg8ssv0gya -- \
+commandinfer exec --config qwen3.8-27b-nvfp4 --volume-id <your-volume-id> -- \
   commandagent --preset commandinfer --doctor
 
-# すでに `cli.py up` で起動済みの Pod を再利用（終了時に Terminate しない）
-python3 cli.py exec --reuse -- env | grep COMMANDINFER_
+# RUNPOD_VOLUME_ID を設定済みなら --volume-id は省略可能
+commandinfer exec --config qwen3.8-27b-nvfp4 -- \
+  commandagent --preset commandinfer --doctor
+
+# すでに `commandinfer up` で起動済みの Pod を再利用（終了時に Terminate しない）
+commandinfer exec --reuse -- env | grep COMMANDINFER_
 ```
 
 子プロセスへ自動注入される環境変数（`RUNPOD_API_KEY` と `HF_TOKEN` は最小権限のため自動除去されます）：
@@ -97,12 +156,36 @@ python3 cli.py exec --reuse -- env | grep COMMANDINFER_
 | `COMMANDINFER_MODEL` | `model.served_model_name`（未設定時は `model.id`） |
 | `COMMANDINFER_CONTEXT_BUDGET` | `vllm.max_model_len - --context-reserve`（既定余白 `4096`） |
 
+### 常駐 Pod の手動管理とベンチマーク（`up` / `status` / `down` / `bench`）
+
+複数コマンドを連続実行したい場合や手動でエンドポイントを確認したい場合は、`up` / `status` / `down` を使用します。作業終了時は必ず `down` で Terminate してください。
+
+```bash
+# Pod 起動（GPU は設定ファイルの hardware.recommended_gpu を自動選択、--gpu で上書き可）
+commandinfer up --config qwen3.8-27b-nvfp4 --volume-id <your-volume-id>
+
+# 稼働中 Pod の状態・推定累積コスト確認
+commandinfer status
+
+# 既存エンドポイントに対して高並列ベンチマークを実行
+commandinfer bench --base-url https://<pod-id>-8000.proxy.runpod.net/v1 \
+  --api-key <vllm-api-key> --model qwen3.8-27b-nvfp4 --concurrency 40
+
+# あるいはオンデマンド起動〜ベンチマーク〜自動 Terminate を一括実行
+commandinfer bench --provision --config qwen3.8-27b-nvfp4 \
+  --volume-id <your-volume-id> --concurrency 40
+
+# 追跡中 Pod を永久 Terminate（複数ある場合は <pod-id> 指定または --all）
+commandinfer down
+```
+
 ## CommandAgent 連携
 
-CommandAgent 側の `.commandagent/config.toml` 設定テンプレートと、`served_model_name` / `context_budget` / `chat_timeout_secs` / `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` / `--doctor` 疎通確認手順は以下を参照してください。
+CommandAgent 側の `.commandagent/config.toml` 設定テンプレートと、`served_model_name` / `context_budget` / `chat_timeout_secs` / `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` / `--doctor` 疎通確認手順、および実機 E2E 評価結果は以下を参照してください。
 
 - **連携ガイド**: [docs/commandagent-integration.md](docs/commandagent-integration.md)
 - **preset テンプレート**: [examples/commandagent/config.toml](examples/commandagent/config.toml)
+- **E2E 評価レポート**: [eval/evaluation_report.md](eval/evaluation_report.md)
 
 ### Python からのオンデマンド起動・自動 Terminate
 
@@ -115,9 +198,9 @@ provider = RunPodProvider(
 )
 
 with provider.managed_instance(
-    gpu_type="L40S",
-    model_config="qwen3.8-27b",
-    volume_id="your-network-volume-id",  # 省略可
+    gpu_type="RTX PRO 6000 Blackwell",   # 例: L40S を使う場合は "L40S" / "qwen3.8-27b" 等を指定
+    model_config="qwen3.8-27b-nvfp4",
+    volume_id="<your-volume-id>",        # 省略可
 ) as instance:
     print("OpenAI Base URL:", instance.openai_base_url)
     print("Bearer API Key:", instance.api_key)
@@ -126,10 +209,29 @@ with provider.managed_instance(
 # ブロックを抜けると例外発生時も含め必ず Terminate されます
 ```
 
-### 推論ランタイムイメージのビルド
+### 推論ランタイムイメージの利用・自前ビルド
+
+通常は GitHub Actions（[.github/workflows/build-runtime.yml](.github/workflows/build-runtime.yml)）でビルド・公開されている公式イメージをそのまま利用できます（`configs/*.yaml` の既定値に設定済みです）。
+
+- **公開イメージ**: `ghcr.io/kewton/commandinfer-vllm:latest`（`linux/amd64`、vLLM + `hf_transfer` + `llm-jp-vllm` プラグイン入り）
+
+`runtime/Dockerfile` や `runtime/entrypoint.sh` をカスタマイズして自前ビルドする場合は、RunPod の GPU ホストが `linux/amd64` であるため、**Apple Silicon（ARM64）環境などからビルドする際は必ず `--platform linux/amd64` を指定**してください。
 
 ```bash
-docker build -f runtime/Dockerfile -t commandinfer/vllm-runtime:latest .
+# linux/amd64 向けにビルドして自身のレジストリへプッシュ
+docker build --platform linux/amd64 \
+  -f runtime/Dockerfile \
+  -t ghcr.io/<your-org-or-user>/commandinfer-vllm:latest .
+
+docker push ghcr.io/<your-org-or-user>/commandinfer-vllm:latest
+```
+
+自前イメージを使用する場合は、対象となる `configs/*.yaml` の `runtime.image` をプッシュ先のイメージ名に差し替えてください。
+
+```yaml
+runtime:
+  engine: "vllm"
+  image: "ghcr.io/<your-org-or-user>/commandinfer-vllm:latest"
 ```
 
 ## テスト
