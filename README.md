@@ -71,6 +71,28 @@ export HF_TOKEN="your-huggingface-token"   # gated モデル利用時
 
 ## 使い方
 
+### CLI ワンショット実行（`commandinfer exec`・推奨）
+
+Pod 起動 → 接続用環境変数の自動注入 → 任意コマンド実行 → 終了／中断時の自動 Terminate → 推定コスト出力を 1 コマンドで完結できます。
+
+```bash
+# オンデマンド起動 → CommandAgent 実行 → 終了時に必ず Terminate
+python3 cli.py exec --config qwen3.8-27b --volume-id tg8ssv0gya -- \
+  commandagent --preset commandinfer --doctor
+
+# すでに `cli.py up` で起動済みの Pod を再利用（終了時に Terminate しない）
+python3 cli.py exec --reuse -- env | grep COMMANDINFER_
+```
+
+子プロセスへ自動注入される環境変数（`RUNPOD_API_KEY` と `HF_TOKEN` は最小権限のため自動除去されます）：
+
+| 環境変数 | 内容 |
+| :--- | :--- |
+| `COMMANDINFER_BASE_URL` | OpenAI 互換 `/v1` ベース URL |
+| `COMMANDINFER_API_KEY` | Pod 起動ごとに自動生成された Bearer キー |
+| `COMMANDINFER_MODEL` | `model.served_model_name`（未設定時は `model.id`） |
+| `COMMANDINFER_CONTEXT_BUDGET` | `vllm.max_model_len - --context-reserve`（既定余白 `4096`） |
+
 ### Python からのオンデマンド起動・自動 Terminate
 
 ```python

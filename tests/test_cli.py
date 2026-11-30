@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,22 @@ class FakeRunPodProvider:
 
     def terminate(self, instance_id: str) -> None:
         self.terminated_ids.append(instance_id)
+
+    @contextmanager
+    def managed_instance(
+        self,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+        timeout: int = 180,
+    ):
+        inst = self.provision(gpu_type=gpu_type, model_config=model_config, volume_id=volume_id)
+        try:
+            inst.endpoint_url = self.wait_until_ready(inst.instance_id, timeout=timeout)
+            inst.status = InstanceStatus.READY
+            yield inst
+        finally:
+            self.terminate(inst.instance_id)
 
 
 def test_cli_up_status_down_lifecycle(
@@ -161,3 +178,213 @@ def test_cli_bench_reports_missing_benchmark_module(
     assert rc == 1
     err = capsys.readouterr().err
     assert "eval_throughput.py" in err
+
+
+def test_cli_exec_injects_env_redacts_secrets_and_terminates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp_super_secret")
+    monkeypatch.setenv("HF_TOKEN", "hf_super_secret")
+
+    out_json = tmp_path / "captured_env.json"
+    fake = FakeRunPodProvider(cost_usd=0.1234)
+    captured_factory_kwargs: dict[str, Any] = {}
+
+    def _factory(**kwargs: Any) -> FakeRunPodProvider:
+        captured_factory_kwargs.update(kwargs)
+        return fake
+
+    child_script = (
+        "import json, os, sys; "
+        f"open({str(out_json)!r}, 'w').write(json.dumps({{"
+        "'args': sys.argv[1:], "
+        "'base_url': os.environ.get('COMMANDINFER_BASE_URL'), "
+        "'api_key': os.environ.get('COMMANDINFER_API_KEY'), "
+        "'model': os.environ.get('COMMANDINFER_MODEL'), "
+        "'budget': os.environ.get('COMMANDINFER_CONTEXT_BUDGET'), "
+        "'has_runpod': 'RUNPOD_API_KEY' in os.environ, "
+        "'has_hf': 'HF_TOKEN' in os.environ"
+        "}))"
+    )
+
+    import sys as _sys
+
+    rc = cli.main(
+        [
+            "exec",
+            "--config",
+            "qwen3.8-27b",
+            "--volume-id",
+            "tg8ssv0gya",
+            "--idle-timeout",
+            "300",
+            "--",
+            _sys.executable,
+            "-c",
+            child_script,
+            "--preset",
+            "commandinfer",
+            "--doctor",
+        ],
+        provider_factory=_factory,  # type: ignore[arg-type]
+    )
+
+    assert rc == 0
+    assert captured_factory_kwargs["idle_timeout_seconds"] == 300
+    assert fake.terminated_ids == ["pod_cli_123"]
+
+    import json
+
+    env_dump = json.loads(out_json.read_text(encoding="utf-8"))
+    assert env_dump["args"] == ["--preset", "commandinfer", "--doctor"]
+    assert env_dump["base_url"] == "https://pod_cli_123-8000.proxy.runpod.net/v1"
+    assert env_dump["api_key"] == "ci-test-secret"
+    assert env_dump["model"] == "qwen3.8-27b"
+    assert env_dump["budget"] == "36864"  # 40960 - 4096
+    assert env_dump["has_runpod"] is False
+    assert env_dump["has_hf"] is False
+
+    err = capsys.readouterr().err
+    assert "$0.1234" in err
+
+
+def test_cli_exec_nonzero_exit_still_terminates_and_propagates_code(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sys as _sys
+
+    fake = FakeRunPodProvider(cost_usd=0.05)
+    rc = cli.main(
+        [
+            "exec",
+            "--config",
+            "qwen3.8-27b",
+            "--context-reserve",
+            "8192",
+            "--",
+            _sys.executable,
+            "-c",
+            "import os, sys; assert os.environ['COMMANDINFER_CONTEXT_BUDGET'] == '32768'; sys.exit(42)",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 42
+    assert fake.terminated_ids == ["pod_cli_123"]
+    assert "$0.0500" in capsys.readouterr().err
+
+
+def test_cli_exec_reuse_and_instance_id_do_not_terminate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import sys as _sys
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp_secret")
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+
+    state_file = tmp_path / "instances.json"
+    cli.save_state(
+        state_file,
+        {
+            "pod_existing": {
+                "instance_id": "pod_existing",
+                "openai_base_url": "https://pod_existing-8000.proxy.runpod.net/v1",
+                "api_key": "ci-existing-key",
+                "model_config": "llm-jp-4.1-33b",
+                "hourly_cost_usd": 1.09,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        },
+    )
+    out_json = tmp_path / "reuse_env.json"
+    fake = FakeRunPodProvider()
+
+    child_script = (
+        "import json, os; "
+        f"open({str(out_json)!r}, 'w').write(json.dumps({{"
+        "'base_url': os.environ.get('COMMANDINFER_BASE_URL'), "
+        "'api_key': os.environ.get('COMMANDINFER_API_KEY'), "
+        "'model': os.environ.get('COMMANDINFER_MODEL'), "
+        "'budget': os.environ.get('COMMANDINFER_CONTEXT_BUDGET'), "
+        "'has_runpod': 'RUNPOD_API_KEY' in os.environ, "
+        "'has_hf': 'HF_TOKEN' in os.environ"
+        "}))"
+    )
+
+    rc = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "exec",
+            "--reuse",
+            "--",
+            _sys.executable,
+            "-c",
+            child_script,
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert fake.terminated_ids == []
+    assert fake.provision_calls == []
+
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["base_url"] == "https://pod_existing-8000.proxy.runpod.net/v1"
+    assert data["api_key"] == "ci-existing-key"
+    assert data["model"] == "llm-jp-4.1-33b-thinking"
+    assert data["budget"] == "28672"  # 32768 - 4096
+    assert data["has_runpod"] is False
+    assert data["has_hf"] is False
+
+    # --instance-id with unknown ID returns exit code 2
+    rc_missing = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "exec",
+            "--instance-id",
+            "pod_unknown",
+            "--",
+            _sys.executable,
+            "-c",
+            "pass",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc_missing == 2
+
+
+def test_cli_exec_reuse_errors_when_zero_or_multiple_tracked(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sys as _sys
+
+    state_file = tmp_path / "instances.json"
+    fake = FakeRunPodProvider()
+
+    # 0 tracked instances
+    rc_zero = cli.main(
+        ["--state-file", str(state_file), "exec", "--reuse", "--", _sys.executable, "-c", "pass"],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc_zero == 2
+    assert "found 0" in capsys.readouterr().err
+
+    # 2 tracked instances
+    cli.save_state(
+        state_file,
+        {
+            "pod_1": {"instance_id": "pod_1", "openai_base_url": "https://p1/v1"},
+            "pod_2": {"instance_id": "pod_2", "openai_base_url": "https://p2/v1"},
+        },
+    )
+    rc_multi = cli.main(
+        ["--state-file", str(state_file), "exec", "--reuse", "--", _sys.executable, "-c", "pass"],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc_multi == 2
+    assert "found 2" in capsys.readouterr().err

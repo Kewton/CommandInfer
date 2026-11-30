@@ -3,6 +3,7 @@
 
 Subcommands:
     up      Provision a RunPod GPU pod, wait for /v1/models readiness, and save state.
+    exec    Provision (or reuse) a pod, inject COMMANDINFER_* env vars, run a command, and terminate.
     status  Show tracked instance details, readiness, and estimated cumulative cost.
     down    Permanently terminate a pod (never stop) and remove it from local state.
     bench   Run the 20-way concurrency throughput benchmark (Step 6).
@@ -14,8 +15,12 @@ import argparse
 import importlib
 import json
 import os
+import signal
+import subprocess
 import sys
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +28,8 @@ from providers.base import InstanceInfo, load_model_config
 from providers.runpod import RunPodProvider
 
 DEFAULT_STATE_FILE = Path(".commandinfer") / "instances.json"
+DEFAULT_CONTEXT_RESERVE = 4096
+REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
 
 
 def load_state(state_file: Path) -> dict[str, dict[str, Any]]:
@@ -69,13 +76,203 @@ def _default_provider_factory(
     max_runtime_seconds: float | None,
     cloud_type: str,
     vllm_api_key: str | None,
+    idle_timeout_seconds: float | None = None,
+    terminate_on_exit: bool = False,
 ) -> RunPodProvider:
     return RunPodProvider(
         vllm_api_key=vllm_api_key,
         cloud_type=cloud_type,
         max_runtime_seconds=max_runtime_seconds,
-        terminate_on_exit=False,
+        idle_timeout_seconds=idle_timeout_seconds,
+        terminate_on_exit=terminate_on_exit,
     )
+
+
+def build_exec_env(
+    config: dict[str, Any],
+    *,
+    openai_base_url: str,
+    api_key: str | None,
+    context_reserve: int = DEFAULT_CONTEXT_RESERVE,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a least-privilege child process environment with COMMANDINFER_* vars.
+
+    Strips cloud management credentials (``RUNPOD_API_KEY``, ``HF_TOKEN``) so child
+    agents and tool logs never gain access to billing/control-plane keys.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    for key in REDACTED_CHILD_ENV_KEYS:
+        env.pop(key, None)
+
+    model_cfg = config.get("model", {})
+    vllm_cfg = config.get("vllm", {})
+
+    model_name = str(model_cfg.get("served_model_name") or model_cfg.get("id") or "")
+    max_model_len = int(vllm_cfg.get("max_model_len", 32768))
+    context_budget = max(0, max_model_len - int(context_reserve))
+
+    env["COMMANDINFER_BASE_URL"] = openai_base_url
+    env["COMMANDINFER_API_KEY"] = api_key or ""
+    env["COMMANDINFER_MODEL"] = model_name
+    env["COMMANDINFER_CONTEXT_BUDGET"] = str(context_budget)
+    return env
+
+
+def _run_child_process(cmd_argv: Sequence[str], env: dict[str, str]) -> int:
+    """Run child command inheriting TTY/stdio, forwarding SIGINT/SIGTERM cleanly."""
+    proc = subprocess.Popen(list(cmd_argv), env=env)
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigterm = None
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+        raise SystemExit(128 + signum)
+
+    if is_main_thread:
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    try:
+        return int(proc.wait())
+    except KeyboardInterrupt:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=5)
+        return 130
+    finally:
+        if is_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def _estimate_record_cost_usd(record: Mapping[str, Any]) -> float | None:
+    """Estimate cumulative USD cost from a saved local instance state record."""
+    created_raw = record.get("created_at")
+    hourly = record.get("hourly_cost_usd")
+    if not created_raw or hourly is None:
+        return None
+    try:
+        created_at = datetime.fromisoformat(str(created_raw))
+        elapsed = max(0.0, (datetime.now(timezone.utc) - created_at).total_seconds())
+        return round((elapsed / 3600.0) * float(hourly), 6)
+    except (TypeError, ValueError):
+        return None
+
+
+def cmd_exec(
+    args: argparse.Namespace,
+    provider_factory: Callable[..., RunPodProvider],
+) -> int:
+    cmd_argv = list(args.exec_cmd)
+    if cmd_argv and cmd_argv[0] == "--":
+        cmd_argv = cmd_argv[1:]
+    if not cmd_argv:
+        print(
+            "[exec] ERROR: Missing command to execute. Usage: commandinfer exec [options] -- <command> [args...]",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Reuse mode: inject env vars from an existing tracked instance without terminating on exit
+    if args.reuse or args.instance_id:
+        state_file = Path(args.state_file)
+        state = load_state(state_file)
+        if args.instance_id:
+            record = state.get(args.instance_id)
+            if record is None:
+                print(
+                    f"[exec] ERROR: Instance '{args.instance_id}' not found in {state_file}.",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            if len(state) != 1:
+                print(
+                    f"[exec] ERROR: --reuse requires exactly 1 tracked instance in {state_file} "
+                    f"(found {len(state)}). Pass --instance-id <pod_id> explicitly.",
+                    file=sys.stderr,
+                )
+                return 2
+            record = next(iter(state.values()))
+
+        config_ref = str(record.get("model_config") or args.config)
+        cfg = load_model_config(config_ref)
+        child_env = build_exec_env(
+            cfg,
+            openai_base_url=str(record["openai_base_url"]),
+            api_key=record.get("api_key"),
+            context_reserve=args.context_reserve,
+        )
+        try:
+            return _run_child_process(cmd_argv, child_env)
+        finally:
+            est = _estimate_record_cost_usd(record)
+            if est is not None:
+                print(
+                    f"[exec] Reused pod {record['instance_id']} (left running; est. cost=${est:.4f} USD)",
+                    file=sys.stderr,
+                )
+
+    # Normal on-demand mode: provision, run child, report cost to stderr, guarantee Terminate
+    cfg = load_model_config(args.config)
+    hardware_cfg = cfg.get("hardware", {})
+    runtime_cfg = cfg.get("runtime", {})
+
+    gpu_type = args.gpu or str(hardware_cfg.get("recommended_gpu", "NVIDIA L40S"))
+    timeout = (
+        args.timeout
+        if args.timeout is not None
+        else int(runtime_cfg.get("startup_timeout_seconds", 240))
+    )
+
+    provider = provider_factory(
+        max_runtime_seconds=args.max_runtime,
+        idle_timeout_seconds=args.idle_timeout,
+        cloud_type=args.cloud_type,
+        vllm_api_key=args.vllm_api_key,
+        terminate_on_exit=True,
+    )
+
+    exit_code = 1
+    with provider.managed_instance(
+        gpu_type=gpu_type,
+        model_config=args.config,
+        volume_id=args.volume_id,
+        timeout=timeout,
+    ) as instance:
+        child_env = build_exec_env(
+            cfg,
+            openai_base_url=instance.openai_base_url,
+            api_key=instance.api_key,
+            context_reserve=args.context_reserve,
+        )
+        try:
+            exit_code = _run_child_process(cmd_argv, child_env)
+        finally:
+            try:
+                est_cost = provider.get_cost_estimate(instance.instance_id)
+                print(
+                    f"[exec] Estimated cost for pod {instance.instance_id}: ${est_cost:.4f} USD (terminating...)",
+                    file=sys.stderr,
+                )
+            except Exception as cost_exc:
+                print(
+                    f"[exec] Estimated cost unavailable ({cost_exc}); terminating pod {instance.instance_id}...",
+                    file=sys.stderr,
+                )
+
+    return exit_code
 
 
 def cmd_up(
@@ -288,6 +485,77 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit Bearer API key for vLLM (auto-generated if omitted).",
     )
 
+    exec_parser = subparsers.add_parser(
+        "exec",
+        help="Provision (or reuse) a pod, inject COMMANDINFER_* env vars, run a command, and terminate.",
+    )
+    exec_parser.add_argument(
+        "--config",
+        default="qwen3.8-27b",
+        help="Model config name or YAML path (default: qwen3.8-27b).",
+    )
+    exec_parser.add_argument(
+        "--gpu",
+        default=None,
+        help="GPU type override (default: hardware.recommended_gpu from config).",
+    )
+    exec_parser.add_argument(
+        "--volume-id",
+        default=os.environ.get("RUNPOD_VOLUME_ID"),
+        help="RunPod Network Volume ID to mount at /workspace (or set RUNPOD_VOLUME_ID).",
+    )
+    exec_parser.add_argument(
+        "--cloud-type",
+        default="SECURE",
+        choices=["SECURE", "COMMUNITY"],
+        help="RunPod cloud tier (default: SECURE; required for Network Volumes).",
+    )
+    exec_parser.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Health check timeout in seconds (default: runtime.startup_timeout_seconds).",
+    )
+    exec_parser.add_argument(
+        "--max-runtime",
+        type=int,
+        default=3600,
+        help="Dead-man's switch MAX_RUNTIME_SECONDS in seconds (default: 3600).",
+    )
+    exec_parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=None,
+        help="Optional idle timeout in seconds before automatic termination.",
+    )
+    exec_parser.add_argument(
+        "--vllm-api-key",
+        default=None,
+        help="Explicit Bearer API key for vLLM (auto-generated if omitted).",
+    )
+    reuse_group = exec_parser.add_mutually_exclusive_group()
+    reuse_group.add_argument(
+        "--reuse",
+        action="store_true",
+        help="Reuse the single tracked instance in the state file without terminating on exit.",
+    )
+    reuse_group.add_argument(
+        "--instance-id",
+        default=None,
+        help="Reuse a specific tracked instance ID from the state file without terminating on exit.",
+    )
+    exec_parser.add_argument(
+        "--context-reserve",
+        type=int,
+        default=DEFAULT_CONTEXT_RESERVE,
+        help=f"Tokens reserved for output/safety when computing COMMANDINFER_CONTEXT_BUDGET (default: {DEFAULT_CONTEXT_RESERVE}).",
+    )
+    exec_parser.add_argument(
+        "exec_cmd",
+        nargs=argparse.REMAINDER,
+        help="Command and arguments to run (preceded by --).",
+    )
+
     status_parser = subparsers.add_parser(
         "status", help="Show tracked instances and estimated cumulative USD cost."
     )
@@ -344,6 +612,8 @@ def main(
 
     if args.command == "up":
         return cmd_up(args, provider_factory)
+    if args.command == "exec":
+        return cmd_exec(args, provider_factory)
     if args.command == "status":
         return cmd_status(args, provider_factory)
     if args.command == "down":
