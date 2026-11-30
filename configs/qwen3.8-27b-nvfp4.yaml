@@ -35,7 +35,10 @@ vllm:
   enable_auto_tool_choice: true
   tool_call_parser: "qwen3_coder"
   reasoning_parser: "qwen3"
-  extra_args: []
+  # Native Multi-Token Prediction (MTP) speculative decoding (+40.7% throughput at 40x on Blackwell)
+  extra_args:
+    - "--speculative-config"
+    - '{"method":"mtp","num_speculative_tokens":2}'
 
 env:
   HF_HOME: "/workspace/huggingface"
