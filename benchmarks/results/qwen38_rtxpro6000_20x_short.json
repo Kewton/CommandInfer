@@ -1,0 +1,22 @@
+{
+  "model": "qwen3.8-27b",
+  "base_url": "https://q1jvexishtga7o-8000.proxy.runpod.net/v1",
+  "concurrency": 20,
+  "num_requests": 20,
+  "succeeded": 20,
+  "failed": 0,
+  "wall_time_s": 8.75,
+  "cold_start_s": null,
+  "total_prompt_tokens": 15451,
+  "total_completion_tokens": 5120,
+  "completion_tps": 585.15,
+  "total_tps": 2351.01,
+  "latency_p50_s": 8.737,
+  "latency_p95_s": 8.742,
+  "latency_max_s": 8.748,
+  "apc_hit_rate": 0.0,
+  "apc_cache_hit_tokens": 0.0,
+  "hourly_rate_usd": 2.69,
+  "batch_cost_usd": 0.006538,
+  "cost_per_completed_task_usd": 0.000327
+}

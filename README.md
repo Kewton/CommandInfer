@@ -36,7 +36,13 @@ CommandInfer/
 ├── configs/                    # モデル別パラメータ定義（YAML）
 │   ├── qwen3.8-27b.yaml
 │   └── llm-jp-4.1-33b.yaml
-├── benchmarks/                 # 20多重スループット・APC ヒット率・コスト計測（予定）
+├── benchmarks/                 # 20〜100多重スループット・APC ヒット率・コスト計測
+│   ├── eval_throughput.py
+│   ├── RESULTS.md              # 実機 GPU（RTX PRO 6000 Blackwell 96GB）実測レポート
+│   └── results/                # 実測 JSON ログ
+├── cli.py                      # CLI エントリポイント（up / status / down / bench）
+├── scripts/
+│   └── download_models.py      # Network Volume への事前ダウンロードスクリプト
 ├── tests/                      # ユニットテスト
 │   ├── test_providers.py
 │   └── test_runtime.py
