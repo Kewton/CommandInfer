@@ -1,18 +1,31 @@
 # CommandInfer ベンチマーク実測結果
 
-## 計測環境
-
-- **モデル**: `Qwen/Qwen3.8-27B-FP8`（事前量子化 FP8、RunPod Network Volume に永続化済み）
-- **GPU**: `NVIDIA RTX PRO 6000 Blackwell Server Edition`（96GB VRAM, `$2.69/hr`, RunPod Secure Cloud `EU-NL-1`, CUDA `13.2`）
-- **コンテナイメージ**: `ghcr.io/kewton/commandinfer-vllm:latest`
-- **vLLM 最適化オプション**: `--enable-prefix-caching`, `--kv-cache-dtype fp8`, `--gpu-memory-utilization 0.92`, `--enable-auto-tool-choice`, `--tool-call-parser qwen3_coder`, `--reasoning-parser qwen3`, `VLLM_API_KEY` Bearer 認証有効
+実機 GPU（`NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB / `NVIDIA L40S` 48GB）を用いた高並列スループット・Automatic Prefix Caching（APC）ヒット率・完了タスク単価の実測レポートです。CommandAgent との結合検証結果は [eval/evaluation_report.md](../eval/evaluation_report.md)（計画書: [eval/evaluation_plan.md](../eval/evaluation_plan.md)）を参照してください。
 
 ---
 
-## 1. 長文コンテキスト（約 24.8k トークン入力）× 20〜100 多重スイープ
+## 1. 計測環境（共通設定・対象構成一覧）
 
+### 共通設定
+- **コンテナイメージ**: `ghcr.io/kewton/commandinfer-vllm:latest`（CUDA `13.2`、RunPod Secure Cloud）
+- **共通 vLLM 最適化オプション**: `--enable-prefix-caching`, `--kv-cache-dtype fp8`, `--gpu-memory-utilization 0.92`, `--enable-auto-tool-choice`, `--tool-call-parser qwen3_coder`, `--reasoning-parser qwen3`, `VLLM_API_KEY` Bearer 認証有効
+- **長文計測時の接続方式**: 長文出力（7,000 トークン）スイープ（セクション 3〜6）は RunPod 外部 Proxy タイムアウトを回避するため Pod 内 `127.0.0.1:8000` 経由で実行
+
+### 対象構成一覧
+
+| 構成 ID | モデル | GPU（VRAM / 時間単価） | DC / ストレージ | vLLM 固有設定 | 実測 KV キャッシュ枠 | 該当セクション |
+| :--- | :--- | :--- | :--- | :--- | ---: | :--- |
+| **FP8 / Blackwell** | `Qwen/Qwen3.8-27B-FP8` | `NVIDIA RTX PRO 6000 Blackwell Server Edition`（96GB, `$2.69/hr`） | `EU-NL-1` / Network Volume | `--max-model-len 40960`（短文のみ `32768`）, `--max-num-seqs 24 / 64 / 128` | `1,237,538` tok | セクション 2, 3, 4, 5, 7 |
+| **FP8 / L40S** | `Qwen/Qwen3.8-27B-FP8` | `NVIDIA L40S`（48GB, `$1.09/hr`） | `EU-NL-1` / Network Volume | `--max-model-len 40960`, `--max-num-seqs 48`（Marlin weight-only FP8） | `239,360` tok | セクション 4 |
+| **NVFP4 / Blackwell（MTP OFF）** | `nvidia/Qwen3.8-27B-NVFP4` | `NVIDIA RTX PRO 6000 Blackwell Server Edition`（96GB, `$2.69/hr`） | `EUR-IS-2` / 45GB ローカルディスク | `--max-model-len 40960`, `--max-num-seqs 128` | `1,509,668` tok | セクション 5 |
+| **NVFP4 / Blackwell（MTP ON）** | `nvidia/Qwen3.8-27B-NVFP4` | `NVIDIA RTX PRO 6000 Blackwell Server Edition`（96GB, `$2.69/hr`） | `EU-NL-1` / Network Volume | `--max-model-len 40960`, `--max-num-seqs 64 / 128`, `--speculative-config '{"method":"mtp","num_speculative_tokens":2}'` | — | セクション 6 |
+
+---
+
+## 2. FP8 短文出力スイープ（約 24.8k 入力 / 256 出力 × 20〜100 多重、RTX PRO 6000）
+
+- **構成**: `FP8 / Blackwell`（`--max-model-len 40960`, `--max-num-seqs 64`［20〜60 多重］/ `128`［80〜100 多重］）
 - **プロンプト構成**: 共通固定 Prefix（約 23.3k トークン）＋ タスク別可変 Suffix（約 1.5k トークン）、`max_tokens=256`
-- **vLLM 設定**: `--max-model-len 40960`, `--max-num-seqs 64`（20〜60 多重）/ `128`（80〜100 多重）
 - **生データ**:
   - [qwen38_rtxpro6000_30k_sweep_20_60.json](results/qwen38_rtxpro6000_30k_sweep_20_60.json)
   - [qwen38_rtxpro6000_30k_sweep_80_100.json](results/qwen38_rtxpro6000_30k_sweep_80_100.json)
@@ -31,10 +44,10 @@
 
 ---
 
-## 1.5. 長文入力・長文出力（約 26.2k 入力 / 7.0k 出力）× 20〜100 多重スイープ
+## 3. FP8 長文入出力スイープ（約 26.2k 入力 / 7.0k 出力 × 20〜100 多重、RTX PRO 6000）
 
+- **構成**: `FP8 / Blackwell`（`--max-model-len 40960`, `--max-num-seqs 128`）
 - **プロンプト構成**: 共通固定 Prefix（約 24.4k トークン）＋ タスク別可変 Suffix（約 1.8k トークン）、`max_tokens=7000` + `ignore_eos=true`（全リクエストで厳密に 7,000 トークン生成、総出力 210 万トークン）
-- **vLLM 設定**: `--max-model-len 40960`, `--max-num-seqs 128`（Pod 内 `127.0.0.1:8000` 経由で外部 Proxy タイムアウト回避）
 - **生データ**: [qwen38_rtxpro6000_25k_in_7k_out_sweep.json](results/qwen38_rtxpro6000_25k_in_7k_out_sweep.json)
 
 | 並列数 | 成功 / 総数 | 所要時間 (s) | 平均入力 / 出力 Tok | 出力 TPS | 総 TPS | p50 / p95 / max (s) | APC ヒット率 | バッチコスト (@$2.69/hr) | 完了タスク単価 |
@@ -45,14 +58,14 @@
 | **80** | 80/80 | 448.75 | 26,251 / 7,000 | 1,247.9 | 5,927.7 | 448.2 / 448.7 / 448.7 | 96.0% | $0.3353 | $0.004191 |
 | **100** | 100/100 | 542.36 | 26,251 / 7,000 | **1,290.7** | **6,130.8** | 542.1 / 542.3 / 542.3 | **96.2%** | $0.4053 | **$0.004053** |
 
-*(※ 20→80 多重で出力 TPS が `576.3 → 1,247.9 tok/s`（2.17 倍）、タスク単価が `$0.00908 → $0.00419`（半額以下）へ改善。80→100 多重は +3.4% でほぼ計算帯域が飽和。100 多重時の実質出力コストは **$0.58 / 100 万出力トークン**（入力 26k 込み）と商用フロンティア API の約 1/20〜1/30 の水準)*
+*(※ 20→80 多重で出力 TPS が `576.3 → 1,247.9 tok/s`（2.17 倍）、タスク単価が `$0.00908 → $0.00419`（半額以下）へ改善。80→100 多重は +3.4% でほぼ計算帯域が飽和。100 多重時の実質出力コストは **$0.58 / 100 万出力トークン**（入力 26.2k 込み）と商用フロンティア API の約 1/20〜1/30 の水準)*
 
 ---
 
-## 1.6. `NVIDIA L40S`（48GB, `$1.09/hr`）との実測比較（約 26.2k 入力 / 7.0k 出力）
+## 4. GPU 比較：`RTX PRO 6000 Blackwell`（96GB）vs `NVIDIA L40S`（48GB）
 
-- **環境**: `EU-NL-1` / `NVIDIA L40S`（48GB, `$1.09/hr`, CUDA `13.2`, `--max-model-len 40960`, `--max-num-seqs 48`）
-- **実測 KV キャッシュ枠**: `kv_cache_size_tokens = 239,360`（RTX PRO 6000 96GB の `1,237,538` の約 1/5）
+- **比較条件**: `Qwen/Qwen3.8-27B-FP8`、約 26.2k 入力 / 7.0k 出力（`ignore_eos=true`）
+- **L40S 構成**: `FP8 / L40S`（`EU-NL-1`, `$1.09/hr`, `--max-model-len 40960`, `--max-num-seqs 48`, `kv_cache_size_tokens = 239,360`［RTX PRO 6000 の `1,237,538` の約 1/5］）
 - **注記**: `Qwen3.8-27B-FP8` のブロック FP8 形式に対し、Ada 世代の L40S では vLLM が Marlin weight-only FP8 カーネルへフォールバックする（Blackwell 世代はネイティブ FP8 演算）。
 - **生データ**: [qwen38_l40s_25k_in_7k_out_sweep.json](results/qwen38_l40s_25k_in_7k_out_sweep.json)
 
@@ -69,13 +82,13 @@
 - **比較結論**:
   - **20 多重限定**: L40S の方が 15% 安価（`$0.00774` vs `$0.00908`）だが、速度は 2.1 倍遅い（`511s` vs `243s`）。
   - **40 多重以上**: L40S は KV キャッシュ上限（`239k`）で 260〜274 tok/s に頭打ち（キューイング発生）になる一方、RTX PRO 6000 Blackwell はネイティブ FP8＋96GB VRAM により **40 多重時点で速度 3.6 倍（`295s` vs `1,057s`）・完了タスク単価も 31% 安価（`$0.00550` vs `$0.00800`）** となり、さらに 80〜100 多重では **L40S の半額（`$0.00405/task`）** まで下がる。
-  - したがって、**`Qwen3.8-27B-FP8` の高並列長文運用では、時間単価が高い `NVIDIA RTX PRO 6000 Blackwell` の方が「速度・完了タスク単価ともに圧倒的に有利」** であることが実測で証明された。
+  - したがって、**`Qwen3.8-27B` の高並列長文運用では、時間単価が高い `NVIDIA RTX PRO 6000 Blackwell` の方が「速度・完了タスク単価ともに圧倒的に有利」** であることが実測で証明された。
 
 ---
 
-## 1.7. `nvidia/Qwen3.8-27B-NVFP4` vs `Qwen/Qwen3.8-27B-FP8` 実測比較（RTX PRO 6000 Blackwell 96GB, 26.2k 入力 / 7.0k 出力）
+## 5. 量子化比較：`nvidia/Qwen3.8-27B-NVFP4` vs `Qwen/Qwen3.8-27B-FP8`（RTX PRO 6000 Blackwell）
 
-- **環境**: `EUR-IS-2` / `NVIDIA RTX PRO 6000 Blackwell Server Edition`（96GB, `$2.69/hr`, CUDA `13.2`, `--max-model-len 40960`, `--max-num-seqs 128`, `--kv-cache-dtype fp8`）
+- **構成**: `NVFP4 / Blackwell（MTP OFF）` vs `FP8 / Blackwell`（ともに約 26.2k 入力 / 7.0k 出力、`--max-model-len 40960`, `--max-num-seqs 128`）
 - **実測 KV キャッシュ枠**: `kv_cache_size_tokens = 1,509,668`（FP8 の `1,237,538` 比 **+22% 拡大**、モデル重み約 22GB により VRAM 余力が拡大）
 - **生データ**: [qwen38_nvfp4_rtxpro6000_25k_in_7k_out_sweep.json](results/qwen38_nvfp4_rtxpro6000_25k_in_7k_out_sweep.json)
 
@@ -90,14 +103,14 @@
 - **比較結論**:
   - **全並列度（40〜100 多重）で NVFP4 が FP8 を +11〜19% 上回り**、さらに **120 多重でも OOM・エラーゼロ（全 400 リクエスト 100% 成功）** で **`1,562.6 tok/s`**（総 `7,422.7 tok/s`）まで伸び続けた。
   - **120 多重時の実質コスト**: **`$0.003347 / task`**（約 **0.5 円** / 33.2k トークンタスク、出力 100 万トークン換算 **`$0.48`**・入力 26.2k 込み）。
-  - Blackwell GPU 運用では、精度検証（CommandAgent タスク成功率）で問題がなければ **`nvidia/Qwen3.8-27B-NVFP4` が速度・KV 枠・コストのすべてで最適解**。
+  - Blackwell GPU 運用では、精度検証（[eval/evaluation_report.md](../eval/evaluation_report.md) にて Executor 10/10・自己修復 3/3・6 並列 6/6 実証済み）とあわせ **`nvidia/Qwen3.8-27B-NVFP4` が速度・KV 枠・コストのすべてで最適解**。
 
 ---
 
-## 1.8. `nvidia/Qwen3.8-27B-NVFP4` ＋ **MTP ON**（`num_speculative_tokens=2`）実測（RTX PRO 6000 Blackwell 96GB）
+## 6. 投機デコード評価：`nvidia/Qwen3.8-27B-NVFP4` ＋ **MTP ON**（5〜80 多重、RTX PRO 6000 Blackwell）
 
-- **環境**: `EU-NL-1` / `NVIDIA RTX PRO 6000 Blackwell Server Edition`（96GB, `$2.69/hr`, CUDA `13.2`, `tg8ssv0gya` マウント, `--max-model-len 40960`, `--max-num-seqs 64`（5〜40 多重）/ `128`（60〜80 多重）, `--speculative-config '{"method":"mtp","num_speculative_tokens":2}'`）
-- **プロンプト構成**: 平均入力 約 `33.8k` トークン（固定 Prefix 31.4k＋差分 2.4k） / 出力 `7,000` トークン（`ignore_eos=true`）
+- **構成**: `NVFP4 / Blackwell（MTP ON）`（`--max-model-len 40960`, `--max-num-seqs 64`［5〜40 多重］/ `128`［60〜80 多重］, `--speculative-config '{"method":"mtp","num_speculative_tokens":2}'`）
+- **プロンプト構成**: 平均入力 **約 `33.8k` トークン**（固定 Prefix 31.4k＋差分 2.4k） / 出力 `7,000` トークン（`ignore_eos=true`）
 - **生データ**:
   - [qwen38_nvfp4_mtp2_rtxpro6000_sweep.json](results/qwen38_nvfp4_mtp2_rtxpro6000_sweep.json)（5〜40 多重）
   - [qwen38_nvfp4_mtp2_rtxpro6000_60_80.json](results/qwen38_nvfp4_mtp2_rtxpro6000_60_80.json)（60〜80 多重）
@@ -112,6 +125,8 @@
 | **60** | 60/60 | 266.90 | 1,573.6 | 26.2 tok/s | 9,179.9 | 89.9%（※初回） | 68.7% | $0.1994 | `$0.003324` |
 | **80** | 80/80 | 387.19 | 1,446.3 | 18.1 tok/s | 8,437.5 | 91.5% | 68.6% | $0.2893 | `$0.003616` |
 
+> **入力トークン長条件の差異に関する注記**: セクション 5（MTP OFF）の平均入力は **約 26.2k トークン** であるのに対し、本セクション（MTP ON）の平均入力は **約 33.8k トークン**（約 +7.6k 長い条件）で計測されています。入力が長く KV キャッシュ読み込み負荷が高い（不利な）条件にもかかわらず、MTP ON は 40 多重で大幅な速度向上・単価削減を達成しており、同一入力長条件では優位幅がさらに拡大する見込みです（一方、80 多重の過飽和領域では 33.8k 入力に伴う KV メモリ帯域負荷増も一部影響し得る点に留意してください）。
+
 - **MTP ON vs OFF の効果と飽和点の分析**:
   - **40 多重（明確なスイートスポット）**: MTP ON（`1,587.1 tok/s`, `176.4s`, **`$0.003296/task`**）は MTP OFF 40 多重（`1,127.8 tok/s`, `248.3s`, `$0.004638/task`）に対し **出力速度 +40.7%・レイテンシ -29%・単価 -28.9%**。さらに **MTP OFF 120 多重（`1,562.6 tok/s`, `537.6s`, `$0.003347/task`）をスループット・単価ともに上回り、レイテンシは 1/3（176s vs 538s）**。
   - **60 多重（飽和領域）**: 出力 TPS は `1,573.6 tok/s`（40 多重比 -0.9%）、単価 `$0.003324/task` と横ばい。MTP OFF 60 多重（`1,232.6 tok/s`, `$0.004243/task`）に対しては依然 **+27.7% 高速・-21.7% 安価**。
@@ -121,25 +136,41 @@
 
 ---
 
-## 2. 短文コンテキスト（約 772 トークン入力）× 20 多重（参考）
+## 7. 参考：短文コンテキスト（約 772 トークン入力 × 20 多重、APC ブロック境界検証）
 
-- **vLLM 設定**: `--max-model-len 32768`, `--max-num-seqs 24`
+- **構成**: `FP8 / Blackwell`（`--max-model-len 32768`, `--max-num-seqs 24`）
 - **生データ**: [qwen38_rtxpro6000_20x_short.json](results/qwen38_rtxpro6000_20x_short.json)
 
 | 並列数 | 成功 / 総数 | 所要時間 (s) | 平均入力 Tok | 出力 TPS | 総 TPS | p50 / p95 / max (s) | APC ヒット率 | バッチコスト | 完了タスク単価 |
 | ---: | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
 | **20** | 20/20 | 8.75 | 773 | 585.2 | 2,351.0 | 8.74 / 8.74 / 8.75 | 0.0%（※） | $0.006538 | $0.000327 |
 
-*(※ `Qwen3.8-27B` はハイブリッド Mamba/Attention 構造のため vLLM のキャッシュブロックサイズが `mamba_block_size=1600`（1,600 トークン単位、`mamba_cache_mode=align`）に揃えられます。1,600 トークン未満の Prefix ではブロックが形成されないため 0.0% となり、1,600 トークン以上の長文 Prefix では 90〜95.6% ヒットします。)*
+*(※ `Qwen3.8-27B` はハイブリッド Mamba/Attention 構造のため vLLM のキャッシュブロックサイズが `mamba_block_size=1600`（1,600 トークン単位、`mamba_cache_mode=align`）に揃えられます。1,600 トークン未満の Prefix ではブロックが形成されないため 0.0% となり、1,600 トークン以上の長文 Prefix では 90〜96.9% ヒットします。)*
 
 ---
 
-## 3. 設計・運用上の知見
+## 8. 設計・運用上の知見（全実測まとめ）
 
-1. **APC のブロックサイズ制約（`mamba_block_size=1600`）**
-   - CommandAgent の固定 Prefix（システムプロンプト＋ツール定義＋リポジトリ仕様）を **1,600 トークン以上** に揃えることで、95% 前後の高 APC ヒット率を安定して得られます。
-2. **並列数スケーリングのスイートスポット（RTX PRO 6000 Blackwell 96GB）**
-   - **40〜60 多重**: 応答速度（16.6s〜21.5s）とコスト（`$0.000268〜$0.000309/task`）の最適バランス。自己修復ループ向け。
-   - **100 多重**: OOM・エラーゼロで最大効率（出力 `763.2 tok/s`、総 `74,805 tok/s`、`$0.000251/task`）。大量オフラインバッチ向け。
-3. **コンテキスト長設定**
-   - 入力だけで 25k〜32k を使う場合は、出力・Thinking トークン分を含めて `--max-model-len 40960` 以上を指定すること（`configs/qwen3.8-27b.yaml` に反映済み）。
+1. **GPU 選定：高並列長文運用では `RTX PRO 6000 Blackwell 96GB` が速度・単価ともに最優**
+   - 20 多重限定であれば `L40S`（`$1.09/hr`）が 15% 安価だが速度は 2.1 倍遅い。
+   - **40 多重以上**では L40S が 48GB KV 枠上限（`239k`）と Marlin weight-only FP8 フォールバックにより `260〜274 tok/s` で頭打ちになる一方、`RTX PRO 6000 Blackwell`（`$2.69/hr`）はネイティブ FP8/FP4＋96GB VRAM により **40 多重で速度 3.6 倍・単価 31% 安価**、80〜100 多重では **L40S の半額** までコストが下がる。
+2. **量子化選定：Blackwell 環境では `nvidia/Qwen3.8-27B-NVFP4` を標準採用**
+   - FP8（約 28GB）比で重みが約 22GB へ軽量化され、実測 KV キャッシュ枠が **+22% 拡大**（`1,509,668` vs `1,237,538`）。
+   - MTP OFF 同士の比較でも 40〜100 多重の全域で **+11〜19% 高速・-10〜16% 低コスト** となり、120 多重まで OOM ゼロ（`1,562.6 tok/s`, `$0.003347/task`）で稼働。
+3. **MTP 投機デコードと並列数スイートスポット・過飽和点**
+   - `configs/qwen3.8-27b-nvfp4.yaml` に **`--speculative-config '{"method":"mtp","num_speculative_tokens":2}'`（MTP ON）** を既定適用済み。
+   - **低並列（5〜10 多重）**: 単体 **`84〜98.6 tok/s`** で対話・Planner 長考ターンの体感を大幅改善。
+   - **40 多重（スイートスポット）**: 出力 **`1,587.1 tok/s`**・**`$0.003296/task`**（MTP OFF 40 多重比 +40.7% 高速 / -28.9% 単価、MTP OFF 120 多重を 1/3 のレイテンシで上回る最良点）。
+   - **60 多重（飽和）→ 80 多重（過飽和）**: 60 多重は横ばい（`1,573.6 tok/s`）、80 多重では投機検証（`batch × 3` トークン処理）による計算飽和で `1,446.3 tok/s`（-8.9%）へ低下するため、**MTP ON 運用時は同時並列数を 40 多重前後（上限 60 多重）に制御**するのが最適。
+   - *(参考: FP8・MTP OFF 運用時は 40〜60 多重が速度とコストの均衡点、80〜100 多重が最大効率点)*
+4. **APC のブロックサイズ制約（`mamba_block_size=1600`）**
+   - CommandAgent の固定 Prefix（システムプロンプト＋ツール定義＋リポジトリ仕様）を **1,600 トークン以上** に揃えて先頭固定配置することで、94.5〜96.9% の高 APC ヒット率を安定して得られる（1,600 トークン未満では 0.0%）。
+5. **コンテキスト長設定**
+   - 入力だけで 25k〜34k トークンを使うワークロードでは、出力・Thinking トークン分を含めて `--max-model-len 40960` 以上を指定すること（`configs/qwen3.8-27b-nvfp4.yaml` / `configs/qwen3.8-27b.yaml` に反映済み）。
+
+---
+
+## 9. 関連ドキュメント
+
+- **CommandAgent × CommandInfer E2E 評価計画**: [eval/evaluation_plan.md](../eval/evaluation_plan.md)
+- **CommandAgent × CommandInfer E2E 評価レポート**: [eval/evaluation_report.md](../eval/evaluation_report.md)

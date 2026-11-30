@@ -1,5 +1,7 @@
 # CommandAgent × CommandInfer E2E 結合・性能評価計画
 
+> **関連ドキュメント**: 実測結果レポートは [eval/evaluation_report.md](evaluation_report.md)、単体 GPU スループット・コストベンチマークは [benchmarks/RESULTS.md](../benchmarks/RESULTS.md) を参照してください。
+
 ## 1. 評価の目的
 
 `CommandAgent`（`CommandAgent-develop` 最新ビルド・Issue #1103 `reasoning_replay` 対応）と `CommandInfer`（`nvidia/Qwen3.8-27B-NVFP4` / `NVIDIA RTX PRO 6000 Blackwell Server Edition`）を実際に連携させ、以下を実機で実証する。
@@ -70,9 +72,14 @@
 
 ## 4. 評価指標と合格基準（Success Criteria）
 
+以下の全項目について、[eval/evaluation_report.md](evaluation_report.md) のサマリー表と 1 対 1 で照合する。
+
 | 項目 | 合格基準 |
 | :--- | :--- |
-| **契約・セキュリティ** | `--doctor` 成功、`RUNPOD_API_KEY`/`HF_TOKEN` 非露出、終了後 Pod 残存ゼロ |
-| **Model Probe（12 タスク）** | Tool Calling 含む主要タスクの通過率を計測（Task 12 Classifier の 64 tok 制約有無を明確化） |
-| **実践タスク（3A / 3B）** | 生成・修正後の `pytest` が 100% パス |
-| **コスト効率** | 全評価を通じて消費 `$2.0` 以内、完了タスク単価（USD）を実測算出 |
+| **契約・セキュリティ（Phase 1）** | `COMMANDINFER_*` 4 変数注入、`RUNPOD_API_KEY` / `HF_TOKEN` 非露出、`--doctor` 成功 |
+| **Model Probe（Phase 2・12 タスク）** | Tool Calling 含む主要タスクの通過率を計測（Task 12 Classifier の 64 tok 制約有無を明確化） |
+| **実践タスク 3A（Minimal Loop）** | 自己修復後の `pytest` が 100% パス、マルチターン APC を実測 |
+| **実践タスク 3B（StepPlan `--plan-run`）** | 新規生成後の `pytest` が 100% パス |
+| **並列バッチ 3C（隔離ワーカー並列）** | 全並列タスク完走、実測 APC および完了タスク単価（USD）を算出 |
+| **コスト効率（全体）** | 全評価を通じて消費 `$2.0` 以内、完了タスク単価（USD）を実測算出（[benchmarks/RESULTS.md](../benchmarks/RESULTS.md) の高並列実測値による本番換算単価も含む） |
+| **終了後クリーンアップ（Phase 4）** | 終了後 Pod 残存ゼロ（`delete-pod` 後の `list-pods` read-back 確認） |
