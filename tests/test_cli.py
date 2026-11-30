@@ -150,8 +150,13 @@ def test_cli_down_all_terminates_multiple_instances(tmp_path: Path) -> None:
 
 
 def test_cli_bench_reports_missing_benchmark_module(
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    def _raise_missing(name: str) -> Any:
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(cli.importlib, "import_module", _raise_missing)
     rc = cli.main(["bench"])
     assert rc == 1
     err = capsys.readouterr().err

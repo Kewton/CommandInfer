@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""20-way concurrency throughput, APC hit rate, and cost-per-task benchmark.
+
+Measures CommandInfer's primary KPIs against an OpenAI-compatible vLLM server:
+  - Aggregate batch throughput (completion tok/s and total tok/s)
+  - Automatic Prefix Caching (APC) hit rate from Prometheus ``/metrics``
+  - Per-request latency (p50 / p95 / max)
+  - Estimated cost per batch and cost per completed task (USD)
+  - Optional cold-start latency when run in ``--provision`` mode
+
+Supports two modes:
+  1. Existing endpoint:
+     python benchmarks/eval_throughput.py \\
+       --base-url https://<pod>-8000.proxy.runpod.net/v1 \\
+       --api-key <VLLM_API_KEY> --model qwen3.8-27b --concurrency 20
+  2. Managed on-demand RunPod (provisions, benchmarks, and guarantees Terminate):
+     python benchmarks/eval_throughput.py \\
+       --provision --config qwen3.8-27b --volume-id tg8ssv0gya --concurrency 20
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import statistics
+import sys
+import time
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from providers.base import load_model_config  # noqa: E402
+from providers.runpod import RunPodProvider  # noqa: E402
+
+# Shared immutable system prefix (simulates CommandAgent system prompt + tool schema + repo spec)
+DEFAULT_SHARED_SYSTEM_PREFIX = (
+    "You are CommandAgent, an autonomous software engineering agent operating inside a "
+    "deterministic verification harness. Follow these immutable repository rules:\n"
+    "1. Produce concise, correct Python 3.12 code with full type annotations.\n"
+    "2. Never invent APIs or skip error handling; prefer explicit exceptions.\n"
+    "3. Keep functions pure and testable; avoid global mutable state.\n"
+    "4. Available tools: read_file(path), edit_file(path, target, replacement), "
+    "run_pytest(target), git_diff().\n"
+    "5. Repository layout: providers/ (ComputeProvider adapters), runtime/ (vLLM container), "
+    "configs/ (YAML model specs), benchmarks/ (throughput & APC eval), tests/ (pytest suite).\n"
+    + (
+        "Reference specification block: All OpenAI-compatible requests MUST target "
+        "/v1/chat/completions with fixed prefix ordering and variable error diffs appended at "
+        "the suffix so Automatic Prefix Caching retains KV blocks across self-repair turns.\n"
+        * 12
+    )
+)
+
+_METRIC_LINE_RE = re.compile(
+    r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(?P<value>[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)$"
+)
+
+
+@dataclass
+class RequestResult:
+    request_id: int
+    ok: bool
+    latency_s: float
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    error: str | None = None
+
+
+@dataclass
+class BenchmarkReport:
+    model: str
+    base_url: str
+    concurrency: int
+    num_requests: int
+    succeeded: int
+    failed: int
+    wall_time_s: float
+    cold_start_s: float | None
+    total_prompt_tokens: int
+    total_completion_tokens: int
+    completion_tps: float
+    total_tps: float
+    latency_p50_s: float
+    latency_p95_s: float
+    latency_max_s: float
+    apc_hit_rate: float | None
+    apc_cache_hit_tokens: float | None
+    hourly_rate_usd: float
+    batch_cost_usd: float
+    cost_per_completed_task_usd: float | None
+
+
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
+    """Sum numeric Prometheus counter/gauge values by metric name."""
+    totals: dict[str, float] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _METRIC_LINE_RE.match(line)
+        if not match:
+            continue
+        name = match.group("name")
+        value = float(match.group("value"))
+        totals[name] = totals.get(name, 0.0) + value
+    return totals
+
+
+def compute_apc_metrics(
+    before: dict[str, float] | None,
+    after: dict[str, float] | None,
+) -> tuple[float | None, float | None]:
+    """Compute (apc_hit_rate, delta_hit_tokens) from before/after Prometheus snapshots.
+
+    Supports both vLLM v0.8+ ``vllm:prefix_cache_hits_total`` /
+    ``vllm:prefix_cache_queries_total`` and legacy ``vllm:cache_hit_tokens_total`` /
+    ``vllm:gpu_prefix_cache_hit_rate``.
+    """
+    if not after:
+        return None, None
+    before = before or {}
+
+    for hit_key, query_key in (
+        ("vllm:prefix_cache_hits_total", "vllm:prefix_cache_queries_total"),
+        ("vllm:gpu_prefix_cache_hits_total", "vllm:gpu_prefix_cache_queries_total"),
+        ("vllm:cache_hit_tokens_total", "vllm:prompt_tokens_total"),
+    ):
+        if hit_key in after:
+            delta_hits = max(0.0, after[hit_key] - before.get(hit_key, 0.0))
+            if query_key in after:
+                delta_queries = max(0.0, after[query_key] - before.get(query_key, 0.0))
+                rate = (delta_hits / delta_queries) if delta_queries > 0 else 0.0
+                return round(rate, 4), delta_hits
+            return None, delta_hits
+
+    for gauge_key in ("vllm:gpu_prefix_cache_hit_rate", "vllm:prefix_cache_hit_rate"):
+        if gauge_key in after:
+            return round(after[gauge_key], 4), None
+
+    return None, None
+
+
+def build_task_messages(task_index: int, shared_prefix: str = DEFAULT_SHARED_SYSTEM_PREFIX) -> list[dict[str, str]]:
+    """Build an OpenAI-compatible chat payload with fixed prefix and variable suffix."""
+    return [
+        {"role": "system", "content": shared_prefix},
+        {
+            "role": "user",
+            "content": (
+                f"Task #{task_index:02d}: Write a short Python function `compute_metric_{task_index}` "
+                f"that validates non-negative float inputs and returns their harmonic mean. "
+                f"Include a concise docstring and type annotations."
+            ),
+        },
+    ]
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
+    return ordered[idx]
+
+
+def _derive_metrics_url(base_url: str) -> str:
+    stripped = base_url.rstrip("/")
+    if stripped.endswith("/v1"):
+        stripped = stripped[:-3]
+    return f"{stripped}/metrics"
+
+
+async def _fetch_metrics(
+    client: httpx.AsyncClient,
+    metrics_url: str,
+    headers: dict[str, str],
+) -> dict[str, float] | None:
+    try:
+        resp = await client.get(metrics_url, headers=headers, timeout=10.0)
+        if resp.status_code == 200:
+            return parse_prometheus_metrics(resp.text)
+    except httpx.HTTPError:
+        return None
+    return None
+
+
+async def _send_single_request(
+    client: httpx.AsyncClient,
+    *,
+    chat_url: str,
+    headers: dict[str, str],
+    model: str,
+    task_index: int,
+    max_tokens: int,
+    temperature: float,
+    shared_prefix: str,
+    semaphore: asyncio.Semaphore,
+) -> RequestResult:
+    payload = {
+        "model": model,
+        "messages": build_task_messages(task_index, shared_prefix=shared_prefix),
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    async with semaphore:
+        t0 = time.monotonic()
+        try:
+            resp = await client.post(chat_url, json=payload, headers=headers)
+            latency = time.monotonic() - t0
+            if resp.status_code != 200:
+                return RequestResult(
+                    request_id=task_index,
+                    ok=False,
+                    latency_s=latency,
+                    error=f"HTTP {resp.status_code}: {resp.text[:200]}",
+                )
+            data = resp.json()
+            usage = data.get("usage") or {}
+            return RequestResult(
+                request_id=task_index,
+                ok=True,
+                latency_s=latency,
+                prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                completion_tokens=int(usage.get("completion_tokens", 0)),
+            )
+        except Exception as exc:
+            return RequestResult(
+                request_id=task_index,
+                ok=False,
+                latency_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+
+async def run_benchmark(
+    *,
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    concurrency: int = 20,
+    num_requests: int = 20,
+    max_tokens: int = 256,
+    temperature: float = 0.2,
+    warmup: bool = True,
+    hourly_rate_usd: float = 1.09,
+    cold_start_s: float | None = None,
+    shared_prefix: str = DEFAULT_SHARED_SYSTEM_PREFIX,
+    request_timeout_s: float = 120.0,
+    http_client: httpx.AsyncClient | None = None,
+) -> BenchmarkReport:
+    """Run a concurrent OpenAI-compatible chat benchmark and compute KPIs."""
+    chat_url = f"{base_url.rstrip('/')}/chat/completions"
+    metrics_url = _derive_metrics_url(base_url)
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=request_timeout_s)
+
+    try:
+        if warmup:
+            warmup_sem = asyncio.Semaphore(1)
+            await _send_single_request(
+                client,
+                chat_url=chat_url,
+                headers=headers,
+                model=model,
+                task_index=0,
+                max_tokens=32,
+                temperature=temperature,
+                shared_prefix=shared_prefix,
+                semaphore=warmup_sem,
+            )
+
+        metrics_before = await _fetch_metrics(client, metrics_url, headers)
+
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+        t_start = time.monotonic()
+        results = await asyncio.gather(
+            *(
+                _send_single_request(
+                    client,
+                    chat_url=chat_url,
+                    headers=headers,
+                    model=model,
+                    task_index=i + 1,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    shared_prefix=shared_prefix,
+                    semaphore=semaphore,
+                )
+                for i in range(num_requests)
+            )
+        )
+        wall_time = max(1e-6, time.monotonic() - t_start)
+
+        metrics_after = await _fetch_metrics(client, metrics_url, headers)
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    ok_results = [r for r in results if r.ok]
+    failed = len(results) - len(ok_results)
+    latencies = [r.latency_s for r in ok_results]
+    total_prompt = sum(r.prompt_tokens for r in ok_results)
+    total_completion = sum(r.completion_tokens for r in ok_results)
+
+    apc_rate, apc_hit_tokens = compute_apc_metrics(metrics_before, metrics_after)
+    batch_cost = (wall_time / 3600.0) * hourly_rate_usd
+    cost_per_task = (batch_cost / len(ok_results)) if ok_results else None
+
+    return BenchmarkReport(
+        model=model,
+        base_url=base_url,
+        concurrency=concurrency,
+        num_requests=num_requests,
+        succeeded=len(ok_results),
+        failed=failed,
+        wall_time_s=round(wall_time, 3),
+        cold_start_s=round(cold_start_s, 3) if cold_start_s is not None else None,
+        total_prompt_tokens=total_prompt,
+        total_completion_tokens=total_completion,
+        completion_tps=round(total_completion / wall_time, 2),
+        total_tps=round((total_prompt + total_completion) / wall_time, 2),
+        latency_p50_s=round(statistics.median(latencies), 3) if latencies else 0.0,
+        latency_p95_s=round(_percentile(latencies, 95.0), 3),
+        latency_max_s=round(max(latencies), 3) if latencies else 0.0,
+        apc_hit_rate=apc_rate,
+        apc_cache_hit_tokens=apc_hit_tokens,
+        hourly_rate_usd=hourly_rate_usd,
+        batch_cost_usd=round(batch_cost, 6),
+        cost_per_completed_task_usd=round(cost_per_task, 6) if cost_per_task is not None else None,
+    )
+
+
+def format_report(report: BenchmarkReport) -> str:
+    """Format a BenchmarkReport as a readable CLI summary."""
+    apc_str = f"{report.apc_hit_rate * 100:.1f}%" if report.apc_hit_rate is not None else "n/a"
+    cost_task_str = (
+        f"${report.cost_per_completed_task_usd:.6f}"
+        if report.cost_per_completed_task_usd is not None
+        else "n/a"
+    )
+    lines = [
+        "=== CommandInfer Benchmark Report ===",
+        f"Model                    : {report.model}",
+        f"Endpoint                 : {report.base_url}",
+        f"Concurrency / Requests   : {report.concurrency} / {report.num_requests} "
+        f"(ok={report.succeeded}, failed={report.failed})",
+        f"Wall Time                : {report.wall_time_s:.2f}s",
+    ]
+    if report.cold_start_s is not None:
+        lines.append(f"Cold Start Time          : {report.cold_start_s:.2f}s")
+    lines.extend(
+        [
+            f"Prompt / Completion Tok  : {report.total_prompt_tokens} / {report.total_completion_tokens}",
+            f"Aggregate Output TPS     : {report.completion_tps:.2f} tok/s",
+            f"Aggregate Total TPS      : {report.total_tps:.2f} tok/s",
+            f"Latency (p50 / p95 / max): {report.latency_p50_s:.2f}s / {report.latency_p95_s:.2f}s / {report.latency_max_s:.2f}s",
+            f"APC Hit Rate             : {apc_str}",
+            f"Batch Cost (@${report.hourly_rate_usd:.2f}/hr): ${report.batch_cost_usd:.6f}",
+            f"Cost per Completed Task  : {cost_task_str}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run a 20-way concurrency throughput & APC benchmark against vLLM."
+    )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Existing OpenAI-compatible base URL (e.g. https://<pod>-8000.proxy.runpod.net/v1).",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("VLLM_API_KEY"),
+        help="Bearer API key for /v1/chat/completions (or set VLLM_API_KEY).",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Served model name (default: model.served_model_name from --config).",
+    )
+    parser.add_argument(
+        "--provision",
+        action="store_true",
+        help="Provision a temporary RunPod GPU pod, benchmark it, and terminate on exit.",
+    )
+    parser.add_argument(
+        "--config",
+        default="qwen3.8-27b",
+        help="Model config name or YAML path (default: qwen3.8-27b).",
+    )
+    parser.add_argument(
+        "--gpu",
+        default=None,
+        help="GPU type override for --provision (default: config hardware.recommended_gpu).",
+    )
+    parser.add_argument(
+        "--volume-id",
+        default=os.environ.get("RUNPOD_VOLUME_ID"),
+        help="RunPod Network Volume ID for --provision (or set RUNPOD_VOLUME_ID).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=20,
+        help="Number of concurrent requests (default: 20).",
+    )
+    parser.add_argument(
+        "--num-requests",
+        type=int,
+        default=20,
+        help="Total requests to send in the batch (default: 20).",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=256,
+        help="Max completion tokens per request (default: 256).",
+    )
+    parser.add_argument(
+        "--no-warmup",
+        action="store_true",
+        help="Skip the single warmup request that primes the KV prefix cache.",
+    )
+    parser.add_argument(
+        "--hourly-rate",
+        type=float,
+        default=1.09,
+        help="Hourly GPU rate in USD for cost calculation in --base-url mode (default: 1.09).",
+    )
+    parser.add_argument(
+        "--json-out",
+        default=None,
+        help="Optional path to write the benchmark report as JSON.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    cfg = load_model_config(args.config)
+    model_name = args.model or str(cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"])
+
+    if args.provision:
+        gpu_type = args.gpu or str(cfg.get("hardware", {}).get("recommended_gpu", "NVIDIA L40S"))
+        timeout = int(cfg.get("runtime", {}).get("startup_timeout_seconds", 240))
+        provider = RunPodProvider(max_runtime_seconds=1800)
+        t_boot = time.monotonic()
+        with provider.managed_instance(
+            gpu_type=gpu_type,
+            model_config=args.config,
+            volume_id=args.volume_id,
+            timeout=timeout,
+        ) as instance:
+            cold_start_s = time.monotonic() - t_boot
+            report = asyncio.run(
+                run_benchmark(
+                    base_url=instance.openai_base_url,
+                    model=model_name,
+                    api_key=instance.api_key,
+                    concurrency=args.concurrency,
+                    num_requests=args.num_requests,
+                    max_tokens=args.max_tokens,
+                    warmup=not args.no_warmup,
+                    hourly_rate_usd=instance.hourly_cost_usd or args.hourly_rate,
+                    cold_start_s=cold_start_s,
+                )
+            )
+    else:
+        if not args.base_url:
+            parser.error("Provide --base-url or pass --provision.")
+        report = asyncio.run(
+            run_benchmark(
+                base_url=args.base_url,
+                model=model_name,
+                api_key=args.api_key,
+                concurrency=args.concurrency,
+                num_requests=args.num_requests,
+                max_tokens=args.max_tokens,
+                warmup=not args.no_warmup,
+                hourly_rate_usd=args.hourly_rate,
+            )
+        )
+
+    print(format_report(report))
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(asdict(report), indent=2) + "\n", encoding="utf-8")
+
+    return 0 if report.failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

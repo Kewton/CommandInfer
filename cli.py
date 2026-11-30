@@ -314,7 +314,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     bench_parser = subparsers.add_parser(
-        "bench", help="Run the 20-way concurrency benchmark (benchmarks/eval_throughput.py)."
+        "bench",
+        add_help=False,
+        help="Run the 20-way concurrency benchmark (benchmarks/eval_throughput.py).",
     )
     bench_parser.add_argument(
         "bench_args",
@@ -331,7 +333,14 @@ def main(
     provider_factory: Callable[..., RunPodProvider] = _default_provider_factory,
 ) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+
+    if args.command == "bench":
+        args.bench_args = [*unknown, *args.bench_args]
+        return cmd_bench(args)
+
+    if unknown:
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
 
     if args.command == "up":
         return cmd_up(args, provider_factory)
@@ -339,8 +348,6 @@ def main(
         return cmd_status(args, provider_factory)
     if args.command == "down":
         return cmd_down(args, provider_factory)
-    if args.command == "bench":
-        return cmd_bench(args)
 
     parser.error(f"Unknown command: {args.command}")
     return 2
