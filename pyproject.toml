@@ -2,6 +2,8 @@
 name = "commandinfer"
 version = "0.1.0"
 description = "Cloud GPU inference orchestration platform for high-concurrency open-weight LLMs"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.27.0",
