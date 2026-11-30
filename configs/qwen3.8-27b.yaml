@@ -20,7 +20,7 @@ hardware:
 
 runtime:
   engine: "vllm"
-  image: "commandinfer/vllm-runtime:latest"
+  image: "ghcr.io/kewton/commandinfer-vllm:latest"
   port: 8000
   health_check_path: "/v1/models"
   # Cost-oriented cold start target: 90-180s (including image pull & CUDA graph capture)

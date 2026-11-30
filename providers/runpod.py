@@ -231,7 +231,7 @@ class RunPodProvider(ComputeProvider):
                 candidate_gpus.append(resolved)
 
         port = int(runtime_cfg.get("port", 8000))
-        image_name = str(runtime_cfg.get("image", "commandinfer/vllm-runtime:latest"))
+        image_name = str(runtime_cfg.get("image", "ghcr.io/kewton/commandinfer-vllm:latest"))
         container_disk_gb = int(hardware_cfg.get("container_disk_gb", 20))
         volume_mount_path = str(hardware_cfg.get("volume_mount_path", "/workspace"))
         config_name = str(config.get("name", "model"))
