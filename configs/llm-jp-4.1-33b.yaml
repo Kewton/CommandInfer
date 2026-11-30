@@ -1,0 +1,44 @@
+name: llm-jp-4.1-33b-thinking
+description: "llm-jp-4.1-33b-thinking FP8 configuration with Harmony (llmjp4) reasoning and tool-call parsers on L40S 48GB"
+
+model:
+  id: "llm-jp/llm-jp-4.1-33b-thinking"
+  served_model_name: "llm-jp-4.1-33b-thinking"
+  # FP8 (~34GB VRAM) fits on a single L40S 48GB; switch to "bitsandbytes" (~20GB) if running on smaller VRAM
+  quantization: "fp8"
+  estimated_vram_gb: 34
+
+hardware:
+  recommended_gpu: "NVIDIA L40S"
+  min_vram_gb: 48
+  container_disk_gb: 20
+  volume_mount_path: "/workspace"
+
+runtime:
+  engine: "vllm"
+  # Built from runtime/Dockerfile (includes vLLM, hf_transfer, and llm-jp-vllm parser plugin)
+  image: "commandinfer/vllm-runtime:latest"
+  port: 8000
+  health_check_path: "/v1/models"
+  startup_timeout_seconds: 240
+
+vllm:
+  enable_prefix_caching: true
+  kv_cache_dtype: "fp8"
+  max_num_seqs: 24
+  max_model_len: 32768
+  gpu_memory_utilization: 0.92
+  dtype: "auto"
+  # Required for llm-jp-4.1-33b-thinking custom tokenizer & Harmony-based response format
+  trust_remote_code: true
+  enable_auto_tool_choice: true
+  tool_call_parser: "llmjp4"
+  tool_parser_plugin: "llm_jp_vllm.llmjp4"
+  reasoning_parser: "llmjp4"
+  reasoning_parser_plugin: "llm_jp_vllm.llmjp4"
+  extra_args: []
+
+env:
+  HF_HOME: "/workspace/huggingface"
+  HF_HUB_ENABLE_HF_TRANSFER: "1"
+  VLLM_LOGGING_LEVEL: "INFO"

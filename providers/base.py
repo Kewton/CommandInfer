@@ -138,6 +138,24 @@ def build_vllm_args(config: dict[str, Any]) -> list[str]:
     if "dtype" in vllm_cfg and vllm_cfg["dtype"]:
         args.extend(["--dtype", str(vllm_cfg["dtype"])])
 
+    if vllm_cfg.get("trust_remote_code", False):
+        args.append("--trust-remote-code")
+
+    if vllm_cfg.get("enable_auto_tool_choice", False):
+        args.append("--enable-auto-tool-choice")
+
+    if vllm_cfg.get("tool_call_parser"):
+        args.extend(["--tool-call-parser", str(vllm_cfg["tool_call_parser"])])
+
+    if vllm_cfg.get("tool_parser_plugin"):
+        args.extend(["--tool-parser-plugin", str(vllm_cfg["tool_parser_plugin"])])
+
+    if vllm_cfg.get("reasoning_parser"):
+        args.extend(["--reasoning-parser", str(vllm_cfg["reasoning_parser"])])
+
+    if vllm_cfg.get("reasoning_parser_plugin"):
+        args.extend(["--reasoning-parser-plugin", str(vllm_cfg["reasoning_parser_plugin"])])
+
     extra_args = vllm_cfg.get("extra_args") or []
     args.extend(str(arg) for arg in extra_args)
 
