@@ -40,7 +40,11 @@ CommandInfer/
 │   ├── eval_throughput.py
 │   ├── RESULTS.md              # 実機 GPU（RTX PRO 6000 Blackwell 96GB）実測レポート
 │   └── results/                # 実測 JSON ログ
-├── cli.py                      # CLI エントリポイント（up / status / down / bench）
+├── cli.py                      # CLI エントリポイント（up / exec / status / down / bench）
+├── docs/
+│   └── commandagent-integration.md  # CommandAgent 連携ガイド
+├── examples/
+│   └── commandagent/config.toml     # CommandAgent 用 preset テンプレート
 ├── scripts/
 │   └── download_models.py      # Network Volume への事前ダウンロードスクリプト
 ├── tests/                      # ユニットテスト
@@ -92,6 +96,13 @@ python3 cli.py exec --reuse -- env | grep COMMANDINFER_
 | `COMMANDINFER_API_KEY` | Pod 起動ごとに自動生成された Bearer キー |
 | `COMMANDINFER_MODEL` | `model.served_model_name`（未設定時は `model.id`） |
 | `COMMANDINFER_CONTEXT_BUDGET` | `vllm.max_model_len - --context-reserve`（既定余白 `4096`） |
+
+## CommandAgent 連携
+
+CommandAgent 側の `.commandagent/config.toml` 設定テンプレートと、`served_model_name` / `context_budget` / `chat_timeout_secs` / `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` / `--doctor` 疎通確認手順は以下を参照してください。
+
+- **連携ガイド**: [docs/commandagent-integration.md](docs/commandagent-integration.md)
+- **preset テンプレート**: [examples/commandagent/config.toml](examples/commandagent/config.toml)
 
 ### Python からのオンデマンド起動・自動 Terminate
 

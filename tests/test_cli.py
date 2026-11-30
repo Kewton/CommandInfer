@@ -388,3 +388,28 @@ def test_cli_exec_reuse_errors_when_zero_or_multiple_tracked(
     )
     assert rc_multi == 2
     assert "found 2" in capsys.readouterr().err
+
+
+def test_commandagent_preset_template_matches_exec_env_contract() -> None:
+    import tomllib
+
+    template_path = Path(__file__).resolve().parent.parent / "examples" / "commandagent" / "config.toml"
+    data = tomllib.loads(template_path.read_text(encoding="utf-8"))
+    presets = data["preset"]
+
+    base = presets["commandinfer"]
+    assert base["provider"] == "openai-compatible"
+    assert base["base_url"] == "${COMMANDINFER_BASE_URL}"
+    assert base["api_key_env"] == "COMMANDINFER_API_KEY"
+    assert base["model"] == "${COMMANDINFER_MODEL}"
+    assert base["context_budget"] == "${COMMANDINFER_CONTEXT_BUDGET}"
+    assert base["api"] == "chat_completions"
+    assert base["tool_protocol"] == "native"
+    assert base["chat_timeout_secs"] >= 300
+
+    assert presets["commandinfer-qwen38"]["extends"] == "commandinfer"
+    assert presets["commandinfer-qwen38"]["model"] == "qwen3.8-27b"
+    assert presets["commandinfer-qwen38"]["context_budget"] == 36864
+    assert presets["commandinfer-llmjp"]["extends"] == "commandinfer"
+    assert presets["commandinfer-llmjp"]["model"] == "llm-jp-4.1-33b-thinking"
+    assert presets["commandinfer-llmjp"]["context_budget"] == 28672

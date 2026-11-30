@@ -1,0 +1,45 @@
+# CommandAgent preset template for CommandInfer (OpenAI-compatible vLLM backend)
+#
+# Copy or merge into your project's `.commandagent/config.toml`:
+#   mkdir -p .commandagent
+#   cp examples/commandagent/config.toml .commandagent/config.toml
+#
+# Recommended usage (automatic pod provision, env injection, and Terminate on exit):
+#   commandinfer exec --config qwen3.8-27b --volume-id <VOLUME_ID> -- \
+#     commandagent --preset commandinfer --doctor
+
+[preset.commandinfer]
+provider = "openai-compatible"
+base_url = "${COMMANDINFER_BASE_URL}"
+api_key_env = "COMMANDINFER_API_KEY"
+model = "${COMMANDINFER_MODEL}"
+context_budget = "${COMMANDINFER_CONTEXT_BUDGET}"
+api = "chat_completions"
+tool_protocol = "native"
+chat_timeout_secs = 300
+
+# Model-specific preset: Qwen3.8-27B-FP8 (max_model_len = 40960, reserve = 4096 -> 36864)
+[preset.commandinfer-qwen38]
+extends = "commandinfer"
+model = "qwen3.8-27b"
+context_budget = 36864
+chat_timeout_secs = 300
+
+# High-concurrency / long-output (7k+ tokens) batch preset with extended timeout
+[preset.commandinfer-qwen38-batch]
+extends = "commandinfer"
+model = "qwen3.8-27b"
+context_budget = 36864
+chat_timeout_secs = 600
+
+# Model-specific preset: llm-jp-4.1-33b-thinking (max_model_len = 32768, reserve = 4096 -> 28672)
+[preset.commandinfer-llmjp]
+extends = "commandinfer"
+model = "llm-jp-4.1-33b-thinking"
+context_budget = 28672
+chat_timeout_secs = 300
+
+# Fallback preset when native tool calling is unstable on a custom or experimental model
+[preset.commandinfer-text-tools]
+extends = "commandinfer"
+tool_protocol = "text"
