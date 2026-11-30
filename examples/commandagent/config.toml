@@ -5,7 +5,7 @@
 #   cp examples/commandagent/config.toml .commandagent/config.toml
 #
 # Recommended usage (automatic pod provision, env injection, and Terminate on exit):
-#   commandinfer exec --config qwen3.8-27b --volume-id <VOLUME_ID> -- \
+#   commandinfer exec --config qwen3.8-27b-nvfp4 --volume-id <your-volume-id> -- \
 #     commandagent --preset commandinfer --doctor
 
 [preset.commandinfer]
@@ -17,6 +17,14 @@ context_budget = "${COMMANDINFER_CONTEXT_BUDGET}"
 api = "chat_completions"
 tool_protocol = "native"
 chat_timeout_secs = 300
+
+# Model-specific preset: nvidia/Qwen3.8-27B-NVFP4 on Blackwell 96GB (MTP ON)
+# max_model_len = 40960, reserve = 8192 (headroom for Thinking/output) -> 32768
+[preset.commandinfer-nvfp4]
+extends = "commandinfer"
+model = "qwen3.8-27b-nvfp4"
+context_budget = 32768
+chat_timeout_secs = 600
 
 # Model-specific preset: Qwen3.8-27B-FP8 (max_model_len = 40960, reserve = 4096 -> 36864)
 [preset.commandinfer-qwen38]

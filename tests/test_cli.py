@@ -407,6 +407,10 @@ def test_commandagent_preset_template_matches_exec_env_contract() -> None:
     assert base["tool_protocol"] == "native"
     assert base["chat_timeout_secs"] >= 300
 
+    assert presets["commandinfer-nvfp4"]["extends"] == "commandinfer"
+    assert presets["commandinfer-nvfp4"]["model"] == "qwen3.8-27b-nvfp4"
+    assert presets["commandinfer-nvfp4"]["context_budget"] == 32768
+    assert presets["commandinfer-nvfp4"]["chat_timeout_secs"] == 600
     assert presets["commandinfer-qwen38"]["extends"] == "commandinfer"
     assert presets["commandinfer-qwen38"]["model"] == "qwen3.8-27b"
     assert presets["commandinfer-qwen38"]["context_budget"] == 36864
