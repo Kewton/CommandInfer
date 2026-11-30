@@ -150,5 +150,10 @@ if [[ -n "${MAX_RUNTIME_SECONDS:-}" ]] && [[ "${MAX_RUNTIME_SECONDS}" =~ ^[0-9]+
 fi
 
 log "HF_HOME=${HF_HOME} HF_HUB_ENABLE_HF_TRANSFER=${HF_HUB_ENABLE_HF_TRANSFER}"
+if [[ -n "${VLLM_API_KEY:-}" ]]; then
+  log "Bearer authentication enabled via VLLM_API_KEY"
+else
+  log "WARNING: VLLM_API_KEY is not set; OpenAI API endpoint is unauthenticated."
+fi
 log "Starting: ${CMD[*]}"
 exec "${CMD[@]}"

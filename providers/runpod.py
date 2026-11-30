@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import secrets
 import shlex
 import threading
 import time
@@ -125,6 +126,8 @@ class RunPodProvider(ComputeProvider):
         self,
         api_key: str | None = None,
         *,
+        vllm_api_key: str | None = None,
+        auto_generate_vllm_api_key: bool = True,
         cloud_type: str = "SECURE",
         max_runtime_seconds: float | None = 3600.0,
         idle_timeout_seconds: float | None = None,
@@ -140,6 +143,8 @@ class RunPodProvider(ComputeProvider):
             )
 
         self._api_key = resolved_key
+        self._vllm_api_key = vllm_api_key
+        self._auto_generate_vllm_api_key = auto_generate_vllm_api_key
         self._cloud_type = cloud_type
         self._max_runtime_seconds = max_runtime_seconds
         self._idle_timeout_seconds = idle_timeout_seconds
@@ -201,15 +206,32 @@ class RunPodProvider(ComputeProvider):
         gpu_type: str,
         model_config: str,
         volume_id: str | None = None,
+        fallback_gpus: list[str] | None = None,
     ) -> InstanceInfo:
-        """Create and start a RunPod GPU pod with optional Network Volume mount."""
+        """Create and start a RunPod GPU pod with optional Network Volume mount.
+
+        If provisioning the primary ``gpu_type`` fails (e.g., out of stock in the
+        Network Volume's data center), automatically tries each GPU in
+        ``fallback_gpus`` (or ``hardware.fallback_gpus`` from the model config).
+        """
         config = load_model_config(model_config)
         runtime_cfg = config.get("runtime", {})
         hardware_cfg = config.get("hardware", {})
 
-        gpu_type_id = resolve_gpu_type_id(gpu_type)
+        primary_gpu = resolve_gpu_type_id(gpu_type)
+        raw_fallbacks = (
+            fallback_gpus
+            if fallback_gpus is not None
+            else (hardware_cfg.get("fallback_gpus") or [])
+        )
+        candidate_gpus: list[str] = [primary_gpu]
+        for candidate in raw_fallbacks:
+            resolved = resolve_gpu_type_id(str(candidate))
+            if resolved not in candidate_gpus:
+                candidate_gpus.append(resolved)
+
         port = int(runtime_cfg.get("port", 8000))
-        image_name = str(runtime_cfg.get("image", "vllm/vllm-openai:latest"))
+        image_name = str(runtime_cfg.get("image", "commandinfer/vllm-runtime:latest"))
         container_disk_gb = int(hardware_cfg.get("container_disk_gb", 20))
         volume_mount_path = str(hardware_cfg.get("volume_mount_path", "/workspace"))
         config_name = str(config.get("name", "model"))
@@ -228,37 +250,69 @@ class RunPodProvider(ComputeProvider):
         if hf_token:
             env_map.setdefault("HF_TOKEN", hf_token)
 
-        pod_input: dict[str, Any] = {
-            "cloudType": self._cloud_type,
-            "gpuCount": 1,
-            "gpuTypeId": gpu_type_id,
-            "name": f"commandinfer-{config_name}-{int(time.time())}",
-            "imageName": image_name,
-            "ports": f"{port}/http",
-            "containerDiskInGb": container_disk_gb,
-            "volumeMountPath": volume_mount_path,
-            "dockerArgs": docker_args,
-            "env": [{"key": k, "value": v} for k, v in env_map.items()],
-        }
+        resolved_vllm_api_key = (
+            self._vllm_api_key
+            or env_map.get("VLLM_API_KEY")
+            or os.environ.get("VLLM_API_KEY")
+        )
+        if not resolved_vllm_api_key and self._auto_generate_vllm_api_key:
+            resolved_vllm_api_key = f"ci-{secrets.token_urlsafe(32)}"
+        if resolved_vllm_api_key:
+            env_map["VLLM_API_KEY"] = resolved_vllm_api_key
 
-        if volume_id:
-            pod_input["networkVolumeId"] = volume_id
-        else:
-            pod_input["volumeInGb"] = 0
+        pod: dict[str, Any] | None = None
+        selected_gpu_type_id = primary_gpu
+        errors: list[str] = []
 
-        try:
-            data = self._graphql(_PROVISION_POD_MUTATION, {"input": pod_input})
-        except ProviderError as exc:
-            raise ProvisionError(f"Failed to provision RunPod instance: {exc}") from exc
+        for gpu_type_id in candidate_gpus:
+            pod_input: dict[str, Any] = {
+                "cloudType": self._cloud_type,
+                "gpuCount": 1,
+                "gpuTypeId": gpu_type_id,
+                "name": f"commandinfer-{config_name}-{int(time.time())}",
+                "imageName": image_name,
+                "ports": f"{port}/http",
+                "containerDiskInGb": container_disk_gb,
+                "volumeMountPath": volume_mount_path,
+                "dockerArgs": docker_args,
+                "env": [{"key": k, "value": v} for k, v in env_map.items()],
+            }
 
-        pod = data.get("podFindAndDeployOnDemand")
-        if not pod or not pod.get("id"):
-            raise ProvisionError(f"RunPod did not return a pod ID: {data}")
+            if volume_id:
+                pod_input["networkVolumeId"] = volume_id
+            else:
+                pod_input["volumeInGb"] = 0
+
+            try:
+                data = self._graphql(_PROVISION_POD_MUTATION, {"input": pod_input})
+            except AuthenticationError:
+                raise
+            except ProviderError as exc:
+                errors.append(f"{gpu_type_id}: {exc}")
+                logger.warning(
+                    "RunPod provision failed for GPU %s (%s); trying next fallback if available.",
+                    gpu_type_id,
+                    exc,
+                )
+                continue
+
+            candidate_pod = data.get("podFindAndDeployOnDemand")
+            if candidate_pod and candidate_pod.get("id"):
+                pod = candidate_pod
+                selected_gpu_type_id = gpu_type_id
+                break
+            errors.append(f"{gpu_type_id}: RunPod did not return a pod ID ({data})")
+
+        if pod is None:
+            raise ProvisionError(
+                f"Failed to provision RunPod instance across GPUs {candidate_gpus}: "
+                + "; ".join(errors)
+            )
 
         pod_id = str(pod["id"])
         cost_per_hr = float(
             pod.get("costPerHr")
-            or DEFAULT_HOURLY_RATES_USD.get(gpu_type_id, 0.0)
+            or DEFAULT_HOURLY_RATES_USD.get(selected_gpu_type_id, 0.0)
         )
         endpoint_url = build_proxy_url(pod_id, port=port)
 
@@ -266,11 +320,12 @@ class RunPodProvider(ComputeProvider):
             instance_id=pod_id,
             endpoint_url=endpoint_url,
             provider="runpod",
-            gpu_type=gpu_type_id,
+            gpu_type=selected_gpu_type_id,
             model_config=str(model_config),
             hourly_cost_usd=cost_per_hr,
             created_at=datetime.now(timezone.utc),
             volume_id=volume_id,
+            api_key=resolved_vllm_api_key,
             status=InstanceStatus.STARTING,
             metadata={
                 "pod_name": pod.get("name"),
@@ -306,13 +361,16 @@ class RunPodProvider(ComputeProvider):
             else build_proxy_url(instance_id, port=port)
         )
         health_url = f"{endpoint_url.rstrip('/')}/{health_path.lstrip('/')}"
+        headers: dict[str, str] = {}
+        if instance and instance.api_key:
+            headers["Authorization"] = f"Bearer {instance.api_key}"
 
         deadline = time.monotonic() + timeout
         last_error: str | None = None
 
         while True:
             try:
-                response = self._client.get(health_url, timeout=10.0)
+                response = self._client.get(health_url, headers=headers, timeout=10.0)
                 if response.status_code == 200:
                     with self._lock:
                         if instance_id in self._instances:

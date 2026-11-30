@@ -31,6 +31,6 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=120s --retries=10 \
-    CMD curl -fsS http://127.0.0.1:${PORT:-8000}/v1/models || exit 1
+    CMD curl -fsS http://127.0.0.1:${PORT:-8000}/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

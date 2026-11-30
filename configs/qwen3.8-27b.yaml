@@ -1,24 +1,30 @@
 name: qwen3.8-27b
-description: "Qwen3.8-27B FP8 configuration optimized for 20-way concurrency with APC on L40S 48GB"
+description: "Qwen3.8-27B-FP8 configuration optimized for 20-way concurrency with APC, Tool Calling, and Thinking on L40S 48GB"
 
 model:
-  id: "Qwen/Qwen3.8-27B"
+  # Pre-quantized FP8 checkpoint (~28GB on disk & VRAM); avoids BF16 disk bloat and on-the-fly quantization overhead
+  id: "Qwen/Qwen3.8-27B-FP8"
   served_model_name: "qwen3.8-27b"
-  quantization: "fp8"
+  # Auto-detected from checkpoint quantization_config (no --quantization override needed)
+  quantization: null
   estimated_vram_gb: 28
 
 hardware:
   recommended_gpu: "NVIDIA L40S"
+  fallback_gpus:
+    - "NVIDIA RTX 6000 Ada Generation"
+    - "NVIDIA RTX A6000"
   min_vram_gb: 48
   container_disk_gb: 20
   volume_mount_path: "/workspace"
 
 runtime:
   engine: "vllm"
-  image: "vllm/vllm-openai:latest"
+  image: "commandinfer/vllm-runtime:latest"
   port: 8000
   health_check_path: "/v1/models"
-  startup_timeout_seconds: 180
+  # Cost-oriented cold start target: 90-180s (including image pull & CUDA graph capture)
+  startup_timeout_seconds: 240
 
 vllm:
   enable_prefix_caching: true
@@ -27,6 +33,11 @@ vllm:
   max_model_len: 32768
   gpu_memory_utilization: 0.92
   dtype: "auto"
+  # Qwen3.8 native Thinking (<think>) and Tool Calling parsers
+  enable_auto_tool_choice: true
+  tool_call_parser: "qwen3_coder"
+  reasoning_parser: "qwen3"
+  # For strictly text-only workloads, you may add ["--limit-mm-per-prompt", '{"image":0,"video":0}'] to save VLM encoder memory
   extra_args: []
 
 env:

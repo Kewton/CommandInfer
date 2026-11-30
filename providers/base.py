@@ -57,6 +57,7 @@ class InstanceInfo:
     hourly_cost_usd: float = 0.0
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     volume_id: str | None = None
+    api_key: str | None = None
     status: InstanceStatus = InstanceStatus.PROVISIONING
     metadata: dict[str, Any] = field(default_factory=dict)
 

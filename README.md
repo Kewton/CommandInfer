@@ -9,18 +9,19 @@
 - **オンデマンド起動＆即時 Terminate（遊休時間ゼロ）**
   - バッチ処理・自己修復ループ実行時のみ GPU Pod を自動プロビジョニングし、`/v1/models` のヘルスチェック通過後に推論を実行、完了時は **Stop ではなく必ず Terminate** してコンテナディスク課金の継続を防止します。
   - コンテキストマネージャ（`managed_instance`）、`max_runtime_seconds` / `idle_timeout_seconds` デッドマンズスイッチ、`atexit` クリーンアップ、およびコンテナ側ウォッチドッグの多層安全機構を備えます。
+  - 公開 Proxy URL 向けに Pod 起動ごとに `VLLM_API_KEY` を自動生成して Bearer 認証を有効化し、主 GPU 在庫切れ時は `fallback_gpus` へ自動フォールバックします。
 - **高並列・低コスト推論（vLLM 最適化）**
   - Automatic Prefix Caching（`--enable-prefix-caching`）、FP8 KV キャッシュ（`--kv-cache-dtype fp8`）、`--max-num-seqs 24`、`--max-model-len 32768` を標準適用。
-  - RunPod Network Volume（`/workspace/huggingface`）への重み永続化により、Pod 起動時のダウンロード課金ロスを排除します。
+  - RunPod Network Volume（`/workspace/huggingface`）へ **事前量子化済み FP8 チェックポイント** を永続化し、ディスク肥大化と起動時量子化ロスを排除します（コールドスタート目安：90〜180 秒）。
 - **クラウド非依存の推論ランタイム**
   - `runtime/Dockerfile` と `runtime/entrypoint.sh` により、CLI 引数（`dockerArgs`）および環境変数ベースの両方で `vllm serve` を起動可能です。
 
 ## 対応モデル設定（L40S 48GB 1枚前提）
 
-| 設定ファイル | モデル | 量子化 / VRAM 目安 | 用途・特記事項 |
+| 設定ファイル | モデル（事前量子化 FP8） | VRAM 目安 | 用途・特記事項 |
 | :--- | :--- | :--- | :--- |
-| `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B` | FP8（約 28GB） | 実装・コード生成・CLI 自律操作のメイン基準 |
-| `configs/llm-jp-4.1-33b.yaml` | `llm-jp/llm-jp-4.1-33b-thinking` | FP8（約 34GB） | 日本語要件定義・仕様構造化。`llm-jp-vllm` プラグインによる Harmony（`llmjp4`）推論・ツール呼び出しパーサー指定済み |
+| `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8` | 約 28GB | 実装・コード生成・CLI 自律操作のメイン基準（`qwen3_coder` / `qwen3` パーサー指定済み） |
+| `configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic` | 約 33GB | 日本語要件定義・仕様構造化（`llm-jp-vllm` による `llmjp4` 推論・ツール呼び出しパーサー指定済み） |
 
 ## リポジトリ構成
 
@@ -80,7 +81,8 @@ with provider.managed_instance(
     volume_id="your-network-volume-id",  # 省略可
 ) as instance:
     print("OpenAI Base URL:", instance.openai_base_url)
-    # ここで OpenAI 互換クライアントから /v1/chat/completions を呼び出す
+    print("Bearer API Key:", instance.api_key)
+    # ここで OpenAI 互換クライアント（base_url=instance.openai_base_url, api_key=instance.api_key）から呼び出す
     print("Estimated cost (USD):", provider.get_cost_estimate(instance.instance_id))
 # ブロックを抜けると例外発生時も含め必ず Terminate されます
 ```

@@ -22,18 +22,26 @@ from providers.runpod import RunPodProvider, build_proxy_url, resolve_gpu_type_i
 
 def test_load_qwen_config_and_build_vllm_args() -> None:
     cfg = load_model_config("qwen3.8-27b")
-    assert cfg["model"]["id"] == "Qwen/Qwen3.8-27B"
+    assert cfg["model"]["id"] == "Qwen/Qwen3.8-27B-FP8"
     assert cfg["hardware"]["volume_mount_path"] == "/workspace"
+    assert cfg["hardware"]["fallback_gpus"] == [
+        "NVIDIA RTX 6000 Ada Generation",
+        "NVIDIA RTX A6000",
+    ]
     assert cfg["runtime"]["port"] == 8000
 
     args = build_vllm_args(cfg)
-    assert "--model" in args and "Qwen/Qwen3.8-27B" in args
-    assert "--quantization" in args and "fp8" in args
+    assert "--model" in args and "Qwen/Qwen3.8-27B-FP8" in args
+    # Pre-quantized FP8 checkpoint is auto-detected by vLLM
+    assert "--quantization" not in args
     assert "--enable-prefix-caching" in args
     assert "--kv-cache-dtype" in args
     assert args[args.index("--kv-cache-dtype") + 1] == "fp8"
     assert args[args.index("--max-num-seqs") + 1] == "24"
     assert args[args.index("--max-model-len") + 1] == "32768"
+    assert "--enable-auto-tool-choice" in args
+    assert args[args.index("--tool-call-parser") + 1] == "qwen3_coder"
+    assert args[args.index("--reasoning-parser") + 1] == "qwen3"
 
 
 def test_gpu_alias_and_proxy_url() -> None:
@@ -95,6 +103,7 @@ def test_runpod_lifecycle_provision_ready_cost_terminate() -> None:
 
         if request.url.path == "/v1/models":
             health_calls["count"] += 1
+            assert request.headers.get("Authorization", "").startswith("Bearer ci-")
             if health_calls["count"] == 1:
                 return httpx.Response(503, text="starting")
             return httpx.Response(200, json={"data": [{"id": "qwen3.8-27b"}]})
@@ -129,6 +138,9 @@ def test_runpod_lifecycle_provision_ready_cost_terminate() -> None:
     env_dict = {item["key"]: item["value"] for item in provision_input["env"]}
     assert env_dict["HF_HUB_ENABLE_HF_TRANSFER"] == "1"
     assert env_dict["MAX_RUNTIME_SECONDS"] == "3600"
+    assert instance.api_key is not None and instance.api_key.startswith("ci-")
+    assert env_dict["VLLM_API_KEY"] == instance.api_key
+    assert instance.api_key not in provision_input["dockerArgs"]
 
     ready_url = provider.wait_until_ready(instance.instance_id, timeout=5)
     assert ready_url == "https://pod_abc123-8000.proxy.runpod.net"
@@ -245,3 +257,47 @@ def test_deadmans_switch_auto_terminates_pod() -> None:
     # Give the callback a brief moment to update status
     time.sleep(0.02)
     assert instance.status == InstanceStatus.TERMINATED
+
+
+def test_provision_falls_back_to_secondary_gpu_when_primary_unavailable() -> None:
+    attempted_gpus: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "podFindAndDeployOnDemand" in body["query"]:
+            gpu_id = body["variables"]["input"]["gpuTypeId"]
+            attempted_gpus.append(gpu_id)
+            if gpu_id == "NVIDIA L40S":
+                return httpx.Response(
+                    200,
+                    json={"errors": [{"message": "There are no longer any instances available"}]},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "podFindAndDeployOnDemand": {
+                            "id": "pod_fallback",
+                            "name": "fallback",
+                            "desiredStatus": "RUNNING",
+                            "costPerHr": 0.77,
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        vllm_api_key="fixed-secret-key",
+        max_runtime_seconds=None,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+
+    instance = provider.provision("L40S", "qwen3.8-27b", volume_id="vol_dc1")
+    assert attempted_gpus == ["NVIDIA L40S", "NVIDIA RTX 6000 Ada Generation"]
+    assert instance.instance_id == "pod_fallback"
+    assert instance.gpu_type == "NVIDIA RTX 6000 Ada Generation"
+    assert instance.api_key == "fixed-secret-key"

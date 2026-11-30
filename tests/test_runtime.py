@@ -14,14 +14,15 @@ ENTRYPOINT = REPO_ROOT / "runtime" / "entrypoint.sh"
 
 def test_load_llm_jp_config_and_build_vllm_args() -> None:
     cfg = load_model_config("llm-jp-4.1-33b")
-    assert cfg["model"]["id"] == "llm-jp/llm-jp-4.1-33b-thinking"
+    assert cfg["model"]["id"] == "InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic"
     assert cfg["hardware"]["volume_mount_path"] == "/workspace"
     assert cfg["runtime"]["port"] == 8000
 
     args = build_vllm_args(cfg)
-    assert args[args.index("--model") + 1] == "llm-jp/llm-jp-4.1-33b-thinking"
+    assert args[args.index("--model") + 1] == "InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic"
     assert args[args.index("--served-model-name") + 1] == "llm-jp-4.1-33b-thinking"
-    assert args[args.index("--quantization") + 1] == "fp8"
+    # Pre-quantized FP8-Dynamic checkpoint is auto-detected by vLLM
+    assert "--quantization" not in args
     assert "--enable-prefix-caching" in args
     assert args[args.index("--kv-cache-dtype") + 1] == "fp8"
     assert args[args.index("--max-num-seqs") + 1] == "24"
