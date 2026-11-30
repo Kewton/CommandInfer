@@ -1,0 +1,42 @@
+[
+  {
+    "model": "qwen3.8-27b-nvfp4",
+    "mtp": 2,
+    "concurrency": 60,
+    "succeeded": 60,
+    "failed": 0,
+    "wall_time_s": 266.904,
+    "total_prompt_tokens": 2030151,
+    "total_completion_tokens": 420000,
+    "completion_tps": 1573.6,
+    "per_req_tps": 26.23,
+    "total_tps": 9179.88,
+    "latency_p50_s": 263.505,
+    "latency_p95_s": 265.912,
+    "latency_max_s": 266.869,
+    "apc_hit_rate": 0.8985,
+    "mtp_acceptance_rate": 0.6874,
+    "batch_cost_usd": 0.199437,
+    "cost_per_completed_task_usd": 0.003324
+  },
+  {
+    "model": "qwen3.8-27b-nvfp4",
+    "mtp": 2,
+    "concurrency": 80,
+    "succeeded": 80,
+    "failed": 0,
+    "wall_time_s": 387.187,
+    "total_prompt_tokens": 2706871,
+    "total_completion_tokens": 560000,
+    "completion_tps": 1446.33,
+    "per_req_tps": 18.08,
+    "total_tps": 8437.45,
+    "latency_p50_s": 324.947,
+    "latency_p95_s": 374.214,
+    "latency_max_s": 387.136,
+    "apc_hit_rate": 0.915,
+    "mtp_acceptance_rate": 0.6858,
+    "batch_cost_usd": 0.289315,
+    "cost_per_completed_task_usd": 0.003616
+  }
+]
