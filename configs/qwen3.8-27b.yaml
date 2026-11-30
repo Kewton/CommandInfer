@@ -1,5 +1,5 @@
 name: qwen3.8-27b
-description: "Qwen3.8-27B-FP8 configuration optimized for 20-way concurrency with APC, Tool Calling, and Thinking on L40S 48GB"
+description: "Qwen3.8-27B-FP8 configuration optimized for high-concurrency (60-100x) 30k-context workloads with APC on RTX PRO 6000 Blackwell 96GB"
 
 model:
   # Pre-quantized FP8 checkpoint (~28GB on disk & VRAM); avoids BF16 disk bloat and on-the-fly quantization overhead
@@ -10,11 +10,12 @@ model:
   estimated_vram_gb: 28
 
 hardware:
-  recommended_gpu: "NVIDIA L40S"
+  recommended_gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition"
   fallback_gpus:
+    - "NVIDIA L40S"
     - "NVIDIA RTX 6000 Ada Generation"
     - "NVIDIA RTX A6000"
-  min_vram_gb: 48
+  min_vram_gb: 96
   container_disk_gb: 20
   volume_mount_path: "/workspace"
 
@@ -29,8 +30,8 @@ runtime:
 vllm:
   enable_prefix_caching: true
   kv_cache_dtype: "fp8"
-  max_num_seqs: 24
-  max_model_len: 32768
+  max_num_seqs: 128
+  max_model_len: 40960
   gpu_memory_utilization: 0.92
   dtype: "auto"
   # Qwen3.8 native Thinking (<think>) and Tool Calling parsers

@@ -81,7 +81,7 @@ def test_cli_up_status_down_lifecycle(
     assert rc == 0
     assert fake.provision_calls == [
         {
-            "gpu_type": "NVIDIA L40S",
+            "gpu_type": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
             "model_config": "qwen3.8-27b",
             "volume_id": "tg8ssv0gya",
         }

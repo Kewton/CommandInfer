@@ -42,7 +42,20 @@ if str(REPO_ROOT) not in sys.path:
 from providers.base import load_model_config  # noqa: E402
 from providers.runpod import RunPodProvider  # noqa: E402
 
-# Shared immutable system prefix (simulates CommandAgent system prompt + tool schema + repo spec)
+# Repeating reference paragraph (~50 tokens per repetition for Qwen/BPE tokenizers)
+_PREFIX_UNIT = (
+    "Reference specification block: All OpenAI-compatible requests MUST target "
+    "/v1/chat/completions with fixed prefix ordering and variable error diffs appended at "
+    "the suffix so Automatic Prefix Caching retains KV blocks across self-repair turns. "
+    "Keep functions pure, typed, and deterministic under pytest verification.\n"
+)
+
+_SUFFIX_UNIT = (
+    "Diff context line: verify edge cases for empty sequences, negative floats, NaN/Inf "
+    "guards, and deterministic error messages in unit test assertions.\n"
+)
+
+# Default ~750-token shared immutable prefix
 DEFAULT_SHARED_SYSTEM_PREFIX = (
     "You are CommandAgent, an autonomous software engineering agent operating inside a "
     "deterministic verification harness. Follow these immutable repository rules:\n"
@@ -53,13 +66,61 @@ DEFAULT_SHARED_SYSTEM_PREFIX = (
     "run_pytest(target), git_diff().\n"
     "5. Repository layout: providers/ (ComputeProvider adapters), runtime/ (vLLM container), "
     "configs/ (YAML model specs), benchmarks/ (throughput & APC eval), tests/ (pytest suite).\n"
-    + (
-        "Reference specification block: All OpenAI-compatible requests MUST target "
-        "/v1/chat/completions with fixed prefix ordering and variable error diffs appended at "
-        "the suffix so Automatic Prefix Caching retains KV blocks across self-repair turns.\n"
-        * 12
-    )
+    + (_PREFIX_UNIT * 12)
 )
+
+
+def build_shared_prefix(target_tokens: int | None) -> str:
+    """Build a deterministic shared system prefix of approximately ``target_tokens`` tokens.
+
+    Uses ~4 characters per token as a fast tokenizer-free heuristic (calibrated for
+    English technical text on Qwen BPE tokenizers).
+    """
+    if target_tokens is None or target_tokens <= 0:
+        return DEFAULT_SHARED_SYSTEM_PREFIX
+
+    header = (
+        "You are CommandAgent, an autonomous software engineering agent operating inside a "
+        "deterministic verification harness. The following immutable repository specification "
+        "is shared across all concurrent tasks:\n"
+    )
+    target_chars = max(len(header), int(target_tokens * 4.2))
+    chunks: list[str] = [header]
+    current_len = len(header)
+    section = 1
+    while current_len < target_chars:
+        block = f"[Spec Section {section:04d}] {_PREFIX_UNIT}"
+        chunks.append(block)
+        current_len += len(block)
+        section += 1
+    return "".join(chunks)
+
+
+def build_task_messages(
+    task_index: int,
+    shared_prefix: str = DEFAULT_SHARED_SYSTEM_PREFIX,
+    suffix_tokens: int = 0,
+) -> list[dict[str, str]]:
+    """Build an OpenAI-compatible chat payload with fixed prefix and variable suffix."""
+    user_parts = [
+        f"Task #{task_index:03d}: Write a short Python function `compute_metric_{task_index}` "
+        f"that validates non-negative float inputs and returns their harmonic mean. "
+        f"Include a concise docstring and type annotations.\n"
+    ]
+    if suffix_tokens > 0:
+        target_chars = int(suffix_tokens * 4.2)
+        current_len = len(user_parts[0])
+        line_no = 1
+        while current_len < target_chars:
+            line = f"[Task {task_index:03d} / Case {line_no:04d}] {_SUFFIX_UNIT}"
+            user_parts.append(line)
+            current_len += len(line)
+            line_no += 1
+
+    return [
+        {"role": "system", "content": shared_prefix},
+        {"role": "user", "content": "".join(user_parts)},
+    ]
 
 _METRIC_LINE_RE = re.compile(
     r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(?P<value>[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)$"
@@ -150,21 +211,6 @@ def compute_apc_metrics(
     return None, None
 
 
-def build_task_messages(task_index: int, shared_prefix: str = DEFAULT_SHARED_SYSTEM_PREFIX) -> list[dict[str, str]]:
-    """Build an OpenAI-compatible chat payload with fixed prefix and variable suffix."""
-    return [
-        {"role": "system", "content": shared_prefix},
-        {
-            "role": "user",
-            "content": (
-                f"Task #{task_index:02d}: Write a short Python function `compute_metric_{task_index}` "
-                f"that validates non-negative float inputs and returns their harmonic mean. "
-                f"Include a concise docstring and type annotations."
-            ),
-        },
-    ]
-
-
 def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -204,11 +250,16 @@ async def _send_single_request(
     max_tokens: int,
     temperature: float,
     shared_prefix: str,
+    suffix_tokens: int,
     semaphore: asyncio.Semaphore,
 ) -> RequestResult:
     payload = {
         "model": model,
-        "messages": build_task_messages(task_index, shared_prefix=shared_prefix),
+        "messages": build_task_messages(
+            task_index,
+            shared_prefix=shared_prefix,
+            suffix_tokens=suffix_tokens,
+        ),
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
@@ -254,11 +305,16 @@ async def run_benchmark(
     warmup: bool = True,
     hourly_rate_usd: float = 1.09,
     cold_start_s: float | None = None,
-    shared_prefix: str = DEFAULT_SHARED_SYSTEM_PREFIX,
-    request_timeout_s: float = 120.0,
+    shared_prefix: str | None = None,
+    prefix_tokens: int | None = None,
+    suffix_tokens: int = 0,
+    request_timeout_s: float = 300.0,
     http_client: httpx.AsyncClient | None = None,
 ) -> BenchmarkReport:
     """Run a concurrent OpenAI-compatible chat benchmark and compute KPIs."""
+    resolved_prefix = (
+        shared_prefix if shared_prefix is not None else build_shared_prefix(prefix_tokens)
+    )
     chat_url = f"{base_url.rstrip('/')}/chat/completions"
     metrics_url = _derive_metrics_url(base_url)
     headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -279,7 +335,8 @@ async def run_benchmark(
                 task_index=0,
                 max_tokens=32,
                 temperature=temperature,
-                shared_prefix=shared_prefix,
+                shared_prefix=resolved_prefix,
+                suffix_tokens=min(suffix_tokens, 64),
                 semaphore=warmup_sem,
             )
 
@@ -297,7 +354,8 @@ async def run_benchmark(
                     task_index=i + 1,
                     max_tokens=max_tokens,
                     temperature=temperature,
-                    shared_prefix=shared_prefix,
+                    shared_prefix=resolved_prefix,
+                    suffix_tokens=suffix_tokens,
                     semaphore=semaphore,
                 )
                 for i in range(num_requests)
@@ -376,6 +434,33 @@ def format_report(report: BenchmarkReport) -> str:
     return "\n".join(lines)
 
 
+def format_sweep_table(reports: Sequence[BenchmarkReport]) -> str:
+    """Format multiple concurrency sweep BenchmarkReports as a Markdown table."""
+    lines = [
+        "| Concurrency | OK/Req | Wall (s) | Avg Prompt Tok | Out TPS | Total TPS | p50 / p95 / max (s) | APC Hit | Batch Cost | Cost / Task |",
+        "| ---: | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |",
+    ]
+    for r in reports:
+        avg_prompt = int(r.total_prompt_tokens / r.succeeded) if r.succeeded else 0
+        apc = f"{r.apc_hit_rate * 100:.1f}%" if r.apc_hit_rate is not None else "n/a"
+        cpt = f"${r.cost_per_completed_task_usd:.6f}" if r.cost_per_completed_task_usd is not None else "n/a"
+        lines.append(
+            f"| {r.concurrency} | {r.succeeded}/{r.num_requests} | {r.wall_time_s:.2f} | "
+            f"{avg_prompt} | {r.completion_tps:.1f} | {r.total_tps:.1f} | "
+            f"{r.latency_p50_s:.2f} / {r.latency_p95_s:.2f} / {r.latency_max_s:.2f} | "
+            f"{apc} | ${r.batch_cost_usd:.6f} | {cpt} |"
+        )
+    return "\n".join(lines)
+
+
+def parse_sweep_levels(sweep_str: str) -> list[int]:
+    """Parse a comma-separated list of concurrency levels (e.g. '20,30,40,50,60')."""
+    levels = [int(part.strip()) for part in sweep_str.split(",") if part.strip()]
+    if not levels or any(n <= 0 for n in levels):
+        raise ValueError(f"Invalid --sweep specification: {sweep_str!r}")
+    return levels
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run a 20-way concurrency throughput & APC benchmark against vLLM."
@@ -434,6 +519,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max completion tokens per request (default: 256).",
     )
     parser.add_argument(
+        "--prefix-tokens",
+        type=int,
+        default=None,
+        help="Approximate token length of the shared immutable system prefix (e.g. 28000 for 30k APC tests).",
+    )
+    parser.add_argument(
+        "--suffix-tokens",
+        type=int,
+        default=0,
+        help="Approximate token length of the per-request variable user suffix (e.g. 1500).",
+    )
+    parser.add_argument(
+        "--sweep",
+        default=None,
+        help="Comma-separated concurrency levels to sweep sequentially (e.g. '20,30,40,50,60').",
+    )
+    parser.add_argument(
         "--no-warmup",
         action="store_true",
         help="Skip the single warmup request that primes the KV prefix cache.",
@@ -459,6 +561,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = load_model_config(args.config)
     model_name = args.model or str(cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"])
 
+    shared_prefix = build_shared_prefix(args.prefix_tokens)
+    sweep_levels = parse_sweep_levels(args.sweep) if args.sweep else None
+
+    async def _execute(
+        base_url: str,
+        api_key: str | None,
+        hourly_rate: float,
+        cold_start_s: float | None,
+    ) -> list[BenchmarkReport]:
+        if sweep_levels:
+            reports: list[BenchmarkReport] = []
+            for idx, level in enumerate(sweep_levels):
+                rep = await run_benchmark(
+                    base_url=base_url,
+                    model=model_name,
+                    api_key=api_key,
+                    concurrency=level,
+                    num_requests=level,
+                    max_tokens=args.max_tokens,
+                    warmup=(idx == 0 and not args.no_warmup),
+                    hourly_rate_usd=hourly_rate,
+                    cold_start_s=cold_start_s if idx == 0 else None,
+                    shared_prefix=shared_prefix,
+                    suffix_tokens=args.suffix_tokens,
+                )
+                reports.append(rep)
+            return reports
+        return [
+            await run_benchmark(
+                base_url=base_url,
+                model=model_name,
+                api_key=api_key,
+                concurrency=args.concurrency,
+                num_requests=args.num_requests,
+                max_tokens=args.max_tokens,
+                warmup=not args.no_warmup,
+                hourly_rate_usd=hourly_rate,
+                cold_start_s=cold_start_s,
+                shared_prefix=shared_prefix,
+                suffix_tokens=args.suffix_tokens,
+            )
+        ]
+
     if args.provision:
         gpu_type = args.gpu or str(cfg.get("hardware", {}).get("recommended_gpu", "NVIDIA L40S"))
         timeout = int(cfg.get("runtime", {}).get("startup_timeout_seconds", 240))
@@ -471,42 +616,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=timeout,
         ) as instance:
             cold_start_s = time.monotonic() - t_boot
-            report = asyncio.run(
-                run_benchmark(
+            reports = asyncio.run(
+                _execute(
                     base_url=instance.openai_base_url,
-                    model=model_name,
                     api_key=instance.api_key,
-                    concurrency=args.concurrency,
-                    num_requests=args.num_requests,
-                    max_tokens=args.max_tokens,
-                    warmup=not args.no_warmup,
-                    hourly_rate_usd=instance.hourly_cost_usd or args.hourly_rate,
+                    hourly_rate=instance.hourly_cost_usd or args.hourly_rate,
                     cold_start_s=cold_start_s,
                 )
             )
     else:
         if not args.base_url:
             parser.error("Provide --base-url or pass --provision.")
-        report = asyncio.run(
-            run_benchmark(
+        reports = asyncio.run(
+            _execute(
                 base_url=args.base_url,
-                model=model_name,
                 api_key=args.api_key,
-                concurrency=args.concurrency,
-                num_requests=args.num_requests,
-                max_tokens=args.max_tokens,
-                warmup=not args.no_warmup,
-                hourly_rate_usd=args.hourly_rate,
+                hourly_rate=args.hourly_rate,
+                cold_start_s=None,
             )
         )
 
-    print(format_report(report))
+    if len(reports) == 1:
+        print(format_report(reports[0]))
+        json_payload: Any = asdict(reports[0])
+    else:
+        print(format_sweep_table(reports))
+        json_payload = [asdict(r) for r in reports]
+
     if args.json_out:
         out_path = Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(asdict(report), indent=2) + "\n", encoding="utf-8")
+        out_path.write_text(json.dumps(json_payload, indent=2) + "\n", encoding="utf-8")
 
-    return 0 if report.failed == 0 else 1
+    return 0 if all(r.failed == 0 for r in reports) else 1
 
 
 if __name__ == "__main__":

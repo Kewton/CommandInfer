@@ -11,9 +11,13 @@ import pytest
 
 import cli
 from benchmarks.eval_throughput import (
+    build_shared_prefix,
+    build_task_messages,
     compute_apc_metrics,
     format_report,
+    format_sweep_table,
     parse_prometheus_metrics,
+    parse_sweep_levels,
     run_benchmark,
 )
 
@@ -113,3 +117,17 @@ def test_cli_bench_dispatches_to_eval_throughput(
     out = capsys.readouterr().out
     assert "--concurrency" in out
     assert "--provision" in out
+    assert "--prefix-tokens" in out
+    assert "--sweep" in out
+
+
+def test_prefix_tokens_and_sweep_helpers() -> None:
+    prefix = build_shared_prefix(28000)
+    # ~4.2 chars/token heuristic -> >= 110k chars for ~28k tokens
+    assert len(prefix) >= 110_000
+    msgs = build_task_messages(5, shared_prefix=prefix, suffix_tokens=1500)
+    assert msgs[0]["content"] == prefix
+    assert len(msgs[1]["content"]) >= 6_000
+    assert parse_sweep_levels("20,30,40,50,60") == [20, 30, 40, 50, 60]
+    with pytest.raises(ValueError):
+        parse_sweep_levels("0,-5")

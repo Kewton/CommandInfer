@@ -23,8 +23,10 @@ from providers.runpod import RunPodProvider, build_proxy_url, resolve_gpu_type_i
 def test_load_qwen_config_and_build_vllm_args() -> None:
     cfg = load_model_config("qwen3.8-27b")
     assert cfg["model"]["id"] == "Qwen/Qwen3.8-27B-FP8"
+    assert cfg["hardware"]["recommended_gpu"] == "NVIDIA RTX PRO 6000 Blackwell Server Edition"
     assert cfg["hardware"]["volume_mount_path"] == "/workspace"
     assert cfg["hardware"]["fallback_gpus"] == [
+        "NVIDIA L40S",
         "NVIDIA RTX 6000 Ada Generation",
         "NVIDIA RTX A6000",
     ]
@@ -37,8 +39,8 @@ def test_load_qwen_config_and_build_vllm_args() -> None:
     assert "--enable-prefix-caching" in args
     assert "--kv-cache-dtype" in args
     assert args[args.index("--kv-cache-dtype") + 1] == "fp8"
-    assert args[args.index("--max-num-seqs") + 1] == "24"
-    assert args[args.index("--max-model-len") + 1] == "32768"
+    assert args[args.index("--max-num-seqs") + 1] == "128"
+    assert args[args.index("--max-model-len") + 1] == "40960"
     assert "--enable-auto-tool-choice" in args
     assert args[args.index("--tool-call-parser") + 1] == "qwen3_coder"
     assert args[args.index("--reasoning-parser") + 1] == "qwen3"
