@@ -251,9 +251,10 @@ async def _send_single_request(
     temperature: float,
     shared_prefix: str,
     suffix_tokens: int,
+    ignore_eos: bool,
     semaphore: asyncio.Semaphore,
 ) -> RequestResult:
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": build_task_messages(
             task_index,
@@ -263,6 +264,8 @@ async def _send_single_request(
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if ignore_eos:
+        payload["ignore_eos"] = True
     async with semaphore:
         t0 = time.monotonic()
         try:
@@ -308,6 +311,7 @@ async def run_benchmark(
     shared_prefix: str | None = None,
     prefix_tokens: int | None = None,
     suffix_tokens: int = 0,
+    ignore_eos: bool = False,
     request_timeout_s: float = 300.0,
     http_client: httpx.AsyncClient | None = None,
 ) -> BenchmarkReport:
@@ -337,6 +341,7 @@ async def run_benchmark(
                 temperature=temperature,
                 shared_prefix=resolved_prefix,
                 suffix_tokens=min(suffix_tokens, 64),
+                ignore_eos=False,
                 semaphore=warmup_sem,
             )
 
@@ -356,6 +361,7 @@ async def run_benchmark(
                     temperature=temperature,
                     shared_prefix=resolved_prefix,
                     suffix_tokens=suffix_tokens,
+                    ignore_eos=ignore_eos,
                     semaphore=semaphore,
                 )
                 for i in range(num_requests)
@@ -536,6 +542,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated concurrency levels to sweep sequentially (e.g. '20,30,40,50,60').",
     )
     parser.add_argument(
+        "--ignore-eos",
+        action="store_true",
+        help="Send ignore_eos=true (vLLM extension) to force exact --max-tokens output length.",
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=300.0,
+        help="Per-request HTTP timeout in seconds (default: 300.0; increase for 7k+ output sweeps).",
+    )
+    parser.add_argument(
         "--no-warmup",
         action="store_true",
         help="Skip the single warmup request that primes the KV prefix cache.",
@@ -585,8 +602,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     cold_start_s=cold_start_s if idx == 0 else None,
                     shared_prefix=shared_prefix,
                     suffix_tokens=args.suffix_tokens,
+                    ignore_eos=args.ignore_eos,
+                    request_timeout_s=args.request_timeout,
                 )
                 reports.append(rep)
+                print(
+                    f"[sweep] concurrency={level} ok={rep.succeeded}/{rep.num_requests} "
+                    f"wall={rep.wall_time_s:.2f}s out_tps={rep.completion_tps:.1f} "
+                    f"apc={rep.apc_hit_rate}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             return reports
         return [
             await run_benchmark(
@@ -601,6 +627,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cold_start_s=cold_start_s,
                 shared_prefix=shared_prefix,
                 suffix_tokens=args.suffix_tokens,
+                ignore_eos=args.ignore_eos,
+                request_timeout_s=args.request_timeout,
             )
         ]
 
