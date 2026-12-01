@@ -1,6 +1,10 @@
 # CommandAgent 連携ガイド
 
-CommandInfer を自律型 AI エージェント基盤 **CommandAgent** の OpenAI 互換推論バックエンドとして安全・確実に利用するための設定と運用ガイドです。実機での E2E 結合・性能検証結果の詳細は [eval/evaluation_report.md](../eval/evaluation_report.md) を参照してください。
+CommandInfer を自律型 AI エージェント基盤 **CommandAgent** の OpenAI 互換推論バックエンドとして安全・確実に利用するための設定と運用ガイドです。実機での E2E 結合・性能検証結果の詳細は以下を参照してください。
+
+- **CommandAgent v0.1.4 × NVFP4 + MTP ON E2E 評価（v2）**: [eval/evaluation_report_v2.md](../eval/evaluation_report_v2.md)（計画: [eval/evaluation_plan_v2.md](../eval/evaluation_plan_v2.md)）
+- **Musubi Pack（131k 長コンテキスト 9 段パイプライン）E2E 評価**: [eval/evaluation_report_musubi.md](../eval/evaluation_report_musubi.md)（計画: [eval/evaluation_plan_musubi.md](../eval/evaluation_plan_musubi.md)）
+- **初回 E2E 評価（v1: CommandAgent v0.1.3 / MTP OFF）**: [eval/evaluation_report.md](../eval/evaluation_report.md)
 
 ---
 
@@ -8,7 +12,7 @@ CommandInfer を自律型 AI エージェント基盤 **CommandAgent** の OpenA
 
 ### Step 1: preset テンプレートを配置する
 
-リポジトリ同梱のテンプレート [examples/commandagent/config.toml](../examples/commandagent/config.toml) を、CommandAgent を実行するプロジェクトの `.commandagent/config.toml` へコピーします。
+リポジトリ同梱のテンプレート [examples/commandagent/config.toml](../examples/commandagent/config.toml) を、CommandAgent を実行するプロジェクトの `.commandagent/config.toml` へコピーします。CommandAgent v0.1.4 以降で実証済みの `stream = "on"` および `classifier_disable_thinking = true` が既定反映されています。
 
 ```bash
 mkdir -p .commandagent
@@ -27,16 +31,20 @@ export RUNPOD_VOLUME_ID="<your-volume-id>"   # 事前ダウンロード済み Ne
 `commandinfer exec` は GPU Pod 起動 → `/v1/models` 待機 → `COMMANDINFER_*` 環境変数の自動注入 → 子コマンド実行 → **終了／中断時の確実な Terminate** → 推定コスト（USD）の `stderr` 出力を 1 コマンドで行います。
 
 ```bash
-# 推奨主力構成（Blackwell 96GB + NVFP4 + MTP ON）
+# 標準主力構成（Blackwell 96GB + NVFP4 + MTP ON / 40k コンテキスト）
 commandinfer exec --config qwen3.8-27b-nvfp4 -- \
   commandagent --preset commandinfer-nvfp4 --doctor
+
+# 長コンテキスト構成（Musubi Pack 等 / 131k コンテキスト）
+commandinfer exec --config qwen3.8-27b-nvfp4-131k -- \
+  commandagent --preset commandinfer-nvfp4-131k --doctor
 
 # FP8 モデルを使う場合（`[preset.commandinfer]` は COMMANDINFER_MODEL を自動参照）
 commandinfer exec --config qwen3.8-27b -- \
   commandagent --preset commandinfer --doctor
 ```
 
-### Step 4: REPL / 非対話バッチ・自律プラン実行
+### Step 4: REPL / 非対話バッチ・自律プラン実行・長コンテキスト実行
 
 ```bash
 # 対話 REPL（TTY をそのまま継承）
@@ -48,14 +56,23 @@ COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1 \
 commandinfer exec --config qwen3.8-27b-nvfp4 -- \
   commandagent --preset commandinfer-nvfp4 --prompt "テストを実行して失敗箇所を修正してください" --yes
 
-# 自律プラン実行（Classifier の 64 トークン上限回避のため --profile を明示指定）
+# 自律プラン実行（CommandAgent v0.1.4 + stream="on" + classifier_disable_thinking=true なら --profile 省略可）
 COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1 \
 commandinfer exec --config qwen3.8-27b-nvfp4 -- \
-  commandagent --preset commandinfer-nvfp4 --plan-run --profile python-cli --yes \
+  commandagent --preset commandinfer-nvfp4 --plan-run --yes \
   "リポジトリのテストを追加してパスさせてください"
+
+# 長コンテキスト（65k budget + 32k 出力）の Musubi Pack 等を実行（専用設定または CLI 上書き）
+COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1 \
+commandinfer exec --config qwen3.8-27b-nvfp4-131k --context-reserve 65536 -- \
+  commandagent --preset commandinfer-nvfp4-131k --num-predict 32768 --yes --prompt "..."
+
+# 既存 YAML をそのまま CLI オプションで一時上書きすることも可能
+commandinfer exec --config qwen3.8-27b-nvfp4 --max-model-len 131072 --max-num-seqs 32 --context-reserve 65536 -- \
+  commandagent --preset commandinfer --doctor
 ```
 
-> **注意**: `--plan-run` のように単一ターンで長大な思考（約 8,000 トークン超 / 100 秒超）が発生する処理では、RunPod 外部 Proxy（Cloudflare）の HTTP 524 タイムアウトに抵触する場合があります。詳細は「[4. 実運用上の必須注意点](#4-実運用上の必須注意点)」のセクション 3 を参照してください。
+> **注意（v0.1.3 以前を利用する場合）**: `stream = "on"` / `classifier_disable_thinking = true` 未対応の古い CommandAgent では、RunPod 外部 Proxy の 100 秒非ストリーミング HTTP 524 タイムアウトや Classifier 64 トークン上限に抵触します。詳細は「[4. 実運用上の必須注意点](#4-実運用上の必須注意点)」を参照してください。
 
 ---
 
@@ -65,11 +82,12 @@ commandinfer exec --config qwen3.8-27b-nvfp4 -- \
 
 ```bash
 # 1. Pod を起動（.commandinfer/instances.json に接続情報を保存）
-commandinfer up --config qwen3.8-27b-nvfp4 --volume-id <your-volume-id>
+commandinfer up --config qwen3.8-27b-nvfp4-131k --volume-id <your-volume-id>
+# ※ --max-model-len / --max-num-seqs での実行時上書きも up 時に保存され、exec --reuse へ引き継がれます
 
 # 2. 起動済み Pod を再利用して実行（終了時に Terminate されない）
-commandinfer exec --reuse -- commandagent --preset commandinfer-nvfp4 --doctor
-commandinfer exec --reuse --context-reserve 8192 -- \
+commandinfer exec --reuse -- commandagent --preset commandinfer-nvfp4-131k --doctor
+commandinfer exec --reuse --context-reserve 65536 -- \
   commandagent --preset commandinfer --prompt "..." --yes
 
 # 3. 稼働状況・推定累積コストの確認
@@ -85,20 +103,20 @@ commandinfer down
 
 ## 3. 環境変数契約（`commandinfer exec`）
 
-`commandinfer exec` は `configs/<model>.yaml` とプロビジョニング結果から以下の 4 変数を子プロセスへ自動注入します。
+`commandinfer exec` は `configs/<model>.yaml`（および `--max-model-len` / `--max-num-seqs` 上書き値）とプロビジョニング結果から以下の 4 変数を子プロセスへ自動注入します。
 
 | 環境変数 | 値 | 例 |
 | :--- | :--- | :--- |
 | `COMMANDINFER_BASE_URL` | OpenAI 互換 `/v1` ベース URL | `https://<pod_id>-8000.proxy.runpod.net/v1` |
 | `COMMANDINFER_API_KEY` | Pod 起動ごとに自動生成された Bearer キー | `ci-<random>` |
 | `COMMANDINFER_MODEL` | `model.served_model_name`（未設定時は `model.id`） | `qwen3.8-27b-nvfp4` |
-| `COMMANDINFER_CONTEXT_BUDGET` | `vllm.max_model_len - --context-reserve`（既定余白 `4096`） | `36864`（`40960 - 4096`）、`--context-reserve 8192` 時は `32768` |
+| `COMMANDINFER_CONTEXT_BUDGET` | 有効な `max_model_len - --context-reserve`（既定余白 `4096`） | `36864`（`40960 - 4096`）、131k 構成で `--context-reserve 65536` 時は `65536` |
 
 ---
 
 ## 4. 実運用上の必須注意点
 
-E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md)）で確認された制約を含め、実運用時に必ず押さえるべき項目です。
+E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md) / [eval/evaluation_report_v2.md](../eval/evaluation_report_v2.md) / [eval/evaluation_report_musubi.md](../eval/evaluation_report_musubi.md)）で確認された制約と対策を含め、実運用時に必ず押さえるべき項目です。
 
 ### 1. `--model` には `served_model_name` を指定する
 - vLLM は `configs/*.yaml` の `model.served_model_name` でモデルを公開します。
@@ -107,30 +125,30 @@ E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md)）�
 | 設定ファイル | Hugging Face モデル ID | `served_model_name` | 対応 preset 例 |
 | :--- | :--- | :--- | :--- |
 | `configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4` | **`qwen3.8-27b-nvfp4`** | `commandinfer-nvfp4` |
+| `configs/qwen3.8-27b-nvfp4-131k.yaml` | `nvidia/Qwen3.8-27B-NVFP4` | **`qwen3.8-27b-nvfp4`** | `commandinfer-nvfp4-131k` |
 | `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8` | **`qwen3.8-27b`** | `commandinfer-qwen38` / `commandinfer-qwen38-batch` |
 | `configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic` | **`llm-jp-4.1-33b-thinking`** | `commandinfer-llmjp` |
 
 ### 2. `context_budget` を vLLM の `max_model_len` 以下に収める
-- CommandAgent の既定 `context_budget = 65536` のまま送信すると、vLLM の `max_model_len`（`qwen3.8-27b-nvfp4` / `qwen3.8-27b`: `40960`、`llm-jp-4.1-33b`: `32768`）を超過して **HTTP 400** が発生します。
-- 出力および Thinking トークン用の安全余白（既定 `4096`、`--context-reserve` で変更可）を差し引いた値を `context_budget` に設定してください。
-  - `qwen3.8-27b-nvfp4`: **`32768`**（`--context-reserve 8192` 相当、`[preset.commandinfer-nvfp4]` で設定済み）または **`36864`**
-  - `qwen3.8-27b`: **`36864`**（`40960 - 4096`）
-  - `llm-jp-4.1-33b`: **`28672`**（`32768 - 4096`）
+- CommandAgent の `context_budget`＋出力トークン（`--num-predict`）が vLLM の `max_model_len` を超過すると **HTTP 400** が発生します。
+- 用途に応じて設定ファイル（または `--max-model-len` / `--max-num-seqs` 上書き）と `context_budget` を一致させてください。
+  - `qwen3.8-27b-nvfp4-131k`（`max_model_len = 131072`, `max_num_seqs = 32`）: **`65536`**（`+ --num-predict 32768 = 98,304 <= 131,072`、`[preset.commandinfer-nvfp4-131k]` で設定済み、Musubi Pack 9 段パイプラインで OOM ゼロ実証済み）
+  - `qwen3.8-27b-nvfp4`（`max_model_len = 40960`, `max_num_seqs = 128`）: **`32768`**（`--context-reserve 8192` 相当、`[preset.commandinfer-nvfp4]` で設定済み）または **`36864`**
+  - `qwen3.8-27b`（`max_model_len = 40960`, `max_num_seqs = 128`）: **`36864`**（`40960 - 4096`）
+  - `llm-jp-4.1-33b`（`max_model_len = 32768`, `max_num_seqs = 24`）: **`28672`**（`32768 - 4096`）
 
 ### 3. `chat_timeout_secs` の設定と RunPod/Cloudflare 外部 Proxy の HTTP 524（100 秒タイムアウト）
-- `openai-compatible` プロバイダの既定クライアントタイムアウト（`180s`）は長文生成や高並列時に不足するため、通常運用では **`chat_timeout_secs = 300`**、NVFP4・高並列バッチでは **`chat_timeout_secs = 600`**（`[preset.commandinfer-nvfp4]` / `[preset.commandinfer-qwen38-batch]`）を推奨します。
-- **重要（HTTP 524 制約）**: `chat_timeout_secs = 300` / `600` を設定していても、現行の CommandAgent `openai-compatible` プロバイダは **非ストリーミング HTTP** で応答完了まで待機するため、単一リクエストの処理時間が **100 秒を超過すると RunPod 外部 Proxy（Cloudflare）によって `HTTP 524` で強制切断** されます（E2E 評価 Phase 3B で Planner の約 8,000 トークン長考時に実機確認済み）。
-- **現行の回避・対策方針**:
-  1. **Planner の思考量制御／非思考モデル利用**: Planner ターンだけ非思考モデルを使用する、または `max_tokens` / `reasoning_effort` 等で出力長を抑え、1 リクエストあたり 100 秒以内に収める（`qwen3.8-27b-nvfp4` は MTP ON により低並列時 84〜98 tok/s と高速ですが、長考ターンでは依然 100 秒超過リスクがあります）。
-  2. **SSE ストリーミング対応（根本対策）**: CommandAgent の `openai-compatible` プロバイダで SSE ストリーミング（`stream: true`）が有効になれば、トークン到着ごとにデータが流れるため 100 秒アイドルタイムアウトを根本回避できます。
-  3. **Proxy バイパス**: SSH ポートフォワーディング（`ssh -L` 等で Pod 内 `127.0.0.1:8000` へ直結）や RunPod Direct TCP ポート経由で Cloudflare 外部 Proxy を経由しない接続経路を利用する。
+- `openai-compatible` プロバイダの既定クライアントタイムアウト（`180s`）は長文生成や高並列時に不足するため、通常運用では **`chat_timeout_secs = 300`**、NVFP4・長コンテキスト・高並列バッチでは **`chat_timeout_secs = 600`**（`[preset.commandinfer-nvfp4]` / `[preset.commandinfer-nvfp4-131k]` / `[preset.commandinfer-qwen38-batch]`）を推奨します。
+- **CommandAgent v0.1.4 以降（推奨・解消実証済み）**: preset に **`stream = "on"`**（`examples/commandagent/config.toml` に既定反映済み）を設定して SSE ストリーミングを有効化することで、トークン到着ごとに通信が維持され Cloudflare の 100 秒アイドルタイムアウトを根本回避できます（[eval/evaluation_report_v2.md](../eval/evaluation_report_v2.md) で単一ターン `125.6s / 138.2s` 突破、[eval/evaluation_report_musubi.md](../eval/evaluation_report_musubi.md) で最大 `240.5s` ターン含む全 210 リクエスト HTTP 524 ゼロを実証済み）。
+- **CommandAgent v0.1.3 以前 / 非ストリーミング（`stream = "off"`）利用時の注意**: `chat_timeout_secs = 300` / `600` を設定していても、非ストリーミング HTTP で単一リクエストが **100 秒を超過すると RunPod 外部 Proxy（Cloudflare）により `HTTP 524` で強制切断** されます（v1 評価 Phase 3B で確認済み）。非ストリーミング環境では以下のいずれかで回避してください。
+  1. **Planner の思考量制御／非思考モデル利用**: Planner ターンだけ非思考モデルを使用する、または `max_tokens` / `reasoning_effort` 等で 1 リクエストあたり 100 秒以内に収める。
+  2. **Proxy バイパス**: SSH ポートフォワーディング（`ssh -L` 等で Pod 内 `127.0.0.1:8000` へ直結）や RunPod Direct TCP ポート経由で Cloudflare 外部 Proxy をバイパスする。
 
 ### 4. Thinking モデルと Tool Calling / Classifier 64 トークン上限への対処
-- **推論の引き継ぎ**: `qwen3.8-27b-nvfp4` / `qwen3.8-27b` / `llm-jp-4.1-33b-thinking` などの Thinking モデルで、ツール呼び出しループを跨いで `reasoning_content` を保持したい場合は、**`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1`** を設定してください（E2E 評価では Edit Anchor 厳密一致 100%・マルチターン APC 約 50% 維持を確認済み）。
-- **Classifier の 64 トークン上限問題**: CommandAgent の Classifier ロールには `CLASSIFIER_NUM_PREDICT_CAP = 64` の上限があり、Thinking モデルが Classifier を兼ねると `<think>` ブロックだけで 64 トークンを消費し、JSON 本文に到達できず失敗します（E2E 評価 Phase 2 で定量確認済み）。以下のいずれかで回避してください。
-  1. `--plan-run` 実行時は **`--profile <profile>`**（例: `--profile python-cli`）を明示指定して Classifier の自動判定をバイパスする。
-  2. preset 設定で Classifier ロールのみローカルの非思考モデル（例: Ollama 上の `qwen3.5:4b` 等）を併用する。
-  3. （将来対応）CommandAgent 側で Classifier 呼び出し時のみ `chat_template_kwargs: {"enable_thinking": false}` を付与する。
+- **推論の引き継ぎ**: `qwen3.8-27b-nvfp4` / `qwen3.8-27b` / `llm-jp-4.1-33b-thinking` などの Thinking モデルで、ツール呼び出しループを跨いで `reasoning_content` を保持したい場合は、**`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1`** を設定してください（v2 評価で SSE `stream = "on"` との完全両立・Edit Anchor 厳密一致 100%・マルチターン APC 51〜74% 維持を実証済み）。
+- **Classifier の 64 トークン上限問題**: CommandAgent の Classifier ロールには `CLASSIFIER_NUM_PREDICT_CAP = 64` の上限があり、Thinking モデルが Classifier を兼ねると `<think>` ブロックだけで 64 トークンを消費して失敗します。
+  1. **CommandAgent v0.1.4 以降（推奨・解消実証済み）**: preset に **`classifier_disable_thinking = true`**（`examples/commandagent/config.toml` に既定反映済み）を設定することで Classifier 呼び出し時のみ思考を無効化でき、Model Probe **12/12（100%）**・`--profile` 省略時のプロファイル自動推論成功を実機確認済みです（[eval/evaluation_report_v2.md](../eval/evaluation_report_v2.md)）。
+  2. **CommandAgent v0.1.3 以前での回避策**: `--plan-run` 実行時に **`--profile <profile>`**（例: `--profile python-cli`）を明示指定して Classifier をバイパスするか、preset で Classifier ロールのみローカル非思考モデル（例: Ollama 上の `qwen3.5:4b` 等）を併用してください。
 - **Tool Calling フォールバック**: 実験的モデル等でネイティブのツール呼び出し（`tool_protocol = "native"`）が不安定な場合は、`[preset.commandinfer-text-tools]` のように **`tool_protocol = "text"`** へ切り替えてください。
 
 ### 5. 非対話バッチ実行時の `--yes`（または `--allow`）指定
@@ -143,4 +161,4 @@ E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md)）�
 
 ### 7. Automatic Prefix Caching（APC）を最大化するプロンプト配置
 - 実測ベンチマーク（[benchmarks/RESULTS.md](../benchmarks/RESULTS.md)）のとおり、`Qwen3.8-27B` のキャッシュブロックサイズは **`1,600` トークン単位** です。
-- 先頭に固定のシステムプロンプト・ツール定義・リポジトリ仕様（1,600 トークン以上）を配置し、自己修復ループごとのコード差分・テストエラーを末尾へ追記することで、長文バッチでは **APC ヒット率 95% 前後**、実機エージェントループでも **APC 約 38〜50%** を維持できます。
+- 先頭に固定のシステムプロンプト・ツール定義・リポジトリ仕様（1,600 トークン以上）を配置し、自己修復ループごとのコード差分・テストエラーを末尾へ追記することで、長文バッチでは **APC ヒット率 95% 前後**、Musubi Pack の 131k 長コンテキスト 9 段エージェント実行でも **APC 91.37%** を維持できます。

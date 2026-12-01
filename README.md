@@ -11,7 +11,7 @@
   - コンテキストマネージャ（`managed_instance`）、`max_runtime_seconds` / `idle_timeout_seconds` デッドマンズスイッチ、`atexit` クリーンアップ、およびコンテナ側ウォッチドッグの多層安全機構を備えます。
   - 公開 Proxy URL 向けに Pod 起動ごとに `VLLM_API_KEY` を自動生成して Bearer 認証を有効化し、主 GPU 在庫切れ時は `fallback_gpus` へ自動フォールバックします。
 - **高並列・低コスト推論（vLLM 最適化）**
-  - Automatic Prefix Caching（`--enable-prefix-caching`）および FP8 KV キャッシュ（`--kv-cache-dtype fp8`）を標準適用し、モデル構成に応じて `max_model_len`（`40960` / `32768`）、`max_num_seqs`（`128` / `24`）、Blackwell 向けネイティブ MTP 投機デコード（`--speculative-config '{"method":"mtp","num_speculative_tokens":2}'`）を最適化します。
+  - Automatic Prefix Caching（`--enable-prefix-caching`）および FP8 KV キャッシュ（`--kv-cache-dtype fp8`）を標準適用し、モデル構成に応じて `max_model_len`（`40960` / `131072` / `32768`）、`max_num_seqs`（`128` / `32` / `24`）、Blackwell 向けネイティブ MTP 投機デコード（`--speculative-config '{"method":"mtp","num_speculative_tokens":2}'`）を最適化します。CLI の `--max-model-len` / `--max-num-seqs` による実行時上書きにも対応しています。
   - RunPod Network Volume（`/workspace/huggingface`）へ **事前量子化済み FP8 / NVFP4 チェックポイント** を永続化し、ディスク肥大化と起動時量子化ロスを排除します（コールドスタート目安：90〜180 秒）。
 - **クラウド非依存の推論ランタイム**
   - `runtime/Dockerfile` と `runtime/entrypoint.sh` により、CLI 引数（`dockerArgs`）および環境変数ベースの両方で `vllm serve` を起動可能です。
@@ -22,7 +22,8 @@
 
 | 設定ファイル | モデル（事前量子化） | VRAM 目安 | 推奨 GPU（フォールバック） | vLLM 主要設定 | 用途・特記事項 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 40960`, `max_num_seqs: 128`, **MTP ON**（`num_speculative_tokens=2`） | Blackwell 向けの最速・最安構成（40〜120多重対応、`qwen3_coder` / `qwen3` パーサー指定済み） |
+| `configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 40960`, `max_num_seqs: 128`, **MTP ON**（`num_speculative_tokens=2`） | Blackwell 向けの最速・最安構成（40〜120多重バッチ対応、`qwen3_coder` / `qwen3` パーサー指定済み） |
+| `configs/qwen3.8-27b-nvfp4-131k.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 131072`, `max_num_seqs: 32`, **MTP ON**（`num_speculative_tokens=2`） | Musubi Pack・大規模エージェントセッション向け長コンテキスト構成（65k budget + 32k 出力対応） |
 | `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8`（FP8 / `qwen3.8-27b`） | 約 28GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`L40S` / `RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 40960`, `max_num_seqs: 128` | 実装・コード生成・CLI 自律操作の FP8 基準構成（Ada / Ampere 世代へのフォールバック可、`qwen3_coder` / `qwen3` パーサー指定済み） |
 | `configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic`（FP8-Dynamic / `llm-jp-4.1-33b-thinking`） | 約 34GB | `NVIDIA L40S` 48GB（`RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 32768`, `max_num_seqs: 24`, `trust_remote_code: true` | 日本語要件定義・仕様構造化（`llm-jp-vllm` による `llmjp4` 推論・ツール呼び出しパーサー指定済み） |
 
@@ -32,10 +33,11 @@
   - **`nvidia/Qwen3.8-27B-NVFP4` + MTP ON（RTX PRO 6000 Blackwell 96GB, `$2.69/hr`, 33.8k 入力 / 7.0k 出力）**: **40 多重（スイートスポット）** で出力 **`1,587.1 tok/s`**（総 `9,258.8 tok/s`）、APC ヒット率 **`96.9%`**、完了タスク単価 **`$0.003296/task`**（MTP OFF 比 +40.7% 高速・-28.9% 低コスト）。低並列（5〜10 多重）では単体 **`84〜98.6 tok/s`**。
   - **NVFP4（MTP OFF）vs FP8**: 40〜100 多重全域で NVFP4 が +11〜19% 高速・最大 **120 多重**まで OOM ゼロ（`1,562.6 tok/s`, `$0.003347/task`、出力 100 万トークン換算 `$0.48`・入力込み）。
   - **Blackwell 96GB vs L40S 48GB（FP8）**: 40 多重以上で RTX PRO 6000 Blackwell が速度 **3.6 倍**・完了タスク単価 **31% 安価**（80〜100 多重では L40S の半額）。
-- **CommandAgent × CommandInfer E2E 評価レポート**: [eval/evaluation_report.md](eval/evaluation_report.md)（評価計画: [eval/evaluation_plan.md](eval/evaluation_plan.md)）
-  - `nvidia/Qwen3.8-27B-NVFP4` × RTX PRO 6000 Blackwell 96GB で実機検証を実施。
-  - `commandinfer exec` 環境変数契約・シークレット非露出・`commandagent --doctor` 全項目 PASS、`--model-probe` で Executor **10/10**・Planner **1/1**・`malformed_tool_call_rate: 0%` を達成。
-  - 自己修復ループ **3/3 PASS**（37.61s、実測 APC `49.69%`）、6 並列エージェントバッチ **6/6 PASS**（26.30s、本番 120 多重換算単価 **`$0.00038/task`**）。あわせて RunPod 外部 Proxy の 100 秒非ストリーミング HTTP 524 制約および Classifier 64 トークン上限の課題を整理済み。
+- **CommandAgent v0.1.4 × NVFP4 + MTP ON E2E 評価（v2）**: [eval/evaluation_report_v2.md](eval/evaluation_report_v2.md)（計画: [eval/evaluation_plan_v2.md](eval/evaluation_plan_v2.md) / 初回 v1: [eval/evaluation_report.md](eval/evaluation_report.md)）
+  - `stream = "on"`（SSE）＋ `classifier_disable_thinking = true` ＋ MTP ON 構成で `--model-probe` **12/12（100%）**・`malformed_tool_call_rate: 0%`・自己修復 **3/3 PASS（16.09s、v1 比 2.34 倍高速）**・>100 秒単一 SSE ターン（`125.6s / 138.2s`）の HTTP 524 突破・6 並列 **6/6 PASS（237 テスト全通過）** を実証（実消費額 `$1.29`・残存 Pod 0 台）。
+- **Musubi Pack（131k 長コンテキスト 9 段パイプライン）E2E 評価**: [eval/evaluation_report_musubi.md](eval/evaluation_report_musubi.md)（計画: [eval/evaluation_plan_musubi.md](eval/evaluation_plan_musubi.md)）
+  - `configs/qwen3.8-27b-nvfp4-131k.yaml` 相当（`--max-model-len 131072`, `--max-num-seqs 32`, MTP ON）にて全 9 本・計 210 リクエスト（入力 1,200 万 / 出力 42.8 万トークン）を **OOM・通信エラーゼロ**（最大 `240.5s` SSE ターン突破）で完走。
+  - **APC ヒット率 `91.37%`**・**MTP 採択率 `76.52%`**、外部採点 PASS 率 **`66.7%`**（OpenRouter ベースライン `37.5%` 比 +29.2pt）、実消費額 `$1.66`。
 
 ## リポジトリ構成
 
@@ -51,7 +53,8 @@ CommandInfer/
 │   ├── Dockerfile                      # vLLM + hf_transfer + llm-jp-vllm プラグイン入り共通イメージ
 │   └── entrypoint.sh                   # CLI 引数 / 環境変数から vllm serve を起動
 ├── configs/                            # モデル別パラメータ定義（YAML）
-│   ├── qwen3.8-27b-nvfp4.yaml          # Qwen3.8-27B NVFP4 + MTP ON（Blackwell 96GB 推奨）
+│   ├── qwen3.8-27b-nvfp4.yaml          # Qwen3.8-27B NVFP4 + MTP ON（Blackwell 96GB / 40k・128 並列）
+│   ├── qwen3.8-27b-nvfp4-131k.yaml     # Qwen3.8-27B NVFP4 + MTP ON（Blackwell 96GB / 131k・32 並列・Musubi Pack 向け）
 │   ├── qwen3.8-27b.yaml                # Qwen3.8-27B FP8（Blackwell 96GB 推奨 / L40S 等へフォールバック）
 │   └── llm-jp-4.1-33b.yaml             # llm-jp-4.1-33b-thinking FP8-Dynamic（L40S 48GB 推奨）
 ├── benchmarks/                         # 高並列スループット・APC ヒット率・コスト計測
@@ -59,8 +62,12 @@ CommandInfer/
 │   ├── RESULTS.md                      # 実機 GPU（RTX PRO 6000 Blackwell / L40S）実測レポート
 │   └── results/                        # 実測 JSON ログ
 ├── eval/                               # CommandAgent × CommandInfer E2E 結合・性能評価
-│   ├── evaluation_plan.md              # 評価計画・合格基準
-│   └── evaluation_report.md            # 実機 E2E 評価レポート
+│   ├── evaluation_plan.md              # v1 評価計画・合格基準
+│   ├── evaluation_report.md            # v1 実機 E2E 評価レポート（CommandAgent v0.1.3）
+│   ├── evaluation_plan_v2.md           # v2 評価計画（CommandAgent v0.1.4 + MTP ON）
+│   ├── evaluation_report_v2.md         # v2 実機 E2E 評価レポート（12/12 PASS・>100s SSE 実証）
+│   ├── evaluation_plan_musubi.md       # Musubi Pack 131k 評価計画
+│   └── evaluation_report_musubi.md     # Musubi Pack 131k 実機 E2E 評価レポート
 ├── cli.py                              # CLI エントリポイント（up / exec / status / down / bench）
 ├── docs/
 │   └── commandagent-integration.md     # CommandAgent 連携ガイド
@@ -124,8 +131,8 @@ python3 scripts/download_models.py --config qwen3.8-27b-nvfp4 --dry-run
 
 | サブコマンド | 概要 |
 | :--- | :--- |
-| `commandinfer exec` | オンデマンド起動 → `COMMANDINFER_*` 環境変数注入 → 任意コマンド実行 → 終了／中断時に必ず Terminate（`--reuse` / `--instance-id` で既存 Pod 再利用可） |
-| `commandinfer up` | GPU Pod を起動し `/v1/models` の準備完了まで待機、ローカル状態ファイル（`.commandinfer/instances.json`）に記録 |
+| `commandinfer exec` | オンデマンド起動 → `COMMANDINFER_*` 環境変数注入 → 任意コマンド実行 → 終了／中断時に必ず Terminate（`--reuse` / `--instance-id` で既存 Pod 再利用可、`--max-model-len` / `--max-num-seqs` 上書き対応） |
+| `commandinfer up` | GPU Pod を起動し `/v1/models` の準備完了まで待機、ローカル状態ファイル（`.commandinfer/instances.json`）に記録（`--max-model-len` / `--max-num-seqs` 上書き対応） |
 | `commandinfer status` | 追跡中 Pod の GPU 種別・推定累積コスト・OpenAI 互換 URL を表示 |
 | `commandinfer down` | 指定した Pod（1 台のみ追跡中なら ID 省略可、または `--all` で全件）を永久 Terminate（Stop しない）して状態から削除 |
 | `commandinfer bench` | `benchmarks/eval_throughput.py` による高並列スループット・APC ヒット率・コストベンチマークを実行 |
@@ -137,10 +144,14 @@ Pod 起動 → 接続用環境変数の自動注入 → 任意コマンド実行
 ```bash
 # オンデマンド起動 → CommandAgent 実行 → 終了時に必ず Terminate
 commandinfer exec --config qwen3.8-27b-nvfp4 --volume-id <your-volume-id> -- \
-  commandagent --preset commandinfer --doctor
+  commandagent --preset commandinfer-nvfp4 --doctor
 
-# RUNPOD_VOLUME_ID を設定済みなら --volume-id は省略可能
-commandinfer exec --config qwen3.8-27b-nvfp4 -- \
+# 長コンテキスト（131k）設定で Musubi Pack 等を実行
+commandinfer exec --config qwen3.8-27b-nvfp4-131k --context-reserve 65536 -- \
+  commandagent --preset commandinfer-nvfp4-131k --doctor
+
+# 既存 YAML の vLLM パラメータを CLI から一時上書きして起動（COMMANDINFER_CONTEXT_BUDGET にも自動反映）
+commandinfer exec --config qwen3.8-27b-nvfp4 --max-model-len 131072 --max-num-seqs 32 --context-reserve 65536 -- \
   commandagent --preset commandinfer --doctor
 
 # すでに `commandinfer up` で起動済みの Pod を再利用（終了時に Terminate しない）
@@ -154,15 +165,15 @@ commandinfer exec --reuse -- env | grep COMMANDINFER_
 | `COMMANDINFER_BASE_URL` | OpenAI 互換 `/v1` ベース URL |
 | `COMMANDINFER_API_KEY` | Pod 起動ごとに自動生成された Bearer キー |
 | `COMMANDINFER_MODEL` | `model.served_model_name`（未設定時は `model.id`） |
-| `COMMANDINFER_CONTEXT_BUDGET` | `vllm.max_model_len - --context-reserve`（既定余白 `4096`） |
+| `COMMANDINFER_CONTEXT_BUDGET` | 有効な `vllm.max_model_len - --context-reserve`（既定余白 `4096`、`--max-model-len` 上書き対応） |
 
 ### 常駐 Pod の手動管理とベンチマーク（`up` / `status` / `down` / `bench`）
 
 複数コマンドを連続実行したい場合や手動でエンドポイントを確認したい場合は、`up` / `status` / `down` を使用します。作業終了時は必ず `down` で Terminate してください。
 
 ```bash
-# Pod 起動（GPU は設定ファイルの hardware.recommended_gpu を自動選択、--gpu で上書き可）
-commandinfer up --config qwen3.8-27b-nvfp4 --volume-id <your-volume-id>
+# Pod 起動（GPU は設定ファイルの hardware.recommended_gpu を自動選択、--gpu / --max-model-len / --max-num-seqs で上書き可）
+commandinfer up --config qwen3.8-27b-nvfp4-131k --volume-id <your-volume-id>
 
 # 稼働中 Pod の状態・推定累積コスト確認
 commandinfer status
@@ -181,11 +192,13 @@ commandinfer down
 
 ## CommandAgent 連携
 
-CommandAgent 側の `.commandagent/config.toml` 設定テンプレートと、`served_model_name` / `context_budget` / `chat_timeout_secs` / `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` / `--doctor` 疎通確認手順、および実機 E2E 評価結果は以下を参照してください。
+CommandAgent 側の `.commandagent/config.toml` 設定テンプレート（v0.1.4 の `stream = "on"`・`classifier_disable_thinking = true` および 131k 長コンテキスト preset 対応）と、`served_model_name` / `context_budget` / `chat_timeout_secs` / `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` / `--doctor` 疎通確認手順、および実機 E2E 評価結果は以下を参照してください。
 
 - **連携ガイド**: [docs/commandagent-integration.md](docs/commandagent-integration.md)
 - **preset テンプレート**: [examples/commandagent/config.toml](examples/commandagent/config.toml)
-- **E2E 評価レポート**: [eval/evaluation_report.md](eval/evaluation_report.md)
+- **E2E 評価レポート（v2: CommandAgent v0.1.4 + MTP ON）**: [eval/evaluation_report_v2.md](eval/evaluation_report_v2.md)
+- **E2E 評価レポート（Musubi Pack 131k）**: [eval/evaluation_report_musubi.md](eval/evaluation_report_musubi.md)
+- **E2E 評価レポート（v1: CommandAgent v0.1.3）**: [eval/evaluation_report.md](eval/evaluation_report.md)
 
 ### Python からのオンデマンド起動・自動 Terminate
 
@@ -201,6 +214,7 @@ with provider.managed_instance(
     gpu_type="RTX PRO 6000 Blackwell",   # 例: L40S を使う場合は "L40S" / "qwen3.8-27b" 等を指定
     model_config="qwen3.8-27b-nvfp4",
     volume_id="<your-volume-id>",        # 省略可
+    vllm_overrides={"max_model_len": 131072, "max_num_seqs": 32},  # 省略可
 ) as instance:
     print("OpenAI Base URL:", instance.openai_base_url)
     print("Bearer API Key:", instance.api_key)

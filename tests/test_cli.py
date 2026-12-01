@@ -32,10 +32,16 @@ class FakeRunPodProvider:
         gpu_type: str,
         model_config: str,
         volume_id: str | None = None,
+        vllm_overrides: dict[str, Any] | None = None,
     ) -> InstanceInfo:
-        self.provision_calls.append(
-            {"gpu_type": gpu_type, "model_config": model_config, "volume_id": volume_id}
-        )
+        call: dict[str, Any] = {
+            "gpu_type": gpu_type,
+            "model_config": model_config,
+            "volume_id": volume_id,
+        }
+        if vllm_overrides:
+            call["vllm_overrides"] = dict(vllm_overrides)
+        self.provision_calls.append(call)
         return InstanceInfo(
             instance_id="pod_cli_123",
             endpoint_url="https://pod_cli_123-8000.proxy.runpod.net",
@@ -47,6 +53,7 @@ class FakeRunPodProvider:
             volume_id=volume_id,
             api_key="ci-test-secret",
             status=InstanceStatus.STARTING,
+            metadata={"vllm_overrides": dict(vllm_overrides)} if vllm_overrides else {},
         )
 
     def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
@@ -67,8 +74,14 @@ class FakeRunPodProvider:
         model_config: str,
         volume_id: str | None = None,
         timeout: int = 180,
+        vllm_overrides: dict[str, Any] | None = None,
     ):
-        inst = self.provision(gpu_type=gpu_type, model_config=model_config, volume_id=volume_id)
+        inst = self.provision(
+            gpu_type=gpu_type,
+            model_config=model_config,
+            volume_id=volume_id,
+            vllm_overrides=vllm_overrides,
+        )
         try:
             inst.endpoint_url = self.wait_until_ready(inst.instance_id, timeout=timeout)
             inst.status = InstanceStatus.READY
@@ -405,15 +418,158 @@ def test_commandagent_preset_template_matches_exec_env_contract() -> None:
     assert base["context_budget"] == "${COMMANDINFER_CONTEXT_BUDGET}"
     assert base["api"] == "chat_completions"
     assert base["tool_protocol"] == "native"
+    assert base["stream"] == "on"
+    assert base["classifier_disable_thinking"] is True
     assert base["chat_timeout_secs"] >= 300
 
     assert presets["commandinfer-nvfp4"]["extends"] == "commandinfer"
     assert presets["commandinfer-nvfp4"]["model"] == "qwen3.8-27b-nvfp4"
     assert presets["commandinfer-nvfp4"]["context_budget"] == 32768
+    assert presets["commandinfer-nvfp4"]["stream"] == "on"
+    assert presets["commandinfer-nvfp4"]["classifier_disable_thinking"] is True
     assert presets["commandinfer-nvfp4"]["chat_timeout_secs"] == 600
+    assert presets["commandinfer-nvfp4-131k"]["extends"] == "commandinfer"
+    assert presets["commandinfer-nvfp4-131k"]["model"] == "qwen3.8-27b-nvfp4"
+    assert presets["commandinfer-nvfp4-131k"]["context_budget"] == 65536
+    assert presets["commandinfer-nvfp4-131k"]["stream"] == "on"
+    assert presets["commandinfer-nvfp4-131k"]["classifier_disable_thinking"] is True
+    assert presets["commandinfer-nvfp4-131k"]["chat_timeout_secs"] == 600
     assert presets["commandinfer-qwen38"]["extends"] == "commandinfer"
     assert presets["commandinfer-qwen38"]["model"] == "qwen3.8-27b"
     assert presets["commandinfer-qwen38"]["context_budget"] == 36864
     assert presets["commandinfer-llmjp"]["extends"] == "commandinfer"
     assert presets["commandinfer-llmjp"]["model"] == "llm-jp-4.1-33b-thinking"
     assert presets["commandinfer-llmjp"]["context_budget"] == 28672
+
+
+def test_cli_up_and_exec_vllm_overrides_docker_args_and_context_budget(
+    tmp_path: Path,
+) -> None:
+    import json
+    import sys as _sys
+
+    import httpx
+
+    from providers.runpod import RunPodProvider
+
+    captured_docker_args: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            body = json.loads(request.content.decode("utf-8"))
+            query = body["query"]
+            if "podFindAndDeployOnDemand" in query:
+                captured_docker_args.append(body["variables"]["input"]["dockerArgs"])
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "podFindAndDeployOnDemand": {
+                                "id": "pod_override_131k",
+                                "name": body["variables"]["input"]["name"],
+                                "desiredStatus": "RUNNING",
+                                "costPerHr": 2.69,
+                            }
+                        }
+                    },
+                )
+            if "GetPod" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "pod": {
+                                "id": "pod_override_131k",
+                                "costPerHr": 2.69,
+                                "runtime": {"uptimeInSeconds": 60},
+                            }
+                        }
+                    },
+                )
+            if "podTerminate" in query:
+                return httpx.Response(200, json={"data": {"podTerminate": None}})
+            raise AssertionError(f"Unexpected GraphQL query: {query}")
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen3.8-27b-nvfp4"}]})
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    def _factory(**kwargs: Any) -> RunPodProvider:
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        return RunPodProvider(
+            api_key="test-key",
+            poll_interval=0.01,
+            max_runtime_seconds=kwargs.get("max_runtime_seconds"),
+            idle_timeout_seconds=kwargs.get("idle_timeout_seconds"),
+            cloud_type=kwargs.get("cloud_type", "SECURE"),
+            vllm_api_key=kwargs.get("vllm_api_key"),
+            terminate_on_exit=False,
+            http_client=client,
+        )
+
+    state_file = tmp_path / "instances.json"
+    out_reuse = tmp_path / "reuse_budget.json"
+    out_exec = tmp_path / "exec_budget.json"
+
+    # 1) commandinfer up with --max-model-len and --max-num-seqs overrides dockerArgs & saves state
+    rc_up = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "up",
+            "--config",
+            "qwen3.8-27b-nvfp4",
+            "--max-model-len",
+            "131072",
+            "--max-num-seqs",
+            "32",
+        ],
+        provider_factory=_factory,
+    )
+    assert rc_up == 0
+    assert "--max-model-len 131072" in captured_docker_args[0]
+    assert "--max-num-seqs 32" in captured_docker_args[0]
+    assert "--max-model-len 40960" not in captured_docker_args[0]
+    assert "--max-num-seqs 128" not in captured_docker_args[0]
+
+    # 2) commandinfer exec --reuse inherits saved max_model_len for COMMANDINFER_CONTEXT_BUDGET
+    rc_reuse = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "exec",
+            "--reuse",
+            "--",
+            _sys.executable,
+            "-c",
+            f"import json, os; open({str(out_reuse)!r}, 'w').write(json.dumps({{'budget': os.environ['COMMANDINFER_CONTEXT_BUDGET']}}))",
+        ],
+        provider_factory=_factory,
+    )
+    assert rc_reuse == 0
+    assert json.loads(out_reuse.read_text(encoding="utf-8"))["budget"] == "126976"  # 131072 - 4096
+
+    # 3) commandinfer exec on-demand applies overrides to both RunPod dockerArgs and COMMANDINFER_CONTEXT_BUDGET
+    rc_exec = cli.main(
+        [
+            "exec",
+            "--config",
+            "qwen3.8-27b-nvfp4",
+            "--max-model-len",
+            "131072",
+            "--max-num-seqs",
+            "32",
+            "--context-reserve",
+            "65536",
+            "--",
+            _sys.executable,
+            "-c",
+            f"import json, os; open({str(out_exec)!r}, 'w').write(json.dumps({{'budget': os.environ['COMMANDINFER_CONTEXT_BUDGET'], 'model': os.environ['COMMANDINFER_MODEL']}}))",
+        ],
+        provider_factory=_factory,
+    )
+    assert rc_exec == 0
+    assert "--max-model-len 131072" in captured_docker_args[1]
+    assert "--max-num-seqs 32" in captured_docker_args[1]
+    exec_data = json.loads(out_exec.read_text(encoding="utf-8"))
+    assert exec_data["budget"] == "65536"  # 131072 - 65536
+    assert exec_data["model"] == "qwen3.8-27b-nvfp4"

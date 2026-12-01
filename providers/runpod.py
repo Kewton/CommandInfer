@@ -9,6 +9,7 @@ import secrets
 import shlex
 import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -23,6 +24,7 @@ from providers.base import (
     ProviderError,
     ProvisionError,
     TerminationError,
+    apply_vllm_overrides,
     build_vllm_args,
     load_model_config,
 )
@@ -211,6 +213,7 @@ class RunPodProvider(ComputeProvider):
         model_config: str,
         volume_id: str | None = None,
         fallback_gpus: list[str] | None = None,
+        vllm_overrides: Mapping[str, Any] | None = None,
     ) -> InstanceInfo:
         """Create and start a RunPod GPU pod with optional Network Volume mount.
 
@@ -218,7 +221,7 @@ class RunPodProvider(ComputeProvider):
         Network Volume's data center), automatically tries each GPU in
         ``fallback_gpus`` (or ``hardware.fallback_gpus`` from the model config).
         """
-        config = load_model_config(model_config)
+        config = apply_vllm_overrides(load_model_config(model_config), vllm_overrides)
         runtime_cfg = config.get("runtime", {})
         hardware_cfg = config.get("hardware", {})
 
@@ -339,6 +342,11 @@ class RunPodProvider(ComputeProvider):
                 ),
                 "volume_mount_path": volume_mount_path,
                 "image": image_name,
+                **(
+                    {"vllm_overrides": {k: v for k, v in vllm_overrides.items() if v is not None}}
+                    if vllm_overrides and any(v is not None for v in vllm_overrides.values())
+                    else {}
+                ),
             },
         )
 

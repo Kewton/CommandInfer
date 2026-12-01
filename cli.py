@@ -24,12 +24,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from providers.base import InstanceInfo, load_model_config
+from providers.base import InstanceInfo, apply_vllm_overrides, load_model_config
 from providers.runpod import RunPodProvider
 
 DEFAULT_STATE_FILE = Path(".commandinfer") / "instances.json"
 DEFAULT_CONTEXT_RESERVE = 4096
 REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"value must be a positive integer, got {parsed}")
+    return parsed
+
+
+def _extract_vllm_overrides(args: argparse.Namespace) -> dict[str, int]:
+    overrides: dict[str, int] = {}
+    max_model_len = getattr(args, "max_model_len", None)
+    max_num_seqs = getattr(args, "max_num_seqs", None)
+    if max_model_len is not None:
+        overrides["max_model_len"] = int(max_model_len)
+    if max_num_seqs is not None:
+        overrides["max_num_seqs"] = int(max_num_seqs)
+    return overrides
 
 
 def load_state(state_file: Path) -> dict[str, dict[str, Any]]:
@@ -57,7 +78,7 @@ def save_state(state_file: Path, state: dict[str, dict[str, Any]]) -> None:
 
 def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
     """Serialize an InstanceInfo into a JSON-compatible dictionary."""
-    return {
+    record: dict[str, Any] = {
         "instance_id": instance.instance_id,
         "endpoint_url": instance.endpoint_url,
         "openai_base_url": instance.openai_base_url,
@@ -69,6 +90,10 @@ def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
         "volume_id": instance.volume_id,
         "api_key": instance.api_key,
     }
+    vllm_overrides = instance.metadata.get("vllm_overrides") if isinstance(instance.metadata, Mapping) else None
+    if isinstance(vllm_overrides, Mapping) and vllm_overrides:
+        record["vllm_overrides"] = dict(vllm_overrides)
+    return record
 
 
 def _default_provider_factory(
@@ -206,8 +231,17 @@ def cmd_exec(
                 return 2
             record = next(iter(state.values()))
 
+        cli_overrides = _extract_vllm_overrides(args)
         config_ref = str(record.get("model_config") or args.config)
         cfg = load_model_config(config_ref)
+        saved_overrides = (
+            record.get("vllm_overrides")
+            if isinstance(record.get("vllm_overrides"), Mapping)
+            else None
+        )
+        merged_overrides = {**(saved_overrides or {}), **cli_overrides}
+        if merged_overrides:
+            cfg = apply_vllm_overrides(cfg, merged_overrides)
         child_env = build_exec_env(
             cfg,
             openai_base_url=str(record["openai_base_url"]),
@@ -225,7 +259,8 @@ def cmd_exec(
                 )
 
     # Normal on-demand mode: provision, run child, report cost to stderr, guarantee Terminate
-    cfg = load_model_config(args.config)
+    vllm_overrides = _extract_vllm_overrides(args)
+    cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
     hardware_cfg = cfg.get("hardware", {})
     runtime_cfg = cfg.get("runtime", {})
 
@@ -244,13 +279,17 @@ def cmd_exec(
         terminate_on_exit=True,
     )
 
+    managed_kwargs: dict[str, Any] = {
+        "gpu_type": gpu_type,
+        "model_config": args.config,
+        "volume_id": args.volume_id,
+        "timeout": timeout,
+    }
+    if vllm_overrides:
+        managed_kwargs["vllm_overrides"] = vllm_overrides
+
     exit_code = 1
-    with provider.managed_instance(
-        gpu_type=gpu_type,
-        model_config=args.config,
-        volume_id=args.volume_id,
-        timeout=timeout,
-    ) as instance:
+    with provider.managed_instance(**managed_kwargs) as instance:
         child_env = build_exec_env(
             cfg,
             openai_base_url=instance.openai_base_url,
@@ -279,7 +318,8 @@ def cmd_up(
     args: argparse.Namespace,
     provider_factory: Callable[..., RunPodProvider],
 ) -> int:
-    cfg = load_model_config(args.config)
+    vllm_overrides = _extract_vllm_overrides(args)
+    cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
     hardware_cfg = cfg.get("hardware", {})
     runtime_cfg = cfg.get("runtime", {})
 
@@ -292,11 +332,15 @@ def cmd_up(
         vllm_api_key=args.vllm_api_key,
     )
 
-    instance = provider.provision(
-        gpu_type=gpu_type,
-        model_config=args.config,
-        volume_id=args.volume_id,
-    )
+    provision_kwargs: dict[str, Any] = {
+        "gpu_type": gpu_type,
+        "model_config": args.config,
+        "volume_id": args.volume_id,
+    }
+    if vllm_overrides:
+        provision_kwargs["vllm_overrides"] = vllm_overrides
+
+    instance = provider.provision(**provision_kwargs)
     print(
         f"[up] Provisioned pod {instance.instance_id} "
         f"(gpu={instance.gpu_type}, rate=${instance.hourly_cost_usd:.2f}/hr). "
@@ -322,7 +366,10 @@ def cmd_up(
 
     state_file = Path(args.state_file)
     state = load_state(state_file)
-    state[instance.instance_id] = instance_to_record(instance)
+    record = instance_to_record(instance)
+    if vllm_overrides:
+        record["vllm_overrides"] = dict(vllm_overrides)
+    state[instance.instance_id] = record
     save_state(state_file, state)
 
     print(f"[ready] instance_id    : {instance.instance_id}")
@@ -484,6 +531,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicit Bearer API key for vLLM (auto-generated if omitted).",
     )
+    up_parser.add_argument(
+        "--max-model-len",
+        type=_positive_int,
+        default=None,
+        help="Override vllm.max_model_len from the model config (e.g. 131072).",
+    )
+    up_parser.add_argument(
+        "--max-num-seqs",
+        type=_positive_int,
+        default=None,
+        help="Override vllm.max_num_seqs from the model config (e.g. 32).",
+    )
 
     exec_parser = subparsers.add_parser(
         "exec",
@@ -532,6 +591,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--vllm-api-key",
         default=None,
         help="Explicit Bearer API key for vLLM (auto-generated if omitted).",
+    )
+    exec_parser.add_argument(
+        "--max-model-len",
+        type=_positive_int,
+        default=None,
+        help="Override vllm.max_model_len from the model config (e.g. 131072).",
+    )
+    exec_parser.add_argument(
+        "--max-num-seqs",
+        type=_positive_int,
+        default=None,
+        help="Override vllm.max_num_seqs from the model config (e.g. 32).",
     )
     reuse_group = exec_parser.add_mutually_exclusive_group()
     reuse_group.add_argument(

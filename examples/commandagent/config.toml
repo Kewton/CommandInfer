@@ -6,7 +6,11 @@
 #
 # Recommended usage (automatic pod provision, env injection, and Terminate on exit):
 #   commandinfer exec --config qwen3.8-27b-nvfp4 --volume-id <your-volume-id> -- \
-#     commandagent --preset commandinfer --doctor
+#     commandagent --preset commandinfer-nvfp4 --doctor
+#
+# Long-context usage (Musubi Pack / 65k-131k sessions):
+#   commandinfer exec --config qwen3.8-27b-nvfp4-131k --volume-id <your-volume-id> -- \
+#     commandagent --preset commandinfer-nvfp4-131k --doctor
 
 [preset.commandinfer]
 provider = "openai-compatible"
@@ -16,6 +20,10 @@ model = "${COMMANDINFER_MODEL}"
 context_budget = "${COMMANDINFER_CONTEXT_BUDGET}"
 api = "chat_completions"
 tool_protocol = "native"
+# CommandAgent v0.1.4+: SSE streaming avoids RunPod/Cloudflare 100s HTTP 524 timeouts,
+# and classifier_disable_thinking avoids Thinking tokens consuming Classifier's 64-token cap.
+stream = "on"
+classifier_disable_thinking = true
 chat_timeout_secs = 300
 
 # Model-specific preset: nvidia/Qwen3.8-27B-NVFP4 on Blackwell 96GB (MTP ON)
@@ -24,6 +32,20 @@ chat_timeout_secs = 300
 extends = "commandinfer"
 model = "qwen3.8-27b-nvfp4"
 context_budget = 32768
+stream = "on"
+classifier_disable_thinking = true
+chat_timeout_secs = 600
+
+# Long-context preset for Musubi Pack / large agent sessions:
+# Pair with `configs/qwen3.8-27b-nvfp4-131k.yaml` (max_model_len = 131072, max_num_seqs = 32)
+# or `commandinfer exec --config qwen3.8-27b-nvfp4 --max-model-len 131072 --max-num-seqs 32`.
+# Leaves headroom for 65,536 input context + up to 32,768 output/thinking tokens (= 98,304 <= 131,072).
+[preset.commandinfer-nvfp4-131k]
+extends = "commandinfer"
+model = "qwen3.8-27b-nvfp4"
+context_budget = 65536
+stream = "on"
+classifier_disable_thinking = true
 chat_timeout_secs = 600
 
 # Model-specific preset: Qwen3.8-27B-FP8 (max_model_len = 40960, reserve = 4096 -> 36864)

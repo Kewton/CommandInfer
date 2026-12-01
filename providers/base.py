@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -94,11 +94,41 @@ def load_model_config(model_config: str | Path) -> dict[str, Any]:
     return data
 
 
-def build_vllm_args(config: dict[str, Any]) -> list[str]:
+def apply_vllm_overrides(
+    config: dict[str, Any],
+    vllm_overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return a shallow copy of ``config`` with non-None ``vllm`` overrides applied."""
+    if not vllm_overrides:
+        return config
+
+    filtered = {k: v for k, v in vllm_overrides.items() if v is not None}
+    if not filtered:
+        return config
+
+    for int_key in ("max_model_len", "max_num_seqs"):
+        if int_key in filtered:
+            val = filtered[int_key]
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"vllm override '{int_key}' must be a positive integer, got {val!r}")
+
+    updated = dict(config)
+    vllm_cfg = dict(config.get("vllm") or {})
+    vllm_cfg.update(filtered)
+    updated["vllm"] = vllm_cfg
+    return updated
+
+
+def build_vllm_args(
+    config: dict[str, Any],
+    *,
+    vllm_overrides: Mapping[str, Any] | None = None,
+) -> list[str]:
     """Build vLLM CLI arguments from a parsed model config dictionary."""
-    model_cfg = config.get("model", {})
-    runtime_cfg = config.get("runtime", {})
-    vllm_cfg = config.get("vllm", {})
+    effective_config = apply_vllm_overrides(config, vllm_overrides)
+    model_cfg = effective_config.get("model", {})
+    runtime_cfg = effective_config.get("runtime", {})
+    vllm_cfg = effective_config.get("vllm", {})
 
     model_id = model_cfg.get("id")
     if not model_id:
@@ -210,13 +240,17 @@ class ComputeProvider(ABC):
         model_config: str,
         volume_id: str | None = None,
         timeout: int = 180,
+        vllm_overrides: Mapping[str, Any] | None = None,
     ) -> Iterator[InstanceInfo]:
         """Provision, wait for readiness, and guarantee termination on exit."""
-        instance = self.provision(
-            gpu_type=gpu_type,
-            model_config=model_config,
-            volume_id=volume_id,
-        )
+        provision_kwargs: dict[str, Any] = {
+            "gpu_type": gpu_type,
+            "model_config": model_config,
+            "volume_id": volume_id,
+        }
+        if vllm_overrides:
+            provision_kwargs["vllm_overrides"] = vllm_overrides
+        instance = self.provision(**provision_kwargs)
         try:
             ready_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
             instance.endpoint_url = ready_url

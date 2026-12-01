@@ -303,3 +303,77 @@ def test_provision_falls_back_to_secondary_gpu_when_primary_unavailable() -> Non
     assert instance.instance_id == "pod_fallback"
     assert instance.gpu_type == "NVIDIA RTX 6000 Ada Generation"
     assert instance.api_key == "fixed-secret-key"
+
+
+def test_load_nvfp4_131k_config_and_build_vllm_args() -> None:
+    cfg = load_model_config("qwen3.8-27b-nvfp4-131k")
+    assert cfg["model"]["id"] == "nvidia/Qwen3.8-27B-NVFP4"
+    assert cfg["model"]["served_model_name"] == "qwen3.8-27b-nvfp4"
+    assert cfg["hardware"]["recommended_gpu"] == "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    assert cfg["vllm"]["max_model_len"] == 131072
+    assert cfg["vllm"]["max_num_seqs"] == 32
+
+    args = build_vllm_args(cfg)
+    assert args[args.index("--model") + 1] == "nvidia/Qwen3.8-27B-NVFP4"
+    assert args[args.index("--served-model-name") + 1] == "qwen3.8-27b-nvfp4"
+    assert "--enable-prefix-caching" in args
+    assert args[args.index("--kv-cache-dtype") + 1] == "fp8"
+    assert args[args.index("--max-model-len") + 1] == "131072"
+    assert args[args.index("--max-num-seqs") + 1] == "32"
+    assert "--speculative-config" in args
+    assert (
+        args[args.index("--speculative-config") + 1]
+        == '{"method":"mtp","num_speculative_tokens":2}'
+    )
+
+
+def test_runpod_provision_applies_vllm_overrides_to_docker_args() -> None:
+    captured_inputs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "podFindAndDeployOnDemand" in body["query"]:
+            captured_inputs.append(body["variables"]["input"])
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "podFindAndDeployOnDemand": {
+                            "id": "pod_131k",
+                            "name": body["variables"]["input"]["name"],
+                            "desiredStatus": "RUNNING",
+                            "costPerHr": 2.69,
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        max_runtime_seconds=None,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+
+    instance = provider.provision(
+        gpu_type="RTX PRO 6000 Blackwell",
+        model_config="qwen3.8-27b-nvfp4",
+        vllm_overrides={"max_model_len": 131072, "max_num_seqs": 32},
+    )
+    docker_args = captured_inputs[0]["dockerArgs"]
+    assert "--max-model-len 131072" in docker_args
+    assert "--max-num-seqs 32" in docker_args
+    assert "--max-model-len 40960" not in docker_args
+    assert "--max-num-seqs 128" not in docker_args
+    assert instance.metadata["vllm_overrides"] == {
+        "max_model_len": 131072,
+        "max_num_seqs": 32,
+    }
+
+    with pytest.raises(ValueError, match="positive integer"):
+        build_vllm_args(
+            load_model_config("qwen3.8-27b-nvfp4"),
+            vllm_overrides={"max_model_len": 0},
+        )
