@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import importlib.metadata
 import logging
 import os
 import secrets
@@ -33,6 +34,14 @@ logger = logging.getLogger(__name__)
 
 RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
 RUNPOD_PROXY_URL_TEMPLATE = "https://{pod_id}-{port}.proxy.runpod.net"
+
+try:
+    _PACKAGE_VERSION = importlib.metadata.version("commandinfer")
+except importlib.metadata.PackageNotFoundError:
+    _PACKAGE_VERSION = "0.1.0"
+
+DEFAULT_USER_AGENT = f"CommandInfer/{_PACKAGE_VERSION}"
+DEFAULT_MAX_HEALTH_AUTH_ERRORS = 3
 
 GPU_TYPE_ALIASES: dict[str, str] = {
     "rtx pro 6000": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
@@ -141,6 +150,7 @@ class RunPodProvider(ComputeProvider):
         terminate_on_exit: bool = True,
         api_url: str = RUNPOD_GRAPHQL_URL,
         http_client: httpx.Client | None = None,
+        user_agent: str = DEFAULT_USER_AGENT,
     ) -> None:
         resolved_key = api_key or os.environ.get("RUNPOD_API_KEY")
         if not resolved_key:
@@ -156,6 +166,7 @@ class RunPodProvider(ComputeProvider):
         self._idle_timeout_seconds = idle_timeout_seconds
         self._poll_interval = poll_interval
         self._api_url = api_url
+        self._user_agent = user_agent
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(timeout=30.0)
 
@@ -356,8 +367,20 @@ class RunPodProvider(ComputeProvider):
 
         return instance
 
-    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
-        """Poll ``/v1/models`` until HTTP 200 is returned and return the endpoint URL."""
+    def wait_until_ready(
+        self,
+        instance_id: str,
+        timeout: int = 180,
+        *,
+        max_auth_errors: int = DEFAULT_MAX_HEALTH_AUTH_ERRORS,
+    ) -> str:
+        """Poll ``/v1/models`` until HTTP 200 is returned and return the endpoint URL.
+
+        Sends an explicit ``User-Agent`` header to avoid RunPod/Cloudflare proxy
+        HTTP 403 blocks against bare HTTP clients. Logs an immediate warning on
+        HTTP 401/403 and fails fast with ``AuthenticationError`` after
+        ``max_auth_errors`` consecutive 401/403 responses to prevent idle billing.
+        """
         with self._lock:
             instance = self._instances.get(instance_id)
 
@@ -373,12 +396,15 @@ class RunPodProvider(ComputeProvider):
             else build_proxy_url(instance_id, port=port)
         )
         health_url = f"{endpoint_url.rstrip('/')}/{health_path.lstrip('/')}"
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = {
+            "User-Agent": self._user_agent,
+        }
         if instance and instance.api_key:
             headers["Authorization"] = f"Bearer {instance.api_key}"
 
         deadline = time.monotonic() + timeout
         last_error: str | None = None
+        consecutive_auth_errors = 0
 
         while True:
             try:
@@ -390,8 +416,36 @@ class RunPodProvider(ComputeProvider):
                             self._instances[instance_id].endpoint_url = endpoint_url
                             self._reset_idle_timer(instance_id)
                     return endpoint_url
-                last_error = f"HTTP {response.status_code}"
+
+                if response.status_code in (401, 403):
+                    consecutive_auth_errors += 1
+                    cause_hint = (
+                        "vLLM Bearer authentication failed (check VLLM_API_KEY)"
+                        if response.status_code == 401
+                        else "RunPod/Cloudflare proxy blocked or forbade the request (check User-Agent and VLLM_API_KEY)"
+                    )
+                    last_error = f"HTTP {response.status_code} ({cause_hint})"
+                    logger.warning(
+                        "Health check for RunPod instance %s at %s returned HTTP %d "
+                        "(%d/%d): %s",
+                        instance_id,
+                        health_url,
+                        response.status_code,
+                        consecutive_auth_errors,
+                        max_auth_errors,
+                        cause_hint,
+                    )
+                    if max_auth_errors > 0 and consecutive_auth_errors >= max_auth_errors:
+                        raise AuthenticationError(
+                            f"Health check for RunPod instance {instance_id} at {health_url} "
+                            f"failed repeatedly with HTTP {response.status_code} "
+                            f"({consecutive_auth_errors} consecutive responses): {cause_hint}"
+                        )
+                else:
+                    consecutive_auth_errors = 0
+                    last_error = f"HTTP {response.status_code}"
             except httpx.HTTPError as exc:
+                consecutive_auth_errors = 0
                 last_error = str(exc)
 
             remaining = deadline - time.monotonic()

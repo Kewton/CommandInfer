@@ -522,9 +522,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     up_parser.add_argument(
         "--max-runtime",
+        "--max-runtime-seconds",
+        dest="max_runtime",
         type=int,
         default=3600,
-        help="Container-side MAX_RUNTIME_SECONDS watchdog in seconds (default: 3600).",
+        help="Container-side MAX_RUNTIME_SECONDS watchdog in seconds (default: 3600; use e.g. 5400 for long batches).",
     )
     up_parser.add_argument(
         "--vllm-api-key",
@@ -577,9 +579,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     exec_parser.add_argument(
         "--max-runtime",
+        "--max-runtime-seconds",
+        dest="max_runtime",
         type=int,
         default=3600,
-        help="Dead-man's switch MAX_RUNTIME_SECONDS in seconds (default: 3600).",
+        help="Dead-man's switch MAX_RUNTIME_SECONDS in seconds (default: 3600; use e.g. 5400 for long batches).",
     )
     exec_parser.add_argument(
         "--idle-timeout",

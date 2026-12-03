@@ -573,3 +573,21 @@ def test_cli_up_and_exec_vllm_overrides_docker_args_and_context_budget(
     exec_data = json.loads(out_exec.read_text(encoding="utf-8"))
     assert exec_data["budget"] == "65536"  # 131072 - 65536
     assert exec_data["model"] == "qwen3.8-27b-nvfp4"
+
+
+def test_cli_accepts_max_runtime_seconds_alias_on_up_and_exec() -> None:
+    parser = cli.build_parser()
+    up_args = parser.parse_args(["up", "--config", "qwen3.8-27b-nvfp4-131k", "--max-runtime-seconds", "5400"])
+    assert up_args.max_runtime == 5400
+
+    exec_args = parser.parse_args([
+        "exec",
+        "--config",
+        "qwen3.8-27b-nvfp4-131k",
+        "--max-runtime-seconds",
+        "7200",
+        "--",
+        "echo",
+        "ok",
+    ])
+    assert exec_args.max_runtime == 7200

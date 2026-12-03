@@ -17,7 +17,12 @@ from providers.base import (
     build_vllm_args,
     load_model_config,
 )
-from providers.runpod import RunPodProvider, build_proxy_url, resolve_gpu_type_id
+from providers.runpod import (
+    DEFAULT_USER_AGENT,
+    RunPodProvider,
+    build_proxy_url,
+    resolve_gpu_type_id,
+)
 
 
 def test_load_qwen_config_and_build_vllm_args() -> None:
@@ -377,3 +382,83 @@ def test_runpod_provision_applies_vllm_overrides_to_docker_args() -> None:
             load_model_config("qwen3.8-27b-nvfp4"),
             vllm_overrides={"max_model_len": 0},
         )
+
+
+def test_wait_until_ready_sends_explicit_user_agent() -> None:
+    seen_user_agents: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_user_agents.append(request.headers.get("User-Agent", ""))
+        return httpx.Response(200, json={"data": [{"id": "qwen3.8-27b-nvfp4"}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        poll_interval=0.01,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+
+    url = provider.wait_until_ready("pod_ua_test", timeout=5)
+    assert url == "https://pod_ua_test-8000.proxy.runpod.net"
+    assert seen_user_agents == [DEFAULT_USER_AGENT]
+    assert DEFAULT_USER_AGENT.startswith("CommandInfer/")
+
+
+@pytest.mark.parametrize("status_code,expected_hint", [
+    (401, "Bearer authentication"),
+    (403, "Cloudflare proxy"),
+])
+def test_wait_until_ready_warns_and_fails_fast_on_401_403(
+    status_code: int,
+    expected_hint: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    call_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
+        assert request.headers.get("User-Agent") == DEFAULT_USER_AGENT
+        return httpx.Response(status_code, text="blocked")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        poll_interval=0.01,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+
+    with caplog.at_level("WARNING", logger="providers.runpod"):
+        with pytest.raises(AuthenticationError, match=f"HTTP {status_code}") as exc_info:
+            provider.wait_until_ready("pod_blocked", timeout=30, max_auth_errors=3)
+
+    assert expected_hint in str(exc_info.value)
+    assert call_count["n"] == 3
+    warning_messages = [rec.message for rec in caplog.records if rec.levelname == "WARNING"]
+    assert len(warning_messages) == 3
+    assert all(f"HTTP {status_code}" in msg for msg in warning_messages)
+
+
+def test_wait_until_ready_recovers_after_transient_403(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    statuses = iter([403, 503, 200])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        code = next(statuses)
+        return httpx.Response(code, json={"data": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        poll_interval=0.01,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+
+    with caplog.at_level("WARNING", logger="providers.runpod"):
+        url = provider.wait_until_ready("pod_transient", timeout=5, max_auth_errors=3)
+
+    assert url == "https://pod_transient-8000.proxy.runpod.net"
+    assert any("HTTP 403" in rec.message for rec in caplog.records)

@@ -162,3 +162,20 @@ E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md) / [
 ### 7. Automatic Prefix Caching（APC）を最大化するプロンプト配置
 - 実測ベンチマーク（[benchmarks/RESULTS.md](../benchmarks/RESULTS.md)）のとおり、`Qwen3.8-27B` のキャッシュブロックサイズは **`1,600` トークン単位** です。
 - 先頭に固定のシステムプロンプト・ツール定義・リポジトリ仕様（1,600 トークン以上）を配置し、自己修復ループごとのコード差分・テストエラーを末尾へ追記することで、長文バッチでは **APC ヒット率 95% 前後**、Musubi Pack の 131k 長コンテキスト 9 段エージェント実行でも **APC 91.37%** を維持できます。
+
+### 8. 長時間バッチ実行時の Watchdog（`--max-runtime-seconds`）と起動監視の注意
+- **コンテナ側デッドマンズスイッチ（`MAX_RUNTIME_SECONDS`）の上限設定**:
+  - CommandInfer は消し忘れによる課金事故を防ぐため、コンテナ側（`runtime/entrypoint.sh`）およびプロバイダ側で既定 **`3600` 秒（60 分）** の `MAX_RUNTIME_SECONDS` Watchdog を設定します。
+  - Musubi Pack の 9 本並列評価など **コールドスタート＋複数フェーズで 45〜75 分規模に及ぶ長時間バッチ** を既定の `3600` 秒のまま実行すると、終盤で Watchdog が発火して vLLM が再起動・終了し、進行中ジョブの中断や `/metrics` 累積カウンタのリセットを引き起こします。
+  - 長時間バッチ実行時は、想定稼働時間に **+20〜30 分の余裕** を加えた値（推奨: **`--max-runtime-seconds 5400`**［90 分］または **`7200`**［120 分］；短縮形 `--max-runtime` も利用可）を明示指定してください。
+  ```bash
+  # 長時間バッチ向け Pod 起動（90 分 Watchdog）
+  commandinfer up --config qwen3.8-27b-nvfp4-131k --max-runtime-seconds 5400 --volume-id <your-volume-id>
+
+  # ワンショット実行時（終了時に即 Terminate されるため安全に長めの保険を設定可能）
+  commandinfer exec --config qwen3.8-27b-nvfp4-131k --max-runtime-seconds 5400 -- \
+    commandagent --preset commandinfer-nvfp4-131k --prompt "..." --yes
+  ```
+- **RunPod 外部 Proxy（Cloudflare）経由の `/v1/models` 疎通監視**:
+  - `RunPodProvider.wait_until_ready()` は明示的な `User-Agent` ヘッダ（`CommandInfer/<version>`）を送信し、HTTP `401` / `403` を受信した際は即時警告ログを出力・連続発生時に `AuthenticationError` で早期失敗（自動 Terminate）します。
+  - 独自の外部監視スクリプト等から RunPod Proxy URL の `/v1/models` をポーリングする場合も、Python 標準 `urllib` 等の素のクライアントが Cloudflare に HTTP `403` でブロックされて「起動待ち」と誤認（アイドル課金ロス）するのを防ぐため、必ず明示的な `User-Agent` ヘッダを付与し、`401` / `403` を異常終了として扱ってください。
