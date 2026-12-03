@@ -179,3 +179,14 @@ E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md) / [
 - **RunPod 外部 Proxy（Cloudflare）経由の `/v1/models` 疎通監視**:
   - `RunPodProvider.wait_until_ready()` は明示的な `User-Agent` ヘッダ（`CommandInfer/<version>`）を送信し、HTTP `401` / `403` を受信した際は即時警告ログを出力・連続発生時に `AuthenticationError` で早期失敗（自動 Terminate）します。
   - 独自の外部監視スクリプト等から RunPod Proxy URL の `/v1/models` をポーリングする場合も、Python 標準 `urllib` 等の素のクライアントが Cloudflare に HTTP `403` でブロックされて「起動待ち」と誤認（アイドル課金ロス）するのを防ぐため、必ず明示的な `User-Agent` ヘッダを付与し、`401` / `403` を異常終了として扱ってください。
+
+### 9. Qwen3.8 + `qwen3_coder` での空引数 `{}` ツール呼び出し（Issue #8 既知挙動と対策）
+- **原因の切り分け結果**（詳細: [docs/investigations/issue-8-empty-tool-args.md](investigations/issue-8-empty-tool-args.md)）:
+  - Musubi Pack v2 / v3 実機評価の全 114 run（`submit_*` ツール呼び出し 1,281 ターン）の `events.jsonl` および `trace/provider-*.json` を横断分析した結果、空引数 `{}` 呼び出し（計 9 件）は **トークン上限（`finish_reason: length`）による途切れでも、vLLM `qwen3_coder` パーサの書式崩れドロップでもなく、モデル自身が引数タグ 0 個（`<tool_call><function=submit_...></function></tool_call>`）を生成している** ことが、次ターンとのトークン収支検算（全 8 件で `next_ptok - ptok - ctok = +99〜+101`＝エラー応答単体のトークン数）により確定しています。
+  - **主要トリガー（相対リスク 181.8 倍）**: 直前ターンが `schema_violation` で拒否された際、クライアント（CommandAgent）が会話履歴上の直前 `assistant.tool_calls[].arguments` を `{}` に置換して次ターンへ送信すると、モデルが空呼び出しを自己模倣する確率が **`0.08%`（1/1,227）→ `14.81%`（8/54）** へ跳ね上がります。
+- **CommandInfer 側の設定・既知挙動**:
+  - `configs/qwen3.8-27b-nvfp4-131k.yaml`（`max_model_len = 131072`）に対する推奨配分 **`context_budget = 65536` + `num_predict = 32768`**（計 `98,304 <= 131,072`）は十分な余裕があり、本事象の回避のために `num_predict` や `tool_call_parser` を変更する必要はありません。
+  - vLLM の `--tool-call-parser qwen3_coder`（`Qwen3CoderToolParser`）は、モデルが `<parameter=...>` タグなしで `<function=name></function>` を出力した場合、仕様通り `arguments: "{}"` として返却します（`required` スキーマ検証・リトライ制御はクライアント側の責務です）。
+- **クライアント（CommandAgent）側での推奨対策**:
+  1. `schema_violation` で拒否されたツール呼び出しを次ターンの履歴へ積む際、`arguments` を空オブジェクト `{}` に置換してリプレイしないこと（In-Context 自己模倣の遮断）。
+  2. 必須引数を持つツールへ `{}` が渡された場合は、全必須トップレベル引数の再出力を明示する専用エラーフィードバックを返すこと。
