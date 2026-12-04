@@ -18,14 +18,28 @@
 
 ## 対応モデル設定
 
-全設定ファイルで `enable_prefix_caching: true`、`kv_cache_dtype: fp8`、`gpu_memory_utilization: 0.92`、および公開ランタイムイメージ `ghcr.io/kewton/commandinfer-vllm:latest` を共通適用しています。
+全設定ファイルで `enable_prefix_caching: true`、`gpu_memory_utilization: 0.92` を共通適用しています（Qwen3.8 / llm-jp は `kv_cache_dtype: fp8` ＋ `ghcr.io/kewton/commandinfer-vllm:latest`、Qwen4 は Blackwell 専用 `kv_cache_dtype: nvfp4` ＋ Day-0 `vllm/vllm-openai:qwen4` を使用）。
 
-| 設定ファイル | モデル（事前量子化） | VRAM 目安 | 推奨 GPU（フォールバック） | vLLM 主要設定 | 用途・特記事項 |
+| 設定ファイル | モデル（事前量子化） | VRAM / Disk 目安 | 推奨 GPU（フォールバック） | vLLM 主要設定 | 用途・特記事項 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 40960`, `max_num_seqs: 128`, **MTP ON**（`num_speculative_tokens=2`） | Blackwell 向けの最速・最安構成（40〜120多重バッチ対応、`qwen3_coder` / `qwen3` パーサー指定済み） |
-| `configs/qwen3.8-27b-nvfp4-131k.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 131072`, `max_num_seqs: 32`, **MTP ON**（`num_speculative_tokens=2`） | Musubi Pack・大規模エージェントセッション向け長コンテキスト構成（65k budget + 32k 出力対応） |
+| `configs/qwen4-35b-a3b-fp8.yaml` | `Qwen/Qwen4-35B-A3B-FP8`（FP8 MoE 35B/3B active + 20B N-gram / `qwen4-35b-a3b-fp8`） | VRAM ~40GB / Disk ~60GB（+Host RAM ~20.5GB） | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200` のみ） | `max_model_len: 262144`, `kv_cache_dtype: nvfp4`, **MTP ON**（`num_speculative_tokens=3`）, `qwen4` パーサー | **SWE-bench・汎用コーディング・超長コンテキスト推奨**（24問 50.0% 解決・単体 194.8 tok/s・16並列 1,009.6 tok/s）。Host RAM >= 48–64GB・Blackwell 専用 |
+| `configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 40960`, `max_num_seqs: 128`, **MTP ON**（`num_speculative_tokens=2`） | Blackwell 向けの軽量・高並列構成（40〜120多重バッチ対応、`qwen3_coder` / `qwen3` パーサー指定済み） |
+| `configs/qwen3.8-27b-nvfp4-131k.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 131072`, `max_num_seqs: 32`, **MTP ON**（`num_speculative_tokens=2`） | **Musubi Pack・厳密スキーマワークフロー推奨**（65k budget + 32k 出力対応） |
 | `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8`（FP8 / `qwen3.8-27b`） | 約 28GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`L40S` / `RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 40960`, `max_num_seqs: 128` | 実装・コード生成・CLI 自律操作の FP8 基準構成（Ada / Ampere 世代へのフォールバック可、`qwen3_coder` / `qwen3` パーサー指定済み） |
 | `configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic`（FP8-Dynamic / `llm-jp-4.1-33b-thinking`） | 約 34GB | `NVIDIA L40S` 48GB（`RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 32768`, `max_num_seqs: 24`, `trust_remote_code: true` | 日本語要件定義・仕様構造化（`llm-jp-vllm` による `llmjp4` 推論・ツール呼び出しパーサー指定済み） |
+
+### モデル選定と `reasoning_effort` / 運用上の注意点
+
+- **用途別の推奨モデル**:
+  - **SWE-bench・汎用コーディング・超長コンテキスト（〜262k）**: `qwen4-35b-a3b-fp8`（SWE-bench Verified 24 問 16 並列で `12/24 (50.0%)` vs Qwen3.8 `8/24 (33.3%)`、解決 1 件あたり純粋バッチ単価 `$0.0485`）。
+  - **Musubi Pack・厳密 JSON スキーマ準拠ワークフロー・50GB 以下の軽量ボリューム運用**: `qwen3.8-27b-nvfp4-131k`（22GB チェックポイント）。
+- **モデル別の `reasoning_effort` 有効値（要注意）**:
+  - **Qwen4 (`qwen4-35b-a3b-fp8`)**: `none` / `low` / `high` / `xhigh` のみ有効（`medium` や `off` を渡すと **HTTP 400** になります）。
+  - **Qwen3.8 (`qwen3.8-27b*`)**: `low` / `medium` / `xhigh`。
+- **Qwen4 固有のハードウェア・Watchdog 注意点**:
+  - **Host RAM >= 48–64GB 必須**: FP8 重み（~39.7GB VRAM）に加え、~20.5GB の N-gram テーブルが Host RAM へオフロードされるため、Host RAM 不足のインスタンスでは OOM Kill されます。
+  - **Blackwell 専用（`kv_cache_dtype: nvfp4`）**: `NVIDIA RTX PRO 6000 Blackwell` / `NVIDIA B200` 専用です（Hopper H100 等では起動失敗するため `fallback_gpus` は `NVIDIA B200` のみに限定しています）。
+  - **Upstream イメージの Watchdog 制約**: `vllm/vllm-openai:qwen4` は mutable タグの Day-0 upstream イメージであり、`runtime/entrypoint.sh` 由来のコンテナ側 `MAX_RUNTIME_SECONDS` watchdog を含みません。CommandInfer 派生イメージ公開までは、クライアント側のタイマー／`atexit` Terminate による保護に依存します。
 
 ## ベンチマーク・E2E 評価ハイライト
 
@@ -107,23 +121,33 @@ export RUNPOD_VOLUME_ID="<your-volume-id>"        # 任意: up / exec 時の --v
 export HF_TOKEN="your-huggingface-token"          # 任意: gated モデル利用時
 ```
 
-### Network Volume へのモデル事前ダウンロード
+### Network Volume へのモデル事前ダウンロード（60GB+ コールドスタート短縮）
 
 コールドスタート時のモデルダウンロード時間を省くため、あらかじめ RunPod Network Volume を `/workspace` にマウントした Pod 内で `scripts/download_models.py` を 1 度実行し、`/workspace/huggingface` へ重みを永続化しておくことを推奨します（内部で `hf_transfer` を有効化して高速ダウンロードします）。
 
+特に **`qwen4-35b-a3b-fp8`（ディスク約 60GB、`estimated_disk_gb: 65`）** は、Network Volume なし（`--no-volume`）だと毎回のバッチ起動で ~10 分（約 `$0.28–$0.35`）の再ダウンロードが発生します。反復バッチ運用では **100GB 以上** の RunPod Network Volume を RTX PRO 6000 Blackwell のデータセンターに作成し、**`--cloud-type SECURE`**（Community Cloud は Network Volume 非対応）＋ `--volume-id <vol_id>` で再利用することで、SWE-bench 24 問の総コストを `$0.86 → ~$0.60` 水準まで圧縮できます。
+
 ```bash
-# 特定のモデル設定のみ事前ダウンロード（例: NVFP4 モデル）
+# Qwen4-35B-A3B-FP8（~60GB）を 100GB+ の SECURE Network Volume へ事前キャッシュ
+python3 scripts/download_models.py --config qwen4-35b-a3b-fp8
+
+# キャッシュ済み Volume をマウントして反復バッチ実行（SECURE Cloud 必須）
+commandinfer batch \
+  --config qwen4-35b-a3b-fp8 \
+  --tasks tasks.jsonl \
+  --concurrency 16 \
+  --cloud-type SECURE \
+  --volume-id <your-100gb-volume-id> \
+  --output-dir ./batch_out \
+  --resume
+
+# その他モデルの事前ダウンロード・一括ダウンロード・ドライラン
 python3 scripts/download_models.py --config qwen3.8-27b-nvfp4
-
-# 複数指定や configs/*.yaml の全モデル一括ダウンロード
-python3 scripts/download_models.py --config qwen3.8-27b-nvfp4 --config qwen3.8-27b
 python3 scripts/download_models.py --all
-
-# ダウンロード対象の確認（Hugging Face Hub へアクセスしないドライラン）
-python3 scripts/download_models.py --config qwen3.8-27b-nvfp4 --dry-run
+python3 scripts/download_models.py --config qwen4-35b-a3b-fp8 --dry-run
 ```
 
-保存先ディレクトリを変更したい場合は `--hf-home <dir>`（または環境変数 `HF_HOME`、既定値 `/workspace/huggingface`）を指定してください。
+保存先ディレクトリを変更したい場合は `--hf-home <dir>`（または環境変数 `HF_HOME`、既定値 `/workspace/huggingface`）を指定してください。`scripts/download_models.py` は設定の `model.estimated_disk_gb`（未設定時は `estimated_vram_gb`）に対して空き容量を事前検証し、不足時に警告を出力します。
 
 ## 使い方
 

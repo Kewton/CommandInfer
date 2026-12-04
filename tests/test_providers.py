@@ -22,6 +22,7 @@ from providers.runpod import (
     DEFAULT_USER_AGENT,
     RunPodProvider,
     build_proxy_url,
+    get_default_hourly_rate,
     resolve_gpu_type_id,
 )
 
@@ -661,3 +662,47 @@ def test_graphql_bounded_retry_on_429_respects_backoff_cap() -> None:
     assert time.monotonic() - t0 < 1.0
     assert attempts["n"] == 2
     assert data["pod"]["id"] == "pod_ok"
+
+
+def test_load_qwen4_config_and_build_vllm_args() -> None:
+    cfg = load_model_config("qwen4-35b-a3b-fp8")
+    assert cfg["model"]["id"] == "Qwen/Qwen4-35B-A3B-FP8"
+    assert cfg["model"]["served_model_name"] == "qwen4-35b-a3b-fp8"
+    assert cfg["model"]["estimated_vram_gb"] == 40
+    assert cfg["model"]["estimated_disk_gb"] == 65
+
+    assert cfg["hardware"]["recommended_gpu"] == "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    # Blackwell-only fallback (no Hopper GPUs for nvfp4 KV cache)
+    assert cfg["hardware"]["fallback_gpus"] == ["NVIDIA B200"]
+    assert cfg["hardware"]["container_disk_gb"] == 120
+    assert cfg["runtime"]["image"] == "vllm/vllm-openai:qwen4"
+    assert cfg["runtime"]["startup_timeout_seconds"] == 600
+    assert cfg["env"]["VLLM_USE_RUST_FRONTEND"] == "1"
+
+    args = build_vllm_args(cfg)
+    assert args[args.index("--model") + 1] == "Qwen/Qwen4-35B-A3B-FP8"
+    assert args[args.index("--served-model-name") + 1] == "qwen4-35b-a3b-fp8"
+    assert "--trust-remote-code" in args
+    assert "--enable-prefix-caching" in args
+    assert args[args.index("--kv-cache-dtype") + 1] == "nvfp4"
+    assert args[args.index("--max-model-len") + 1] == "262144"
+    assert args[args.index("--max-num-seqs") + 1] == "32"
+    assert "--enable-auto-tool-choice" in args
+    assert args[args.index("--tool-call-parser") + 1] == "qwen4"
+    assert args[args.index("--reasoning-parser") + 1] == "qwen4"
+    assert "--disable-flashinfer-autotune" in args
+    assert args[args.index("--attention-config.indexer_kv_dtype") + 1] == "fp8"
+    assert (
+        args[args.index("--speculative-config") + 1]
+        == '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+    )
+
+
+def test_b200_alias_and_hourly_rates() -> None:
+    assert resolve_gpu_type_id("B200") == "NVIDIA B200"
+    assert resolve_gpu_type_id("nvidia b200") == "NVIDIA B200"
+    secure_rate = get_default_hourly_rate("B200", "SECURE")
+    community_rate = get_default_hourly_rate("NVIDIA B200", "COMMUNITY")
+    assert secure_rate > 0
+    assert community_rate > 0
+    assert community_rate <= secure_rate

@@ -54,6 +54,8 @@ GPU_TYPE_ALIASES: dict[str, str] = {
     "rtx pro 6000": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
     "rtx pro 6000 blackwell": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
     "nvidia rtx pro 6000 blackwell server edition": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "b200": "NVIDIA B200",
+    "nvidia b200": "NVIDIA B200",
     "l40s": "NVIDIA L40S",
     "nvidia l40s": "NVIDIA L40S",
     "a6000": "NVIDIA RTX A6000",
@@ -67,6 +69,7 @@ GPU_TYPE_ALIASES: dict[str, str] = {
 
 DEFAULT_HOURLY_RATES_USD: dict[str, float] = {
     "NVIDIA RTX PRO 6000 Blackwell Server Edition": 2.69,
+    "NVIDIA B200": 5.98,
     "NVIDIA L40S": 1.09,
     "NVIDIA RTX A6000": 0.69,
     "NVIDIA RTX 6000 Ada Generation": 1.09,
@@ -75,6 +78,7 @@ DEFAULT_HOURLY_RATES_USD: dict[str, float] = {
 
 DEFAULT_COMMUNITY_HOURLY_RATES_USD: dict[str, float] = {
     "NVIDIA RTX PRO 6000 Blackwell Server Edition": 1.69,
+    "NVIDIA B200": 4.99,
     "NVIDIA L40S": 0.79,
     "NVIDIA RTX A6000": 0.49,
     "NVIDIA RTX 6000 Ada Generation": 0.79,

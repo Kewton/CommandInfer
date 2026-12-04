@@ -67,6 +67,16 @@ def check_free_space_gb(target_dir: Path) -> float:
     return usage.free / (1024**3)
 
 
+def get_estimated_disk_gb(config: dict) -> float | None:
+    """Return estimated disk footprint (GB), preferring ``model.estimated_disk_gb`` over ``estimated_vram_gb``."""
+    model_cfg = config.get("model", {})
+    for key in ("estimated_disk_gb", "estimated_vram_gb"):
+        val = model_cfg.get(key)
+        if not isinstance(val, bool) and isinstance(val, (int, float)) and val > 0:
+            return float(val)
+    return None
+
+
 def download_model(
     config: dict,
     *,
@@ -77,13 +87,14 @@ def download_model(
     """Download a single model's weights into ``hf_home`` using ``hf_transfer``."""
     model_cfg = config.get("model", {})
     model_id = str(model_cfg["id"])
-    est_gb = model_cfg.get("estimated_vram_gb", "?")
+    est_disk_gb = get_estimated_disk_gb(config)
+    est_label = f"{est_disk_gb:g}" if est_disk_gb is not None else "?"
 
     os.environ["HF_HOME"] = hf_home
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
     cache_dir = Path(hf_home) / "hub"
-    print(f"[download] model={model_id} (est. ~{est_gb}GB) -> {cache_dir}")
+    print(f"[download] model={model_id} (est. ~{est_label}GB disk) -> {cache_dir}")
 
     if dry_run:
         print(f"[dry-run] Would call snapshot_download(repo_id={model_id!r}, cache_dir={str(cache_dir)!r})")
@@ -91,10 +102,10 @@ def download_model(
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     free_gb = check_free_space_gb(cache_dir)
-    if isinstance(est_gb, (int, float)) and free_gb < est_gb:
+    if est_disk_gb is not None and free_gb < est_disk_gb:
         print(
             f"[warning] Available space ({free_gb:.1f} GiB) is less than estimated "
-            f"model size ({est_gb} GB). Continuing anyway...",
+            f"model disk size ({est_label} GB). Continuing anyway...",
             file=sys.stderr,
         )
 

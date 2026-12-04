@@ -174,6 +174,7 @@ E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md) / [
 
 | 設定ファイル | Hugging Face モデル ID | `served_model_name` | 対応 preset 例 |
 | :--- | :--- | :--- | :--- |
+| `configs/qwen4-35b-a3b-fp8.yaml` | `Qwen/Qwen4-35B-A3B-FP8` | **`qwen4-35b-a3b-fp8`** | `commandinfer`（`COMMANDINFER_MODEL` 自動参照） |
 | `configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4` | **`qwen3.8-27b-nvfp4`** | `commandinfer-nvfp4` |
 | `configs/qwen3.8-27b-nvfp4-131k.yaml` | `nvidia/Qwen3.8-27B-NVFP4` | **`qwen3.8-27b-nvfp4`** | `commandinfer-nvfp4-131k` |
 | `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8` | **`qwen3.8-27b`** | `commandinfer-qwen38` / `commandinfer-qwen38-batch` |
@@ -240,3 +241,15 @@ E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md) / [
 - **クライアント（CommandAgent）側での推奨対策**:
   1. `schema_violation` で拒否されたツール呼び出しを次ターンの履歴へ積む際、`arguments` を空オブジェクト `{}` に置換してリプレイしないこと（In-Context 自己模倣の遮断）。
   2. 必須引数を持つツールへ `{}` が渡された場合は、全必須トップレベル引数の再出力を明示する専用エラーフィードバックを返すこと。
+
+### 10. `Qwen4-35B-A3B-FP8` 利用時の注意点と Network Volume キャッシュ運用（Issue #11）
+- **モデル選定の目安**:
+  - SWE-bench や汎用コーディング・262k 超長コンテキストには **`qwen4-35b-a3b-fp8`**、Musubi Pack のような厳密 JSON スキーマワークフローや 50GB 以下の軽量ボリューム運用には **`qwen3.8-27b-nvfp4-131k`** を推奨します。
+- **`reasoning_effort` の値互換性**:
+  - `qwen4-35b-a3b-fp8` は **`none` / `low` / `high` / `xhigh`** のみ受け付けます（Qwen3.8 向けの `medium` や `off` を送ると **HTTP 400** になります）。CommandAgent 側の preset / CLI オプションで `effort` を指定する際はモデルに合わせて切り替えてください。
+- **ハードウェア・Watchdog の前提条件**:
+  - **Host RAM >= 48–64GB**: ~20.5GB の N-gram テーブルが Host RAM へオフロードされるため必須です。
+  - **Blackwell 専用（`kv_cache_dtype: nvfp4`）**: `NVIDIA RTX PRO 6000 Blackwell` / `NVIDIA B200` のみ対応（Hopper H100 等は非対応）。
+  - **Upstream イメージの Watchdog 制約**: `vllm/vllm-openai:qwen4` にはコンテナ側 `MAX_RUNTIME_SECONDS` watchdog（`runtime/entrypoint.sh`）が含まれないため、CommandInfer 派生イメージ公開まではクライアント側タイマー／`atexit` Terminate で保護します。
+- **60GB チェックポイントの Network Volume キャッシュ（`SECURE` Cloud 必須）**:
+  - `--no-volume` では毎回のバッチで ~10 分（~$0.28–$0.35）の 60GB 再ダウンロードが発生します。100GB 以上の Network Volume を Blackwell データセンターへ作成し、`scripts/download_models.py --config qwen4-35b-a3b-fp8` で事前キャッシュした上で、`commandinfer batch --config qwen4-35b-a3b-fp8 --cloud-type SECURE --volume-id <vol_id> ...` を使用してください。

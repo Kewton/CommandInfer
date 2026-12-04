@@ -1,0 +1,58 @@
+name: qwen4-35b-a3b-fp8
+description: "Qwen/Qwen4-35B-A3B-FP8 (35B MoE / 3B active + 20B N-gram + 2B MTP, 1M native context) on Blackwell 96GB+"
+
+model:
+  # Official FP8 checkpoint (~39.7GB core VRAM + ~20.5GB N-gram offloaded to Host RAM => ~60GB on disk).
+  # Host RAM >= 48-64GB is required to avoid OOM kills from the 20.5GB N-gram offload.
+  # Note on reasoning_effort: Qwen4 accepts "none", "low", "high", "xhigh" (passing "medium" or "off" returns HTTP 400).
+  id: "Qwen/Qwen4-35B-A3B-FP8"
+  served_model_name: "qwen4-35b-a3b-fp8"
+  quantization: null
+  estimated_vram_gb: 40
+  estimated_disk_gb: 65
+
+hardware:
+  # kv_cache_dtype="nvfp4" requires Blackwell GPUs (do not list Hopper GPUs like H100 in fallback_gpus).
+  recommended_gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+  fallback_gpus:
+    - "NVIDIA B200"
+  min_vram_gb: 96
+  # ~60GB FP8 + N-gram checkpoint + Docker image layers (use a 100GB+ SECURE Network Volume to cache HF_HOME)
+  container_disk_gb: 120
+  volume_mount_path: "/workspace"
+
+runtime:
+  engine: "vllm"
+  # Upstream Day-0 image (mutable tag; does NOT include runtime/entrypoint.sh container-side MAX_RUNTIME_SECONDS watchdog).
+  # Watchdog protection relies on client-side timer / atexit termination until a CommandInfer-derived Qwen4 image is published.
+  image: "vllm/vllm-openai:qwen4"
+  port: 8000
+  health_check_path: "/v1/models"
+  # Cold download of ~60GB without a pre-warmed Network Volume takes ~10 minutes.
+  startup_timeout_seconds: 600
+
+vllm:
+  enable_prefix_caching: true
+  kv_cache_dtype: "nvfp4"
+  max_num_seqs: 32
+  max_model_len: 262144
+  gpu_memory_utilization: 0.92
+  dtype: "auto"
+  trust_remote_code: true
+  # Qwen4 native Thinking and Tool Calling parsers
+  enable_auto_tool_choice: true
+  tool_call_parser: "qwen4"
+  reasoning_parser: "qwen4"
+  # Qwen4 hybrid attention indexer + built-in 2B MTP speculative decoding
+  extra_args:
+    - "--disable-flashinfer-autotune"
+    - "--attention-config.indexer_kv_dtype"
+    - "fp8"
+    - "--speculative-config"
+    - '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+
+env:
+  HF_HOME: "/workspace/huggingface"
+  HF_XET_HIGH_PERFORMANCE: "1"
+  VLLM_USE_RUST_FRONTEND: "1"
+  VLLM_LOGGING_LEVEL: "INFO"
