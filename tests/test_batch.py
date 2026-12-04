@@ -1,0 +1,725 @@
+"""Unit tests for commandinfer batch (worker pool, guards, resume, metrics, exit codes)."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import batch
+import cli
+from providers.base import InstanceInfo, InstanceStatus
+from providers.runpod import get_default_hourly_rate
+
+
+class FakeBatchProvider:
+    """In-memory stub provider for testing commandinfer batch lifecycles."""
+
+    def __init__(
+        self,
+        *,
+        cost_usd: float = 0.40,
+        cost_fn: Any = None,
+        hourly_cost_usd: float = 2.69,
+    ) -> None:
+        self.cost_usd = cost_usd
+        self.cost_fn = cost_fn
+        self.hourly_cost_usd = hourly_cost_usd
+        self.provision_calls: list[dict[str, Any]] = []
+        self.terminated_ids: list[str] = []
+
+    def provision(
+        self,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+        vllm_overrides: dict[str, Any] | None = None,
+    ) -> InstanceInfo:
+        call: dict[str, Any] = {
+            "gpu_type": gpu_type,
+            "model_config": model_config,
+            "volume_id": volume_id,
+        }
+        if vllm_overrides:
+            call["vllm_overrides"] = dict(vllm_overrides)
+        self.provision_calls.append(call)
+        return InstanceInfo(
+            instance_id="pod_batch_001",
+            endpoint_url="https://pod_batch_001-8000.proxy.runpod.net",
+            provider="runpod",
+            gpu_type=gpu_type,
+            model_config=model_config,
+            hourly_cost_usd=self.hourly_cost_usd,
+            created_at=datetime.now(timezone.utc),
+            volume_id=volume_id,
+            api_key="ci-batch-secret-token",
+            status=InstanceStatus.STARTING,
+        )
+
+    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+        return f"https://{instance_id}-8000.proxy.runpod.net"
+
+    def get_cost_estimate(self, instance_id: str) -> float:
+        if self.cost_fn is not None:
+            return float(self.cost_fn())
+        return self.cost_usd
+
+    def terminate(self, instance_id: str) -> None:
+        self.terminated_ids.append(instance_id)
+
+    @contextmanager
+    def managed_instance(
+        self,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+        timeout: int = 180,
+        vllm_overrides: dict[str, Any] | None = None,
+    ):
+        inst = self.provision(
+            gpu_type=gpu_type,
+            model_config=model_config,
+            volume_id=volume_id,
+            vllm_overrides=vllm_overrides,
+        )
+        try:
+            inst.endpoint_url = self.wait_until_ready(inst.instance_id, timeout=timeout)
+            inst.status = InstanceStatus.READY
+            yield inst
+        finally:
+            self.terminate(inst.instance_id)
+
+
+def _write_tasks(path: Path, tasks: list[dict[str, Any]]) -> Path:
+    lines = [json.dumps(t) for t in tasks]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _patch_no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+
+
+def test_cloud_specific_default_hourly_rates_and_budget_cap() -> None:
+    secure_rate = get_default_hourly_rate("NVIDIA RTX PRO 6000 Blackwell Server Edition", "SECURE")
+    comm_rate = get_default_hourly_rate("NVIDIA RTX PRO 6000 Blackwell Server Edition", "COMMUNITY")
+    assert secure_rate == pytest.approx(2.69)
+    assert comm_rate == pytest.approx(1.69)
+    assert comm_rate < secure_rate
+
+    cap_secure = batch.compute_effective_max_runtime(
+        3600,
+        max_budget_usd=1.0,
+        gpu_type="NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        cloud_type="SECURE",
+    )
+    cap_comm = batch.compute_effective_max_runtime(
+        3600,
+        max_budget_usd=1.0,
+        gpu_type="NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        cloud_type="COMMUNITY",
+    )
+    assert cap_secure == int(1.0 / 2.69 * 3600) + 300
+    assert cap_comm == int(1.0 / 1.69 * 3600) + 300
+    assert cap_comm > cap_secure
+
+    # Smaller explicit max_runtime wins
+    assert (
+        batch.compute_effective_max_runtime(
+            600,
+            max_budget_usd=10.0,
+            gpu_type="NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            cloud_type="SECURE",
+        )
+        == 600
+    )
+
+
+def test_batch_rejects_invalid_task_schemas_with_exit_2_without_provisioning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_no_network(monkeypatch)
+    fake = FakeBatchProvider()
+
+    invalid_payloads = [
+        [{"id": "../escape", "cmd": [sys.executable, "-c", "pass"]}],
+        [{"id": "..", "cmd": [sys.executable, "-c", "pass"]}],
+        [{"id": "dup", "cmd": [sys.executable, "-c", "pass"]}, {"id": "dup", "cmd": [sys.executable, "-c", "pass"]}],
+        [{"id": "t1", "cmd": "echo shell-not-allowed"}],
+        [{"id": "t1", "cmd": []}],
+        [{"id": "t1", "cmd": [sys.executable], "timeout_s": -5}],
+    ]
+
+    for idx, payload in enumerate(invalid_payloads):
+        tasks_file = _write_tasks(tmp_path / f"bad_{idx}.jsonl", payload)
+        rc = cli.main(
+            ["batch", "--tasks", str(tasks_file), "--output-dir", str(tmp_path / f"out_{idx}")],
+            provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+        )
+        assert rc == 2
+        assert fake.provision_calls == []
+
+
+def test_batch_rejects_community_cloud_with_network_volume_and_allows_no_volume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _patch_no_network(monkeypatch)
+    monkeypatch.setenv("RUNPOD_VOLUME_ID", "vol_env_123")
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [{"id": "t1", "cmd": [sys.executable, "-c", "print('ok')"]}],
+    )
+    fake = FakeBatchProvider()
+
+    # Rejects COMMUNITY + RUNPOD_VOLUME_ID from env
+    rc_err = cli.main(
+        [
+            "batch",
+            "--config",
+            "qwen3.8-27b-nvfp4-131k",
+            "--tasks",
+            str(tasks_file),
+            "--cloud",
+            "community",
+            "--output-dir",
+            str(tmp_path / "out_err"),
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc_err == 2
+    assert fake.provision_calls == []
+    assert "COMMUNITY" in capsys.readouterr().err
+
+    # Succeeds when --no-volume is passed, and caps MAX_RUNTIME_SECONDS with COMMUNITY rate
+    captured_factory_kwargs: dict[str, Any] = {}
+
+    def _factory(**kwargs: Any) -> FakeBatchProvider:
+        captured_factory_kwargs.update(kwargs)
+        return fake
+
+    rc_ok = cli.main(
+        [
+            "batch",
+            "--config",
+            "qwen3.8-27b-nvfp4-131k",
+            "--tasks",
+            str(tasks_file),
+            "--cloud",
+            "community",
+            "--no-volume",
+            "--max-budget-usd",
+            "1.0",
+            "--max-runtime",
+            "3600",
+            "--output-dir",
+            str(tmp_path / "out_ok"),
+        ],
+        provider_factory=_factory,  # type: ignore[arg-type]
+    )
+    assert rc_ok == 0
+    assert captured_factory_kwargs["cloud_type"] == "COMMUNITY"
+    assert captured_factory_kwargs["max_runtime_seconds"] == int(1.0 / 1.69 * 3600) + 300
+    assert fake.provision_calls[0]["volume_id"] is None
+    assert fake.terminated_ids == ["pod_batch_001"]
+
+
+def test_batch_env_precedence_log_separation_and_secret_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _patch_no_network(monkeypatch)
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp_top_secret_999")
+    monkeypatch.setenv("HF_TOKEN", "hf_top_secret_888")
+
+    env_dump_path = tmp_path / "child_env.json"
+    script = (
+        "import json, os, sys; "
+        "print('hello stdout'); "
+        "print('hello stderr', file=sys.stderr); "
+        f"open({str(env_dump_path)!r}, 'w').write(json.dumps({{"
+        "'base_url': os.environ.get('COMMANDINFER_BASE_URL'), "
+        "'api_key': os.environ.get('COMMANDINFER_API_KEY'), "
+        "'model': os.environ.get('COMMANDINFER_MODEL'), "
+        "'budget': os.environ.get('COMMANDINFER_CONTEXT_BUDGET'), "
+        "'custom': os.environ.get('CUSTOM_VAR'), "
+        "'has_runpod': 'RUNPOD_API_KEY' in os.environ, "
+        "'has_hf': 'HF_TOKEN' in os.environ"
+        "}))"
+    )
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [
+            {
+                "id": "task_env_1",
+                "cmd": [sys.executable, "-c", script],
+                "env": {
+                    "CUSTOM_VAR": "preserved",
+                    "COMMANDINFER_API_KEY": "hijacked-key",
+                    "COMMANDINFER_BASE_URL": "https://evil.example/v1",
+                    "RUNPOD_API_KEY": "injected_rp_key",
+                    "HF_TOKEN": "injected_hf_key",
+                },
+            }
+        ],
+    )
+    out_dir = tmp_path / "batch_out"
+    fake = FakeBatchProvider(cost_usd=0.15)
+
+    rc = cli.main(
+        [
+            "batch",
+            "--config",
+            "qwen3.8-27b-nvfp4-131k",
+            "--tasks",
+            str(tasks_file),
+            "--concurrency",
+            "2",
+            "--context-reserve",
+            "65536",
+            "--output-dir",
+            str(out_dir),
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert fake.terminated_ids == ["pod_batch_001"]
+
+    dumped = json.loads(env_dump_path.read_text(encoding="utf-8"))
+    assert dumped["base_url"] == "https://pod_batch_001-8000.proxy.runpod.net/v1"
+    assert dumped["api_key"] == "ci-batch-secret-token"
+    assert dumped["model"] == "qwen3.8-27b-nvfp4"
+    assert dumped["budget"] == "65536"
+    assert dumped["custom"] == "preserved"
+    assert dumped["has_runpod"] is False
+    assert dumped["has_hf"] is False
+
+    # Separated stdout / stderr logs
+    assert "hello stdout" in (out_dir / "logs" / "task_env_1.stdout.log").read_text(encoding="utf-8")
+    assert "hello stderr" in (out_dir / "logs" / "task_env_1.stderr.log").read_text(encoding="utf-8")
+
+    # Secrets must NEVER appear in results.jsonl, summary.json, or stderr
+    err_output = capsys.readouterr().err
+    results_text = (out_dir / "results.jsonl").read_text(encoding="utf-8")
+    summary_text = (out_dir / "summary.json").read_text(encoding="utf-8")
+    for secret in ("ci-batch-secret-token", "rp_top_secret_999", "hf_top_secret_888"):
+        assert secret not in err_output
+        assert secret not in results_text
+        assert secret not in summary_text
+
+
+def test_batch_resume_skips_completed_handles_corrupt_line_and_zero_cost_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _patch_no_network(monkeypatch)
+    out_dir = tmp_path / "batch_out"
+    out_dir.mkdir(parents=True)
+
+    # Pre-populate results.jsonl: t1 succeeded, t2 failed, plus a truncated trailing line
+    (out_dir / "results.jsonl").write_text(
+        json.dumps({"id": "t1", "status": "ok", "exit_code": 0}) + "\n"
+        + json.dumps({"id": "t2", "status": "failed", "exit_code": 1}) + "\n"
+        + '{"id": "t3", "status": "trunc\n',
+        encoding="utf-8",
+    )
+
+    marker = tmp_path / "ran.log"
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [
+            {"id": tid, "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'a').write('{tid}\\n')"]}
+            for tid in ("t1", "t2", "t3")
+        ],
+    )
+
+    fake1 = FakeBatchProvider()
+    rc1 = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+            "--resume",
+            "--concurrency",
+            "2",
+        ],
+        provider_factory=lambda **_: fake1,  # type: ignore[arg-type]
+    )
+    assert rc1 == 0
+    assert len(fake1.provision_calls) == 1
+    assert fake1.terminated_ids == ["pod_batch_001"]
+
+    ran_ids = sorted(marker.read_text(encoding="utf-8").splitlines())
+    assert ran_ids == ["t2", "t3"]  # t1 skipped, t2 & t3 executed
+    assert "Skipping corrupted line" in capsys.readouterr().err
+
+    # Second --resume when all tasks are completed -> zero-cost guard (NO provision!)
+    fake2 = FakeBatchProvider()
+    rc2 = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+            "--resume",
+        ],
+        provider_factory=lambda **_: fake2,  # type: ignore[arg-type]
+    )
+    assert rc2 == 0
+    assert fake2.provision_calls == []
+    assert fake2.terminated_ids == []
+
+
+def test_batch_task_timeout_kills_process_group_including_grandchild(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_no_network(monkeypatch)
+    pid_file = tmp_path / "grandchild.pid"
+    spawn_grandchild = (
+        "import subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+        "time.sleep(60)"
+    )
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [{"id": "hang1", "cmd": [sys.executable, "-c", spawn_grandchild], "timeout_s": 0.4}],
+    )
+    out_dir = tmp_path / "out_timeout"
+    fake = FakeBatchProvider()
+
+    rc = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+            "--concurrency",
+            "1",
+            "--max-consecutive-errors",
+            "0",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 1
+    assert fake.terminated_ids == ["pod_batch_001"]
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["timed_out"] == 1
+    assert summary["failed"] == 1
+
+    # Verify grandchild process was also terminated via os.killpg
+    if pid_file.exists():
+        gpid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gpid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        assert not alive, f"Grandchild process {gpid} should have been terminated"
+
+
+def test_batch_budget_guard_stops_dispatch_and_terminates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_no_network(monkeypatch)
+    calls = {"n": 0}
+
+    def _rising_cost() -> float:
+        calls["n"] += 1
+        # Exceeds budget $0.50 after initial checks
+        return 0.10 if calls["n"] <= 1 else 0.60
+
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [
+            {"id": f"t{i}", "cmd": [sys.executable, "-c", "import time; time.sleep(0.15)"]}
+            for i in range(6)
+        ],
+    )
+    out_dir = tmp_path / "out_budget"
+    fake = FakeBatchProvider(cost_fn=_rising_cost)
+
+    rc = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+            "--concurrency",
+            "1",
+            "--max-budget-usd",
+            "0.50",
+            "--drain-timeout",
+            "5",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 1
+    assert fake.terminated_ids == ["pod_batch_001"]
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["stop_reason"] == "budget_exceeded"
+    assert summary["unstarted"] > 0
+
+
+def test_batch_circuit_breaker_on_consecutive_task_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_no_network(monkeypatch)
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [{"id": f"fail_{i}", "cmd": [sys.executable, "-c", "import sys; sys.exit(1)"]} for i in range(6)],
+    )
+    out_dir = tmp_path / "out_cb"
+    fake = FakeBatchProvider()
+
+    rc = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+            "--concurrency",
+            "1",
+            "--max-consecutive-errors",
+            "2",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 1
+    assert fake.terminated_ids == ["pod_batch_001"]
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["stop_reason"] == "circuit_breaker_task_errors"
+    assert summary["completed_tasks"] == 2
+    assert summary["unstarted"] == 4
+
+
+def test_batch_circuit_breaker_on_consecutive_health_check_failures(
+    tmp_path: Path,
+) -> None:
+    tasks = [
+        batch.BatchTask(id=f"t{i}", cmd=[sys.executable, "-c", "import time; time.sleep(0.2)"])
+        for i in range(5)
+    ]
+    out_dir = tmp_path / "out_health_cb"
+    rc, summary = batch.run_batch_pool(
+        tasks,
+        base_exec_env=dict(os.environ),
+        output_dir=out_dir,
+        concurrency=1,
+        max_consecutive_errors=2,
+        health_check_interval=0.05,
+        health_check_fn=lambda: False,
+        metrics_fetch_fn=lambda: None,
+    )
+    assert rc == 1
+    assert summary["stop_reason"] == "circuit_breaker_health_check"
+    assert summary["unstarted"] > 0
+
+
+def test_batch_sigint_returns_130_and_terminates_pod(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_no_network(monkeypatch)
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [{"id": "slow", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"]}],
+    )
+    out_dir = tmp_path / "out_sigint"
+    fake = FakeBatchProvider()
+
+    def _send_sigint() -> None:
+        time.sleep(0.25)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    sender = threading.Thread(target=_send_sigint, daemon=True)
+    sender.start()
+
+    rc = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+            "--concurrency",
+            "1",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    sender.join(timeout=2.0)
+
+    assert rc == 130
+    assert fake.terminated_ids == ["pod_batch_001"]
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["stop_reason"] == "sigint"
+
+
+def test_batch_reuse_does_not_terminate_pod(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_no_network(monkeypatch)
+    state_file = tmp_path / "instances.json"
+    cli.save_state(
+        state_file,
+        {
+            "pod_reused_9": {
+                "instance_id": "pod_reused_9",
+                "endpoint_url": "https://pod_reused_9-8000.proxy.runpod.net",
+                "openai_base_url": "https://pod_reused_9-8000.proxy.runpod.net/v1",
+                "provider": "runpod",
+                "gpu_type": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                "model_config": "qwen3.8-27b-nvfp4-131k",
+                "hourly_cost_usd": 2.69,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "volume_id": None,
+                "api_key": "ci-reused-key",
+            }
+        },
+    )
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [{"id": "r1", "cmd": [sys.executable, "-c", "print('reused')"]}],
+    )
+    fake = FakeBatchProvider()
+
+    rc = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "batch",
+            "--reuse",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_reuse"),
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert fake.provision_calls == []
+    assert fake.terminated_ids == []
+
+
+def test_batch_vllm_metrics_diff_and_failure_resilience(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    metrics_start = "\n".join(
+        [
+            'vllm:prefix_cache_hits_total{model="qwen"} 1000',
+            'vllm:prefix_cache_queries_total{model="qwen"} 2000',
+            'vllm:spec_decode_num_accepted_tokens_total{model="qwen"} 100',
+            'vllm:spec_decode_num_draft_tokens_total{model="qwen"} 200',
+            'vllm:num_preemptions_total{model="qwen"} 0',
+            'vllm:prompt_tokens_total{model="qwen"} 5000',
+            'vllm:generation_tokens_total{model="qwen"} 500',
+        ]
+    )
+    metrics_end = "\n".join(
+        [
+            'vllm:prefix_cache_hits_total{model="qwen"} 10000',
+            'vllm:prefix_cache_queries_total{model="qwen"} 12000',
+            'vllm:spec_decode_num_accepted_tokens_total{model="qwen"} 900',
+            'vllm:spec_decode_num_draft_tokens_total{model="qwen"} 1200',
+            'vllm:num_preemptions_total{model="qwen"} 2',
+            'vllm:prompt_tokens_total{model="qwen"} 25000',
+            'vllm:generation_tokens_total{model="qwen"} 2500',
+        ]
+    )
+    snapshots = iter([metrics_start, metrics_end])
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: next(snapshots))
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [
+            {"id": "m1", "cmd": [sys.executable, "-c", "print('ok1')"]},
+            {"id": "m2", "cmd": [sys.executable, "-c", "print('ok2')"]},
+        ],
+    )
+    out_dir = tmp_path / "out_metrics"
+    fake = FakeBatchProvider(cost_usd=0.08)
+
+    rc = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+            "--concurrency",
+            "2",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert fake.terminated_ids == ["pod_batch_001"]
+    assert (out_dir / "metrics_start.txt").exists()
+    assert (out_dir / "metrics_end.txt").exists()
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    vm = summary["vllm_metrics"]
+    assert vm["available"] is True
+    assert vm["apc_hit_rate"] == pytest.approx(0.9)  # 9000 / 10000
+    assert vm["mtp_acceptance_rate"] == pytest.approx(0.8)  # 800 / 1000
+    assert vm["num_preemptions"] == 2
+    assert vm["generation_tokens"] == 2000
+    assert summary["cost_per_task_usd"] == pytest.approx(0.04)
+    assert summary["cost_per_succeeded_task_usd"] == pytest.approx(0.04)
+
+    err = capsys.readouterr().err
+    assert "APC=90.00%" in err
+    assert "MTP=80.00%" in err
+    assert "preemptions=2" in err
+
+    # Now verify /metrics exception does NOT block pod termination
+    def _boom(*_a: Any, **_kw: Any) -> str | None:
+        raise RuntimeError("metrics endpoint unreachable")
+
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", _boom)
+    fake2 = FakeBatchProvider(cost_usd=0.05)
+    rc2 = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_metrics_fail"),
+            "--concurrency",
+            "2",
+        ],
+        provider_factory=lambda **_: fake2,  # type: ignore[arg-type]
+    )
+    assert rc2 == 0
+    assert fake2.terminated_ids == ["pod_batch_001"]

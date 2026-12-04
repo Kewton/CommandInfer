@@ -66,6 +66,14 @@ DEFAULT_HOURLY_RATES_USD: dict[str, float] = {
     "NVIDIA A100 80GB PCIe": 1.64,
 }
 
+DEFAULT_COMMUNITY_HOURLY_RATES_USD: dict[str, float] = {
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition": 1.69,
+    "NVIDIA L40S": 0.79,
+    "NVIDIA RTX A6000": 0.49,
+    "NVIDIA RTX 6000 Ada Generation": 0.79,
+    "NVIDIA A100 80GB PCIe": 1.19,
+}
+
 _PROVISION_POD_MUTATION = """
 mutation ProvisionPod($input: PodFindAndDeployOnDemandInput!) {
   podFindAndDeployOnDemand(input: $input) {
@@ -120,6 +128,15 @@ mutation TerminatePod($input: PodTerminateInput!) {
 def resolve_gpu_type_id(gpu_type: str) -> str:
     """Normalize friendly GPU names to RunPod GPU type IDs."""
     return GPU_TYPE_ALIASES.get(gpu_type.strip().lower(), gpu_type.strip())
+
+
+def get_default_hourly_rate(gpu_type: str, cloud_type: str = "SECURE") -> float:
+    """Return the default estimated hourly USD rate for a GPU type and cloud tier."""
+    resolved = resolve_gpu_type_id(gpu_type)
+    tier = cloud_type.strip().upper()
+    if tier == "COMMUNITY" and resolved in DEFAULT_COMMUNITY_HOURLY_RATES_USD:
+        return DEFAULT_COMMUNITY_HOURLY_RATES_USD[resolved]
+    return DEFAULT_HOURLY_RATES_USD.get(resolved, 0.0)
 
 
 def build_proxy_url(pod_id: str, port: int = 8000) -> str:
@@ -330,7 +347,7 @@ class RunPodProvider(ComputeProvider):
         pod_id = str(pod["id"])
         cost_per_hr = float(
             pod.get("costPerHr")
-            or DEFAULT_HOURLY_RATES_USD.get(selected_gpu_type_id, 0.0)
+            or get_default_hourly_rate(selected_gpu_type_id, self._cloud_type)
         )
         endpoint_url = build_proxy_url(pod_id, port=port)
 

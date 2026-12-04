@@ -4,6 +4,7 @@
 Subcommands:
     up      Provision a RunPod GPU pod, wait for /v1/models readiness, and save state.
     exec    Provision (or reuse) a pod, inject COMMANDINFER_* env vars, run a command, and terminate.
+    batch   Run a fixed-concurrency worker pool of JSONL tasks with budget/circuit-breaker guards.
     status  Show tracked instance details, readiness, and estimated cumulative cost.
     down    Permanently terminate a pod (never stop) and remove it from local state.
     bench   Run the multi-concurrency throughput benchmark (benchmarks/eval_throughput.py).
@@ -24,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import batch
 from providers.base import InstanceInfo, apply_vllm_overrides, load_model_config
 from providers.runpod import RunPodProvider
 
@@ -40,6 +42,35 @@ def _positive_int(value: str) -> int:
     if parsed <= 0:
         raise argparse.ArgumentTypeError(f"value must be a positive integer, got {parsed}")
     return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"value must be a non-negative integer, got {parsed}")
+    return parsed
+
+
+def _positive_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"value must be a positive number, got {parsed}")
+    return parsed
+
+
+def _normalize_cloud_type(value: str) -> str:
+    normalized = value.strip().upper()
+    if normalized not in ("SECURE", "COMMUNITY"):
+        raise argparse.ArgumentTypeError(
+            f"invalid cloud type: {value!r} (choose from 'SECURE', 'COMMUNITY')"
+        )
+    return normalized
 
 
 def _extract_vllm_overrides(args: argparse.Namespace) -> dict[str, int]:
@@ -314,6 +345,202 @@ def cmd_exec(
     return exit_code
 
 
+def cmd_batch(
+    args: argparse.Namespace,
+    provider_factory: Callable[..., RunPodProvider],
+) -> int:
+    """Run a fixed-concurrency worker pool of JSONL tasks against an on-demand or reused pod."""
+    effective_volume_id = None if args.no_volume else args.volume_id
+
+    # 1. Pre-flight config validation (before any Pod provisioning -> exit 2)
+    if (
+        not args.reuse
+        and not args.instance_id
+        and args.cloud_type == "COMMUNITY"
+        and effective_volume_id
+    ):
+        print(
+            "[batch] ERROR: --cloud-type COMMUNITY cannot be combined with a RunPod Network Volume "
+            f"(volume_id={effective_volume_id!r}). Pass --no-volume (or unset RUNPOD_VOLUME_ID), "
+            "or use --cloud-type SECURE.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        all_tasks = batch.load_batch_tasks(Path(args.tasks))
+    except batch.BatchConfigError as exc:
+        print(f"[batch] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    output_dir = Path(args.output_dir)
+    skipped_count = 0
+    if args.resume:
+        completed_ids = batch.load_completed_task_ids(output_dir / "results.jsonl")
+        pending_tasks = [t for t in all_tasks if t.id not in completed_ids]
+        skipped_count = len(all_tasks) - len(pending_tasks)
+        if not pending_tasks:
+            print(
+                f"[batch] All {len(all_tasks)} task(s) are already completed in "
+                f"{output_dir / 'results.jsonl'}; skipping pod provisioning.",
+                file=sys.stderr,
+            )
+            return 0
+    else:
+        pending_tasks = all_tasks
+
+    # 2. Reuse mode: use existing tracked instance without terminating on exit
+    if args.reuse or args.instance_id:
+        state_file = Path(args.state_file)
+        state = load_state(state_file)
+        if args.instance_id:
+            record = state.get(args.instance_id)
+            if record is None:
+                print(
+                    f"[batch] ERROR: Instance '{args.instance_id}' not found in {state_file}.",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            if len(state) != 1:
+                print(
+                    f"[batch] ERROR: --reuse requires exactly 1 tracked instance in {state_file} "
+                    f"(found {len(state)}). Pass --instance-id <pod_id> explicitly.",
+                    file=sys.stderr,
+                )
+                return 2
+            record = next(iter(state.values()))
+
+        cli_overrides = _extract_vllm_overrides(args)
+        config_ref = str(record.get("model_config") or args.config)
+        try:
+            cfg = load_model_config(config_ref)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[batch] ERROR: {exc}", file=sys.stderr)
+            return 2
+        saved_overrides = (
+            record.get("vllm_overrides")
+            if isinstance(record.get("vllm_overrides"), Mapping)
+            else None
+        )
+        merged_overrides = {**(saved_overrides or {}), **cli_overrides}
+        if merged_overrides:
+            cfg = apply_vllm_overrides(cfg, merged_overrides)
+
+        openai_base_url = str(record["openai_base_url"])
+        api_key = record.get("api_key")
+        base_exec_env = build_exec_env(
+            cfg,
+            openai_base_url=openai_base_url,
+            api_key=api_key,
+            context_reserve=args.context_reserve,
+        )
+
+        exit_code, _summary = batch.run_batch_pool(
+            pending_tasks,
+            base_exec_env=base_exec_env,
+            output_dir=output_dir,
+            concurrency=args.concurrency,
+            task_timeout=float(args.task_timeout),
+            drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
+            max_budget_usd=args.max_budget_usd,
+            max_consecutive_errors=args.max_consecutive_errors,
+            progress_interval=args.progress_interval,
+            cost_fn=lambda: _estimate_record_cost_usd(record),
+            health_check_fn=lambda: batch.check_vllm_health(openai_base_url, api_key),
+            metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(openai_base_url, api_key),
+            skipped_count=skipped_count,
+            total_manifest_tasks=len(all_tasks),
+            instance_id=str(record.get("instance_id") or ""),
+            gpu_type=str(record.get("gpu_type") or ""),
+            cloud_type=args.cloud_type,
+        )
+        print(
+            f"[batch] Reused pod {record['instance_id']} (left running).",
+            file=sys.stderr,
+        )
+        return exit_code
+
+    # 3. On-demand mode: provision, wait for readiness, run pool, guarantee Terminate
+    vllm_overrides = _extract_vllm_overrides(args)
+    try:
+        cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[batch] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    hardware_cfg = cfg.get("hardware", {})
+    runtime_cfg = cfg.get("runtime", {})
+    gpu_type = args.gpu or str(hardware_cfg.get("recommended_gpu", "NVIDIA L40S"))
+    timeout = (
+        args.timeout
+        if args.timeout is not None
+        else int(runtime_cfg.get("startup_timeout_seconds", 240))
+    )
+
+    effective_max_runtime = batch.compute_effective_max_runtime(
+        args.max_runtime,
+        max_budget_usd=args.max_budget_usd,
+        gpu_type=gpu_type,
+        cloud_type=args.cloud_type,
+    )
+
+    provider = provider_factory(
+        max_runtime_seconds=effective_max_runtime,
+        idle_timeout_seconds=args.idle_timeout,
+        cloud_type=args.cloud_type,
+        vllm_api_key=args.vllm_api_key,
+        terminate_on_exit=True,
+    )
+
+    managed_kwargs: dict[str, Any] = {
+        "gpu_type": gpu_type,
+        "model_config": args.config,
+        "volume_id": effective_volume_id,
+        "timeout": timeout,
+    }
+    if vllm_overrides:
+        managed_kwargs["vllm_overrides"] = vllm_overrides
+
+    exit_code = 1
+    with provider.managed_instance(**managed_kwargs) as instance:
+        base_exec_env = build_exec_env(
+            cfg,
+            openai_base_url=instance.openai_base_url,
+            api_key=instance.api_key,
+            context_reserve=args.context_reserve,
+        )
+        exit_code, _summary = batch.run_batch_pool(
+            pending_tasks,
+            base_exec_env=base_exec_env,
+            output_dir=output_dir,
+            concurrency=args.concurrency,
+            task_timeout=float(args.task_timeout),
+            drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
+            max_budget_usd=args.max_budget_usd,
+            max_consecutive_errors=args.max_consecutive_errors,
+            progress_interval=args.progress_interval,
+            cost_fn=lambda: provider.get_cost_estimate(instance.instance_id),
+            health_check_fn=lambda: batch.check_vllm_health(
+                instance.openai_base_url, instance.api_key
+            ),
+            metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(
+                instance.openai_base_url, instance.api_key
+            ),
+            skipped_count=skipped_count,
+            total_manifest_tasks=len(all_tasks),
+            instance_id=instance.instance_id,
+            gpu_type=instance.gpu_type,
+            cloud_type=args.cloud_type,
+        )
+        print(
+            f"[batch] Terminating pod {instance.instance_id}...",
+            file=sys.stderr,
+        )
+
+    return exit_code
+
+
 def cmd_up(
     args: argparse.Namespace,
     provider_factory: Callable[..., RunPodProvider],
@@ -510,9 +737,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     up_parser.add_argument(
         "--cloud-type",
+        "--cloud",
+        dest="cloud_type",
         default="SECURE",
-        choices=["SECURE", "COMMUNITY"],
-        help="RunPod cloud tier (default: SECURE; required for Network Volumes).",
+        type=_normalize_cloud_type,
+        help="RunPod cloud tier: SECURE or COMMUNITY (default: SECURE; SECURE required for Network Volumes).",
     )
     up_parser.add_argument(
         "--timeout",
@@ -567,9 +796,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     exec_parser.add_argument(
         "--cloud-type",
+        "--cloud",
+        dest="cloud_type",
         default="SECURE",
-        choices=["SECURE", "COMMUNITY"],
-        help="RunPod cloud tier (default: SECURE; required for Network Volumes).",
+        type=_normalize_cloud_type,
+        help="RunPod cloud tier: SECURE or COMMUNITY (default: SECURE; SECURE required for Network Volumes).",
     )
     exec_parser.add_argument(
         "--timeout",
@@ -631,6 +862,144 @@ def build_parser() -> argparse.ArgumentParser:
         help="Command and arguments to run (preceded by --).",
     )
 
+    batch_parser = subparsers.add_parser(
+        "batch",
+        help="Run a fixed-concurrency worker pool of JSONL tasks with budget/circuit-breaker guards.",
+    )
+    batch_parser.add_argument(
+        "--tasks",
+        required=True,
+        help="Path to JSONL task manifest (each line: {id, cmd, cwd?, env?, timeout_s?}).",
+    )
+    batch_parser.add_argument(
+        "--concurrency",
+        type=_positive_int,
+        default=16,
+        help="Maximum number of concurrent worker slots (default: 16).",
+    )
+    batch_parser.add_argument(
+        "--task-timeout",
+        type=_positive_float,
+        default=2400.0,
+        help="Default per-task timeout in seconds (default: 2400).",
+    )
+    batch_parser.add_argument(
+        "--drain-timeout",
+        type=_positive_float,
+        default=None,
+        help="Max seconds to wait for active tasks after budget/circuit-breaker stop (default: --task-timeout).",
+    )
+    batch_parser.add_argument(
+        "--max-budget-usd",
+        type=_positive_float,
+        default=None,
+        help="Stop dispatching new tasks when estimated USD cost reaches this limit (also caps MAX_RUNTIME_SECONDS).",
+    )
+    batch_parser.add_argument(
+        "--max-consecutive-errors",
+        type=_non_negative_int,
+        default=5,
+        help="Circuit breaker threshold for consecutive task failures or /v1/models failures (0 disables; default: 5).",
+    )
+    batch_parser.add_argument(
+        "--output-dir",
+        default="./batch_out",
+        help="Directory for results.jsonl, summary.json, metrics_*.txt, and logs/ (default: ./batch_out).",
+    )
+    batch_parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip task IDs already recorded with exit_code == 0 in <output-dir>/results.jsonl.",
+    )
+    batch_parser.add_argument(
+        "--progress-interval",
+        type=_positive_float,
+        default=10.0,
+        help="Progress report interval in seconds on stderr (default: 10).",
+    )
+    batch_parser.add_argument(
+        "--config",
+        default="qwen3.8-27b",
+        help="Model config name or YAML path (default: qwen3.8-27b).",
+    )
+    batch_parser.add_argument(
+        "--gpu",
+        default=None,
+        help="GPU type override (default: hardware.recommended_gpu from config).",
+    )
+    batch_parser.add_argument(
+        "--volume-id",
+        default=os.environ.get("RUNPOD_VOLUME_ID"),
+        help="RunPod Network Volume ID to mount at /workspace (or set RUNPOD_VOLUME_ID).",
+    )
+    batch_parser.add_argument(
+        "--no-volume",
+        action="store_true",
+        help="Explicitly disable Network Volume mounting even if RUNPOD_VOLUME_ID is set (required for COMMUNITY cloud).",
+    )
+    batch_parser.add_argument(
+        "--cloud-type",
+        "--cloud",
+        dest="cloud_type",
+        default="SECURE",
+        type=_normalize_cloud_type,
+        help="RunPod cloud tier: SECURE or COMMUNITY (case-insensitive; default: SECURE).",
+    )
+    batch_parser.add_argument(
+        "--timeout",
+        type=_positive_int,
+        default=None,
+        help="Health check timeout in seconds (default: runtime.startup_timeout_seconds).",
+    )
+    batch_parser.add_argument(
+        "--max-runtime",
+        "--max-runtime-seconds",
+        dest="max_runtime",
+        type=_positive_int,
+        default=3600,
+        help="Dead-man's switch MAX_RUNTIME_SECONDS in seconds (default: 3600; auto-capped by --max-budget-usd).",
+    )
+    batch_parser.add_argument(
+        "--idle-timeout",
+        type=_positive_int,
+        default=None,
+        help="Optional idle timeout in seconds before automatic termination.",
+    )
+    batch_parser.add_argument(
+        "--vllm-api-key",
+        default=None,
+        help="Explicit Bearer API key for vLLM (auto-generated if omitted).",
+    )
+    batch_parser.add_argument(
+        "--max-model-len",
+        type=_positive_int,
+        default=None,
+        help="Override vllm.max_model_len from the model config (e.g. 131072).",
+    )
+    batch_parser.add_argument(
+        "--max-num-seqs",
+        type=_positive_int,
+        default=None,
+        help="Override vllm.max_num_seqs from the model config (e.g. 32).",
+    )
+    batch_reuse_group = batch_parser.add_mutually_exclusive_group()
+    batch_reuse_group.add_argument(
+        "--reuse",
+        action="store_true",
+        help="Reuse the single tracked instance in the state file without terminating on exit.",
+    )
+    batch_reuse_group.add_argument(
+        "--instance-id",
+        default=None,
+        help="Reuse a specific tracked instance ID from the state file without terminating on exit.",
+    )
+    batch_parser.add_argument(
+        "--context-reserve",
+        type=int,
+        default=DEFAULT_CONTEXT_RESERVE,
+        help=f"Tokens reserved for output/safety when computing COMMANDINFER_CONTEXT_BUDGET (default: {DEFAULT_CONTEXT_RESERVE}).",
+    )
+
     status_parser = subparsers.add_parser(
         "status", help="Show tracked instances and estimated cumulative USD cost."
     )
@@ -689,6 +1058,8 @@ def main(
         return cmd_up(args, provider_factory)
     if args.command == "exec":
         return cmd_exec(args, provider_factory)
+    if args.command == "batch":
+        return cmd_batch(args, provider_factory)
     if args.command == "status":
         return cmd_status(args, provider_factory)
     if args.command == "down":

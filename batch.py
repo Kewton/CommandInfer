@@ -1,0 +1,988 @@
+"""Worker-pool batch runner for CommandInfer (`commandinfer batch`).
+
+Manages fixed-concurrency continuous task dispatch against a vLLM endpoint with:
+  - JSONL task schema validation (shell=False, safe IDs, per-task logs)
+  - Least-privilege child environment (COMMANDINFER_* protected, cloud secrets stripped)
+  - Per-task timeouts with process-group cleanup (`start_new_session=True` + `os.killpg`)
+  - Real-time budget guard and container MAX_RUNTIME_SECONDS cap calculation
+  - Circuit breaker on consecutive task failures or `/v1/models` health failures
+  - Atomic JSONL result appending and `--resume` support
+  - Prometheus `/metrics` before/after diffing (APC, MTP, preemptions, effective TPS)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from providers.runpod import DEFAULT_USER_AGENT, get_default_hourly_rate
+
+SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
+RESERVED_ENV_PREFIX = "COMMANDINFER_"
+
+_METRIC_LINE_RE = re.compile(
+    r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(?P<value>[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)$"
+)
+
+
+class BatchConfigError(ValueError):
+    """Raised on invalid batch CLI options or JSONL task schema errors (exit 2)."""
+
+
+@dataclass(frozen=True)
+class BatchTask:
+    """Validated task entry from a JSONL batch manifest."""
+
+    id: str
+    cmd: list[str]
+    cwd: str | None = None
+    env: dict[str, str] | None = None
+    timeout_s: float | None = None
+
+
+def load_batch_tasks(tasks_path: Path) -> list[BatchTask]:
+    """Load and strictly validate a JSONL batch task manifest."""
+    if not tasks_path.exists():
+        raise BatchConfigError(f"Tasks file not found: {tasks_path}")
+    if not tasks_path.is_file():
+        raise BatchConfigError(f"Tasks path is not a file: {tasks_path}")
+
+    tasks: list[BatchTask] = []
+    seen_ids: set[str] = set()
+
+    with tasks_path.open("r", encoding="utf-8") as f:
+        for lineno, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise BatchConfigError(
+                    f"{tasks_path}:{lineno}: invalid JSON: {exc}"
+                ) from exc
+
+            if not isinstance(obj, dict):
+                raise BatchConfigError(
+                    f"{tasks_path}:{lineno}: task entry must be a JSON object"
+                )
+
+            task_id = obj.get("id")
+            if not isinstance(task_id, str) or not task_id:
+                raise BatchConfigError(
+                    f"{tasks_path}:{lineno}: 'id' must be a non-empty string"
+                )
+            if task_id in {".", ".."} or not SAFE_TASK_ID_RE.fullmatch(task_id):
+                raise BatchConfigError(
+                    f"{tasks_path}:{lineno}: invalid task id {task_id!r} "
+                    f"(must match [A-Za-z0-9._-]+ and not be '.' or '..')"
+                )
+            if task_id in seen_ids:
+                raise BatchConfigError(
+                    f"{tasks_path}:{lineno}: duplicate task id {task_id!r}"
+                )
+            seen_ids.add(task_id)
+
+            cmd = obj.get("cmd")
+            if (
+                not isinstance(cmd, list)
+                or len(cmd) == 0
+                or not all(isinstance(arg, str) for arg in cmd)
+                or not cmd[0]
+            ):
+                raise BatchConfigError(
+                    f"{tasks_path}:{lineno}: 'cmd' must be a non-empty list[str] argv array"
+                )
+
+            cwd = obj.get("cwd")
+            if cwd is not None and not isinstance(cwd, str):
+                raise BatchConfigError(
+                    f"{tasks_path}:{lineno}: 'cwd' must be a string if provided"
+                )
+
+            task_env = obj.get("env")
+            validated_env: dict[str, str] | None = None
+            if task_env is not None:
+                if not isinstance(task_env, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str)
+                    for k, v in task_env.items()
+                ):
+                    raise BatchConfigError(
+                        f"{tasks_path}:{lineno}: 'env' must be a string-to-string object if provided"
+                    )
+                validated_env = dict(task_env)
+
+            timeout_s = obj.get("timeout_s")
+            validated_timeout: float | None = None
+            if timeout_s is not None:
+                if (
+                    isinstance(timeout_s, bool)
+                    or not isinstance(timeout_s, (int, float))
+                    or timeout_s <= 0
+                ):
+                    raise BatchConfigError(
+                        f"{tasks_path}:{lineno}: 'timeout_s' must be a positive number if provided"
+                    )
+                validated_timeout = float(timeout_s)
+
+            tasks.append(
+                BatchTask(
+                    id=task_id,
+                    cmd=list(cmd),
+                    cwd=cwd,
+                    env=validated_env,
+                    timeout_s=validated_timeout,
+                )
+            )
+
+    if not tasks:
+        raise BatchConfigError(f"Tasks file contains no tasks: {tasks_path}")
+
+    return tasks
+
+
+def load_completed_task_ids(results_path: Path) -> set[str]:
+    """Read completed task IDs (exit_code == 0) from an existing results.jsonl.
+
+    Corrupted/truncated trailing lines from an interrupted run are logged as
+    warnings to stderr and safely skipped.
+    """
+    completed: set[str] = set()
+    if not results_path.exists():
+        return completed
+
+    with results_path.open("r", encoding="utf-8", errors="replace") as f:
+        for lineno, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                print(
+                    f"[batch] WARNING: Skipping corrupted line {lineno} in {results_path}: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            if not isinstance(rec, dict):
+                print(
+                    f"[batch] WARNING: Skipping non-object line {lineno} in {results_path}",
+                    file=sys.stderr,
+                )
+                continue
+            tid = rec.get("id")
+            if isinstance(tid, str) and rec.get("exit_code") == 0:
+                completed.add(tid)
+
+    return completed
+
+
+def build_task_env(
+    base_exec_env: Mapping[str, str],
+    task_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Merge per-task env onto base_exec_env with strict security precedence.
+
+    1. Task-specific ``env`` CANNOT override reserved ``COMMANDINFER_*`` keys.
+    2. Cloud management credentials (``RUNPOD_API_KEY``, ``HF_TOKEN``) are
+       always stripped as the final step.
+    """
+    env = dict(base_exec_env)
+    if task_env:
+        for key, value in task_env.items():
+            if key.startswith(RESERVED_ENV_PREFIX):
+                continue
+            env[key] = value
+
+    # Re-assert reserved COMMANDINFER_* keys from base_exec_env and strip secrets last.
+    for key, value in base_exec_env.items():
+        if key.startswith(RESERVED_ENV_PREFIX):
+            env[key] = value
+    for secret_key in REDACTED_CHILD_ENV_KEYS:
+        env.pop(secret_key, None)
+
+    return env
+
+
+def compute_effective_max_runtime(
+    max_runtime: int | None,
+    *,
+    max_budget_usd: float | None,
+    gpu_type: str,
+    cloud_type: str,
+) -> int | None:
+    """Cap container-side MAX_RUNTIME_SECONDS using --max-budget-usd and cloud-tier hourly rate."""
+    if max_budget_usd is None or max_budget_usd <= 0:
+        return max_runtime
+
+    hourly_rate = get_default_hourly_rate(gpu_type, cloud_type)
+    if hourly_rate <= 0:
+        return max_runtime
+
+    budget_cap = max(60, int((max_budget_usd / hourly_rate) * 3600) + 300)
+    if max_runtime is None or max_runtime <= 0:
+        return budget_cap
+    return min(max_runtime, budget_cap)
+
+
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
+    """Sum numeric Prometheus counter/gauge values by metric name."""
+    totals: dict[str, float] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _METRIC_LINE_RE.match(line)
+        if not match:
+            continue
+        name = match.group("name")
+        value = float(match.group("value"))
+        totals[name] = totals.get(name, 0.0) + value
+    return totals
+
+
+def compute_vllm_metrics_diff(
+    before_text: str | None,
+    after_text: str | None,
+    *,
+    wall_s: float,
+) -> dict[str, Any]:
+    """Compute APC, MTP, preemptions, token deltas, and effective TPS from /metrics snapshots."""
+    result: dict[str, Any] = {
+        "available": False,
+        "apc_hit_rate": None,
+        "apc_cache_hit_tokens": None,
+        "apc_cache_query_tokens": None,
+        "mtp_acceptance_rate": None,
+        "spec_decode_accepted_tokens": None,
+        "spec_decode_draft_tokens": None,
+        "num_preemptions": None,
+        "prompt_tokens": None,
+        "generation_tokens": None,
+        "effective_output_tps": None,
+    }
+    if not after_text:
+        return result
+
+    before = parse_prometheus_metrics(before_text) if before_text else {}
+    after = parse_prometheus_metrics(after_text)
+    if not after:
+        return result
+
+    result["available"] = True
+
+    def _delta(keys: Sequence[str]) -> float | None:
+        for key in keys:
+            if key in after:
+                return max(0.0, after[key] - before.get(key, 0.0))
+        return None
+
+    # APC hit rate
+    for hit_key, query_key in (
+        ("vllm:prefix_cache_hits_total", "vllm:prefix_cache_queries_total"),
+        ("vllm:gpu_prefix_cache_hits_total", "vllm:gpu_prefix_cache_queries_total"),
+        ("vllm:cache_hit_tokens_total", "vllm:prompt_tokens_total"),
+    ):
+        if hit_key in after:
+            d_hits = max(0.0, after[hit_key] - before.get(hit_key, 0.0))
+            result["apc_cache_hit_tokens"] = round(d_hits, 2)
+            if query_key in after:
+                d_queries = max(0.0, after[query_key] - before.get(query_key, 0.0))
+                result["apc_cache_query_tokens"] = round(d_queries, 2)
+                result["apc_hit_rate"] = round(d_hits / d_queries, 4) if d_queries > 0 else 0.0
+            break
+    if result["apc_hit_rate"] is None:
+        for gauge_key in ("vllm:gpu_prefix_cache_hit_rate", "vllm:prefix_cache_hit_rate"):
+            if gauge_key in after:
+                result["apc_hit_rate"] = round(after[gauge_key], 4)
+                break
+
+    # MTP / speculative decoding acceptance rate
+    d_accepted = _delta(
+        (
+            "vllm:spec_decode_num_accepted_tokens_total",
+            "vllm:spec_decode_num_accepted_tokens",
+        )
+    )
+    d_draft = _delta(
+        (
+            "vllm:spec_decode_num_draft_tokens_total",
+            "vllm:spec_decode_num_draft_tokens",
+        )
+    )
+    if d_accepted is not None:
+        result["spec_decode_accepted_tokens"] = round(d_accepted, 2)
+    if d_draft is not None:
+        result["spec_decode_draft_tokens"] = round(d_draft, 2)
+    if d_accepted is not None and d_draft is not None:
+        result["mtp_acceptance_rate"] = round(d_accepted / d_draft, 4) if d_draft > 0 else 0.0
+
+    # Preemptions
+    d_preempt = _delta(("vllm:num_preemptions_total", "vllm:num_preemptions"))
+    if d_preempt is not None:
+        result["num_preemptions"] = int(round(d_preempt))
+
+    # Prompt / generation tokens and effective output TPS
+    d_prompt = _delta(("vllm:prompt_tokens_total",))
+    d_gen = _delta(("vllm:generation_tokens_total",))
+    if d_prompt is not None:
+        result["prompt_tokens"] = int(round(d_prompt))
+    if d_gen is not None:
+        result["generation_tokens"] = int(round(d_gen))
+        if wall_s > 0:
+            result["effective_output_tps"] = round(d_gen / wall_s, 2)
+
+    return result
+
+
+def _derive_base_endpoint(endpoint_or_openai_url: str) -> str:
+    stripped = endpoint_or_openai_url.rstrip("/")
+    if stripped.endswith("/v1"):
+        stripped = stripped[:-3]
+    return stripped
+
+
+def fetch_vllm_metrics(
+    endpoint_url: str,
+    api_key: str | None = None,
+    *,
+    timeout: float = 10.0,
+    user_agent: str = DEFAULT_USER_AGENT,
+) -> str | None:
+    """Fetch raw Prometheus /metrics text from vLLM. Returns None on any error."""
+    metrics_url = f"{_derive_base_endpoint(endpoint_url)}/metrics"
+    headers = {"User-Agent": user_agent}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.get(metrics_url, headers=headers)
+            if resp.status_code == 200:
+                return resp.text
+            print(
+                f"[batch] WARNING: /metrics returned HTTP {resp.status_code}; skipping metrics snapshot.",
+                file=sys.stderr,
+            )
+    except Exception as exc:
+        print(
+            f"[batch] WARNING: Failed to fetch /metrics ({exc}); continuing safely.",
+            file=sys.stderr,
+        )
+    return None
+
+
+def check_vllm_health(
+    endpoint_url: str,
+    api_key: str | None = None,
+    *,
+    timeout: float = 10.0,
+    user_agent: str = DEFAULT_USER_AGENT,
+) -> bool:
+    """Check /v1/models readiness with explicit User-Agent and Bearer auth."""
+    models_url = f"{_derive_base_endpoint(endpoint_url)}/v1/models"
+    headers = {"User-Agent": user_agent}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.get(models_url, headers=headers)
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def terminate_process_group(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_seconds: float = 5.0,
+) -> None:
+    """Terminate a child process and its entire process group (descendants included)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    try:
+        proc.wait(timeout=grace_seconds)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+
+    try:
+        if os.name == "posix":
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def format_progress_line(
+    *,
+    done: int,
+    total: int,
+    active: int,
+    succeeded: int,
+    failed: int,
+    elapsed_s: float,
+    est_cost_usd: float | None,
+) -> str:
+    """Format the standard stderr progress line."""
+    elapsed_m = elapsed_s / 60.0
+    if est_cost_usd is not None:
+        cost_str = f"${est_cost_usd:.2f}"
+        unit_str = f"${(est_cost_usd / done):.3f}/task" if done > 0 else "n/a"
+    else:
+        cost_str = "n/a"
+        unit_str = "n/a"
+    return (
+        f"[{done}/{total} done | {active} active | {succeeded} ok / {failed} fail | "
+        f"elapsed {elapsed_m:.1f}m | est {cost_str} | {unit_str}]"
+    )
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def run_batch_pool(
+    tasks: Sequence[BatchTask],
+    *,
+    base_exec_env: Mapping[str, str],
+    output_dir: Path,
+    concurrency: int = 16,
+    task_timeout: float = 2400.0,
+    drain_timeout: float | None = None,
+    max_budget_usd: float | None = None,
+    max_consecutive_errors: int = 5,
+    progress_interval: float = 10.0,
+    health_check_interval: float = 15.0,
+    cost_fn: Callable[[], float | None] | None = None,
+    health_check_fn: Callable[[], bool] | None = None,
+    metrics_fetch_fn: Callable[[], str | None] | None = None,
+    skipped_count: int = 0,
+    total_manifest_tasks: int | None = None,
+    instance_id: str | None = None,
+    gpu_type: str | None = None,
+    cloud_type: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Execute tasks in a fixed-concurrency worker pool and write artifacts.
+
+    Returns ``(exit_code, summary_dict)``.
+    Exit code contract:
+      - 0: all dispatched tasks succeeded (and no early stop)
+      - 1: one or more tasks failed, or stopped due to budget / circuit breaker
+      - 130: interrupted by SIGINT
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir = output_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    results_path = output_dir / "results.jsonl"
+    summary_path = output_dir / "summary.json"
+
+    effective_drain_timeout = (
+        float(drain_timeout) if drain_timeout is not None else float(task_timeout)
+    )
+    total_to_run = len(tasks)
+    manifest_total = (
+        total_manifest_tasks if total_manifest_tasks is not None else (total_to_run + skipped_count)
+    )
+
+    # Capture initial /metrics snapshot (never aborts batch on failure)
+    metrics_start_text: str | None = None
+    if metrics_fetch_fn is not None:
+        try:
+            metrics_start_text = metrics_fetch_fn()
+            if metrics_start_text is not None:
+                (output_dir / "metrics_start.txt").write_text(
+                    metrics_start_text, encoding="utf-8"
+                )
+        except Exception as exc:
+            print(
+                f"[batch] WARNING: Failed to capture initial /metrics ({exc}); continuing.",
+                file=sys.stderr,
+            )
+
+    started_mono = time.monotonic()
+    started_at_iso = _utc_now_iso()
+
+    task_queue: queue.Queue[BatchTask] = queue.Queue()
+    for t in tasks:
+        task_queue.put(t)
+
+    state_lock = threading.Lock()
+    results_lock = threading.Lock()
+    stop_dispatch = threading.Event()
+    abort_running = threading.Event()
+    workers_done = threading.Event()
+
+    state: dict[str, Any] = {
+        "active": 0,
+        "done": 0,
+        "succeeded": 0,
+        "failed": 0,
+        "timed_out": 0,
+        "aborted": 0,
+        "consecutive_errors": 0,
+        "consecutive_health_failures": 0,
+        "stop_reason": None,
+        "stop_triggered_mono": None,
+        "active_procs": {},  # task_id -> subprocess.Popen
+    }
+
+    def _safe_cost() -> float | None:
+        if cost_fn is None:
+            return None
+        try:
+            val = cost_fn()
+            return float(val) if val is not None else None
+        except Exception:
+            return None
+
+    def _trigger_stop(reason: str, *, abort_active: bool = False) -> None:
+        with state_lock:
+            if state["stop_reason"] is None:
+                state["stop_reason"] = reason
+                state["stop_triggered_mono"] = time.monotonic()
+            elif abort_active and reason in ("sigint", "sigterm"):
+                state["stop_reason"] = reason
+            stop_dispatch.set()
+            if abort_active:
+                abort_running.set()
+
+    def _kill_all_active_procs() -> None:
+        with state_lock:
+            procs = list(state["active_procs"].values())
+        for proc in procs:
+            terminate_process_group(proc, grace_seconds=3.0)
+
+    def _append_result(record: dict[str, Any]) -> None:
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        with results_lock:
+            with results_path.open("a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+
+    def _worker() -> None:
+        while not stop_dispatch.is_set():
+            # Pre-dispatch budget check
+            if max_budget_usd is not None:
+                est = _safe_cost()
+                if est is not None and est >= max_budget_usd:
+                    _trigger_stop("budget_exceeded", abort_active=False)
+                    print(
+                        f"[batch] Budget limit reached (${est:.4f} >= ${max_budget_usd:.4f}); "
+                        f"stopping new dispatches and draining active tasks (up to {effective_drain_timeout:.0f}s).",
+                        file=sys.stderr,
+                    )
+                    break
+
+            try:
+                task = task_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if stop_dispatch.is_set():
+                break
+
+            stdout_log_path = logs_dir / f"{task.id}.stdout.log"
+            stderr_log_path = logs_dir / f"{task.id}.stderr.log"
+            child_env = build_task_env(base_exec_env, task.env)
+            effective_timeout = (
+                task.timeout_s if task.timeout_s is not None else float(task_timeout)
+            )
+
+            task_start_mono = time.monotonic()
+            task_started_iso = _utc_now_iso()
+            status = "failed"
+            exit_code: int | None = None
+            proc: subprocess.Popen[Any] | None = None
+
+            with state_lock:
+                state["active"] += 1
+
+            try:
+                with (
+                    stdout_log_path.open("wb") as out_f,
+                    stderr_log_path.open("wb") as err_f,
+                ):
+                    try:
+                        proc = subprocess.Popen(
+                            list(task.cmd),
+                            cwd=task.cwd,
+                            env=child_env,
+                            stdout=out_f,
+                            stderr=err_f,
+                            shell=False,
+                            start_new_session=True,
+                        )
+                    except OSError as exc:
+                        err_f.write(f"Failed to spawn command: {exc}\n".encode("utf-8"))
+                        exit_code = 127
+                        status = "spawn_error"
+                    else:
+                        with state_lock:
+                            state["active_procs"][task.id] = proc
+
+                        deadline = task_start_mono + effective_timeout
+                        while True:
+                            rc = proc.poll()
+                            if rc is not None:
+                                exit_code = int(rc)
+                                status = "ok" if exit_code == 0 else "failed"
+                                break
+
+                            if abort_running.is_set():
+                                terminate_process_group(proc, grace_seconds=3.0)
+                                rc_after = proc.poll()
+                                exit_code = int(rc_after) if rc_after is not None else -15
+                                status = "aborted"
+                                break
+
+                            if time.monotonic() >= deadline:
+                                terminate_process_group(proc, grace_seconds=3.0)
+                                exit_code = -9
+                                status = "timeout"
+                                break
+
+                            time.sleep(0.05)
+            finally:
+                task_ended_iso = _utc_now_iso()
+                wall_s = round(time.monotonic() - task_start_mono, 3)
+
+                record = {
+                    "id": task.id,
+                    "status": status,
+                    "exit_code": exit_code,
+                    "wall_s": wall_s,
+                    "started_at": task_started_iso,
+                    "ended_at": task_ended_iso,
+                    "stdout_log": str(stdout_log_path),
+                    "stderr_log": str(stderr_log_path),
+                }
+                _append_result(record)
+
+                with state_lock:
+                    state["active"] -= 1
+                    state["active_procs"].pop(task.id, None)
+                    state["done"] += 1
+                    if status == "ok":
+                        state["succeeded"] += 1
+                        state["consecutive_errors"] = 0
+                    else:
+                        state["failed"] += 1
+                        if status == "timeout":
+                            state["timed_out"] += 1
+                        elif status == "aborted":
+                            state["aborted"] += 1
+                        if status != "aborted":
+                            state["consecutive_errors"] += 1
+                            if (
+                                max_consecutive_errors > 0
+                                and state["consecutive_errors"] >= max_consecutive_errors
+                                and state["stop_reason"] is None
+                            ):
+                                state["stop_reason"] = "circuit_breaker_task_errors"
+                                state["stop_triggered_mono"] = time.monotonic()
+                                stop_dispatch.set()
+                                print(
+                                    f"[batch] Circuit breaker triggered after {state['consecutive_errors']} "
+                                    f"consecutive task failures; stopping new dispatches.",
+                                    file=sys.stderr,
+                                )
+
+    def _monitor() -> None:
+        last_progress_mono = started_mono
+        last_health_mono = started_mono
+        while not workers_done.wait(timeout=0.1):
+            now = time.monotonic()
+
+            # Real-time budget monitoring
+            if max_budget_usd is not None and not stop_dispatch.is_set():
+                est = _safe_cost()
+                if est is not None and est >= max_budget_usd:
+                    _trigger_stop("budget_exceeded", abort_active=False)
+                    print(
+                        f"[batch] Budget limit reached (${est:.4f} >= ${max_budget_usd:.4f}); "
+                        f"stopping new dispatches and draining active tasks.",
+                        file=sys.stderr,
+                    )
+
+            # Drain timeout enforcement when stopped gracefully (budget / circuit breaker)
+            with state_lock:
+                triggered_mono = state["stop_triggered_mono"]
+                has_active = state["active"] > 0
+            if (
+                stop_dispatch.is_set()
+                and not abort_running.is_set()
+                and triggered_mono is not None
+                and has_active
+                and (now - triggered_mono) >= effective_drain_timeout
+            ):
+                print(
+                    f"[batch] Drain timeout ({effective_drain_timeout:.0f}s) reached; terminating remaining active tasks.",
+                    file=sys.stderr,
+                )
+                abort_running.set()
+
+            # Periodic /v1/models health check for circuit breaker
+            if (
+                health_check_fn is not None
+                and max_consecutive_errors > 0
+                and not stop_dispatch.is_set()
+                and (now - last_health_mono) >= health_check_interval
+            ):
+                last_health_mono = now
+                ok = False
+                try:
+                    ok = bool(health_check_fn())
+                except Exception:
+                    ok = False
+                with state_lock:
+                    if ok:
+                        state["consecutive_health_failures"] = 0
+                    else:
+                        state["consecutive_health_failures"] += 1
+                        if (
+                            state["consecutive_health_failures"] >= max_consecutive_errors
+                            and state["stop_reason"] is None
+                        ):
+                            state["stop_reason"] = "circuit_breaker_health_check"
+                            state["stop_triggered_mono"] = now
+                            stop_dispatch.set()
+                            print(
+                                f"[batch] Circuit breaker triggered after {state['consecutive_health_failures']} "
+                                f"consecutive /v1/models health failures; stopping new dispatches.",
+                                file=sys.stderr,
+                            )
+
+            # Periodic progress reporting to stderr
+            if (now - last_progress_mono) >= progress_interval:
+                last_progress_mono = now
+                with state_lock:
+                    snap_done = state["done"]
+                    snap_active = state["active"]
+                    snap_ok = state["succeeded"]
+                    snap_fail = state["failed"]
+                print(
+                    format_progress_line(
+                        done=snap_done,
+                        total=total_to_run,
+                        active=snap_active,
+                        succeeded=snap_ok,
+                        failed=snap_fail,
+                        elapsed_s=now - started_mono,
+                        est_cost_usd=_safe_cost(),
+                    ),
+                    file=sys.stderr,
+                )
+
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigint = None
+    prev_sigterm = None
+
+    def _handle_sigint(_signum: int, _frame: Any) -> None:
+        print(
+            "[batch] SIGINT received; stopping new dispatches and terminating active process groups...",
+            file=sys.stderr,
+        )
+        _trigger_stop("sigint", abort_active=True)
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        print(
+            "[batch] SIGTERM received; stopping new dispatches and terminating active process groups...",
+            file=sys.stderr,
+        )
+        _trigger_stop("sigterm", abort_active=True)
+
+    if is_main_thread:
+        prev_sigint = signal.signal(signal.SIGINT, _handle_sigint)
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    worker_count = min(max(1, concurrency), max(1, total_to_run))
+    threads = [
+        threading.Thread(target=_worker, name=f"batch-worker-{i}", daemon=True)
+        for i in range(worker_count)
+    ]
+    monitor_thread = threading.Thread(target=_monitor, name="batch-monitor", daemon=True)
+
+    try:
+        for t in threads:
+            t.start()
+        monitor_thread.start()
+
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(timeout=0.1)
+    except KeyboardInterrupt:
+        _trigger_stop("sigint", abort_active=True)
+        _kill_all_active_procs()
+        for t in threads:
+            t.join(timeout=5.0)
+    finally:
+        workers_done.set()
+        monitor_thread.join(timeout=2.0)
+        _kill_all_active_procs()
+        if is_main_thread:
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+    ended_mono = time.monotonic()
+    wall_s = round(max(0.0, ended_mono - started_mono), 3)
+    ended_at_iso = _utc_now_iso()
+
+    # Capture final /metrics snapshot (never blocks Terminate)
+    metrics_end_text: str | None = None
+    if metrics_fetch_fn is not None:
+        try:
+            metrics_end_text = metrics_fetch_fn()
+            if metrics_end_text is not None:
+                (output_dir / "metrics_end.txt").write_text(
+                    metrics_end_text, encoding="utf-8"
+                )
+        except Exception as exc:
+            print(
+                f"[batch] WARNING: Failed to capture final /metrics ({exc}); continuing.",
+                file=sys.stderr,
+            )
+
+    vllm_metrics = compute_vllm_metrics_diff(
+        metrics_start_text, metrics_end_text, wall_s=wall_s
+    )
+    est_cost = _safe_cost()
+
+    with state_lock:
+        done_count = state["done"]
+        succeeded_count = state["succeeded"]
+        failed_count = state["failed"]
+        timed_out_count = state["timed_out"]
+        aborted_count = state["aborted"]
+        stop_reason = state["stop_reason"]
+
+    remaining_unstarted = max(0, total_to_run - done_count)
+    cost_per_task = (
+        round(est_cost / done_count, 6) if (est_cost is not None and done_count > 0) else None
+    )
+    cost_per_succeeded = (
+        round(est_cost / succeeded_count, 6)
+        if (est_cost is not None and succeeded_count > 0)
+        else None
+    )
+
+    # Final progress line
+    print(
+        format_progress_line(
+            done=done_count,
+            total=total_to_run,
+            active=0,
+            succeeded=succeeded_count,
+            failed=failed_count,
+            elapsed_s=wall_s,
+            est_cost_usd=est_cost,
+        ),
+        file=sys.stderr,
+    )
+
+    summary: dict[str, Any] = {
+        "started_at": started_at_iso,
+        "ended_at": ended_at_iso,
+        "wall_s": wall_s,
+        "instance_id": instance_id,
+        "gpu_type": gpu_type,
+        "cloud_type": cloud_type,
+        "concurrency": concurrency,
+        "total_manifest_tasks": manifest_total,
+        "skipped_completed": skipped_count,
+        "scheduled_tasks": total_to_run,
+        "completed_tasks": done_count,
+        "succeeded": succeeded_count,
+        "failed": failed_count,
+        "timed_out": timed_out_count,
+        "aborted": aborted_count,
+        "unstarted": remaining_unstarted,
+        "stop_reason": stop_reason or "completed",
+        "estimated_cost_usd": round(est_cost, 6) if est_cost is not None else None,
+        "cost_per_task_usd": cost_per_task,
+        "cost_per_succeeded_task_usd": cost_per_succeeded,
+        "vllm_metrics": vllm_metrics,
+    }
+
+    summary_path.write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    # Human-readable stderr summary (never contains secrets)
+    apc_str = (
+        f"{vllm_metrics['apc_hit_rate'] * 100:.2f}%"
+        if vllm_metrics["apc_hit_rate"] is not None
+        else "n/a"
+    )
+    mtp_str = (
+        f"{vllm_metrics['mtp_acceptance_rate'] * 100:.2f}%"
+        if vllm_metrics["mtp_acceptance_rate"] is not None
+        else "n/a"
+    )
+    preempt_str = (
+        str(vllm_metrics["num_preemptions"])
+        if vllm_metrics["num_preemptions"] is not None
+        else "n/a"
+    )
+    tps_str = (
+        f"{vllm_metrics['effective_output_tps']:.1f} tok/s"
+        if vllm_metrics["effective_output_tps"] is not None
+        else "n/a"
+    )
+    cost_summary = f"${est_cost:.4f}" if est_cost is not None else "n/a"
+    unit_summary = f"${cost_per_task:.4f}/task" if cost_per_task is not None else "n/a"
+    ok_unit_summary = (
+        f"${cost_per_succeeded:.4f}/ok" if cost_per_succeeded is not None else "n/a"
+    )
+    print(
+        f"[batch] Summary: stop_reason={summary['stop_reason']} | "
+        f"ok={succeeded_count}/{total_to_run} fail={failed_count} unstarted={remaining_unstarted} | "
+        f"wall={wall_s:.1f}s | APC={apc_str} MTP={mtp_str} preemptions={preempt_str} TPS={tps_str} | "
+        f"est_cost={cost_summary} ({unit_summary}, {ok_unit_summary}) | summary={summary_path}",
+        file=sys.stderr,
+    )
+
+    if stop_reason == "sigint":
+        return 130, summary
+    if stop_reason is not None or failed_count > 0 or remaining_unstarted > 0:
+        return 1, summary
+    return 0, summary

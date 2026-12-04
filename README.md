@@ -167,6 +167,42 @@ commandinfer exec --reuse -- env | grep COMMANDINFER_
 | `COMMANDINFER_MODEL` | `model.served_model_name`（未設定時は `model.id`） |
 | `COMMANDINFER_CONTEXT_BUDGET` | 有効な `vllm.max_model_len - --context-reserve`（既定余白 `4096`、`--max-model-len` 上書き対応） |
 
+### ワーカープール連続投入バッチ実行（`commandinfer batch`）
+
+大規模評価（Musubi Pack・SWE-bench 等）や大量タスクを **固定並列数（既定 16 並列）** で途切れなく投入し、予算ガード・サーキットブレーカー・レジューム・vLLM `/metrics` 自動集計・確実な Terminate までを 1 コマンドで実行できます。
+
+```bash
+# tasks.jsonl の例（1 行 1 タスク、shell=False の argv 配列）
+# {"id": "p1-r1", "cmd": ["commandagent", "--preset", "commandinfer-nvfp4-131k", "--prompt", "...", "--yes"], "cwd": "./work/p1-r1"}
+
+# 16 並列ワーカープール実行（予算上限 $3.0・5 連続失敗で自動停止・完了済みスキップ対応）
+commandinfer batch \
+  --config qwen3.8-27b-nvfp4-131k \
+  --tasks tasks.jsonl \
+  --concurrency 16 \
+  --task-timeout 2400 \
+  --max-budget-usd 3.0 \
+  --max-consecutive-errors 5 \
+  --cloud-type SECURE \
+  --output-dir ./batch_out \
+  --resume
+
+# Community Cloud（$1.69/hr）で単価最小化する場合（Network Volume 併用不可のため --no-volume を明示）
+commandinfer batch \
+  --config qwen3.8-27b-nvfp4-131k \
+  --tasks tasks.jsonl \
+  --concurrency 16 \
+  --cloud community --no-volume \
+  --max-budget-usd 2.0 \
+  --output-dir ./batch_out_comm
+```
+
+主な機能と契約:
+- **成果物（`--output-dir`）**: `results.jsonl`（排他ロック逐次追記）、`summary.json`（成否・停止理由・APC / MTP / プリエンプション回数・実効 TPS・推定単価）、`metrics_start.txt` / `metrics_end.txt`、`logs/<id>.stdout.log` / `<id>.stderr.log`。シークレットは一切出力されません。
+- **環境変数保護**: `COMMANDINFER_*` を自動注入（タスク個別 `env` による上書き不可）、`RUNPOD_API_KEY` / `HF_TOKEN` は最終段で必ず除去。
+- **安全停止・ゼロ課金ガード**: `--resume` で残タスク 0 件なら Pod を起動せず即 `exit 0`。`--max-budget-usd` からクラウド種別別レートでコンテナ側 `MAX_RUNTIME_SECONDS` も自動キャップし、正常終了・SIGINT・予算到達・サーキットブレーカー発動のどの経路でも孫プロセスグループ回収後に Pod を Terminate します（`--reuse` / `--instance-id` 指定時は非 Terminate）。
+- **終了コード**: `0`（全件成功または残 0 件）、`1`（タスク失敗・予算到達・サーキットブレーカー停止）、`2`（引数・スキーマ・`COMMUNITY`＋Volume 併用エラー）、`130`（SIGINT 中断）。
+
 ### 常駐 Pod の手動管理とベンチマーク（`up` / `status` / `down` / `bench`）
 
 複数コマンドを連続実行したい場合や手動でエンドポイントを確認したい場合は、`up` / `status` / `down` を使用します。作業終了時は必ず `down` で Terminate してください。

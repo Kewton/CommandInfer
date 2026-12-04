@@ -72,11 +72,61 @@ commandinfer exec --config qwen3.8-27b-nvfp4 --max-model-len 131072 --max-num-se
   commandagent --preset commandinfer --doctor
 ```
 
-> **注意（v0.1.3 以前を利用する場合）**: `stream = "on"` / `classifier_disable_thinking = true` 未対応の古い CommandAgent では、RunPod 外部 Proxy の 100 秒非ストリーミング HTTP 524 タイムアウトや Classifier 64 トークン上限に抵触します。詳細は「[4. 実運用上の必須注意点](#4-実運用上の必須注意点)」を参照してください。
+> **注意（v0.1.3 以前を利用する場合）**: `stream = "on"` / `classifier_disable_thinking = true` 未対応の古い CommandAgent では、RunPod 外部 Proxy の 100 秒非ストリーミング HTTP 524 タイムアウトや Classifier 64 トークン上限に抵触します。詳細は「[5. 実運用上の必須注意点](#5-実運用上の必須注意点)」を参照してください。
 
 ---
 
-## 2. 手動ライフサイクル運用（`up` / `exec --reuse` / `down`）
+## 2. 大規模並列バッチ実行（`commandinfer batch` ワーカープール）
+
+Musubi Pack や大量 Issue の一括実行など、16 並列前後で継続的にタスクを流し続けたい場合は、`commandinfer batch` を使用します。終盤のテール待ちによる GPU 遊休ロスを抑えつつ、予算ガード・サーキットブレーカー・レジューム・vLLM `/metrics` 自動集計をまとめて管理できます。
+
+### タスク定義ファイル（`tasks.jsonl`）
+
+1 行 1 JSON オブジェクトで定義します（コマンドインジェクション防止のため `cmd` は `shell=False` の argv 配列）。
+
+```jsonl
+{"id": "P1-r1", "cmd": ["commandagent", "--preset", "commandinfer-nvfp4-131k", "--prompt", "...", "--yes"], "cwd": "./runs/P1-r1", "env": {"COMMANDAGENT_COMPATIBLE_REASONING_REPLAY": "1"}}
+{"id": "P7-r1", "cmd": ["commandagent", "--preset", "commandinfer-nvfp4-131k", "--prompt", "...", "--yes"], "cwd": "./runs/P7-r1", "timeout_s": 1800}
+```
+
+- `id`（必須・一意・`[A-Za-z0-9._-]+`）、`cmd`（必須・`list[str]`）、`cwd` / `env` / `timeout_s`（任意）。
+- タスク個別 `env` は予約キー `COMMANDINFER_*` を上書きできず、`RUNPOD_API_KEY` / `HF_TOKEN` は最終段で必ず除去されます。
+
+### 実行例
+
+```bash
+# Secure Cloud（$2.69/hr）＋ 16 並列ワーカープール＋予算上限 $3.0＋レジューム
+commandinfer batch \
+  --config qwen3.8-27b-nvfp4-131k \
+  --tasks tasks.jsonl \
+  --concurrency 16 \
+  --task-timeout 2400 \
+  --max-budget-usd 3.0 \
+  --max-consecutive-errors 5 \
+  --cloud-type SECURE \
+  --context-reserve 65536 \
+  --output-dir ./batch_out \
+  --resume
+
+# Community Cloud（$1.69/hr）で単価を抑える場合（Network Volume 非対応のため --no-volume を明示）
+commandinfer batch \
+  --config qwen3.8-27b-nvfp4-131k \
+  --tasks tasks.jsonl \
+  --concurrency 16 \
+  --cloud community --no-volume \
+  --max-budget-usd 2.0 \
+  --context-reserve 65536 \
+  --output-dir ./batch_out_comm \
+  --resume
+```
+
+- **レジュームとゼロ課金ガード**: `--resume` 指定時は `{output_dir}/results.jsonl` で `exit_code == 0` の `id` をスキップし、残タスクが 0 件なら Pod を Provision せず即 `exit 0` します。
+- **成果物**: `{output_dir}/results.jsonl`, `summary.json`（APC / MTP / `num_preemptions` / 実効 TPS / 単価）, `metrics_start.txt`, `metrics_end.txt`, `logs/<id>.stdout.log`, `logs/<id>.stderr.log`。
+- **終了コード**: `0`（全件成功／残 0 件）、`1`（失敗・予算到達・サーキットブレーカー停止）、`2`（設定・スキーマ・`COMMUNITY`＋Volume 併用エラー）、`130`（SIGINT 中断）。
+
+---
+
+## 3. 手動ライフサイクル運用（`up` / `exec --reuse` / `down`）
 
 複数回の CommandAgent 実行で同じ Pod を使い回したい場合は、`up` で起動した Pod を `--reuse`（または `--instance-id`）で再利用し、作業終了後に必ず `down` で Terminate します。
 
@@ -101,7 +151,7 @@ commandinfer down
 
 ---
 
-## 3. 環境変数契約（`commandinfer exec`）
+## 4. 環境変数契約（`commandinfer exec` / `batch`）
 
 `commandinfer exec` は `configs/<model>.yaml`（および `--max-model-len` / `--max-num-seqs` 上書き値）とプロビジョニング結果から以下の 4 変数を子プロセスへ自動注入します。
 
@@ -114,7 +164,7 @@ commandinfer down
 
 ---
 
-## 4. 実運用上の必須注意点
+## 5. 実運用上の必須注意点
 
 E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md) / [eval/evaluation_report_v2.md](../eval/evaluation_report_v2.md) / [eval/evaluation_report_musubi.md](../eval/evaluation_report_musubi.md)）で確認された制約と対策を含め、実運用時に必ず押さえるべき項目です。
 
