@@ -490,6 +490,7 @@ def run_batch_pool(
     max_consecutive_errors: int = 5,
     progress_interval: float = 10.0,
     health_check_interval: float = 15.0,
+    budget_check_interval: float = 5.0,
     cost_fn: Callable[[], float | None] | None = None,
     health_check_fn: Callable[[], bool] | None = None,
     metrics_fetch_fn: Callable[[], str | None] | None = None,
@@ -727,11 +728,17 @@ def run_batch_pool(
     def _monitor() -> None:
         last_progress_mono = started_mono
         last_health_mono = started_mono
+        last_budget_mono = started_mono
         while not workers_done.wait(timeout=0.1):
             now = time.monotonic()
 
-            # Real-time budget monitoring
-            if max_budget_usd is not None and not stop_dispatch.is_set():
+            # Real-time budget monitoring (throttled to avoid hammering remote APIs)
+            if (
+                max_budget_usd is not None
+                and not stop_dispatch.is_set()
+                and (now - last_budget_mono) >= budget_check_interval
+            ):
+                last_budget_mono = now
                 est = _safe_cost()
                 if est is not None and est >= max_budget_usd:
                     _trigger_stop("budget_exceeded", abort_active=False)

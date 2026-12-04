@@ -13,12 +13,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 import batch
 import cli
 from providers.base import InstanceInfo, InstanceStatus
-from providers.runpod import get_default_hourly_rate
+from providers.runpod import RunPodProvider, get_default_hourly_rate
 
 
 class FakeBatchProvider:
@@ -723,3 +724,139 @@ def test_batch_vllm_metrics_diff_and_failure_resilience(
     )
     assert rc2 == 0
     assert fake2.terminated_ids == ["pod_batch_001"]
+
+
+def test_batch_monitor_throttles_budget_cost_checks(tmp_path: Path) -> None:
+    cost_calls = {"n": 0}
+
+    def _count_cost() -> float:
+        cost_calls["n"] += 1
+        return 0.05
+
+    tasks = [
+        batch.BatchTask(
+            id="sleep_task",
+            cmd=[sys.executable, "-c", "import time; time.sleep(0.6)"],
+        )
+    ]
+    rc, summary = batch.run_batch_pool(
+        tasks,
+        base_exec_env=dict(os.environ),
+        output_dir=tmp_path / "out_throttle",
+        concurrency=1,
+        max_budget_usd=5.0,
+        budget_check_interval=5.0,
+        progress_interval=10.0,
+        cost_fn=_count_cost,
+        health_check_fn=None,
+        metrics_fetch_fn=None,
+    )
+    assert rc == 0
+    assert summary["succeeded"] == 1
+    # Must NOT hammer cost_fn on the 0.1s monitor loop (only pre-dispatch + final summary)
+    assert cost_calls["n"] <= 3
+
+
+def test_batch_runpod_provider_graphql_429_terminates_via_rest_and_bounds_graphql_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_no_network(monkeypatch)
+    graphql_get_pod_calls = {"n": 0}
+    rest_delete_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            body = json.loads(request.content.decode("utf-8"))
+            query = body["query"]
+            if "podFindAndDeployOnDemand" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "podFindAndDeployOnDemand": {
+                                "id": "pod_e2e_429",
+                                "name": "batch-e2e",
+                                "desiredStatus": "RUNNING",
+                                "costPerHr": 2.69,
+                            }
+                        }
+                    },
+                )
+            if "GetPod" in query:
+                graphql_get_pod_calls["n"] += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "pod": {
+                                "id": "pod_e2e_429",
+                                "costPerHr": 2.69,
+                                "runtime": {"uptimeInSeconds": 60},
+                            }
+                        }
+                    },
+                )
+            if "podTerminate" in query:
+                return httpx.Response(
+                    429,
+                    json={"error": "Too Many Requests", "retryAfter": 416},
+                )
+            raise AssertionError(f"Unexpected GraphQL query: {query}")
+
+        if request.url.host == "rest.runpod.io" and request.method == "DELETE":
+            rest_delete_calls.append(request.url.path)
+            return httpx.Response(204)
+
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen3.8-27b-nvfp4"}]})
+
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    def _provider_factory(**kwargs: Any) -> RunPodProvider:
+        return RunPodProvider(
+            api_key="test-key",
+            vllm_api_key=kwargs.get("vllm_api_key"),
+            cloud_type=kwargs.get("cloud_type", "SECURE"),
+            max_runtime_seconds=kwargs.get("max_runtime_seconds"),
+            idle_timeout_seconds=kwargs.get("idle_timeout_seconds"),
+            poll_interval=0.01,
+            terminate_on_exit=False,
+            http_client=client,
+            cost_cache_ttl_seconds=60.0,
+            rest_retry_backoff_seconds=0.0,
+        )
+
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [
+            {"id": f"t{i}", "cmd": [sys.executable, "-c", "import time; time.sleep(0.15)"]}
+            for i in range(4)
+        ],
+    )
+
+    rc = cli.main(
+        [
+            "batch",
+            "--config",
+            "qwen3.8-27b-nvfp4-131k",
+            "--tasks",
+            str(tasks_file),
+            "--concurrency",
+            "2",
+            "--max-budget-usd",
+            "2.0",
+            "--no-volume",
+            "--output-dir",
+            str(tmp_path / "out_e2e_429"),
+        ],
+        provider_factory=_provider_factory,
+    )
+
+    assert rc == 0
+    # Cached get_cost_estimate + throttled _monitor must keep GraphQL GetPod calls minimal
+    assert graphql_get_pod_calls["n"] <= 1
+    # GraphQL 429 during terminate() must immediately fall back to REST DELETE /v1/pods/pod_e2e_429
+    assert rest_delete_calls == ["/v1/pods/pod_e2e_429"]

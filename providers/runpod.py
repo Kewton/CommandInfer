@@ -8,6 +8,7 @@ import logging
 import os
 import secrets
 import shlex
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -33,6 +34,7 @@ from providers.base import (
 logger = logging.getLogger(__name__)
 
 RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
+RUNPOD_REST_API_URL = "https://rest.runpod.io/v1"
 RUNPOD_PROXY_URL_TEMPLATE = "https://{pod_id}-{port}.proxy.runpod.net"
 
 try:
@@ -42,6 +44,11 @@ except importlib.metadata.PackageNotFoundError:
 
 DEFAULT_USER_AGENT = f"CommandInfer/{_PACKAGE_VERSION}"
 DEFAULT_MAX_HEALTH_AUTH_ERRORS = 3
+DEFAULT_COST_CACHE_TTL_SECONDS = 60.0
+DEFAULT_GRAPHQL_MAX_RETRIES = 2
+DEFAULT_RETRY_BACKOFF_CAP_SECONDS = 15.0
+DEFAULT_REST_TERMINATE_ATTEMPTS = 3
+DEFAULT_REST_RETRY_BACKOFF_SECONDS = 1.0
 
 GPU_TYPE_ALIASES: dict[str, str] = {
     "rtx pro 6000": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
@@ -166,8 +173,14 @@ class RunPodProvider(ComputeProvider):
         poll_interval: float = 5.0,
         terminate_on_exit: bool = True,
         api_url: str = RUNPOD_GRAPHQL_URL,
+        rest_api_url: str = RUNPOD_REST_API_URL,
         http_client: httpx.Client | None = None,
         user_agent: str = DEFAULT_USER_AGENT,
+        cost_cache_ttl_seconds: float = DEFAULT_COST_CACHE_TTL_SECONDS,
+        max_graphql_retries: int = DEFAULT_GRAPHQL_MAX_RETRIES,
+        retry_backoff_cap_seconds: float = DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
+        rest_terminate_attempts: int = DEFAULT_REST_TERMINATE_ATTEMPTS,
+        rest_retry_backoff_seconds: float = DEFAULT_REST_RETRY_BACKOFF_SECONDS,
     ) -> None:
         resolved_key = api_key or os.environ.get("RUNPOD_API_KEY")
         if not resolved_key:
@@ -183,12 +196,20 @@ class RunPodProvider(ComputeProvider):
         self._idle_timeout_seconds = idle_timeout_seconds
         self._poll_interval = poll_interval
         self._api_url = api_url
+        self._rest_api_url = rest_api_url.rstrip("/")
         self._user_agent = user_agent
+        self._cost_cache_ttl_seconds = max(0.0, float(cost_cache_ttl_seconds))
+        self._max_graphql_retries = max(0, int(max_graphql_retries))
+        self._retry_backoff_cap_seconds = max(0.0, float(retry_backoff_cap_seconds))
+        self._rest_terminate_attempts = max(1, int(rest_terminate_attempts))
+        self._rest_retry_backoff_seconds = max(0.0, float(rest_retry_backoff_seconds))
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(timeout=30.0)
 
         self._lock = threading.RLock()
         self._instances: dict[str, InstanceInfo] = {}
+        # instance_id -> (fetched_mono, base_uptime_seconds, hourly_rate_usd)
+        self._cost_cache: dict[str, tuple[float, float, float]] = {}
         self._max_runtime_timers: dict[str, threading.Timer] = {}
         self._idle_timers: dict[str, threading.Timer] = {}
         self._closed = False
@@ -196,44 +217,95 @@ class RunPodProvider(ComputeProvider):
         if terminate_on_exit:
             atexit.register(self.terminate_all)
 
-    def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _parse_retry_after_seconds(response: httpx.Response) -> float | None:
+        """Extract Retry-After delay (seconds) from HTTP header or JSON body."""
+        header_val = response.headers.get("Retry-After")
+        if header_val is not None:
+            try:
+                parsed = float(header_val.strip())
+                if parsed >= 0:
+                    return parsed
+            except ValueError:
+                pass
+        try:
+            body = response.json()
+            if isinstance(body, dict) and body.get("retryAfter") is not None:
+                parsed = float(body["retryAfter"])
+                if parsed >= 0:
+                    return parsed
+        except Exception:
+            pass
+        return None
+
+    def _graphql(
+        self,
+        query: str,
+        variables: dict[str, Any],
+        *,
+        retry_on_429: bool = True,
+    ) -> dict[str, Any]:
         """Execute a RunPod GraphQL request and return the ``data`` payload."""
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
+            "User-Agent": self._user_agent,
         }
-        try:
-            response = self._client.post(
-                self._api_url,
-                json={"query": query, "variables": variables},
-                headers=headers,
-            )
-        except httpx.HTTPError as exc:
-            raise ProviderError(f"RunPod API request failed: {exc}") from exc
+        max_attempts = (1 + self._max_graphql_retries) if retry_on_429 else 1
 
-        if response.status_code in (401, 403):
-            raise AuthenticationError(
-                f"RunPod API authentication failed (HTTP {response.status_code})."
-            )
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = self._client.post(
+                    self._api_url,
+                    json={"query": query, "variables": variables},
+                    headers=headers,
+                )
+            except httpx.HTTPError as exc:
+                raise ProviderError(f"RunPod API request failed: {exc}") from exc
 
-        try:
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise ProviderError(
-                f"RunPod API returned HTTP {response.status_code}: {response.text}"
-            ) from exc
+            if response.status_code in (401, 403):
+                raise AuthenticationError(
+                    f"RunPod API authentication failed (HTTP {response.status_code})."
+                )
 
-        payload = response.json()
-        if payload.get("errors"):
-            messages = "; ".join(
-                str(err.get("message", err)) for err in payload["errors"]
-            )
-            raise ProviderError(f"RunPod GraphQL error: {messages}")
+            if response.status_code == 429:
+                if retry_on_429 and attempt < max_attempts:
+                    raw_delay = self._parse_retry_after_seconds(response)
+                    base_delay = raw_delay if raw_delay is not None else float(2 ** (attempt - 1))
+                    delay = min(base_delay, self._retry_backoff_cap_seconds)
+                    logger.warning(
+                        "RunPod GraphQL API returned HTTP 429 (attempt %d/%d); retrying in %.2fs.",
+                        attempt,
+                        max_attempts,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise ProviderError(
+                    f"RunPod API returned HTTP 429: {response.text}"
+                )
 
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise ProviderError(f"Unexpected RunPod GraphQL response: {payload}")
-        return data
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise ProviderError(
+                    f"RunPod API returned HTTP {response.status_code}: {response.text}"
+                ) from exc
+
+            payload = response.json()
+            if payload.get("errors"):
+                messages = "; ".join(
+                    str(err.get("message", err)) for err in payload["errors"]
+                )
+                raise ProviderError(f"RunPod GraphQL error: {messages}")
+
+            data = payload.get("data")
+            if not isinstance(data, dict):
+                raise ProviderError(f"Unexpected RunPod GraphQL response: {payload}")
+            return data
+
+        raise ProviderError("RunPod GraphQL request exhausted retry attempts.")
 
     def provision(
         self,
@@ -475,15 +547,33 @@ class RunPodProvider(ComputeProvider):
             time.sleep(min(self._poll_interval, remaining))
 
     def get_cost_estimate(self, instance_id: str) -> float:
-        """Estimate cumulative USD cost using uptime and hourly rate."""
+        """Estimate cumulative USD cost using cached remote uptime + local elapsed time.
+
+        Avoids hammering RunPod's GraphQL endpoint during tight monitoring loops by
+        caching remote ``_GET_POD_QUERY`` responses for ``cost_cache_ttl_seconds``
+        (default 60s) and advancing uptime locally between refreshes.
+        """
+        now_mono = time.monotonic()
         with self._lock:
             instance = self._instances.get(instance_id)
+            cached = self._cost_cache.get(instance_id)
+
+        if cached is not None and self._cost_cache_ttl_seconds > 0:
+            fetched_mono, base_uptime, cached_rate = cached
+            age = now_mono - fetched_mono
+            if age < self._cost_cache_ttl_seconds:
+                uptime_seconds = max(0.0, base_uptime + age)
+                return round((uptime_seconds / 3600.0) * cached_rate, 6)
 
         uptime_seconds: float | None = None
         hourly_rate = instance.hourly_cost_usd if instance else 0.0
 
         try:
-            data = self._graphql(_GET_POD_QUERY, {"input": {"podId": instance_id}})
+            data = self._graphql(
+                _GET_POD_QUERY,
+                {"input": {"podId": instance_id}},
+                retry_on_429=False,
+            )
             pod = data.get("pod") or {}
             if pod.get("costPerHr") is not None:
                 hourly_rate = float(pod["costPerHr"])
@@ -492,9 +582,14 @@ class RunPodProvider(ComputeProvider):
             runtime = pod.get("runtime") or {}
             if runtime.get("uptimeInSeconds") is not None:
                 uptime_seconds = float(runtime["uptimeInSeconds"])
-        except ProviderError:
+        except ProviderError as exc:
             if instance is None:
                 raise
+            logger.warning(
+                "RunPod GraphQL cost query failed for %s (%s); using local elapsed-time estimate.",
+                instance_id,
+                exc,
+            )
 
         if uptime_seconds is None:
             if instance is None:
@@ -502,10 +597,109 @@ class RunPodProvider(ComputeProvider):
             elapsed = (datetime.now(timezone.utc) - instance.created_at).total_seconds()
             uptime_seconds = max(0.0, elapsed)
 
+        with self._lock:
+            self._cost_cache[instance_id] = (time.monotonic(), uptime_seconds, hourly_rate)
+
         return round((uptime_seconds / 3600.0) * hourly_rate, 6)
 
+    def _terminate_via_rest(self, instance_id: str) -> None:
+        """Terminate a RunPod pod via the REST API (DELETE /v1/pods/{id}).
+
+        Treats HTTP 200, 204, and 404 (already deleted) as idempotent success,
+        retries transient 429/5xx/network errors with short backoff, and performs
+        a best-effort GET verification only when DELETE outcome is ambiguous.
+        """
+        pod_url = f"{self._rest_api_url}/pods/{instance_id}"
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "User-Agent": self._user_agent,
+        }
+        last_error: str = "unknown error"
+
+        for attempt in range(1, self._rest_terminate_attempts + 1):
+            ambiguous = False
+            try:
+                response = self._client.delete(pod_url, headers=headers, timeout=15.0)
+            except httpx.HTTPError as exc:
+                last_error = f"REST DELETE network error: {exc}"
+                ambiguous = True
+                # Best-effort check if pod was already deleted despite network error
+                try:
+                    verify_resp = self._client.get(pod_url, headers=headers, timeout=10.0)
+                    if verify_resp.status_code == 404:
+                        logger.info(
+                            "REST GET confirmed RunPod instance %s is already deleted (HTTP 404).",
+                            instance_id,
+                        )
+                        return
+                except httpx.HTTPError:
+                    pass
+            else:
+                if response.status_code in (200, 204, 404):
+                    logger.info(
+                        "Terminated RunPod instance %s via REST fallback (HTTP %d).",
+                        instance_id,
+                        response.status_code,
+                    )
+                    return
+
+                if response.status_code in (401, 403):
+                    raise AuthenticationError(
+                        f"RunPod REST API authentication failed (HTTP {response.status_code})."
+                    )
+
+                last_error = f"REST DELETE returned HTTP {response.status_code}: {response.text}"
+                if response.status_code != 429 and response.status_code < 500:
+                    raise ProviderError(last_error)
+
+                if attempt < self._rest_terminate_attempts:
+                    raw_delay = (
+                        self._parse_retry_after_seconds(response)
+                        if response.status_code == 429
+                        else None
+                    )
+                    base_delay = (
+                        raw_delay
+                        if raw_delay is not None
+                        else (self._rest_retry_backoff_seconds * attempt)
+                    )
+                    delay = min(base_delay, self._retry_backoff_cap_seconds)
+                    logger.warning(
+                        "RunPod REST DELETE for %s returned HTTP %d (attempt %d/%d); retrying in %.2fs.",
+                        instance_id,
+                        response.status_code,
+                        attempt,
+                        self._rest_terminate_attempts,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+
+            if ambiguous and attempt < self._rest_terminate_attempts:
+                delay = min(
+                    self._rest_retry_backoff_seconds * attempt,
+                    self._retry_backoff_cap_seconds,
+                )
+                logger.warning(
+                    "RunPod REST DELETE for %s hit network error (attempt %d/%d); retrying in %.2fs.",
+                    instance_id,
+                    attempt,
+                    self._rest_terminate_attempts,
+                    delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+
+        raise ProviderError(last_error)
+
     def terminate(self, instance_id: str) -> None:
-        """Permanently terminate the RunPod pod (never stops/pauses)."""
+        """Permanently terminate the RunPod pod (never stops/pauses).
+
+        Attempts GraphQL ``podTerminate`` first (without waiting on 429 lockouts)
+        and immediately falls back to RunPod REST ``DELETE /v1/pods/{id}`` on any
+        non-authentication ``ProviderError``.
+        """
         with self._lock:
             self._cancel_timers(instance_id)
             instance = self._instances.get(instance_id)
@@ -514,17 +708,52 @@ class RunPodProvider(ComputeProvider):
                     return
                 instance.status = InstanceStatus.TERMINATING
 
+        graphql_error: ProviderError | None = None
         try:
-            self._graphql(_TERMINATE_POD_MUTATION, {"input": {"podId": instance_id}})
-        except ProviderError as exc:
+            self._graphql(
+                _TERMINATE_POD_MUTATION,
+                {"input": {"podId": instance_id}},
+                retry_on_429=False,
+            )
+        except AuthenticationError:
             with self._lock:
                 if instance is not None:
                     instance.status = InstanceStatus.ERROR
-            raise TerminationError(
-                f"Failed to terminate RunPod instance {instance_id}: {exc}"
-            ) from exc
+            raise
+        except ProviderError as exc:
+            graphql_error = exc
+            logger.warning(
+                "RunPod GraphQL podTerminate failed for %s (%s); falling back to REST DELETE /v1/pods/%s.",
+                instance_id,
+                exc,
+                instance_id,
+            )
+
+        if graphql_error is not None:
+            try:
+                self._terminate_via_rest(instance_id)
+            except ProviderError as rest_exc:
+                with self._lock:
+                    if instance is not None:
+                        instance.status = InstanceStatus.ERROR
+                guidance = (
+                    f"Manual cleanup required for pod {instance_id}: run "
+                    f"`python cli.py down {instance_id}` or "
+                    f"`curl -X DELETE {self._rest_api_url}/pods/{instance_id} "
+                    f'-H "Authorization: Bearer $RUNPOD_API_KEY"`.'
+                )
+                print(
+                    f"[runpod] ERROR: Failed to terminate pod {instance_id} via both GraphQL "
+                    f"({graphql_error}) and REST ({rest_exc}). {guidance}",
+                    file=sys.stderr,
+                )
+                raise TerminationError(
+                    f"Failed to terminate RunPod instance {instance_id} "
+                    f"(GraphQL: {graphql_error}; REST: {rest_exc}). {guidance}"
+                ) from rest_exc
 
         with self._lock:
+            self._cost_cache.pop(instance_id, None)
             if instance is not None:
                 instance.status = InstanceStatus.TERMINATED
 

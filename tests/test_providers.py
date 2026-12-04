@@ -14,6 +14,7 @@ from providers.base import (
     AuthenticationError,
     HealthCheckTimeoutError,
     InstanceStatus,
+    TerminationError,
     build_vllm_args,
     load_model_config,
 )
@@ -462,3 +463,201 @@ def test_wait_until_ready_recovers_after_transient_403(
 
     assert url == "https://pod_transient-8000.proxy.runpod.net"
     assert any("HTTP 403" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("graphql_status", [429, 502])
+@pytest.mark.parametrize("rest_status", [204, 404])
+def test_terminate_falls_back_to_rest_on_graphql_429_or_5xx(
+    graphql_status: int,
+    rest_status: int,
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        assert request.headers.get("User-Agent") == DEFAULT_USER_AGENT
+        assert request.headers.get("Authorization") == "Bearer test-key"
+
+        if request.url.host == "api.runpod.io":
+            if graphql_status == 429:
+                return httpx.Response(
+                    429,
+                    json={"error": "Too Many Requests", "retryAfter": 416},
+                )
+            return httpx.Response(graphql_status, text="bad gateway")
+
+        if request.url.host == "rest.runpod.io":
+            assert request.method == "DELETE"
+            assert request.url.path == "/v1/pods/pod_fallback_rest"
+            return httpx.Response(rest_status)
+
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        terminate_on_exit=False,
+        http_client=client,
+        rest_retry_backoff_seconds=0.0,
+    )
+
+    t0 = time.monotonic()
+    provider.terminate("pod_fallback_rest")
+    elapsed = time.monotonic() - t0
+
+    # Must fail over immediately without waiting for GraphQL retryAfter=416s
+    assert elapsed < 1.0
+    assert calls == [
+        ("POST", "https://api.runpod.io/graphql"),
+        ("DELETE", "https://rest.runpod.io/v1/pods/pod_fallback_rest"),
+    ]
+
+
+def test_terminate_rest_fallback_retries_transient_5xx_then_succeeds() -> None:
+    rest_statuses = iter([503, 429, 204])
+    rest_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            return httpx.Response(429, json={"error": "Too Many Requests", "retryAfter": 416})
+        if request.url.host == "rest.runpod.io":
+            rest_calls["n"] += 1
+            code = next(rest_statuses)
+            return httpx.Response(code, json={"error": "retry"} if code == 429 else None)
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        terminate_on_exit=False,
+        http_client=client,
+        rest_terminate_attempts=3,
+        rest_retry_backoff_seconds=0.0,
+        retry_backoff_cap_seconds=0.0,
+    )
+
+    provider.terminate("pod_rest_retry")
+    assert rest_calls["n"] == 3
+
+
+def test_terminate_raises_with_actionable_guidance_when_both_graphql_and_rest_fail(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            return httpx.Response(429, json={"error": "Too Many Requests", "retryAfter": 416})
+        if request.url.host == "rest.runpod.io":
+            return httpx.Response(503, text="service unavailable")
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        terminate_on_exit=False,
+        http_client=client,
+        rest_terminate_attempts=2,
+        rest_retry_backoff_seconds=0.0,
+    )
+
+    with pytest.raises(TerminationError) as exc_info:
+        provider.terminate("pod_orphan_999")
+
+    msg = str(exc_info.value)
+    assert "pod_orphan_999" in msg
+    assert "cli.py down pod_orphan_999" in msg
+    assert "/pods/pod_orphan_999" in msg
+
+    err = capsys.readouterr().err
+    assert "pod_orphan_999" in err
+    assert "cli.py down pod_orphan_999" in err
+
+
+def test_get_cost_estimate_caches_graphql_calls_within_ttl() -> None:
+    get_pod_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "podFindAndDeployOnDemand" in body["query"]:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "podFindAndDeployOnDemand": {
+                            "id": "pod_cache_1",
+                            "name": "cache",
+                            "desiredStatus": "RUNNING",
+                            "costPerHr": 2.69,
+                        }
+                    }
+                },
+            )
+        if "GetPod" in body["query"]:
+            get_pod_calls["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "pod": {
+                            "id": "pod_cache_1",
+                            "costPerHr": 2.69,
+                            "runtime": {"uptimeInSeconds": 3600},
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected query: {body['query']}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        max_runtime_seconds=None,
+        terminate_on_exit=False,
+        http_client=client,
+        cost_cache_ttl_seconds=60.0,
+    )
+    inst = provider.provision("RTX PRO 6000 Blackwell", "qwen3.8-27b-nvfp4")
+
+    # Call get_cost_estimate 50 times in a tight loop -> must only hit GraphQL ONCE
+    costs = [provider.get_cost_estimate(inst.instance_id) for _ in range(50)]
+    assert get_pod_calls["n"] == 1
+    assert all(c >= 2.69 for c in costs)
+
+
+def test_graphql_bounded_retry_on_429_respects_backoff_cap() -> None:
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "416"},
+                json={"error": "Too Many Requests", "retryAfter": 416},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "pod": {
+                        "id": "pod_ok",
+                        "costPerHr": 1.0,
+                        "runtime": {"uptimeInSeconds": 60},
+                    }
+                }
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        terminate_on_exit=False,
+        http_client=client,
+        max_graphql_retries=2,
+        retry_backoff_cap_seconds=0.01,
+    )
+
+    t0 = time.monotonic()
+    data = provider._graphql("query GetPod { pod { id } }", {})
+    assert time.monotonic() - t0 < 1.0
+    assert attempts["n"] == 2
+    assert data["pod"]["id"] == "pod_ok"
