@@ -82,19 +82,25 @@ CommandInfer/
 │   ├── evaluation_report_v2.md         # v2 実機 E2E 評価レポート（12/12 PASS・>100s SSE 実証）
 │   ├── evaluation_plan_musubi.md       # Musubi Pack 131k 評価計画
 │   └── evaluation_report_musubi.md     # Musubi Pack 131k 実機 E2E 評価レポート
-├── cli.py                              # CLI エントリポイント（up / exec / status / down / bench）
+├── batch.py                            # ワーカープール並列バッチランナー（Docker 並列制御・自動掃除付き）
+├── cli.py                              # CLI エントリポイント（up / exec / batch / status / down / bench）
 ├── docs/
-│   └── commandagent-integration.md     # CommandAgent 連携ガイド
+│   ├── commandagent-integration.md     # CommandAgent 連携ガイド
+│   └── swebench-evaluation.md          # SWE-bench 評価ガイド（Host vs Docker コンテナ実行モード）
 ├── examples/
 │   └── commandagent/config.toml        # CommandAgent 用 preset テンプレート
 ├── scripts/
-│   └── download_models.py              # Network Volume へのモデル事前ダウンロードスクリプト
+│   ├── download_models.py              # Network Volume へのモデル事前ダウンロードスクリプト
+│   ├── swebench_eval.py                # SWE-bench 評価パイプライン CLI（prepare / pull / score / compare / cleanup）
+│   └── swebench_task_runner.py         # SWE-bench タスクランナー（Docker conda testbed / Host 両モード）
 ├── tests/                              # ユニットテスト
+│   ├── test_batch.py
 │   ├── test_providers.py
 │   ├── test_runtime.py
 │   ├── test_cli.py
 │   ├── test_benchmarks.py
-│   └── test_download_models.py
+│   ├── test_download_models.py
+│   └── test_swebench.py
 ├── pyproject.toml
 └── LICENSE
 ```
@@ -156,6 +162,7 @@ python3 scripts/download_models.py --config qwen4-35b-a3b-fp8 --dry-run
 | サブコマンド | 概要 |
 | :--- | :--- |
 | `commandinfer exec` | オンデマンド起動 → `COMMANDINFER_*` 環境変数注入 → 任意コマンド実行 → 終了／中断時に必ず Terminate（`--reuse` / `--instance-id` で既存 Pod 再利用可、`--max-model-len` / `--max-num-seqs` 上書き対応） |
+| `commandinfer batch` | JSONL タスク群を固定並列ワーカープール（`--concurrency` / `--docker-concurrency`）で連続実行し、予算ガード・サーキットブレーカー・`/metrics` 差分集計・Docker 残存コンテナ掃除・自動 Terminate を一括管理 |
 | `commandinfer up` | GPU Pod を起動し `/v1/models` の準備完了まで待機、ローカル状態ファイル（`.commandinfer/instances.json`）に記録（`--max-model-len` / `--max-num-seqs` 上書き対応） |
 | `commandinfer status` | 追跡中 Pod の GPU 種別・推定累積コスト・OpenAI 互換 URL を表示 |
 | `commandinfer down` | 指定した Pod（1 台のみ追跡中なら ID 省略可、または `--all` で全件）を永久 Terminate（Stop しない）して状態から削除 |
@@ -225,6 +232,7 @@ commandinfer batch \
 - **成果物（`--output-dir`）**: `results.jsonl`（排他ロック逐次追記）、`summary.json`（成否・停止理由・APC / MTP / プリエンプション回数・実効 TPS・推定単価）、`metrics_start.txt` / `metrics_end.txt`、`logs/<id>.stdout.log` / `<id>.stderr.log`。シークレットは一切出力されません。
 - **環境変数保護**: `COMMANDINFER_*` を自動注入（タスク個別 `env` による上書き不可）、`RUNPOD_API_KEY` / `HF_TOKEN` は最終段で必ず除去。
 - **安全停止・ゼロ課金ガード**: `--resume` で残タスク 0 件なら Pod を起動せず即 `exit 0`。`--max-budget-usd` からクラウド種別別レートでコンテナ側 `MAX_RUNTIME_SECONDS` も自動キャップし、正常終了・SIGINT・予算到達・サーキットブレーカー発動のどの経路でも孫プロセスグループ回収後に Pod を Terminate します（`--reuse` / `--instance-id` 指定時は非 Terminate）。
+- **Docker 実行モード（SWE-bench `conda testbed` 等）**: タスク定義に `"mode": "docker"` を指定し、`--docker-concurrency <N>` でローカル Docker の並列数を `--concurrency` と独立に制御できます。バッチ終了時には `COMMANDINFER_BATCH_ID` ラベルで残存コンテナを自動掃除し、`summary.json` に `docker_cleanup.unstopped_containers` を記録します。Host vs Docker の再現手順は [docs/swebench-evaluation.md](docs/swebench-evaluation.md) を参照してください。
 - **終了コード**: `0`（全件成功または残 0 件）、`1`（タスク失敗・予算到達・サーキットブレーカー停止）、`2`（引数・スキーマ・`COMMUNITY`＋Volume 併用エラー）、`130`（SIGINT 中断）。
 
 ### 常駐 Pod の手動管理とベンチマーク（`up` / `status` / `down` / `bench`）

@@ -16,6 +16,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -34,6 +35,8 @@ from providers.runpod import DEFAULT_USER_AGENT, get_default_hourly_rate
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
 RESERVED_ENV_PREFIX = "COMMANDINFER_"
+DOCKER_BATCH_LABEL = "commandinfer.batch_id"
+VALID_TASK_MODES = ("host", "docker")
 
 _METRIC_LINE_RE = re.compile(
     r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(?P<value>[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)$"
@@ -53,6 +56,111 @@ class BatchTask:
     cwd: str | None = None
     env: dict[str, str] | None = None
     timeout_s: float | None = None
+    mode: str | None = None
+
+
+def is_docker_task(task: BatchTask) -> bool:
+    """Return True if a batch task runs inside a Docker container."""
+    if task.mode == "docker":
+        return True
+    if task.mode == "host":
+        return False
+    if not task.cmd:
+        return False
+    exe_name = Path(task.cmd[0]).name
+    if exe_name == "docker":
+        return True
+    for idx, arg in enumerate(task.cmd):
+        if arg == "--mode=docker":
+            return True
+        if arg == "--mode" and idx + 1 < len(task.cmd) and task.cmd[idx + 1] == "docker":
+            return True
+    return False
+
+
+def generate_batch_id() -> str:
+    """Generate a unique batch identifier used for Docker container labeling/cleanup."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"ci-{stamp}-{secrets.token_hex(4)}"
+
+
+def cleanup_batch_docker_containers(
+    batch_id: str,
+    *,
+    docker_bin: str = "docker",
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Force-remove any leftover Docker containers labeled with ``commandinfer.batch_id``.
+
+    Never raises so pod termination is never blocked if Docker is unavailable.
+    """
+    label_filter = f"label={DOCKER_BATCH_LABEL}={batch_id}"
+    try:
+        listed = subprocess.run(
+            [docker_bin, "ps", "-aq", "--filter", label_filter],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "batch_id": batch_id,
+            "swept_container_ids": [],
+            "unstopped_containers": None,
+            "error": str(exc),
+        }
+
+    if listed.returncode != 0:
+        return {
+            "batch_id": batch_id,
+            "swept_container_ids": [],
+            "unstopped_containers": None,
+            "error": listed.stderr.strip() or f"docker ps exited {listed.returncode}",
+        }
+
+    container_ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    rm_error: str | None = None
+    if container_ids:
+        try:
+            removed = subprocess.run(
+                [docker_bin, "rm", "-f", *container_ids],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if removed.returncode != 0:
+                rm_error = removed.stderr.strip() or f"docker rm -f exited {removed.returncode}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            rm_error = str(exc)
+
+    try:
+        running = subprocess.run(
+            [docker_bin, "ps", "-q", "--filter", label_filter],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if running.returncode == 0:
+            remaining = [line.strip() for line in running.stdout.splitlines() if line.strip()]
+            unstopped: int | None = len(remaining)
+        else:
+            unstopped = None
+            if rm_error is None:
+                rm_error = running.stderr.strip() or f"docker ps exited {running.returncode}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        unstopped = None
+        if rm_error is None:
+            rm_error = str(exc)
+
+    return {
+        "batch_id": batch_id,
+        "swept_container_ids": container_ids,
+        "unstopped_containers": unstopped,
+        "error": rm_error,
+    }
 
 
 def load_batch_tasks(tasks_path: Path) -> list[BatchTask]:
@@ -140,6 +248,15 @@ def load_batch_tasks(tasks_path: Path) -> list[BatchTask]:
                     )
                 validated_timeout = float(timeout_s)
 
+            mode = obj.get("mode")
+            validated_mode: str | None = None
+            if mode is not None:
+                if not isinstance(mode, str) or mode.strip().lower() not in VALID_TASK_MODES:
+                    raise BatchConfigError(
+                        f"{tasks_path}:{lineno}: 'mode' must be one of {VALID_TASK_MODES} if provided"
+                    )
+                validated_mode = mode.strip().lower()
+
             tasks.append(
                 BatchTask(
                     id=task_id,
@@ -147,6 +264,7 @@ def load_batch_tasks(tasks_path: Path) -> list[BatchTask]:
                     cwd=cwd,
                     env=validated_env,
                     timeout_s=validated_timeout,
+                    mode=validated_mode,
                 )
             )
 
@@ -484,6 +602,7 @@ def run_batch_pool(
     base_exec_env: Mapping[str, str],
     output_dir: Path,
     concurrency: int = 16,
+    docker_concurrency: int | None = None,
     task_timeout: float = 2400.0,
     drain_timeout: float | None = None,
     max_budget_usd: float | None = None,
@@ -491,9 +610,12 @@ def run_batch_pool(
     progress_interval: float = 10.0,
     health_check_interval: float = 15.0,
     budget_check_interval: float = 5.0,
+    terminate_grace_seconds: float = 5.0,
     cost_fn: Callable[[], float | None] | None = None,
     health_check_fn: Callable[[], bool] | None = None,
     metrics_fetch_fn: Callable[[], str | None] | None = None,
+    docker_cleanup_fn: Callable[[str], dict[str, Any]] | None = None,
+    batch_id: str | None = None,
     skipped_count: int = 0,
     total_manifest_tasks: int | None = None,
     instance_id: str | None = None,
@@ -517,6 +639,16 @@ def run_batch_pool(
     effective_drain_timeout = (
         float(drain_timeout) if drain_timeout is not None else float(task_timeout)
     )
+    effective_batch_id = batch_id or generate_batch_id()
+    effective_base_env = dict(base_exec_env)
+    effective_base_env["COMMANDINFER_BATCH_ID"] = effective_batch_id
+
+    has_docker_tasks = any(is_docker_task(t) for t in tasks)
+    all_docker_tasks = bool(tasks) and all(is_docker_task(t) for t in tasks)
+    docker_sem = (
+        threading.Semaphore(docker_concurrency) if docker_concurrency is not None else None
+    )
+
     total_to_run = len(tasks)
     manifest_total = (
         total_manifest_tasks if total_manifest_tasks is not None else (total_to_run + skipped_count)
@@ -588,7 +720,7 @@ def run_batch_pool(
         with state_lock:
             procs = list(state["active_procs"].values())
         for proc in procs:
-            terminate_process_group(proc, grace_seconds=3.0)
+            terminate_process_group(proc, grace_seconds=terminate_grace_seconds)
 
     def _append_result(record: dict[str, Any]) -> None:
         line = json.dumps(record, ensure_ascii=False) + "\n"
@@ -619,9 +751,19 @@ def run_batch_pool(
             if stop_dispatch.is_set():
                 break
 
+            needs_docker_slot = docker_sem is not None and is_docker_task(task)
+            docker_slot_acquired = False
+            if needs_docker_slot and docker_sem is not None:
+                while not stop_dispatch.is_set():
+                    if docker_sem.acquire(timeout=0.1):
+                        docker_slot_acquired = True
+                        break
+                if not docker_slot_acquired:
+                    break
+
             stdout_log_path = logs_dir / f"{task.id}.stdout.log"
             stderr_log_path = logs_dir / f"{task.id}.stderr.log"
-            child_env = build_task_env(base_exec_env, task.env)
+            child_env = build_task_env(effective_base_env, task.env)
             effective_timeout = (
                 task.timeout_s if task.timeout_s is not None else float(task_timeout)
             )
@@ -667,20 +809,26 @@ def run_batch_pool(
                                 break
 
                             if abort_running.is_set():
-                                terminate_process_group(proc, grace_seconds=3.0)
+                                terminate_process_group(
+                                    proc, grace_seconds=terminate_grace_seconds
+                                )
                                 rc_after = proc.poll()
                                 exit_code = int(rc_after) if rc_after is not None else -15
                                 status = "aborted"
                                 break
 
                             if time.monotonic() >= deadline:
-                                terminate_process_group(proc, grace_seconds=3.0)
+                                terminate_process_group(
+                                    proc, grace_seconds=terminate_grace_seconds
+                                )
                                 exit_code = -9
                                 status = "timeout"
                                 break
 
                             time.sleep(0.05)
             finally:
+                if docker_slot_acquired and docker_sem is not None:
+                    docker_sem.release()
                 task_ended_iso = _utc_now_iso()
                 wall_s = round(time.monotonic() - task_start_mono, 3)
 
@@ -840,11 +988,14 @@ def run_batch_pool(
         prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
 
     worker_count = min(max(1, concurrency), max(1, total_to_run))
+    if all_docker_tasks and docker_concurrency is not None:
+        worker_count = min(worker_count, max(1, docker_concurrency))
     threads = [
         threading.Thread(target=_worker, name=f"batch-worker-{i}", daemon=True)
         for i in range(worker_count)
     ]
     monitor_thread = threading.Thread(target=_monitor, name="batch-monitor", daemon=True)
+    docker_cleanup_result: dict[str, Any] | None = None
 
     try:
         for t in threads:
@@ -863,6 +1014,30 @@ def run_batch_pool(
         workers_done.set()
         monitor_thread.join(timeout=2.0)
         _kill_all_active_procs()
+        if docker_cleanup_fn is not None or has_docker_tasks or docker_concurrency is not None:
+            cleaner = docker_cleanup_fn or cleanup_batch_docker_containers
+            try:
+                docker_cleanup_result = cleaner(effective_batch_id)
+            except Exception as exc:
+                docker_cleanup_result = {
+                    "batch_id": effective_batch_id,
+                    "swept_container_ids": [],
+                    "unstopped_containers": None,
+                    "error": str(exc),
+                }
+            swept = docker_cleanup_result.get("swept_container_ids") or []
+            unstopped = docker_cleanup_result.get("unstopped_containers")
+            if swept:
+                print(
+                    f"[batch] Swept {len(swept)} leftover Docker container(s) for batch {effective_batch_id}: "
+                    f"{', '.join(str(cid) for cid in swept)}",
+                    file=sys.stderr,
+                )
+            if unstopped not in (None, 0):
+                print(
+                    f"[batch] WARNING: {unstopped} Docker container(s) still running for batch {effective_batch_id}!",
+                    file=sys.stderr,
+                )
         if is_main_thread:
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)
@@ -926,6 +1101,7 @@ def run_batch_pool(
     )
 
     summary: dict[str, Any] = {
+        "batch_id": effective_batch_id,
         "started_at": started_at_iso,
         "ended_at": ended_at_iso,
         "wall_s": wall_s,
@@ -933,6 +1109,7 @@ def run_batch_pool(
         "gpu_type": gpu_type,
         "cloud_type": cloud_type,
         "concurrency": concurrency,
+        "docker_concurrency": docker_concurrency,
         "total_manifest_tasks": manifest_total,
         "skipped_completed": skipped_count,
         "scheduled_tasks": total_to_run,
@@ -947,6 +1124,7 @@ def run_batch_pool(
         "cost_per_task_usd": cost_per_task,
         "cost_per_succeeded_task_usd": cost_per_succeeded,
         "vllm_metrics": vllm_metrics,
+        "docker_cleanup": docker_cleanup_result,
     }
 
     summary_path.write_text(
@@ -980,11 +1158,17 @@ def run_batch_pool(
     ok_unit_summary = (
         f"${cost_per_succeeded:.4f}/ok" if cost_per_succeeded is not None else "n/a"
     )
+    docker_summary = ""
+    if docker_cleanup_result is not None:
+        unstopped = docker_cleanup_result.get("unstopped_containers")
+        swept_n = len(docker_cleanup_result.get("swept_container_ids") or [])
+        unstopped_str = str(unstopped) if unstopped is not None else "n/a"
+        docker_summary = f" | docker_swept={swept_n} unstopped_containers={unstopped_str}"
     print(
         f"[batch] Summary: stop_reason={summary['stop_reason']} | "
         f"ok={succeeded_count}/{total_to_run} fail={failed_count} unstarted={remaining_unstarted} | "
         f"wall={wall_s:.1f}s | APC={apc_str} MTP={mtp_str} preemptions={preempt_str} TPS={tps_str} | "
-        f"est_cost={cost_summary} ({unit_summary}, {ok_unit_summary}) | summary={summary_path}",
+        f"est_cost={cost_summary} ({unit_summary}, {ok_unit_summary}){docker_summary} | summary={summary_path}",
         file=sys.stderr,
     )
 

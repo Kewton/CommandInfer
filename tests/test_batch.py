@@ -860,3 +860,159 @@ def test_batch_runpod_provider_graphql_429_terminates_via_rest_and_bounds_graphq
     assert graphql_get_pod_calls["n"] <= 1
     # GraphQL 429 during terminate() must immediately fall back to REST DELETE /v1/pods/pod_e2e_429
     assert rest_delete_calls == ["/v1/pods/pod_e2e_429"]
+
+
+def test_batch_task_mode_validation_and_docker_detection(tmp_path: Path) -> None:
+    good = _write_tasks(
+        tmp_path / "good_modes.jsonl",
+        [
+            {"id": "h1", "mode": "host", "cmd": [sys.executable, "-c", "pass"]},
+            {"id": "d1", "mode": "docker", "cmd": [sys.executable, "-c", "pass"]},
+            {"id": "d2", "cmd": ["docker", "run", "alpine", "true"]},
+            {"id": "d3", "cmd": [sys.executable, "runner.py", "--mode", "docker"]},
+            {"id": "h2", "cmd": [sys.executable, "runner.py", "--mode", "host"]},
+        ],
+    )
+    loaded = batch.load_batch_tasks(good)
+    assert [batch.is_docker_task(t) for t in loaded] == [False, True, True, True, False]
+
+    bad = _write_tasks(
+        tmp_path / "bad_mode.jsonl",
+        [{"id": "x1", "mode": "kubernetes", "cmd": [sys.executable, "-c", "pass"]}],
+    )
+    with pytest.raises(batch.BatchConfigError, match="mode"):
+        batch.load_batch_tasks(bad)
+
+
+def test_batch_docker_concurrency_caps_concurrent_docker_tasks_and_injects_batch_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_no_network(monkeypatch)
+    active_dir = tmp_path / "active"
+    active_dir.mkdir()
+    peak_file = tmp_path / "peaks.jsonl"
+    batch_ids_file = tmp_path / "batch_ids.txt"
+
+    # Each docker task creates a marker file, records concurrent marker count, sleeps briefly, removes marker
+    worker_script = (
+        "import json, os, pathlib, time\n"
+        f"active_dir = pathlib.Path({str(active_dir)!r})\n"
+        f"peak_file = pathlib.Path({str(peak_file)!r})\n"
+        f"bid_file = pathlib.Path({str(batch_ids_file)!r})\n"
+        "tid = os.environ['TASK_TAG']\n"
+        "marker = active_dir / f'{tid}.lock'\n"
+        "marker.write_text('1')\n"
+        "time.sleep(0.15)\n"
+        "cnt = len(list(active_dir.glob('*.lock')))\n"
+        "with peak_file.open('a') as f:\n"
+        "    f.write(json.dumps({'id': tid, 'concurrent': cnt}) + '\\n')\n"
+        "with bid_file.open('a') as f:\n"
+        "    f.write(os.environ.get('COMMANDINFER_BATCH_ID', '') + '\\n')\n"
+        "time.sleep(0.15)\n"
+        "marker.unlink(missing_ok=True)\n"
+    )
+
+    tasks_file = _write_tasks(
+        tmp_path / "docker_tasks.jsonl",
+        [
+            {
+                "id": f"dk-{i}",
+                "mode": "docker",
+                "cmd": [sys.executable, "-c", worker_script],
+                "env": {
+                    "TASK_TAG": f"dk-{i}",
+                    # Attempt to spoof COMMANDINFER_BATCH_ID (must be blocked)
+                    "COMMANDINFER_BATCH_ID": "spoofed-batch-id",
+                },
+            }
+            for i in range(6)
+        ],
+    )
+
+    cleanup_calls: list[str] = []
+
+    def _fake_cleanup(bid: str) -> dict[str, Any]:
+        cleanup_calls.append(bid)
+        return {
+            "batch_id": bid,
+            "swept_container_ids": [],
+            "unstopped_containers": 0,
+            "error": None,
+        }
+
+    monkeypatch.setattr(batch, "cleanup_batch_docker_containers", _fake_cleanup)
+    fake = FakeBatchProvider(cost_usd=0.20)
+    out_dir = tmp_path / "out_docker_cap"
+
+    rc = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--concurrency",
+            "6",
+            "--docker-concurrency",
+            "2",
+            "--output-dir",
+            str(out_dir),
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert fake.terminated_ids == ["pod_batch_001"]
+
+    peaks = [json.loads(line)["concurrent"] for line in peak_file.read_text().splitlines() if line.strip()]
+    assert len(peaks) == 6
+    assert max(peaks) <= 2
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    bid = summary["batch_id"]
+    assert bid.startswith("ci-")
+    assert summary["docker_concurrency"] == 2
+    assert summary["docker_cleanup"]["unstopped_containers"] == 0
+    assert cleanup_calls == [bid]
+
+    seen_bids = {line.strip() for line in batch_ids_file.read_text().splitlines() if line.strip()}
+    assert seen_bids == {bid}
+
+
+def test_cleanup_batch_docker_containers_sweeps_leaked_and_handles_missing_docker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    class _FakeCompleted:
+        def __init__(self, rc: int = 0, stdout: str = "", stderr: str = "") -> None:
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> _FakeCompleted:
+        calls.append(list(cmd))
+        if cmd[:3] == ["docker", "ps", "-aq"]:
+            return _FakeCompleted(0, stdout="abc123\ndef456\n")
+        if cmd[:3] == ["docker", "rm", "-f"]:
+            return _FakeCompleted(0, stdout="abc123\ndef456\n")
+        if cmd[:3] == ["docker", "ps", "-q"]:
+            return _FakeCompleted(0, stdout="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(batch.subprocess, "run", _fake_run)
+    res = batch.cleanup_batch_docker_containers("ci-test-123")
+    assert res["batch_id"] == "ci-test-123"
+    assert res["swept_container_ids"] == ["abc123", "def456"]
+    assert res["unstopped_containers"] == 0
+    assert res["error"] is None
+    assert calls[1] == ["docker", "rm", "-f", "abc123", "def456"]
+
+    # Missing docker binary must degrade safely without raising
+    def _missing_docker(*_a: Any, **_kw: Any) -> Any:
+        raise FileNotFoundError("docker not found")
+
+    monkeypatch.setattr(batch.subprocess, "run", _missing_docker)
+    err_res = batch.cleanup_batch_docker_containers("ci-test-456")
+    assert err_res["swept_container_ids"] == []
+    assert err_res["unstopped_containers"] is None
+    assert "docker not found" in (err_res["error"] or "")
+

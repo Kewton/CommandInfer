@@ -441,6 +441,7 @@ def cmd_batch(
             base_exec_env=base_exec_env,
             output_dir=output_dir,
             concurrency=args.concurrency,
+            docker_concurrency=args.docker_concurrency,
             task_timeout=float(args.task_timeout),
             drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
             max_budget_usd=args.max_budget_usd,
@@ -515,6 +516,7 @@ def cmd_batch(
             base_exec_env=base_exec_env,
             output_dir=output_dir,
             concurrency=args.concurrency,
+            docker_concurrency=args.docker_concurrency,
             task_timeout=float(args.task_timeout),
             drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
             max_budget_usd=args.max_budget_usd,
@@ -869,13 +871,22 @@ def build_parser() -> argparse.ArgumentParser:
     batch_parser.add_argument(
         "--tasks",
         required=True,
-        help="Path to JSONL task manifest (each line: {id, cmd, cwd?, env?, timeout_s?}).",
+        help="Path to JSONL task manifest (each line: {id, cmd, cwd?, env?, timeout_s?, mode?}).",
     )
     batch_parser.add_argument(
         "--concurrency",
         type=_positive_int,
         default=16,
         help="Maximum number of concurrent worker slots (default: 16).",
+    )
+    batch_parser.add_argument(
+        "--docker-concurrency",
+        type=_positive_int,
+        default=None,
+        help=(
+            "Optional concurrency cap for Docker-mode tasks (accounts for macOS Docker Desktop "
+            "CPU/RAM limits independently of --concurrency)."
+        ),
     )
     batch_parser.add_argument(
         "--task-timeout",

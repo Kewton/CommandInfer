@@ -1,0 +1,838 @@
+#!/usr/bin/env python3
+"""End-to-end SWE-bench evaluation pipeline helper for CommandInfer (Host & Docker modes).
+
+Subcommands:
+    prepare   Generate prompts, CommandAgent config.toml, and an Issue #9/#12 compliant tasks.jsonl.
+    pull      Pre-pull official per-instance SWE-bench linux/amd64 Docker images in parallel.
+    score     Assemble predictions.jsonl from extracted patches and run swebench.harness.run_evaluation.
+    compare   Compare Host vs. Docker (or multi-model) batch summaries and official SWE-bench results.
+    cleanup   Inspect and force-remove any leftover CommandInfer-managed SWE-bench containers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.swebench_task_runner import (  # noqa: E402
+    DEFAULT_PLATFORM,
+    DOCKER_BATCH_LABEL,
+    MANAGED_BY_LABEL,
+    derive_swebench_image,
+)
+
+RUNNER_SCRIPT = REPO_ROOT / "scripts" / "swebench_task_runner.py"
+DEFAULT_PRESET = "commandinfer-swebench"
+
+
+def render_config_toml(
+    *,
+    preset: str = DEFAULT_PRESET,
+    context_budget: int = 65536,
+    num_predict: int = 16384,
+    chat_timeout_secs: int = 600,
+) -> str:
+    """Render a CommandAgent config.toml preset referencing COMMANDINFER_* env vars."""
+    return (
+        f"[preset.{preset}]\n"
+        'provider = "openai-compatible"\n'
+        'base_url = "${COMMANDINFER_BASE_URL}"\n'
+        'api_key_env = "COMMANDINFER_API_KEY"\n'
+        'model = "${COMMANDINFER_MODEL}"\n'
+        f"context_budget = {int(context_budget)}\n"
+        'api = "chat_completions"\n'
+        'tool_protocol = "native"\n'
+        'stream = "on"\n'
+        "classifier_disable_thinking = true\n"
+        "compatible_reasoning_replay = true\n"
+        f"num_predict = {int(num_predict)}\n"
+        f"chat_timeout_secs = {int(chat_timeout_secs)}\n"
+    )
+
+
+def build_issue_prompt(item: Mapping[str, Any], *, mode: str = "host") -> str:
+    """Build a leakage-free SWE-bench problem prompt from a dataset record."""
+    env_hint = (
+        "- You are running inside the repository's preconfigured test environment (`conda testbed` on PATH). "
+        "Run targeted tests to verify your diagnosis and fix.\n"
+        if mode == "docker"
+        else ""
+    )
+    return (
+        "You are fixing a real bug/issue in this repository.\n"
+        "Instructions:\n"
+        "- Explore the repository to locate the root cause and all affected files.\n"
+        f"{env_hint}"
+        "- Apply minimal, accurate edits directly to the working tree to resolve the issue.\n"
+        "- Do NOT run `git commit` or `git reset`; leave your final changes as unstaged modifications in the working tree.\n"
+        "- Do NOT edit files outside this repository.\n\n"
+        f"Repository: {item['repo']}\n"
+        f"Base commit: {item['base_commit']}\n\n"
+        "Issue description:\n"
+        f"{item['problem_statement']}\n"
+    )
+
+
+def load_dataset_items(
+    dataset_path: Path,
+    *,
+    instance_ids: Sequence[str] | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Load SWE-bench dataset items from JSONL with optional ID/limit filtering."""
+    if not dataset_path.is_file():
+        raise FileNotFoundError(f"Dataset file not found: {dataset_path}")
+
+    items: list[dict[str, Any]] = []
+    with dataset_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            items.append(json.loads(stripped))
+
+    if instance_ids:
+        wanted = [iid.strip() for iid in instance_ids if iid.strip()]
+        by_id = {str(it["instance_id"]): it for it in items}
+        missing = [iid for iid in wanted if iid not in by_id]
+        if missing:
+            raise ValueError(
+                f"Requested instance_id(s) not found in {dataset_path}: {', '.join(missing)}"
+            )
+        items = [by_id[iid] for iid in wanted]
+
+    if limit is not None:
+        if limit <= 0:
+            raise ValueError(f"--limit must be positive, got {limit}")
+        items = items[:limit]
+
+    if not items:
+        raise ValueError(f"No dataset items selected from {dataset_path}")
+    return items
+
+
+def resolve_instance_image(item: Mapping[str, Any], *, arch: str = "x86_64") -> str:
+    """Resolve the Docker image for a SWE-bench item (prefers explicit 'image' field)."""
+    explicit = item.get("image")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    return derive_swebench_image(str(item["instance_id"]), arch=arch)
+
+
+def prepare_run(
+    *,
+    dataset_path: Path,
+    mode: str,
+    eval_root: Path,
+    run_name: str,
+    commandagent_bin: Path,
+    worktrees_dir: Path | None = None,
+    mount_worktree: bool = False,
+    preset: str = DEFAULT_PRESET,
+    context_budget: int = 65536,
+    num_predict: int = 16384,
+    max_iterations: int = 40,
+    chat_timeout_secs: int = 600,
+    reasoning_effort: str | None = None,
+    task_timeout: float = 1800.0,
+    docker_platform: str = DEFAULT_PLATFORM,
+    docker_arch: str = "x86_64",
+    docker_cpus: float | None = None,
+    docker_memory: str | None = None,
+    instance_ids: Sequence[str] | None = None,
+    limit: int | None = None,
+    python_bin: str = sys.executable,
+    tasks_out: Path | None = None,
+    overwrite_prompts: bool = False,
+    verify_clean_worktrees: bool = True,
+) -> dict[str, Any]:
+    """Generate prompts, config.toml, and a ``commandinfer batch`` tasks.jsonl manifest."""
+    if mode not in ("host", "docker"):
+        raise ValueError(f"Invalid mode {mode!r}; choose 'host' or 'docker'")
+    if mode == "host" and worktrees_dir is None:
+        raise ValueError("--worktrees-dir is required for --mode host")
+    if mode == "docker" and mount_worktree and worktrees_dir is None:
+        raise ValueError("--worktrees-dir is required when --mount-worktree is set")
+
+    items = load_dataset_items(dataset_path, instance_ids=instance_ids, limit=limit)
+
+    eval_root = eval_root.resolve()
+    prompts_dir = eval_root / "datasets" / f"prompts_{mode}"
+    configs_dir = eval_root / "configs"
+    runs_dir = eval_root / f"runs_{run_name}"
+    patches_dir = eval_root / f"patches_{run_name}"
+    tasks_path = (
+        tasks_out.resolve()
+        if tasks_out is not None
+        else (eval_root / "datasets" / f"tasks_{run_name}.jsonl")
+    )
+
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    patches_dir.mkdir(parents=True, exist_ok=True)
+    tasks_path.parent.mkdir(parents=True, exist_ok=True)
+
+    config_toml_path = configs_dir / f"{run_name}.config.toml"
+    config_toml_path.write_text(
+        render_config_toml(
+            preset=preset,
+            context_budget=context_budget,
+            num_predict=num_predict,
+            chat_timeout_secs=chat_timeout_secs,
+        ),
+        encoding="utf-8",
+    )
+
+    task_env: dict[str, str] = {}
+    if reasoning_effort:
+        task_env["COMMANDAGENT_COMPATIBLE_REASONING_EFFORT"] = reasoning_effort
+
+    # Leave a small buffer inside the container runner so diff rescue + docker rm -f
+    # finishes cleanly before batch.py's outer task_timeout fires.
+    inner_container_timeout = max(30.0, float(task_timeout) - 15.0)
+
+    tasks: list[dict[str, Any]] = []
+    for item in items:
+        iid = str(item["instance_id"])
+        prompt_file = prompts_dir / f"{iid}.txt"
+        if overwrite_prompts or not prompt_file.exists():
+            prompt_file.write_text(build_issue_prompt(item, mode=mode), encoding="utf-8")
+
+        task_run_dir = runs_dir / iid
+        patch_file = patches_dir / f"{iid}.patch"
+
+        cmd: list[str] = [
+            python_bin,
+            str(RUNNER_SCRIPT.resolve()),
+            "--mode",
+            mode,
+            "--instance-id",
+            iid,
+            "--commandagent-bin",
+            str(commandagent_bin.resolve()),
+            "--prompt-file",
+            str(prompt_file),
+            "--config-toml",
+            str(config_toml_path),
+            "--run-dir",
+            str(task_run_dir),
+            "--patch-file",
+            str(patch_file),
+            "--preset",
+            preset,
+            "--max-iterations",
+            str(max_iterations),
+            "--chat-timeout-secs",
+            str(chat_timeout_secs),
+        ]
+
+        task_cwd = str(eval_root)
+        if mode == "docker":
+            image = resolve_instance_image(item, arch=docker_arch)
+            cmd.extend(
+                [
+                    "--image",
+                    image,
+                    "--platform",
+                    docker_platform,
+                    "--container-timeout",
+                    f"{inner_container_timeout:g}",
+                ]
+            )
+            if docker_cpus is not None:
+                cmd.extend(["--docker-cpus", f"{docker_cpus:g}"])
+            if docker_memory:
+                cmd.extend(["--docker-memory", docker_memory])
+            if mount_worktree and worktrees_dir is not None:
+                wt = (worktrees_dir / iid).resolve()
+                if not wt.is_dir():
+                    raise FileNotFoundError(f"Worktree not found for {iid}: {wt}")
+                cmd.extend(["--worktree", str(wt), "--mount-worktree"])
+        else:
+            assert worktrees_dir is not None
+            wt = (worktrees_dir / iid).resolve()
+            if not wt.is_dir():
+                raise FileNotFoundError(f"Worktree not found for {iid}: {wt}")
+            if verify_clean_worktrees:
+                status = subprocess.run(
+                    ["git", "-C", str(wt), "status", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if status.returncode == 0 and status.stdout.strip():
+                    raise RuntimeError(
+                        f"Host worktree is dirty for {iid}: {wt}\n{status.stdout.strip()}"
+                    )
+            cmd.extend(["--worktree", str(wt)])
+            task_cwd = str(wt)
+
+        entry: dict[str, Any] = {
+            "id": iid,
+            "mode": mode,
+            "cmd": cmd,
+            "cwd": task_cwd,
+            "timeout_s": float(task_timeout),
+        }
+        if task_env:
+            entry["env"] = dict(task_env)
+        tasks.append(entry)
+
+    with tasks_path.open("w", encoding="utf-8") as f:
+        for entry in tasks:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    return {
+        "mode": mode,
+        "run_name": run_name,
+        "task_count": len(tasks),
+        "tasks_path": str(tasks_path),
+        "config_toml": str(config_toml_path),
+        "prompts_dir": str(prompts_dir),
+        "runs_dir": str(runs_dir),
+        "patches_dir": str(patches_dir),
+        "batch_out_dir": str(eval_root / f"batch_{run_name}"),
+    }
+
+
+def pull_images(
+    images: Sequence[str],
+    *,
+    platform: str = DEFAULT_PLATFORM,
+    max_workers: int = 4,
+    docker_bin: str = "docker",
+) -> dict[str, int]:
+    """Ensure all specified Docker images exist locally, pulling missing ones in parallel."""
+    unique_images = list(dict.fromkeys(images))
+    stats = {"total": len(unique_images), "cached": 0, "pulled": 0}
+
+    def _ensure(img: str) -> str:
+        chk = subprocess.run(
+            [docker_bin, "image", "inspect", img],
+            capture_output=True,
+            check=False,
+        )
+        if chk.returncode == 0:
+            return "cached"
+        print(f"[pull] Pulling {img} ({platform})...", file=sys.stderr, flush=True)
+        subprocess.run(
+            [docker_bin, "pull", "--platform", platform, img],
+            check=True,
+        )
+        return "pulled"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
+        for result in ex.map(_ensure, unique_images):
+            stats[result] += 1
+
+    return stats
+
+
+def build_predictions_jsonl(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    patches_dir: Path,
+    predictions_path: Path,
+    model_name: str,
+) -> dict[str, Any]:
+    """Build SWE-bench ``predictions.jsonl`` from per-instance ``.patch`` files."""
+    predictions_path.parent.mkdir(parents=True, exist_ok=True)
+    non_empty_ids: list[str] = []
+
+    with predictions_path.open("w", encoding="utf-8") as out:
+        for item in items:
+            iid = str(item["instance_id"])
+            pfile = patches_dir / f"{iid}.patch"
+            patch_txt = (
+                pfile.read_text(encoding="utf-8", errors="replace") if pfile.is_file() else ""
+            )
+            if patch_txt.strip():
+                non_empty_ids.append(iid)
+            rec = {
+                "instance_id": iid,
+                "model_name_or_path": model_name,
+                "model_patch": patch_txt,
+            }
+            out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    return {
+        "total": len(items),
+        "non_empty": len(non_empty_ids),
+        "non_empty_ids": non_empty_ids,
+        "predictions_path": str(predictions_path),
+    }
+
+
+def check_unstopped_containers(
+    *,
+    label_filter: str | None = None,
+    docker_bin: str = "docker",
+) -> list[str]:
+    """Return running container IDs (optionally filtered by a Docker label)."""
+    cmd = [docker_bin, "ps", "-q"]
+    if label_filter:
+        cmd.extend(["--filter", f"label={label_filter}"])
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def score_predictions(
+    *,
+    dataset_path: Path,
+    patches_dir: Path,
+    model_name: str,
+    run_id: str,
+    report_dir: Path,
+    swebench_python: str = sys.executable,
+    dataset_name: str = "SWE-bench/SWE-bench_Verified",
+    split: str = "test",
+    max_workers: int = 6,
+    instance_ids: Sequence[str] | None = None,
+    limit: int | None = None,
+    platform: str = DEFAULT_PLATFORM,
+    docker_arch: str = "x86_64",
+    skip_pull: bool = False,
+    docker_bin: str = "docker",
+) -> dict[str, Any]:
+    """Assemble predictions.jsonl, ensure required images, and invoke official swebench scoring."""
+    items = load_dataset_items(dataset_path, instance_ids=instance_ids, limit=limit)
+    predictions_path = patches_dir / "predictions.jsonl"
+    pred_stats = build_predictions_jsonl(
+        items,
+        patches_dir=patches_dir,
+        predictions_path=predictions_path,
+        model_name=model_name,
+    )
+    print(
+        f"[score] Wrote {pred_stats['total']} predictions "
+        f"({pred_stats['non_empty']} non-empty) to {predictions_path}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    if not skip_pull and pred_stats["non_empty_ids"]:
+        non_empty_set = set(pred_stats["non_empty_ids"])
+        images = [
+            resolve_instance_image(it, arch=docker_arch)
+            for it in items
+            if str(it["instance_id"]) in non_empty_set
+        ]
+        pull_images(images, platform=platform, max_workers=min(4, max_workers), docker_bin=docker_bin)
+
+    report_dir.mkdir(parents=True, exist_ok=True)
+    eval_cmd: list[str] = [
+        swebench_python,
+        "-m",
+        "swebench.harness.run_evaluation",
+        "--dataset_name",
+        dataset_name,
+        "--split",
+        split,
+        "--predictions_path",
+        str(predictions_path),
+        "--max_workers",
+        str(max_workers),
+        "--run_id",
+        run_id,
+        "--report_dir",
+        str(report_dir),
+    ]
+    if instance_ids or limit is not None:
+        eval_cmd.extend(["--instance_ids", *[str(it["instance_id"]) for it in items]])
+
+    print(f"[score] Running: {' '.join(eval_cmd)}", file=sys.stderr, flush=True)
+    subprocess.run(eval_cmd, check=True)
+
+    managed_running = check_unstopped_containers(label_filter=MANAGED_BY_LABEL, docker_bin=docker_bin)
+    expected_report = report_dir / f"{model_name}.{run_id}.json"
+    return {
+        "predictions": pred_stats,
+        "report_path": str(expected_report),
+        "report_exists": expected_report.is_file(),
+        "managed_unstopped_containers": len(managed_running),
+    }
+
+
+def _count_events_turns(events_path: Path) -> int | None:
+    if not events_path.is_file():
+        return None
+    turns = 0
+    try:
+        with events_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("event") in ("turn_start", "turn_end", "llm_request", "assistant_turn"):
+                    turns += 1
+        return turns if turns > 0 else None
+    except OSError:
+        return None
+
+
+def summarize_run(
+    *,
+    label: str,
+    batch_dir: Path,
+    eval_json: Path | None = None,
+    patches_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Collect comparable metrics from a batch summary.json and optional SWE-bench eval report."""
+    summary_path = batch_dir / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+    eval_data = (
+        json.loads(eval_json.read_text(encoding="utf-8"))
+        if (eval_json is not None and eval_json.is_file())
+        else {}
+    )
+
+    total = int(summary.get("total_manifest_tasks") or eval_data.get("total_instances") or 0)
+    resolved_ids = eval_data.get("resolved_ids") or []
+    resolved = len(resolved_ids)
+    completed_non_empty = int(eval_data.get("completed_instances") or 0)
+    if completed_non_empty == 0 and patches_dir is not None and patches_dir.is_dir():
+        completed_non_empty = sum(
+            1
+            for p in patches_dir.glob("*.patch")
+            if p.read_text(encoding="utf-8", errors="replace").strip()
+        )
+
+    precision = (resolved / completed_non_empty) if completed_non_empty > 0 else None
+    resolved_rate = (resolved / total) if total > 0 else None
+    vm = summary.get("vllm_metrics") or {}
+    docker_cleanup = summary.get("docker_cleanup") or {}
+
+    return {
+        "label": label,
+        "total": total,
+        "resolved": resolved,
+        "resolved_rate": round(resolved_rate, 4) if resolved_rate is not None else None,
+        "non_empty_patches": completed_non_empty,
+        "patch_precision": round(precision, 4) if precision is not None else None,
+        "batch_ok": summary.get("succeeded"),
+        "batch_failed": summary.get("failed"),
+        "batch_timed_out": summary.get("timed_out"),
+        "concurrency": summary.get("concurrency"),
+        "docker_concurrency": summary.get("docker_concurrency"),
+        "wall_s": summary.get("wall_s"),
+        "estimated_cost_usd": summary.get("estimated_cost_usd"),
+        "apc_hit_rate": vm.get("apc_hit_rate"),
+        "mtp_acceptance_rate": vm.get("mtp_acceptance_rate"),
+        "num_preemptions": vm.get("num_preemptions"),
+        "effective_output_tps": vm.get("effective_output_tps"),
+        "unstopped_containers": docker_cleanup.get("unstopped_containers"),
+    }
+
+
+def format_comparison_markdown(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Format run summaries as a comparable Markdown table (Host vs. Docker / multi-model)."""
+    headers = [
+        "Run",
+        "Resolved",
+        "Non-empty",
+        "Precision",
+        "Wall (m)",
+        "Conc (Docker)",
+        "APC",
+        "MTP",
+        "Preempt",
+        "TPS",
+        "Est Cost",
+        "Unstopped",
+    ]
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        total = r.get("total") or 0
+        res = r.get("resolved") or 0
+        res_pct = f"{(res / total) * 100:.1f}%" if total else "n/a"
+        non_empty = r.get("non_empty_patches") or 0
+        prec = f"{r['patch_precision'] * 100:.1f}%" if r.get("patch_precision") is not None else "n/a"
+        wall = f"{r['wall_s'] / 60:.1f}" if r.get("wall_s") is not None else "n/a"
+        conc = str(r.get("concurrency") or "n/a")
+        if r.get("docker_concurrency") is not None:
+            conc = f"{conc} ({r['docker_concurrency']})"
+        apc = f"{r['apc_hit_rate'] * 100:.2f}%" if r.get("apc_hit_rate") is not None else "n/a"
+        mtp = f"{r['mtp_acceptance_rate'] * 100:.2f}%" if r.get("mtp_acceptance_rate") is not None else "n/a"
+        preempt = str(r["num_preemptions"]) if r.get("num_preemptions") is not None else "n/a"
+        tps = f"{r['effective_output_tps']:.1f}" if r.get("effective_output_tps") is not None else "n/a"
+        cost = f"${r['estimated_cost_usd']:.4f}" if r.get("estimated_cost_usd") is not None else "n/a"
+        unstopped = (
+            str(r["unstopped_containers"])
+            if r.get("unstopped_containers") is not None
+            else "n/a"
+        )
+        lines.append(
+            f"| {r['label']} | {res}/{total} ({res_pct}) | {non_empty}/{total} | {prec} | "
+            f"{wall} | {conc} | {apc} | {mtp} | {preempt} | {tps} | {cost} | {unstopped} |"
+        )
+    return "\n".join(lines)
+
+
+def cleanup_managed_containers(
+    *,
+    batch_id: str | None = None,
+    dry_run: bool = False,
+    docker_bin: str = "docker",
+) -> dict[str, Any]:
+    """Inspect and force-remove CommandInfer-managed SWE-bench containers."""
+    label_filter = (
+        f"{DOCKER_BATCH_LABEL}={batch_id}" if batch_id else MANAGED_BY_LABEL
+    )
+    listed = subprocess.run(
+        [docker_bin, "ps", "-aq", "--filter", f"label={label_filter}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if listed.returncode != 0:
+        raise RuntimeError(listed.stderr.strip() or f"docker ps failed (rc={listed.returncode})")
+
+    ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    removed: list[str] = []
+    if ids and not dry_run:
+        subprocess.run([docker_bin, "rm", "-f", *ids], check=False, capture_output=True)
+        removed = list(ids)
+
+    remaining_running = check_unstopped_containers(label_filter=label_filter, docker_bin=docker_bin)
+    return {
+        "label_filter": label_filter,
+        "found_containers": ids,
+        "removed_containers": removed,
+        "unstopped_containers": len(remaining_running),
+        "dry_run": dry_run,
+    }
+
+
+def _parse_csv_ids(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return parts or None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="CommandInfer SWE-bench evaluation pipeline (Host and Docker modes)."
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    # prepare
+    p_prep = sub.add_parser(
+        "prepare",
+        help="Prepare prompts, config.toml, and a commandinfer batch tasks.jsonl manifest.",
+    )
+    p_prep.add_argument("--dataset", required=True, type=Path, help="Path to SWE-bench JSONL dataset.")
+    p_prep.add_argument(
+        "--mode",
+        choices=("docker", "host"),
+        required=True,
+        help="Execution mode for generated tasks.jsonl.",
+    )
+    p_prep.add_argument("--eval-root", required=True, type=Path, help="Evaluation working root directory.")
+    p_prep.add_argument("--run-name", required=True, help="Unique run identifier (used for output dirs/files).")
+    p_prep.add_argument(
+        "--commandagent-bin",
+        required=True,
+        type=Path,
+        help="Path to commandagent binary (x86_64-unknown-linux-musl for docker mode).",
+    )
+    p_prep.add_argument(
+        "--worktrees-dir",
+        type=Path,
+        default=None,
+        help="Directory of per-instance git worktrees (required for host mode; optional for docker --mount-worktree).",
+    )
+    p_prep.add_argument(
+        "--mount-worktree",
+        action="store_true",
+        help="In docker mode, bind-mount each worktree at /testbed instead of using the image's /testbed.",
+    )
+    p_prep.add_argument("--preset", default=DEFAULT_PRESET, help=f"CommandAgent preset (default: {DEFAULT_PRESET}).")
+    p_prep.add_argument("--context-budget", type=int, default=65536)
+    p_prep.add_argument("--num-predict", type=int, default=16384)
+    p_prep.add_argument("--max-iterations", type=int, default=40)
+    p_prep.add_argument("--chat-timeout-secs", type=int, default=600)
+    p_prep.add_argument(
+        "--reasoning-effort",
+        default=None,
+        help="Optional COMMANDAGENT_COMPATIBLE_REASONING_EFFORT value (e.g. medium for Qwen3.8, high for Qwen4).",
+    )
+    p_prep.add_argument("--task-timeout", type=float, default=1800.0)
+    p_prep.add_argument("--docker-platform", default=DEFAULT_PLATFORM)
+    p_prep.add_argument("--docker-arch", default="x86_64")
+    p_prep.add_argument("--docker-cpus", type=float, default=None, help="Optional Docker --cpus limit per container.")
+    p_prep.add_argument("--docker-memory", default=None, help="Optional Docker --memory limit per container (e.g. 4g).")
+    p_prep.add_argument("--instance-ids", default=None, help="Comma-separated subset of instance_ids.")
+    p_prep.add_argument("--limit", type=int, default=None, help="Optional limit to first N instances.")
+    p_prep.add_argument("--python-bin", default=sys.executable, help="Python executable used inside tasks.jsonl.")
+    p_prep.add_argument("--tasks-out", type=Path, default=None, help="Optional explicit output path for tasks.jsonl.")
+    p_prep.add_argument("--overwrite-prompts", action="store_true")
+    p_prep.add_argument("--skip-clean-check", action="store_true", help="Skip host worktree cleanliness check.")
+
+    # pull
+    p_pull = sub.add_parser("pull", help="Pre-pull official SWE-bench Docker images in parallel.")
+    p_pull.add_argument("--dataset", required=True, type=Path)
+    p_pull.add_argument("--instance-ids", default=None)
+    p_pull.add_argument("--limit", type=int, default=None)
+    p_pull.add_argument("--platform", default=DEFAULT_PLATFORM)
+    p_pull.add_argument("--docker-arch", default="x86_64")
+    p_pull.add_argument("--workers", type=int, default=4)
+
+    # score
+    p_score = sub.add_parser("score", help="Build predictions.jsonl and run official swebench Docker evaluation.")
+    p_score.add_argument("--dataset", required=True, type=Path)
+    p_score.add_argument("--patches-dir", required=True, type=Path)
+    p_score.add_argument("--model-name", required=True, help="model_name_or_path written into predictions.jsonl.")
+    p_score.add_argument("--run-id", required=True, help="SWE-bench evaluation --run_id.")
+    p_score.add_argument("--report-dir", required=True, type=Path)
+    p_score.add_argument(
+        "--swebench-python",
+        default=sys.executable,
+        help="Python executable with swebench installed (e.g. <eval-root>/.venv/bin/python).",
+    )
+    p_score.add_argument("--dataset-name", default="SWE-bench/SWE-bench_Verified")
+    p_score.add_argument("--split", default="test")
+    p_score.add_argument("--max-workers", type=int, default=6)
+    p_score.add_argument("--instance-ids", default=None)
+    p_score.add_argument("--limit", type=int, default=None)
+    p_score.add_argument("--platform", default=DEFAULT_PLATFORM)
+    p_score.add_argument("--docker-arch", default="x86_64")
+    p_score.add_argument("--skip-pull", action="store_true")
+
+    # compare
+    p_cmp = sub.add_parser("compare", help="Compare Host vs. Docker (or multi-model) evaluation runs.")
+    p_cmp.add_argument(
+        "--run",
+        action="append",
+        required=True,
+        help="Run spec: 'label=batch_dir[:eval_json[:patches_dir]]' (repeatable).",
+    )
+    p_cmp.add_argument("--json", action="store_true", dest="as_json", help="Print JSON instead of Markdown.")
+
+    # cleanup
+    p_cln = sub.add_parser("cleanup", help="Inspect or force-remove CommandInfer-managed SWE-bench containers.")
+    p_cln.add_argument("--batch-id", default=None, help="Optional specific COMMANDINFER_BATCH_ID to sweep.")
+    p_cln.add_argument("--dry-run", action="store_true", help="List matching containers without removing them.")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.subcommand == "prepare":
+        info = prepare_run(
+            dataset_path=args.dataset,
+            mode=args.mode,
+            eval_root=args.eval_root,
+            run_name=args.run_name,
+            commandagent_bin=args.commandagent_bin,
+            worktrees_dir=args.worktrees_dir,
+            mount_worktree=args.mount_worktree,
+            preset=args.preset,
+            context_budget=args.context_budget,
+            num_predict=args.num_predict,
+            max_iterations=args.max_iterations,
+            chat_timeout_secs=args.chat_timeout_secs,
+            reasoning_effort=args.reasoning_effort,
+            task_timeout=args.task_timeout,
+            docker_platform=args.docker_platform,
+            docker_arch=args.docker_arch,
+            docker_cpus=args.docker_cpus,
+            docker_memory=args.docker_memory,
+            instance_ids=_parse_csv_ids(args.instance_ids),
+            limit=args.limit,
+            python_bin=args.python_bin,
+            tasks_out=args.tasks_out,
+            overwrite_prompts=args.overwrite_prompts,
+            verify_clean_worktrees=not args.skip_clean_check,
+        )
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.subcommand == "pull":
+        items = load_dataset_items(
+            args.dataset,
+            instance_ids=_parse_csv_ids(args.instance_ids),
+            limit=args.limit,
+        )
+        images = [resolve_instance_image(it, arch=args.docker_arch) for it in items]
+        stats = pull_images(images, platform=args.platform, max_workers=args.workers)
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.subcommand == "score":
+        res = score_predictions(
+            dataset_path=args.dataset,
+            patches_dir=args.patches_dir,
+            model_name=args.model_name,
+            run_id=args.run_id,
+            report_dir=args.report_dir,
+            swebench_python=args.swebench_python,
+            dataset_name=args.dataset_name,
+            split=args.split,
+            max_workers=args.max_workers,
+            instance_ids=_parse_csv_ids(args.instance_ids),
+            limit=args.limit,
+            platform=args.platform,
+            docker_arch=args.docker_arch,
+            skip_pull=args.skip_pull,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.subcommand == "compare":
+        rows = []
+        for spec in args.run:
+            if "=" not in spec:
+                parser.error(f"Invalid --run spec (expected label=batch_dir[:eval_json[:patches_dir]]): {spec!r}")
+            label, rest = spec.split("=", 1)
+            parts = rest.split(":")
+            batch_dir = Path(parts[0])
+            eval_json = Path(parts[1]) if len(parts) >= 2 and parts[1] else None
+            patches_dir = Path(parts[2]) if len(parts) >= 3 and parts[2] else None
+            rows.append(
+                summarize_run(
+                    label=label,
+                    batch_dir=batch_dir,
+                    eval_json=eval_json,
+                    patches_dir=patches_dir,
+                )
+            )
+        if args.as_json:
+            print(json.dumps(rows, indent=2, ensure_ascii=False))
+        else:
+            print(format_comparison_markdown(rows))
+        return 0
+
+    if args.subcommand == "cleanup":
+        res = cleanup_managed_containers(batch_id=args.batch_id, dry_run=args.dry_run)
+        print(json.dumps(res, indent=2))
+        return 0 if res["unstopped_containers"] == 0 else 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

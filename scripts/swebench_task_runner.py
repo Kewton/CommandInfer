@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Per-task SWE-bench runner supporting both Docker-container and Host execution modes.
+
+Designed to be invoked by ``commandinfer batch`` (via ``tasks.jsonl``), injecting
+CommandInfer's vLLM endpoint environment variables (``COMMANDINFER_*`` and
+OpenAI-compatible ``OPENAI_BASE_URL`` / ``OPENAI_API_KEY``), executing
+CommandAgent either inside the official per-instance SWE-bench Docker container
+(with ``conda testbed`` on ``PATH``) or on a host git worktree, extracting a
+clean ``git diff`` patch and ``events.jsonl``, and guaranteeing strict Docker
+container lifecycle cleanup (``Unstopped containers: 0``) on normal exit,
+non-zero exit, timeout, or SIGINT/SIGTERM.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+DEFAULT_PLATFORM = "linux/amd64"
+DEFAULT_CONDA_ENV = "testbed"
+DEFAULT_CONDA_PREFIX = "/opt/miniconda3/envs/testbed"
+DEFAULT_CONTAINER_PATH = (
+    "/opt/miniconda3/envs/testbed/bin:/opt/miniconda3/bin:"
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+DEFAULT_EVENTS_IN_CONTAINER = "/out/run/events.jsonl"
+MANAGED_BY_LABEL = "managed_by=commandinfer"
+DOCKER_MODE_LABEL = "commandinfer.mode=swebench"
+DOCKER_INSTANCE_LABEL = "commandinfer.instance_id"
+DOCKER_BATCH_LABEL = "commandinfer.batch_id"
+
+REDACTED_ENV_KEYS = frozenset({"RUNPOD_API_KEY", "HF_TOKEN"})
+SECRET_FORWARD_ENV_KEYS = frozenset({"COMMANDINFER_API_KEY", "OPENAI_API_KEY"})
+COMMANDINFER_FORWARD_KEYS = (
+    "COMMANDINFER_BASE_URL",
+    "COMMANDINFER_API_KEY",
+    "COMMANDINFER_MODEL",
+    "COMMANDINFER_CONTEXT_BUDGET",
+)
+
+# Executed via `bash -c <script> -- <preset> <max_iterations> <chat_timeout_secs> <patch_filename> [extra_args...]`
+CONTAINER_ENTRYPOINT_SCRIPT = r"""
+set -u
+PRESET="$1"
+MAX_ITER="$2"
+CHAT_TIMEOUT="$3"
+PATCH_FILENAME="$4"
+shift 4
+
+mkdir -p /testbed/.commandagent
+cp /in/config.toml /testbed/.commandagent/config.toml
+if [ -d /testbed/.git/info ]; then
+  if ! grep -qxF ".commandagent/" /testbed/.git/info/exclude 2>/dev/null; then
+    echo ".commandagent/" >> /testbed/.git/info/exclude
+  fi
+fi
+
+PROMPT_TEXT="$(cat /in/prompt.txt)"
+/usr/local/bin/commandagent \
+  --cwd /testbed \
+  --preset "$PRESET" \
+  --prompt "$PROMPT_TEXT" \
+  --yes \
+  --max-iterations "$MAX_ITER" \
+  --chat-timeout-secs "$CHAT_TIMEOUT" \
+  --fresh-session \
+  --summary-json \
+  "$@"
+CA_RC=$?
+
+TMP_PATCH="/out/patches/.${PATCH_FILENAME}.tmp.$$"
+git -C /testbed diff > "$TMP_PATCH" 2>/dev/null || true
+mv -f "$TMP_PATCH" "/out/patches/${PATCH_FILENAME}" 2>/dev/null || true
+
+exit "$CA_RC"
+""".strip()
+
+
+def derive_swebench_image(
+    instance_id: str,
+    *,
+    arch: str = "x86_64",
+    namespace: str = "swebench",
+    tag: str = "latest",
+) -> str:
+    """Derive the official SWE-bench Docker Hub image name for an ``instance_id``."""
+    slug = instance_id.strip().lower().replace("__", "_1776_")
+    return f"{namespace}/sweb.eval.{arch}.{slug}:{tag}"
+
+
+def build_container_name(instance_id: str, *, unique_suffix: str | None = None) -> str:
+    """Build a valid, unique Docker container name for a SWE-bench task."""
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "-", instance_id).strip(".-").lower()
+    if not sanitized:
+        sanitized = "task"
+    suffix = unique_suffix or secrets.token_hex(4)
+    # Keep total length comfortable for docker ps / inspection output
+    max_body = max(1, 48 - len(suffix))
+    return f"ci-sweb-{sanitized[:max_body].rstrip('.-')}-{suffix}"
+
+
+def collect_container_env(
+    host_env: Mapping[str, str],
+    *,
+    events_path_in_container: str = DEFAULT_EVENTS_IN_CONTAINER,
+    conda_env: str = DEFAULT_CONDA_ENV,
+    conda_prefix: str = DEFAULT_CONDA_PREFIX,
+    container_path: str = DEFAULT_CONTAINER_PATH,
+) -> dict[str, str]:
+    """Build least-privilege environment variables to inject into the SWE-bench container.
+
+    Forwards ``COMMANDINFER_*``, OpenAI-compatible ``OPENAI_BASE_URL`` /
+    ``OPENAI_API_KEY``, and ``COMMANDAGENT_*`` variables while never forwarding
+    cloud control-plane secrets (``RUNPOD_API_KEY``, ``HF_TOKEN``).
+    """
+    env: dict[str, str] = {}
+    for key in COMMANDINFER_FORWARD_KEYS:
+        val = host_env.get(key)
+        if val is not None:
+            env[key] = val
+
+    # OpenAI-compatible aliases pointing to the CommandInfer vLLM endpoint
+    base_url = host_env.get("COMMANDINFER_BASE_URL") or host_env.get("OPENAI_BASE_URL")
+    if base_url:
+        env["OPENAI_BASE_URL"] = base_url
+    api_key = host_env.get("COMMANDINFER_API_KEY") or host_env.get("OPENAI_API_KEY")
+    if api_key is not None:
+        env["OPENAI_API_KEY"] = api_key
+
+    # Forward CommandAgent tuning vars (e.g., COMMANDAGENT_COMPATIBLE_REASONING_EFFORT)
+    for key, val in host_env.items():
+        if key.startswith("COMMANDAGENT_") and key != "COMMANDAGENT_EVAL_EVENTS":
+            env[key] = val
+
+    env["COMMANDAGENT_EVAL_EVENTS"] = events_path_in_container
+    env["CONDA_DEFAULT_ENV"] = conda_env
+    env["CONDA_PREFIX"] = conda_prefix
+    env["PATH"] = container_path
+    env["PYTHONUNBUFFERED"] = "1"
+
+    for secret_key in REDACTED_ENV_KEYS:
+        env.pop(secret_key, None)
+
+    return env
+
+
+def build_docker_run_cmd(
+    *,
+    docker_bin: str = "docker",
+    container_name: str,
+    image: str,
+    platform: str,
+    instance_id: str,
+    commandagent_bin: Path,
+    prompt_file: Path,
+    config_toml: Path,
+    run_dir: Path,
+    patch_file: Path,
+    container_env: Mapping[str, str],
+    preset: str = "commandinfer-swebench",
+    max_iterations: int = 40,
+    chat_timeout_secs: int = 600,
+    batch_id: str | None = None,
+    docker_cpus: float | None = None,
+    docker_memory: str | None = None,
+    mount_worktree: Path | None = None,
+    extra_commandagent_args: Sequence[str] = (),
+) -> list[str]:
+    """Construct the ``docker run`` argv list (without ``--rm`` so cleanup/rescue is deterministic)."""
+    cmd: list[str] = [
+        docker_bin,
+        "run",
+        "--name",
+        container_name,
+        "--platform",
+        platform,
+        "--label",
+        MANAGED_BY_LABEL,
+        "--label",
+        DOCKER_MODE_LABEL,
+        "--label",
+        f"{DOCKER_INSTANCE_LABEL}={instance_id}",
+    ]
+    if batch_id:
+        cmd.extend(["--label", f"{DOCKER_BATCH_LABEL}={batch_id}"])
+
+    if docker_cpus is not None:
+        cmd.extend(["--cpus", f"{docker_cpus:g}"])
+    if docker_memory:
+        cmd.extend(["--memory", docker_memory])
+
+    # Secret keys are passed without values (`-e KEY`) so Docker inherits them from
+    # the docker CLI subprocess environment instead of exposing them in argv / `ps`.
+    for key in sorted(container_env.keys()):
+        if key in SECRET_FORWARD_ENV_KEYS:
+            cmd.extend(["-e", key])
+        else:
+            cmd.extend(["-e", f"{key}={container_env[key]}"])
+
+    cmd.extend(
+        [
+            "-v",
+            f"{commandagent_bin.resolve()}:/usr/local/bin/commandagent:ro",
+            "-v",
+            f"{prompt_file.resolve()}:/in/prompt.txt:ro",
+            "-v",
+            f"{config_toml.resolve()}:/in/config.toml:ro",
+            "-v",
+            f"{run_dir.resolve()}:/out/run",
+            "-v",
+            f"{patch_file.parent.resolve()}:/out/patches",
+        ]
+    )
+    if mount_worktree is not None:
+        cmd.extend(["-v", f"{mount_worktree.resolve()}:/testbed"])
+
+    cmd.extend(
+        [
+            image,
+            "bash",
+            "-c",
+            CONTAINER_ENTRYPOINT_SCRIPT,
+            "--",
+            preset,
+            str(max_iterations),
+            str(chat_timeout_secs),
+            patch_file.name,
+            *extra_commandagent_args,
+        ]
+    )
+    return cmd
+
+
+def _rescue_diff_from_container(
+    container_name: str,
+    patch_file: Path,
+    *,
+    docker_bin: str = "docker",
+    timeout: float = 3.0,
+) -> bool:
+    """Best-effort rescue of ``git -C /testbed diff`` from a running container before removal."""
+    try:
+        res = subprocess.run(
+            [docker_bin, "exec", container_name, "git", "-C", "/testbed", "diff"],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    if res.returncode != 0:
+        return False
+    patch_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = patch_file.with_name(f".{patch_file.name}.rescue.tmp")
+    tmp_path.write_bytes(res.stdout)
+    tmp_path.replace(patch_file)
+    return True
+
+
+def force_remove_container(
+    container_name: str,
+    *,
+    docker_bin: str = "docker",
+    timeout: float = 15.0,
+) -> bool:
+    """Force-stop and remove a Docker container by name, verifying it is no longer running."""
+    for _attempt in range(2):
+        try:
+            subprocess.run(
+                [docker_bin, "rm", "-f", container_name],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        try:
+            chk = subprocess.run(
+                [docker_bin, "ps", "-q", "--filter", f"name=^{container_name}$"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if chk.returncode == 0 and not chk.stdout.strip():
+                return True
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
+
+
+def _ensure_git_exclude(worktree: Path, pattern: str = ".commandagent/") -> None:
+    """Ensure ``.commandagent/`` is excluded from git status/diff for a host worktree."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(worktree), "rev-parse", "--git-path", "info/exclude"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return
+        exclude_path = Path(res.stdout.strip())
+        if not exclude_path.is_absolute():
+            exclude_path = worktree / exclude_path
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
+        if pattern not in existing.splitlines():
+            with exclude_path.open("a", encoding="utf-8") as f:
+                if existing and not existing.endswith("\n"):
+                    f.write("\n")
+                f.write(f"{pattern}\n")
+    except OSError:
+        pass
+
+
+def run_docker_task(
+    *,
+    instance_id: str,
+    image: str,
+    platform: str,
+    commandagent_bin: Path,
+    prompt_file: Path,
+    config_toml: Path,
+    run_dir: Path,
+    patch_file: Path,
+    preset: str = "commandinfer-swebench",
+    max_iterations: int = 40,
+    chat_timeout_secs: int = 600,
+    docker_cpus: float | None = None,
+    docker_memory: str | None = None,
+    container_timeout: float | None = None,
+    mount_worktree: Path | None = None,
+    extra_commandagent_args: Sequence[str] = (),
+    docker_bin: str = "docker",
+    host_env: Mapping[str, str] | None = None,
+) -> int:
+    """Execute a single SWE-bench task inside its official Docker container with strict cleanup."""
+    src_env = os.environ if host_env is None else host_env
+    run_dir.mkdir(parents=True, exist_ok=True)
+    patch_file.parent.mkdir(parents=True, exist_ok=True)
+
+    batch_id = src_env.get("COMMANDINFER_BATCH_ID")
+    container_name = build_container_name(instance_id)
+    container_env = collect_container_env(src_env)
+
+    docker_cmd = build_docker_run_cmd(
+        docker_bin=docker_bin,
+        container_name=container_name,
+        image=image,
+        platform=platform,
+        instance_id=instance_id,
+        commandagent_bin=commandagent_bin,
+        prompt_file=prompt_file,
+        config_toml=config_toml,
+        run_dir=run_dir,
+        patch_file=patch_file,
+        container_env=container_env,
+        preset=preset,
+        max_iterations=max_iterations,
+        chat_timeout_secs=chat_timeout_secs,
+        batch_id=batch_id,
+        docker_cpus=docker_cpus,
+        docker_memory=docker_memory,
+        mount_worktree=mount_worktree,
+        extra_commandagent_args=extra_commandagent_args,
+    )
+
+    # Pass secrets via docker CLI environment (never in argv), keeping cloud secrets stripped.
+    docker_proc_env = {k: v for k, v in src_env.items() if k not in REDACTED_ENV_KEYS}
+    for key in SECRET_FORWARD_ENV_KEYS:
+        if key in container_env:
+            docker_proc_env[key] = container_env[key]
+
+    stop_signal: dict[str, int | None] = {"signum": None}
+    stop_event = threading.Event()
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigint = None
+    prev_sigterm = None
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        stop_signal["signum"] = signum
+        stop_event.set()
+
+    if is_main_thread:
+        prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+
+    proc: subprocess.Popen[Any] | None = None
+    rc = 1
+    timed_out = False
+    cleaned = False
+
+    try:
+        proc = subprocess.Popen(docker_cmd, env=docker_proc_env)
+        deadline = (time.monotonic() + container_timeout) if container_timeout else None
+
+        while True:
+            polled = proc.poll()
+            if polled is not None:
+                rc = int(polled)
+                break
+
+            if stop_event.is_set():
+                sig = stop_signal["signum"]
+                rc = 130 if sig == signal.SIGINT else 143
+                if not patch_file.exists() or patch_file.stat().st_size == 0:
+                    _rescue_diff_from_container(container_name, patch_file, docker_bin=docker_bin)
+                break
+
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                rc = 124
+                if not patch_file.exists() or patch_file.stat().st_size == 0:
+                    _rescue_diff_from_container(container_name, patch_file, docker_bin=docker_bin)
+                break
+
+            time.sleep(0.1)
+    finally:
+        cleaned = force_remove_container(container_name, docker_bin=docker_bin)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+        if is_main_thread:
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+    if not patch_file.exists():
+        patch_file.write_text("", encoding="utf-8")
+
+    patch_bytes = patch_file.stat().st_size if patch_file.exists() else 0
+    extra_flag = " timed_out=true" if timed_out else ""
+    print(
+        f"[swebench_runner] mode=docker instance={instance_id} rc={rc} "
+        f"patch_bytes={patch_bytes} container={container_name} cleaned={str(cleaned).lower()}{extra_flag}",
+        file=sys.stderr,
+    )
+    return rc
+
+
+def run_host_task(
+    *,
+    instance_id: str,
+    worktree: Path,
+    commandagent_bin: Path,
+    prompt_file: Path,
+    config_toml: Path | None,
+    run_dir: Path,
+    patch_file: Path,
+    preset: str = "commandinfer-swebench",
+    max_iterations: int = 40,
+    chat_timeout_secs: int = 600,
+    extra_commandagent_args: Sequence[str] = (),
+    host_env: Mapping[str, str] | None = None,
+) -> int:
+    """Execute a single SWE-bench task directly on a host git worktree."""
+    src_env = os.environ if host_env is None else host_env
+    run_dir.mkdir(parents=True, exist_ok=True)
+    patch_file.parent.mkdir(parents=True, exist_ok=True)
+
+    if config_toml is not None:
+        ca_dir = worktree / ".commandagent"
+        ca_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(config_toml, ca_dir / "config.toml")
+        _ensure_git_exclude(worktree)
+
+    prompt_text = prompt_file.read_text(encoding="utf-8")
+    child_env = {k: v for k, v in src_env.items() if k not in REDACTED_ENV_KEYS}
+    child_env["COMMANDAGENT_EVAL_EVENTS"] = str(run_dir / "events.jsonl")
+    if child_env.get("COMMANDINFER_BASE_URL"):
+        child_env.setdefault("OPENAI_BASE_URL", child_env["COMMANDINFER_BASE_URL"])
+    if "COMMANDINFER_API_KEY" in child_env:
+        child_env.setdefault("OPENAI_API_KEY", child_env["COMMANDINFER_API_KEY"])
+
+    cmd = [
+        str(commandagent_bin),
+        "--cwd",
+        str(worktree),
+        "--preset",
+        preset,
+        "--prompt",
+        prompt_text,
+        "--yes",
+        "--max-iterations",
+        str(max_iterations),
+        "--chat-timeout-secs",
+        str(chat_timeout_secs),
+        "--fresh-session",
+        "--summary-json",
+        *extra_commandagent_args,
+    ]
+
+    rc = 1
+    try:
+        res = subprocess.run(cmd, cwd=str(worktree), env=child_env, check=False)
+        rc = int(res.returncode)
+    finally:
+        diff_res = subprocess.run(
+            ["git", "-C", str(worktree), "diff"],
+            capture_output=True,
+            check=False,
+        )
+        patch_file.write_bytes(diff_res.stdout if diff_res.returncode == 0 else b"")
+
+    patch_bytes = patch_file.stat().st_size if patch_file.exists() else 0
+    print(
+        f"[swebench_runner] mode=host instance={instance_id} rc={rc} patch_bytes={patch_bytes}",
+        file=sys.stderr,
+    )
+    return rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run a single SWE-bench task with CommandAgent in Docker or Host mode."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("docker", "host"),
+        required=True,
+        help="Execution mode: 'docker' (official SWE-bench container with conda testbed) or 'host' (local worktree).",
+    )
+    parser.add_argument("--instance-id", required=True, help="SWE-bench instance_id.")
+    parser.add_argument(
+        "--image",
+        default=None,
+        help="Official SWE-bench Docker image (auto-derived from --instance-id if omitted in docker mode).",
+    )
+    parser.add_argument(
+        "--platform",
+        default=DEFAULT_PLATFORM,
+        help=f"Docker platform for SWE-bench image (default: {DEFAULT_PLATFORM}).",
+    )
+    parser.add_argument(
+        "--commandagent-bin",
+        required=True,
+        type=Path,
+        help="Path to commandagent binary (Linux static musl binary for docker mode; host binary for host mode).",
+    )
+    parser.add_argument(
+        "--prompt-file",
+        required=True,
+        type=Path,
+        help="Path to task prompt text file.",
+    )
+    parser.add_argument(
+        "--config-toml",
+        default=None,
+        type=Path,
+        help="Path to CommandAgent config.toml template (required for docker mode).",
+    )
+    parser.add_argument(
+        "--run-dir",
+        required=True,
+        type=Path,
+        help="Directory where events.jsonl and per-task artifacts are written.",
+    )
+    parser.add_argument(
+        "--patch-file",
+        required=True,
+        type=Path,
+        help="Output path for the extracted git diff patch.",
+    )
+    parser.add_argument(
+        "--worktree",
+        default=None,
+        type=Path,
+        help="Host git worktree path (required for host mode; optional mount at /testbed for docker mode).",
+    )
+    parser.add_argument(
+        "--mount-worktree",
+        action="store_true",
+        help="In docker mode, bind-mount --worktree to /testbed instead of using the container's built-in /testbed.",
+    )
+    parser.add_argument(
+        "--preset",
+        default="commandinfer-swebench",
+        help="CommandAgent preset name (default: commandinfer-swebench).",
+    )
+    parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=40,
+        help="CommandAgent --max-iterations value (default: 40).",
+    )
+    parser.add_argument(
+        "--chat-timeout-secs",
+        type=int,
+        default=600,
+        help="CommandAgent --chat-timeout-secs value (default: 600).",
+    )
+    parser.add_argument(
+        "--docker-cpus",
+        type=float,
+        default=None,
+        help="Optional Docker --cpus limit per container (e.g. 2.0).",
+    )
+    parser.add_argument(
+        "--docker-memory",
+        default=None,
+        help="Optional Docker --memory limit per container (e.g. 4g).",
+    )
+    parser.add_argument(
+        "--container-timeout",
+        type=float,
+        default=None,
+        help="Optional internal container timeout in seconds (triggers diff rescue + docker rm -f).",
+    )
+    parser.add_argument(
+        "--docker-bin",
+        default="docker",
+        help="Docker CLI executable path (default: docker).",
+    )
+    parser.add_argument(
+        "--extra-arg",
+        action="append",
+        default=[],
+        help="Additional argument forwarded to commandagent (repeatable).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.commandagent_bin.is_file():
+        print(
+            f"[swebench_runner] ERROR: commandagent binary not found: {args.commandagent_bin}",
+            file=sys.stderr,
+        )
+        return 2
+    if not args.prompt_file.is_file():
+        print(
+            f"[swebench_runner] ERROR: prompt file not found: {args.prompt_file}",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.mode == "docker":
+        if args.config_toml is None or not args.config_toml.is_file():
+            print(
+                "[swebench_runner] ERROR: --config-toml is required and must exist in docker mode.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.mount_worktree and (args.worktree is None or not args.worktree.is_dir()):
+            print(
+                "[swebench_runner] ERROR: --mount-worktree requires an existing --worktree directory.",
+                file=sys.stderr,
+            )
+            return 2
+        image = args.image or derive_swebench_image(args.instance_id)
+        return run_docker_task(
+            instance_id=args.instance_id,
+            image=image,
+            platform=args.platform,
+            commandagent_bin=args.commandagent_bin,
+            prompt_file=args.prompt_file,
+            config_toml=args.config_toml,
+            run_dir=args.run_dir,
+            patch_file=args.patch_file,
+            preset=args.preset,
+            max_iterations=args.max_iterations,
+            chat_timeout_secs=args.chat_timeout_secs,
+            docker_cpus=args.docker_cpus,
+            docker_memory=args.docker_memory,
+            container_timeout=args.container_timeout,
+            mount_worktree=args.worktree if args.mount_worktree else None,
+            extra_commandagent_args=args.extra_arg,
+            docker_bin=args.docker_bin,
+        )
+
+    # Host mode
+    if args.worktree is None or not args.worktree.is_dir():
+        print(
+            "[swebench_runner] ERROR: --worktree is required and must be an existing directory in host mode.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.config_toml is not None and not args.config_toml.is_file():
+        print(
+            f"[swebench_runner] ERROR: config.toml not found: {args.config_toml}",
+            file=sys.stderr,
+        )
+        return 2
+    return run_host_task(
+        instance_id=args.instance_id,
+        worktree=args.worktree,
+        commandagent_bin=args.commandagent_bin,
+        prompt_file=args.prompt_file,
+        config_toml=args.config_toml,
+        run_dir=args.run_dir,
+        patch_file=args.patch_file,
+        preset=args.preset,
+        max_iterations=args.max_iterations,
+        chat_timeout_secs=args.chat_timeout_secs,
+        extra_commandagent_args=args.extra_arg,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

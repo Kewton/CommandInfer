@@ -89,8 +89,9 @@ Musubi Pack や大量 Issue の一括実行など、16 並列前後で継続的�
 {"id": "P7-r1", "cmd": ["commandagent", "--preset", "commandinfer-nvfp4-131k", "--prompt", "...", "--yes"], "cwd": "./runs/P7-r1", "timeout_s": 1800}
 ```
 
-- `id`（必須・一意・`[A-Za-z0-9._-]+`）、`cmd`（必須・`list[str]`）、`cwd` / `env` / `timeout_s`（任意）。
-- タスク個別 `env` は予約キー `COMMANDINFER_*` を上書きできず、`RUNPOD_API_KEY` / `HF_TOKEN` は最終段で必ず除去されます。
+- `id`（必須・一意・`[A-Za-z0-9._-]+`）、`cmd`（必須・`list[str]`）、`cwd` / `env` / `timeout_s` / `mode`（`"host"` または `"docker"`、任意）。
+- タスク個別 `env` は予約キー `COMMANDINFER_*`（`COMMANDINFER_BATCH_ID` 含む）を上書きできず、`RUNPOD_API_KEY` / `HF_TOKEN` は最終段で必ず除去されます。
+- Docker コンテナ内タスク（SWE-bench 公式 `conda testbed` 環境等）を実行する場合は `--docker-concurrency <N>` でローカル Docker の同時実行数を `--concurrency` と独立に制御でき、バッチ終了時に `commandinfer.batch_id` ラベルの残存コンテナを自動掃除します（詳細は [docs/swebench-evaluation.md](swebench-evaluation.md) を参照）。
 
 ### 実行例
 
