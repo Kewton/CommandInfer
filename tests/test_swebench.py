@@ -946,3 +946,75 @@ def test_swebench_eval_prepare_pull_and_cleanup_with_network_isolation(
     # Subsequent dry-run sees zero containers and zero networks -> exit 0
     rc_clean_dry = swebench_eval.main(["cleanup", "--dry-run"])
     assert rc_clean_dry == 0
+
+
+def test_swebench_eval_prompt_style_minimal_vs_thorough(tmp_path: Path) -> None:
+    dataset = tmp_path / "swebench_mini.jsonl"
+    dataset.write_text(
+        json.dumps(
+            {
+                "instance_id": "pylint-dev__pylint-4970",
+                "repo": "pylint-dev/pylint",
+                "base_commit": "40cc2ffd",
+                "problem_statement": "min-similarity-lines=0 should disable similar check",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    eval_root = tmp_path / "eval_root"
+
+    info_min = swebench_eval.prepare_run(
+        dataset_path=dataset,
+        mode="docker",
+        eval_root=eval_root,
+        run_name="run_min",
+        commandagent_bin=ca_bin,
+    )
+    assert info_min["prompt_style"] == "minimal"
+    assert Path(info_min["prompts_dir"]).name == "prompts_docker"
+    p_min = (Path(info_min["prompts_dir"]) / "pylint-dev__pylint-4970.txt").read_text(encoding="utf-8")
+    assert "sibling implementations" not in p_min
+    assert "public API or CLI entry point" not in p_min
+
+    # CLI --prompt-style thorough writes to a separate prompts_docker_thorough dir
+    rc = swebench_eval.main(
+        [
+            "prepare",
+            "--mode",
+            "docker",
+            "--dataset",
+            str(dataset),
+            "--eval-root",
+            str(eval_root),
+            "--run-name",
+            "run_thorough",
+            "--commandagent-bin",
+            str(ca_bin),
+            "--prompt-style",
+            "thorough",
+        ]
+    )
+    assert rc == 0
+    p_thorough_dir = eval_root / "datasets" / "prompts_docker_thorough"
+    p_thorough = (p_thorough_dir / "pylint-dev__pylint-4970.txt").read_text(encoding="utf-8")
+    assert "sibling implementations" in p_thorough
+    assert "public API or CLI entry point" in p_thorough
+    # Original minimal prompt file must remain untouched
+    assert (Path(info_min["prompts_dir"]) / "pylint-dev__pylint-4970.txt").read_text(encoding="utf-8") == p_min
+
+    tasks_thorough = batch.load_batch_tasks(eval_root / "datasets" / "tasks_run_thorough.jsonl")
+    assert str(p_thorough_dir / "pylint-dev__pylint-4970.txt") in tasks_thorough[0].cmd
+
+    with pytest.raises(ValueError, match="Invalid prompt_style"):
+        swebench_eval.prepare_run(
+            dataset_path=dataset,
+            mode="docker",
+            eval_root=eval_root,
+            run_name="run_bad",
+            commandagent_bin=ca_bin,
+            prompt_style="unknown",
+        )
+

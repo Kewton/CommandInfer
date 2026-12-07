@@ -122,6 +122,8 @@ python3 scripts/swebench_eval.py prepare \
 > **補足（`/testbed` マウント方針）**: 既定では各 SWE-bench イメージ内蔵の `/testbed`（該当 `base_commit` にチェックアウト済み・完全な `.git` 付き）を直接利用し、終了時に `git -C /testbed diff` をホスト側の `patches_<run_name>/<instance_id>.patch` へ抽出します。macOS ホストの `git worktree` は `.git` ファイルがホスト絶対パスを指すためそのままマウントするとコンテナ内で `git` が失敗します。独立クローン済みディレクトリをマウントしたい場合のみ `--worktrees-dir <dir> --mount-worktree` を指定してください。
 >
 > **補足（追加フラグ転送 `--extra-arg`）**: `commandagent` へ `--offline` 等の追加オプションを渡したい場合は、`prepare` に `--extra-arg=--offline` のように `=` 形式で指定します（複数回指定可）。先頭が `-` の値でも `argparse` 競合を起こさずに `swebench_task_runner.py` 経由でコンテナ内 `commandagent` へ転送されます。
+>
+> **補足（タスクプロンプト拡張 `--prompt-style`）**: 既定の `--prompt-style minimal`（従来の 6 行ベースライン）に加え、オプトインの `--prompt-style thorough` を指定すると、汎用的な 2 項目の確認指針（リポジトリ内の類似実装・別経路の横断検索、および公開 API / CLI エントリポイントの戻り値・標準出力・例外までのエンドツーエンド検証）が追加されます。プロンプトファイルは `datasets/prompts_<mode>_thorough/` へ分離出力されるため、従来の `minimal` ベースライン資産を上書きしません。
 
 #### Host モード（比較用ベースライン）
 

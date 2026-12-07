@@ -65,19 +65,40 @@ def render_config_toml(
     )
 
 
-def build_issue_prompt(item: Mapping[str, Any], *, mode: str = "host") -> str:
+PROMPT_STYLES = ("minimal", "thorough")
+DEFAULT_PROMPT_STYLE = "minimal"
+THOROUGH_EXTRA_INSTRUCTIONS = (
+    "- Before finalizing, search the repository for sibling implementations, parallel code paths, "
+    "or other files handling the same construct so you do not fix only one of multiple affected locations.\n"
+    "- Verify your fix end-to-end through the public API or CLI entry point described in the issue "
+    "(including exact return values, stdout/stderr output, and exceptions), not only internal helper functions.\n"
+)
+
+
+def build_issue_prompt(
+    item: Mapping[str, Any],
+    *,
+    mode: str = "host",
+    prompt_style: str = DEFAULT_PROMPT_STYLE,
+) -> str:
     """Build a leakage-free SWE-bench problem prompt from a dataset record."""
+    if prompt_style not in PROMPT_STYLES:
+        raise ValueError(
+            f"Invalid prompt_style {prompt_style!r}; choose one of {PROMPT_STYLES}"
+        )
     env_hint = (
         "- You are running inside the repository's preconfigured test environment (`conda testbed` on PATH). "
         "Run targeted tests to verify your diagnosis and fix.\n"
         if mode == "docker"
         else ""
     )
+    extra_instructions = THOROUGH_EXTRA_INSTRUCTIONS if prompt_style == "thorough" else ""
     return (
         "You are fixing a real bug/issue in this repository.\n"
         "Instructions:\n"
         "- Explore the repository to locate the root cause and all affected files.\n"
         f"{env_hint}"
+        f"{extra_instructions}"
         "- Apply minimal, accurate edits directly to the working tree to resolve the issue.\n"
         "- Do NOT run `git commit` or `git reset`; leave your final changes as unstaged modifications in the working tree.\n"
         "- Do NOT edit files outside this repository.\n\n"
@@ -161,12 +182,17 @@ def prepare_run(
     python_bin: str = sys.executable,
     tasks_out: Path | None = None,
     overwrite_prompts: bool = False,
+    prompt_style: str = DEFAULT_PROMPT_STYLE,
     verify_clean_worktrees: bool = True,
     extra_commandagent_args: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Generate prompts, config.toml, and a ``commandinfer batch`` tasks.jsonl manifest."""
     if mode not in ("host", "docker"):
         raise ValueError(f"Invalid mode {mode!r}; choose 'host' or 'docker'")
+    if prompt_style not in PROMPT_STYLES:
+        raise ValueError(
+            f"Invalid prompt_style {prompt_style!r}; choose one of {PROMPT_STYLES}"
+        )
     if mode == "host" and worktrees_dir is None:
         raise ValueError("--worktrees-dir is required for --mode host")
     if mode == "host" and isolate_network:
@@ -177,7 +203,12 @@ def prepare_run(
     items = load_dataset_items(dataset_path, instance_ids=instance_ids, limit=limit)
 
     eval_root = eval_root.resolve()
-    prompts_dir = eval_root / "datasets" / f"prompts_{mode}"
+    prompts_dir_name = (
+        f"prompts_{mode}"
+        if prompt_style == DEFAULT_PROMPT_STYLE
+        else f"prompts_{mode}_{prompt_style}"
+    )
+    prompts_dir = eval_root / "datasets" / prompts_dir_name
     configs_dir = eval_root / "configs"
     runs_dir = eval_root / f"runs_{run_name}"
     patches_dir = eval_root / f"patches_{run_name}"
@@ -217,7 +248,10 @@ def prepare_run(
         iid = str(item["instance_id"])
         prompt_file = prompts_dir / f"{iid}.txt"
         if overwrite_prompts or not prompt_file.exists():
-            prompt_file.write_text(build_issue_prompt(item, mode=mode), encoding="utf-8")
+            prompt_file.write_text(
+                build_issue_prompt(item, mode=mode, prompt_style=prompt_style),
+                encoding="utf-8",
+            )
 
         task_run_dir = runs_dir / iid
         patch_file = patches_dir / f"{iid}.patch"
@@ -314,6 +348,7 @@ def prepare_run(
         "mode": mode,
         "run_name": run_name,
         "isolate_network": isolate_network,
+        "prompt_style": prompt_style,
         "task_count": len(tasks),
         "tasks_path": str(tasks_path),
         "config_toml": str(config_toml_path),
@@ -745,6 +780,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--python-bin", default=sys.executable, help="Python executable used inside tasks.jsonl.")
     p_prep.add_argument("--tasks-out", type=Path, default=None, help="Optional explicit output path for tasks.jsonl.")
     p_prep.add_argument("--overwrite-prompts", action="store_true")
+    p_prep.add_argument(
+        "--prompt-style",
+        choices=PROMPT_STYLES,
+        default=DEFAULT_PROMPT_STYLE,
+        help=(
+            "Task prompt style: 'minimal' (default 6-line baseline) or 'thorough' "
+            "(adds sibling-path search and end-to-end public API/CLI verification checks)."
+        ),
+    )
     p_prep.add_argument("--skip-clean-check", action="store_true", help="Skip host worktree cleanliness check.")
     p_prep.add_argument(
         "--extra-arg",
@@ -847,6 +891,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             python_bin=args.python_bin,
             tasks_out=args.tasks_out,
             overwrite_prompts=args.overwrite_prompts,
+            prompt_style=args.prompt_style,
             verify_clean_worktrees=not args.skip_clean_check,
             extra_commandagent_args=args.extra_arg,
         )
