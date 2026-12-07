@@ -795,3 +795,73 @@ def test_compare_separates_total_instances_from_total_samples_and_aggregates_cos
     assert "| Q3.8 Pass@1 | 12/24 (50.0%) | 20/24 | 60.0% | N=1 |" in md
     assert "| Q3.8 Best-of-3 | 15/24 (62.5%) | 22/24 | 68.2% | Best-of-3 |" in md
     assert "| Q3.8+Q4 Ensemble | 14/24 (58.3%) | 21/24 | 66.7% | Best-of-3 |" in md
+
+
+def test_container_verify_harness_is_python36_compatible() -> None:
+    """Older SWE-bench images (Django/scikit-learn) ship Python 3.6 in conda testbed."""
+    harness = swebench_select.CONTAINER_VERIFY_HARNESS
+    assert "capture_output=" not in harness
+    assert "text=True" not in harness
+    assert "stdout=subprocess.PIPE" in harness
+    assert "stderr=subprocess.PIPE" in harness
+    compile(harness, "<CONTAINER_VERIFY_HARNESS>", "exec")
+
+
+def test_extract_events_telemetry_supports_commandagent_runtime_bash_policy_and_tool_execute(
+    tmp_path: Path,
+) -> None:
+    """Real CommandAgent v0.1.11 events emit runtime_bash_policy + tool_execute(status='ok')."""
+    ef = tmp_path / "events.jsonl"
+    ef.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && ./tests/runtests.py timezones --parallel 1",
+                        "tool_name": "Bash",
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+                # Piped read-only tail/grep must be extracted into commands, NOT succeeded_commands
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed/tests && python runtests.py dates 2>&1 | tail -20",
+                        "tool_name": "Bash",
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+                # Unsafe pipe or chained git command must STILL be rejected
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && pytest tests/test_a.py | python -c 'import os'",
+                        "tool_name": "Bash",
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && git stash && python tests/runtests.py timezones 2>&1 | tail -5",
+                        "tool_name": "Bash",
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tel = swebench_select.extract_events_telemetry(ef)
+    assert tel.post_edit_test_ok is True
+    assert ["python", "tests/runtests.py", "timezones", "--parallel", "1"] in tel.succeeded_commands
+    assert ["python", "tests/runtests.py", "dates"] in tel.commands
+    assert ["python", "tests/runtests.py", "dates"] not in tel.succeeded_commands
+    assert all("test_a.py" not in " ".join(c) for c in tel.commands)
+    assert all("git" not in c for c in tel.commands)
+
+
+

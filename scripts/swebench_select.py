@@ -122,6 +122,7 @@ _EDIT_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "edit",
         "edit_file",
+        "write",
         "write_file",
         "apply_patch",
         "patch_file",
@@ -135,11 +136,20 @@ _EDIT_TOOL_NAMES: frozenset[str] = frozenset(
 
 # Executed inside `--network none` verification container via `python -c` with `/in/spec.json:ro`.
 # Strictly runs every command with `shell=False` and bounded timeout.
+# Must remain Python 3.5+ compatible (older SWE-bench testbed images ship Python 3.6,
+# which does not support subprocess.run(..., capture_output=True, text=True)).
 CONTAINER_VERIFY_HARNESS = r"""
 import json
 import os
 import subprocess
 import sys
+
+def _as_text(val):
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val
 
 with open("/in/spec.json", "r", encoding="utf-8") as f:
     spec = json.load(f)
@@ -160,25 +170,25 @@ if code_patch:
     chk = subprocess.run(
         ["git", "-C", cwd, "apply", "--check", code_patch],
         shell=False,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         timeout=30.0,
     )
     if chk.returncode != 0:
         out["apply_ok"] = False
-        out["apply_stderr"] = (chk.stderr or "")[-2000:]
+        out["apply_stderr"] = _as_text(chk.stderr)[-2000:]
         print(json.dumps(out))
         sys.exit(0)
     ap = subprocess.run(
         ["git", "-C", cwd, "apply", code_patch],
         shell=False,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         timeout=30.0,
     )
     if ap.returncode != 0:
         out["apply_ok"] = False
-        out["apply_stderr"] = (ap.stderr or "")[-2000:]
+        out["apply_stderr"] = _as_text(ap.stderr)[-2000:]
         print(json.dumps(out))
         sys.exit(0)
 
@@ -186,13 +196,13 @@ if test_patch:
     tap = subprocess.run(
         ["git", "-C", cwd, "apply", test_patch],
         shell=False,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         timeout=30.0,
     )
     if tap.returncode != 0:
         out["test_apply_ok"] = False
-        out["test_apply_stderr"] = (tap.stderr or "")[-2000:]
+        out["test_apply_stderr"] = _as_text(tap.stderr)[-2000:]
         print(json.dumps(out))
         sys.exit(0)
 
@@ -204,28 +214,26 @@ for argv in commands:
             argv,
             cwd=cwd,
             shell=False,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             timeout=cmd_timeout,
         )
         out["results"].append(
             {
                 "argv": argv,
                 "returncode": int(res.returncode),
-                "stdout": (res.stdout or "")[-8000:],
-                "stderr": (res.stderr or "")[-4000:],
+                "stdout": _as_text(res.stdout)[-8000:],
+                "stderr": _as_text(res.stderr)[-4000:],
                 "timed_out": False,
             }
         )
     except subprocess.TimeoutExpired as exc:
-        stdout_txt = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        stderr_txt = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         out["results"].append(
             {
                 "argv": argv,
                 "returncode": 124,
-                "stdout": stdout_txt[-4000:],
-                "stderr": stderr_txt[-2000:],
+                "stdout": _as_text(exc.stdout)[-4000:],
+                "stderr": _as_text(exc.stderr)[-2000:],
                 "timed_out": True,
             }
         )
@@ -747,18 +755,72 @@ def sanitize_test_command(raw_cmd: str) -> list[str] | None:
     return [*normalized, *rest]
 
 
-def _extract_command_strings_from_event(ev: Mapping[str, Any]) -> list[str]:
-    """Best-effort extraction of raw shell command strings from a CommandAgent event record."""
-    found: list[str] = []
+_SAFE_OUTPUT_FILTER_STAGE_RE = re.compile(
+    r"^\s*(?:tail|head|grep|egrep|fgrep)\b[^;&|`$><\r\n]*$"
+)
+
+
+def _unwrap_readonly_test_wrapper(raw_cmd: str) -> tuple[str, bool]:
+    """Strip strictly allowlisted read-only shell wrappers from an event command string.
+
+    Only removes:
+    - Exact leading ``cd /testbed && `` or ``cd /testbed/tests && (python|python3) runtests.py``
+    - Trailing ``2>&1`` and/or read-only pipe stages whose executables are strictly in
+      ``{tail, head, grep, egrep, fgrep}`` with no redirections or chaining operators.
+
+    The returned base command is still validated strictly by ``sanitize_test_command``
+    (which rejects all remaining shell metacharacters). Returns ``(base_cmd, was_piped)``.
+    """
+    cmd = raw_cmd.strip()
+    if not cmd:
+        return "", False
+
+    if cmd.startswith("cd /testbed && "):
+        cmd = cmd[len("cd /testbed && "):].strip()
+    elif cmd.startswith("cd /testbed/tests && "):
+        rest = cmd[len("cd /testbed/tests && "):].strip()
+        m_rt = re.match(r"^(?:(python3?)\s+)?(?:\./)?runtests\.py\b(.*)$", rest)
+        if m_rt:
+            py_bin = m_rt.group(1) or "python"
+            cmd = f"{py_bin} tests/runtests.py{m_rt.group(2)}".strip()
+
+    was_piped = False
+    # Split off trailing read-only output filter pipes (e.g. `2>&1 | tail -20`, `2>&1 | grep ... | head -60`)
+    if "|" in cmd:
+        parts = cmd.split("|")
+        base_part = parts[0].strip()
+        pipe_stages = parts[1:]
+        if pipe_stages and all(_SAFE_OUTPUT_FILTER_STAGE_RE.fullmatch(s) for s in pipe_stages):
+            cmd = base_part
+            was_piped = True
+
+    if cmd.endswith(" 2>&1"):
+        cmd = cmd[:-5].strip()
+
+    return cmd, was_piped
+
+
+def _extract_command_strings_from_event(ev: Mapping[str, Any]) -> list[tuple[str, bool]]:
+    """Best-effort extraction of raw shell command strings from a CommandAgent event record.
+
+    Returns ``(unwrapped_cmd, was_piped)`` tuples so callers can distinguish direct
+    exit codes from exit codes masked by a trailing pipe (e.g. ``| tail``).
+    """
+    found: list[tuple[str, bool]] = []
+
+    def _add_raw(val: str) -> None:
+        cleaned, was_piped = _unwrap_readonly_test_wrapper(val)
+        if cleaned:
+            found.append((cleaned, was_piped))
 
     def _visit(obj: Any) -> None:
         if isinstance(obj, Mapping):
-            for key in ("command", "cmd"):
+            for key in ("command", "cmd", "command_summary"):
                 val = obj.get(key)
                 if isinstance(val, str) and val.strip():
-                    found.append(val.strip())
+                    _add_raw(val)
                 elif isinstance(val, list) and val and all(isinstance(x, str) for x in val):
-                    found.append(" ".join(shlex.quote(x) for x in val))
+                    _add_raw(" ".join(shlex.quote(x) for x in val))
             for nested_key in ("args", "arguments", "input", "tool_input", "params", "payload"):
                 nested = obj.get(nested_key)
                 if isinstance(nested, Mapping):
@@ -782,7 +844,7 @@ def _extract_command_strings_from_event(ev: Mapping[str, Any]) -> list[str]:
                         except json.JSONDecodeError:
                             pass
                     else:
-                        found.append(snip.strip())
+                        _add_raw(snip)
 
     _visit(ev)
     return found
@@ -797,7 +859,7 @@ def extract_events_telemetry(events_path: Path | None) -> EventsTelemetry:
     seen_all: set[tuple[str, ...]] = set()
     seen_ok: set[tuple[str, ...]] = set()
     saw_edit = False
-    pending_test_cmd: list[str] | None = None
+    pending_test_cmd: tuple[list[str], bool] | None = None
 
     try:
         with events_path.open("r", encoding="utf-8", errors="replace") as f:
@@ -824,38 +886,51 @@ def extract_events_telemetry(events_path: Path | None) -> EventsTelemetry:
                     saw_edit = True
 
                 raw_cmds = _extract_command_strings_from_event(ev)
-                sanitized_in_ev: list[list[str]] = []
-                for raw_cmd in raw_cmds:
+                sanitized_in_ev: list[tuple[list[str], bool]] = []
+                for raw_cmd, was_piped in raw_cmds:
                     argv = sanitize_test_command(raw_cmd)
                     if argv is not None:
-                        sanitized_in_ev.append(argv)
+                        sanitized_in_ev.append((argv, was_piped))
                         key = tuple(argv)
                         if key not in seen_all:
                             seen_all.add(key)
                             telemetry.commands.append(argv)
 
-                # Track command success (inline exit_code / ok, or following tool_result event)
+                # Track command success (inline exit_code / ok / status="ok", or following tool_execute/tool_result event)
                 ev_exit = ev.get("exit_code")
                 ev_ok = ev.get("ok")
-                is_success = (ev_exit == 0) or (ev_ok is True and ev_exit is None)
+                ev_status = str(ev.get("status") or "").strip().lower()
+                is_success = (
+                    (ev_exit == 0)
+                    or (ev_ok is True and ev_exit is None)
+                    or (ev_status == "ok" and ev_exit is None and ev_ok is None)
+                )
 
                 if sanitized_in_ev:
                     pending_test_cmd = sanitized_in_ev[-1]
                     if is_success:
-                        for argv in sanitized_in_ev:
-                            key = tuple(argv)
-                            if key not in seen_ok:
-                                seen_ok.add(key)
-                                telemetry.succeeded_commands.append(argv)
-                        if saw_edit:
-                            telemetry.post_edit_test_ok = True
+                        for argv, was_piped in sanitized_in_ev:
+                            if not was_piped:
+                                key = tuple(argv)
+                                if key not in seen_ok:
+                                    seen_ok.add(key)
+                                    telemetry.succeeded_commands.append(argv)
+                                if saw_edit:
+                                    telemetry.post_edit_test_ok = True
                         pending_test_cmd = None
-                elif pending_test_cmd is not None and ("result" in event_kind or ev_exit is not None or ev_ok is not None):
-                    if is_success:
-                        key = tuple(pending_test_cmd)
+                elif pending_test_cmd is not None and (
+                    "result" in event_kind
+                    or event_kind == "tool_execute"
+                    or ev_exit is not None
+                    or ev_ok is not None
+                    or ev_status in ("ok", "error", "failed")
+                ):
+                    argv, was_piped = pending_test_cmd
+                    if is_success and not was_piped:
+                        key = tuple(argv)
                         if key not in seen_ok:
                             seen_ok.add(key)
-                            telemetry.succeeded_commands.append(pending_test_cmd)
+                            telemetry.succeeded_commands.append(argv)
                         if saw_edit:
                             telemetry.post_edit_test_ok = True
                     pending_test_cmd = None
