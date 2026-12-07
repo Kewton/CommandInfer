@@ -27,6 +27,18 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.vllm_proxy import (  # noqa: E402
+    DEFAULT_PROXY_IMAGE,
+    PROXY_PLACEHOLDER_API_KEY,
+    IsolatedProxyHandle,
+    start_isolated_proxy,
+    teardown_isolated_proxy,
+)
+
 DEFAULT_PLATFORM = "linux/amd64"
 DEFAULT_CONDA_ENV = "testbed"
 DEFAULT_CONDA_PREFIX = "/opt/miniconda3/envs/testbed"
@@ -117,12 +129,19 @@ def collect_container_env(
     conda_env: str = DEFAULT_CONDA_ENV,
     conda_prefix: str = DEFAULT_CONDA_PREFIX,
     container_path: str = DEFAULT_CONTAINER_PATH,
+    isolated_proxy_url: str | None = None,
 ) -> dict[str, str]:
     """Build least-privilege environment variables to inject into the SWE-bench container.
 
     Forwards ``COMMANDINFER_*``, OpenAI-compatible ``OPENAI_BASE_URL`` /
     ``OPENAI_API_KEY``, and ``COMMANDAGENT_*`` variables while never forwarding
     cloud control-plane secrets (``RUNPOD_API_KEY``, ``HF_TOKEN``).
+
+    When ``isolated_proxy_url`` is set (``--isolate-network`` mode), replaces
+    ``COMMANDINFER_BASE_URL`` / ``OPENAI_BASE_URL`` with the in-network proxy
+    URL and uses a non-secret placeholder API key so neither the real
+    ``COMMANDINFER_API_KEY`` nor the real RunPod hostname enters the task
+    container.
     """
     env: dict[str, str] = {}
     for key in COMMANDINFER_FORWARD_KEYS:
@@ -130,13 +149,19 @@ def collect_container_env(
         if val is not None:
             env[key] = val
 
-    # OpenAI-compatible aliases pointing to the CommandInfer vLLM endpoint
-    base_url = host_env.get("COMMANDINFER_BASE_URL") or host_env.get("OPENAI_BASE_URL")
-    if base_url:
-        env["OPENAI_BASE_URL"] = base_url
-    api_key = host_env.get("COMMANDINFER_API_KEY") or host_env.get("OPENAI_API_KEY")
-    if api_key is not None:
-        env["OPENAI_API_KEY"] = api_key
+    if isolated_proxy_url:
+        env["COMMANDINFER_BASE_URL"] = isolated_proxy_url
+        env["OPENAI_BASE_URL"] = isolated_proxy_url
+        env["COMMANDINFER_API_KEY"] = PROXY_PLACEHOLDER_API_KEY
+        env["OPENAI_API_KEY"] = PROXY_PLACEHOLDER_API_KEY
+    else:
+        # OpenAI-compatible aliases pointing to the CommandInfer vLLM endpoint
+        base_url = host_env.get("COMMANDINFER_BASE_URL") or host_env.get("OPENAI_BASE_URL")
+        if base_url:
+            env["OPENAI_BASE_URL"] = base_url
+        api_key = host_env.get("COMMANDINFER_API_KEY") or host_env.get("OPENAI_API_KEY")
+        if api_key is not None:
+            env["OPENAI_API_KEY"] = api_key
 
     # Forward CommandAgent tuning vars (e.g., COMMANDAGENT_COMPATIBLE_REASONING_EFFORT)
     for key, val in host_env.items():
@@ -174,6 +199,7 @@ def build_docker_run_cmd(
     batch_id: str | None = None,
     docker_cpus: float | None = None,
     docker_memory: str | None = None,
+    docker_network: str | None = None,
     mount_worktree: Path | None = None,
     extra_commandagent_args: Sequence[str] = (),
 ) -> list[str]:
@@ -194,6 +220,9 @@ def build_docker_run_cmd(
     ]
     if batch_id:
         cmd.extend(["--label", f"{DOCKER_BATCH_LABEL}={batch_id}"])
+
+    if docker_network:
+        cmd.extend(["--network", docker_network])
 
     if docker_cpus is not None:
         cmd.extend(["--cpus", f"{docker_cpus:g}"])
@@ -346,6 +375,11 @@ def run_docker_task(
     container_timeout: float | None = None,
     mount_worktree: Path | None = None,
     extra_commandagent_args: Sequence[str] = (),
+    isolate_network: bool = False,
+    docker_network: str | None = None,
+    proxy_url: str | None = None,
+    proxy_image: str = DEFAULT_PROXY_IMAGE,
+    allow_local_upstream: bool = False,
     docker_bin: str = "docker",
     host_env: Mapping[str, str] | None = None,
 ) -> int:
@@ -356,57 +390,108 @@ def run_docker_task(
 
     batch_id = src_env.get("COMMANDINFER_BATCH_ID")
     container_name = build_container_name(instance_id)
-    container_env = collect_container_env(src_env)
 
-    docker_cmd = build_docker_run_cmd(
-        docker_bin=docker_bin,
-        container_name=container_name,
-        image=image,
-        platform=platform,
-        instance_id=instance_id,
-        commandagent_bin=commandagent_bin,
-        prompt_file=prompt_file,
-        config_toml=config_toml,
-        run_dir=run_dir,
-        patch_file=patch_file,
-        container_env=container_env,
-        preset=preset,
-        max_iterations=max_iterations,
-        chat_timeout_secs=chat_timeout_secs,
-        batch_id=batch_id,
-        docker_cpus=docker_cpus,
-        docker_memory=docker_memory,
-        mount_worktree=mount_worktree,
-        extra_commandagent_args=extra_commandagent_args,
-    )
+    effective_network = docker_network or src_env.get("COMMANDINFER_DOCKER_NETWORK") or None
+    effective_proxy_url = proxy_url or src_env.get("COMMANDINFER_PROXY_URL") or None
+    isolation_active = bool(isolate_network or effective_network or effective_proxy_url)
 
-    # Pass secrets via docker CLI environment (never in argv), keeping cloud secrets stripped.
-    docker_proc_env = {k: v for k, v in src_env.items() if k not in REDACTED_ENV_KEYS}
-    for key in SECRET_FORWARD_ENV_KEYS:
-        if key in container_env:
-            docker_proc_env[key] = container_env[key]
+    if bool(effective_network) != bool(effective_proxy_url):
+        raise ValueError(
+            "Both --docker-network (or COMMANDINFER_DOCKER_NETWORK) and "
+            "--proxy-url (or COMMANDINFER_PROXY_URL) must be provided together"
+        )
 
+    owned_proxy: IsolatedProxyHandle | None = None
+    proc: subprocess.Popen[Any] | None = None
+    rc = 1
+    timed_out = False
+    cleaned = False
     stop_signal: dict[str, int | None] = {"signum": None}
     stop_event = threading.Event()
     is_main_thread = threading.current_thread() is threading.main_thread()
     prev_sigint = None
     prev_sigterm = None
-
-    def _handle_signal(signum: int, _frame: Any) -> None:
-        stop_signal["signum"] = signum
-        stop_event.set()
-
-    if is_main_thread:
-        prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
-        prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
-
-    proc: subprocess.Popen[Any] | None = None
-    rc = 1
-    timed_out = False
-    cleaned = False
+    task_started = False
 
     try:
+        if isolation_active and not effective_network:
+            upstream_url = (
+                src_env.get("COMMANDINFER_BASE_URL") or src_env.get("OPENAI_BASE_URL") or ""
+            )
+            upstream_api_key = (
+                src_env.get("COMMANDINFER_API_KEY") or src_env.get("OPENAI_API_KEY") or ""
+            )
+            allow_local = allow_local_upstream or (
+                src_env.get("COMMANDINFER_PROXY_ALLOW_LOCAL_UPSTREAM", "").strip().lower()
+                in {"1", "true", "yes"}
+            )
+            owned_proxy = start_isolated_proxy(
+                upstream_url=upstream_url,
+                api_key=upstream_api_key,
+                tag=instance_id,
+                batch_id=batch_id,
+                proxy_image=proxy_image,
+                allow_local_upstream=allow_local,
+                log_path=run_dir / "vllm_proxy.stderr.log",
+                docker_bin=docker_bin,
+                host_env=src_env,
+            )
+            effective_network = owned_proxy.network_name
+            effective_proxy_url = owned_proxy.proxy_url
+
+        container_env = collect_container_env(
+            src_env,
+            isolated_proxy_url=effective_proxy_url if isolation_active else None,
+        )
+
+        docker_cmd = build_docker_run_cmd(
+            docker_bin=docker_bin,
+            container_name=container_name,
+            image=image,
+            platform=platform,
+            instance_id=instance_id,
+            commandagent_bin=commandagent_bin,
+            prompt_file=prompt_file,
+            config_toml=config_toml,
+            run_dir=run_dir,
+            patch_file=patch_file,
+            container_env=container_env,
+            preset=preset,
+            max_iterations=max_iterations,
+            chat_timeout_secs=chat_timeout_secs,
+            batch_id=batch_id,
+            docker_cpus=docker_cpus,
+            docker_memory=docker_memory,
+            docker_network=effective_network if isolation_active else None,
+            mount_worktree=mount_worktree,
+            extra_commandagent_args=extra_commandagent_args,
+        )
+
+        # Pass secrets via docker CLI environment (never in argv), keeping cloud secrets stripped.
+        # In isolated mode, also scrub real upstream URL/keys from the task docker process env.
+        docker_proc_env = {k: v for k, v in src_env.items() if k not in REDACTED_ENV_KEYS}
+        if isolation_active:
+            for key in (
+                "COMMANDINFER_API_KEY",
+                "OPENAI_API_KEY",
+                "COMMANDINFER_BASE_URL",
+                "OPENAI_BASE_URL",
+            ):
+                docker_proc_env.pop(key, None)
+        for key in SECRET_FORWARD_ENV_KEYS:
+            if key in container_env:
+                docker_proc_env[key] = container_env[key]
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            stop_signal["signum"] = signum
+            stop_event.set()
+
+        if is_main_thread:
+            prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+
         proc = subprocess.Popen(docker_cmd, env=docker_proc_env)
+        task_started = True
         deadline = (time.monotonic() + container_timeout) if container_timeout else None
 
         while True:
@@ -431,7 +516,9 @@ def run_docker_task(
 
             time.sleep(0.1)
     finally:
-        cleaned = force_remove_container(container_name, docker_bin=docker_bin)
+        # Strict teardown ordering: remove task container FIRST, then owned sidecar & internal network.
+        if task_started:
+            cleaned = force_remove_container(container_name, docker_bin=docker_bin)
         if proc is not None and proc.poll() is None:
             try:
                 proc.wait(timeout=3.0)
@@ -442,6 +529,8 @@ def run_docker_task(
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=2.0)
+        if owned_proxy is not None:
+            teardown_isolated_proxy(owned_proxy)
         if is_main_thread:
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)
@@ -453,9 +542,11 @@ def run_docker_task(
 
     patch_bytes = patch_file.stat().st_size if patch_file.exists() else 0
     extra_flag = " timed_out=true" if timed_out else ""
+    iso_flag = " isolated=true" if isolation_active else ""
     print(
         f"[swebench_runner] mode=docker instance={instance_id} rc={rc} "
-        f"patch_bytes={patch_bytes} container={container_name} cleaned={str(cleaned).lower()}{extra_flag}",
+        f"patch_bytes={patch_bytes} container={container_name} cleaned={str(cleaned).lower()}"
+        f"{iso_flag}{extra_flag}",
         file=sys.stderr,
     )
     return rc
@@ -630,6 +721,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional internal container timeout in seconds (triggers diff rescue + docker rm -f).",
     )
     parser.add_argument(
+        "--isolate-network",
+        action="store_true",
+        help=(
+            "Attach Docker task container exclusively to an --internal Docker network "
+            "and route LLM traffic through a single-endpoint vLLM reverse-proxy sidecar."
+        ),
+    )
+    parser.add_argument(
+        "--docker-network",
+        default=None,
+        help="Optional pre-created --internal Docker network name (defaults to COMMANDINFER_DOCKER_NETWORK).",
+    )
+    parser.add_argument(
+        "--proxy-url",
+        default=None,
+        help="Optional in-network vLLM proxy OpenAI base URL (defaults to COMMANDINFER_PROXY_URL).",
+    )
+    parser.add_argument(
+        "--proxy-image",
+        default=DEFAULT_PROXY_IMAGE,
+        help=f"Docker image for standalone vLLM proxy sidecar (default: {DEFAULT_PROXY_IMAGE}).",
+    )
+    parser.add_argument(
+        "--allow-local-upstream",
+        action="store_true",
+        help="Allow http://host.docker.internal / loopback upstream in the proxy sidecar (local E2E tests only).",
+    )
+    parser.add_argument(
         "--docker-bin",
         default="docker",
         help="Docker CLI executable path (default: docker).",
@@ -691,6 +810,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             container_timeout=args.container_timeout,
             mount_worktree=args.worktree if args.mount_worktree else None,
             extra_commandagent_args=args.extra_arg,
+            isolate_network=args.isolate_network,
+            docker_network=args.docker_network,
+            proxy_url=args.proxy_url,
+            proxy_image=args.proxy_image,
+            allow_local_upstream=args.allow_local_upstream,
             docker_bin=args.docker_bin,
         )
 

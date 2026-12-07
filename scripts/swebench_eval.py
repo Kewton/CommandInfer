@@ -31,6 +31,10 @@ from scripts.swebench_task_runner import (  # noqa: E402
     MANAGED_BY_LABEL,
     derive_swebench_image,
 )
+from scripts.vllm_proxy import (  # noqa: E402
+    DEFAULT_PROXY_IMAGE,
+    cleanup_managed_docker_networks,
+)
 
 RUNNER_SCRIPT = REPO_ROOT / "scripts" / "swebench_task_runner.py"
 DEFAULT_PRESET = "commandinfer-swebench"
@@ -150,18 +154,23 @@ def prepare_run(
     docker_arch: str = "x86_64",
     docker_cpus: float | None = None,
     docker_memory: str | None = None,
+    isolate_network: bool = False,
+    proxy_image: str | None = None,
     instance_ids: Sequence[str] | None = None,
     limit: int | None = None,
     python_bin: str = sys.executable,
     tasks_out: Path | None = None,
     overwrite_prompts: bool = False,
     verify_clean_worktrees: bool = True,
+    extra_commandagent_args: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Generate prompts, config.toml, and a ``commandinfer batch`` tasks.jsonl manifest."""
     if mode not in ("host", "docker"):
         raise ValueError(f"Invalid mode {mode!r}; choose 'host' or 'docker'")
     if mode == "host" and worktrees_dir is None:
         raise ValueError("--worktrees-dir is required for --mode host")
+    if mode == "host" and isolate_network:
+        raise ValueError("--isolate-network is only supported with --mode docker")
     if mode == "docker" and mount_worktree and worktrees_dir is None:
         raise ValueError("--worktrees-dir is required when --mount-worktree is set")
 
@@ -255,6 +264,10 @@ def prepare_run(
                 cmd.extend(["--docker-cpus", f"{docker_cpus:g}"])
             if docker_memory:
                 cmd.extend(["--docker-memory", docker_memory])
+            if isolate_network:
+                cmd.append("--isolate-network")
+                if proxy_image:
+                    cmd.extend(["--proxy-image", proxy_image])
             if mount_worktree and worktrees_dir is not None:
                 wt = (worktrees_dir / iid).resolve()
                 if not wt.is_dir():
@@ -279,6 +292,9 @@ def prepare_run(
             cmd.extend(["--worktree", str(wt)])
             task_cwd = str(wt)
 
+        for extra in extra_commandagent_args:
+            cmd.append(f"--extra-arg={extra}")
+
         entry: dict[str, Any] = {
             "id": iid,
             "mode": mode,
@@ -297,6 +313,7 @@ def prepare_run(
     return {
         "mode": mode,
         "run_name": run_name,
+        "isolate_network": isolate_network,
         "task_count": len(tasks),
         "tasks_path": str(tasks_path),
         "config_toml": str(config_toml_path),
@@ -313,10 +330,15 @@ def pull_images(
     platform: str = DEFAULT_PLATFORM,
     max_workers: int = 4,
     docker_bin: str = "docker",
-) -> dict[str, int]:
-    """Ensure all specified Docker images exist locally, pulling missing ones in parallel."""
+    proxy_image: str | None = None,
+) -> dict[str, Any]:
+    """Ensure all specified Docker images exist locally, pulling missing ones in parallel.
+
+    When ``proxy_image`` is specified, also ensures the native-architecture vLLM
+    proxy sidecar image is pulled locally (without forcing ``--platform linux/amd64``).
+    """
     unique_images = list(dict.fromkeys(images))
-    stats = {"total": len(unique_images), "cached": 0, "pulled": 0}
+    stats: dict[str, Any] = {"total": len(unique_images), "cached": 0, "pulled": 0}
 
     def _ensure(img: str) -> str:
         chk = subprocess.run(
@@ -336,6 +358,19 @@ def pull_images(
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
         for result in ex.map(_ensure, unique_images):
             stats[result] += 1
+
+    if proxy_image:
+        chk = subprocess.run(
+            [docker_bin, "image", "inspect", proxy_image],
+            capture_output=True,
+            check=False,
+        )
+        if chk.returncode == 0:
+            stats["proxy_image"] = {"image": proxy_image, "status": "cached"}
+        else:
+            print(f"[pull] Pulling native proxy image {proxy_image}...", file=sys.stderr, flush=True)
+            subprocess.run([docker_bin, "pull", proxy_image], check=True)
+            stats["proxy_image"] = {"image": proxy_image, "status": "pulled"}
 
     return stats
 
@@ -594,7 +629,7 @@ def cleanup_managed_containers(
     dry_run: bool = False,
     docker_bin: str = "docker",
 ) -> dict[str, Any]:
-    """Inspect and force-remove CommandInfer-managed SWE-bench containers."""
+    """Inspect and force-remove CommandInfer-managed containers FIRST, then managed networks."""
     label_filter = (
         f"{DOCKER_BATCH_LABEL}={batch_id}" if batch_id else MANAGED_BY_LABEL
     )
@@ -614,11 +649,21 @@ def cleanup_managed_containers(
         removed = list(ids)
 
     remaining_running = check_unstopped_containers(label_filter=label_filter, docker_bin=docker_bin)
+
+    # Strictly sweep managed Docker networks AFTER containers are removed.
+    net_res = cleanup_managed_docker_networks(
+        label_filter,
+        dry_run=dry_run,
+        docker_bin=docker_bin,
+    )
     return {
         "label_filter": label_filter,
         "found_containers": ids,
         "removed_containers": removed,
         "unstopped_containers": len(remaining_running),
+        "found_networks": list(net_res.get("found_networks") or []),
+        "swept_network_ids": list(net_res.get("swept_network_ids") or []),
+        "leftover_networks": list(net_res.get("leftover_networks") or []),
         "dry_run": dry_run,
     }
 
@@ -682,12 +727,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--docker-arch", default="x86_64")
     p_prep.add_argument("--docker-cpus", type=float, default=None, help="Optional Docker --cpus limit per container.")
     p_prep.add_argument("--docker-memory", default=None, help="Optional Docker --memory limit per container (e.g. 4g).")
+    p_prep.add_argument(
+        "--isolate-network",
+        action="store_true",
+        help=(
+            "Enable kernel-level outbound network isolation (--internal Docker network + "
+            "single-endpoint vLLM proxy sidecar) for --mode docker tasks."
+        ),
+    )
+    p_prep.add_argument(
+        "--proxy-image",
+        default=None,
+        help=f"Optional override for vLLM proxy sidecar image (default: {DEFAULT_PROXY_IMAGE}).",
+    )
     p_prep.add_argument("--instance-ids", default=None, help="Comma-separated subset of instance_ids.")
     p_prep.add_argument("--limit", type=int, default=None, help="Optional limit to first N instances.")
     p_prep.add_argument("--python-bin", default=sys.executable, help="Python executable used inside tasks.jsonl.")
     p_prep.add_argument("--tasks-out", type=Path, default=None, help="Optional explicit output path for tasks.jsonl.")
     p_prep.add_argument("--overwrite-prompts", action="store_true")
     p_prep.add_argument("--skip-clean-check", action="store_true", help="Skip host worktree cleanliness check.")
+    p_prep.add_argument(
+        "--extra-arg",
+        action="append",
+        default=[],
+        help=(
+            "Additional argument forwarded to commandagent via swebench_task_runner.py "
+            "(repeatable; use --extra-arg=--flag for values starting with '-', e.g. --extra-arg=--offline)."
+        ),
+    )
 
     # pull
     p_pull = sub.add_parser("pull", help="Pre-pull official SWE-bench Docker images in parallel.")
@@ -697,6 +764,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--platform", default=DEFAULT_PLATFORM)
     p_pull.add_argument("--docker-arch", default="x86_64")
     p_pull.add_argument("--workers", type=int, default=4)
+    p_pull.add_argument(
+        "--isolate-network",
+        "--include-proxy-image",
+        dest="include_proxy_image",
+        action="store_true",
+        help=f"Also pre-pull the native-architecture vLLM proxy sidecar image (default: {DEFAULT_PROXY_IMAGE}).",
+    )
+    p_pull.add_argument(
+        "--proxy-image",
+        default=None,
+        help=f"Explicit native-architecture vLLM proxy sidecar image to pre-pull (implies --include-proxy-image).",
+    )
 
     # score
     p_score = sub.add_parser("score", help="Build predictions.jsonl and run official swebench Docker evaluation.")
@@ -761,12 +840,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             docker_arch=args.docker_arch,
             docker_cpus=args.docker_cpus,
             docker_memory=args.docker_memory,
+            isolate_network=args.isolate_network,
+            proxy_image=args.proxy_image,
             instance_ids=_parse_csv_ids(args.instance_ids),
             limit=args.limit,
             python_bin=args.python_bin,
             tasks_out=args.tasks_out,
             overwrite_prompts=args.overwrite_prompts,
             verify_clean_worktrees=not args.skip_clean_check,
+            extra_commandagent_args=args.extra_arg,
         )
         print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
@@ -778,7 +860,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit,
         )
         images = [resolve_instance_image(it, arch=args.docker_arch) for it in items]
-        stats = pull_images(images, platform=args.platform, max_workers=args.workers)
+        pull_proxy_img = args.proxy_image or (DEFAULT_PROXY_IMAGE if args.include_proxy_image else None)
+        stats = pull_images(
+            images,
+            platform=args.platform,
+            max_workers=args.workers,
+            proxy_image=pull_proxy_img,
+        )
         print(json.dumps(stats, indent=2))
         return 0
 
@@ -829,7 +917,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.subcommand == "cleanup":
         res = cleanup_managed_containers(batch_id=args.batch_id, dry_run=args.dry_run)
         print(json.dumps(res, indent=2))
-        return 0 if res["unstopped_containers"] == 0 else 1
+        ok = res["unstopped_containers"] == 0 and len(res.get("leftover_networks") or []) == 0
+        return 0 if ok else 1
 
     return 2
 

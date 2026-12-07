@@ -28,6 +28,7 @@ from typing import Any
 import batch
 from providers.base import InstanceInfo, apply_vllm_overrides, load_model_config
 from providers.runpod import RunPodProvider
+from scripts.vllm_proxy import DEFAULT_PROXY_IMAGE
 
 DEFAULT_STATE_FILE = Path(".commandinfer") / "instances.json"
 DEFAULT_CONTEXT_RESERVE = 4096
@@ -450,6 +451,9 @@ def cmd_batch(
             cost_fn=lambda: _estimate_record_cost_usd(record),
             health_check_fn=lambda: batch.check_vllm_health(openai_base_url, api_key),
             metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(openai_base_url, api_key),
+            isolate_network=args.isolate_network,
+            proxy_image=args.proxy_image,
+            allow_local_upstream=args.allow_local_upstream,
             skipped_count=skipped_count,
             total_manifest_tasks=len(all_tasks),
             instance_id=str(record.get("instance_id") or ""),
@@ -529,6 +533,9 @@ def cmd_batch(
             metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(
                 instance.openai_base_url, instance.api_key
             ),
+            isolate_network=args.isolate_network,
+            proxy_image=args.proxy_image,
+            allow_local_upstream=args.allow_local_upstream,
             skipped_count=skipped_count,
             total_manifest_tasks=len(all_tasks),
             instance_id=instance.instance_id,
@@ -887,6 +894,24 @@ def build_parser() -> argparse.ArgumentParser:
             "Optional concurrency cap for Docker-mode tasks (accounts for macOS Docker Desktop "
             "CPU/RAM limits independently of --concurrency)."
         ),
+    )
+    batch_parser.add_argument(
+        "--isolate-network",
+        action="store_true",
+        help=(
+            "Enforce kernel-level outbound network isolation for Docker tasks via a batch-scoped "
+            "--internal Docker network and single-endpoint vLLM reverse-proxy sidecar."
+        ),
+    )
+    batch_parser.add_argument(
+        "--proxy-image",
+        default=DEFAULT_PROXY_IMAGE,
+        help=f"Docker image for the vLLM reverse-proxy sidecar (default: {DEFAULT_PROXY_IMAGE}).",
+    )
+    batch_parser.add_argument(
+        "--allow-local-upstream",
+        action="store_true",
+        help="Allow http://host.docker.internal / loopback upstream in the isolated proxy (local E2E tests only).",
     )
     batch_parser.add_argument(
         "--task-timeout",

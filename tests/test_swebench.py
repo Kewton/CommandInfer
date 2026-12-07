@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 import batch
-from scripts import swebench_eval, swebench_task_runner
+from scripts import swebench_eval, swebench_task_runner, vllm_proxy
 
 
 def test_derive_swebench_image_and_container_name() -> None:
@@ -419,3 +419,530 @@ def test_swebench_eval_score_and_compare_outputs(
     assert "| Docker | 12/24 (50.0%) | 15/24 | 80.0% |" in md
     assert "16 (8)" in md
     assert "| 0 |" in md
+
+
+def test_swebench_eval_prepare_forwards_extra_args_with_leading_dashes(
+    tmp_path: Path,
+) -> None:
+    dataset = tmp_path / "ds.jsonl"
+    dataset.write_text(
+        json.dumps(
+            {
+                "instance_id": "django__django-10097",
+                "repo": "django/django",
+                "base_commit": "abc123",
+                "problem_statement": "Fix bug.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    eval_root = tmp_path / "eval_root"
+
+    rc = swebench_eval.main(
+        [
+            "prepare",
+            "--mode",
+            "docker",
+            "--dataset",
+            str(dataset),
+            "--eval-root",
+            str(eval_root),
+            "--run-name",
+            "offline_docker",
+            "--commandagent-bin",
+            str(ca_bin),
+            "--extra-arg=--offline",
+            "--extra-arg=--chat-retries",
+            "--extra-arg=2",
+        ]
+    )
+    assert rc == 0
+
+    tasks = batch.load_batch_tasks(eval_root / "datasets" / "tasks_offline_docker.jsonl")
+    assert len(tasks) == 1
+    cmd = tasks[0].cmd
+    assert "--extra-arg=--offline" in cmd
+    assert "--extra-arg=--chat-retries" in cmd
+    assert "--extra-arg=2" in cmd
+
+    # Verify swebench_task_runner.py parses the generated argv cleanly despite leading '-' values
+    parsed = swebench_task_runner.build_parser().parse_args(cmd[2:])
+    assert parsed.extra_arg == ["--offline", "--chat-retries", "2"]
+
+    docker_cmd = swebench_task_runner.build_docker_run_cmd(
+        container_name="ci-sweb-django-1234",
+        image=parsed.image,
+        platform=parsed.platform,
+        instance_id=parsed.instance_id,
+        commandagent_bin=parsed.commandagent_bin,
+        prompt_file=parsed.prompt_file,
+        config_toml=parsed.config_toml,
+        run_dir=parsed.run_dir,
+        patch_file=parsed.patch_file,
+        container_env=swebench_task_runner.collect_container_env({}),
+        extra_commandagent_args=parsed.extra_arg,
+    )
+    assert docker_cmd[-3:] == ["--offline", "--chat-retries", "2"]
+
+
+def test_isolate_network_env_and_docker_cmds_hide_secrets_and_runpod_host(
+    tmp_path: Path,
+) -> None:
+    host_env = {
+        "COMMANDINFER_BASE_URL": "https://secretpod99-8000.proxy.runpod.net/v1",
+        "COMMANDINFER_API_KEY": "ci-real-vllm-secret-token",
+        "COMMANDINFER_MODEL": "qwen3.8-27b-nvfp4",
+        "COMMANDINFER_CONTEXT_BUDGET": "65536",
+        "COMMANDAGENT_COMPATIBLE_REASONING_EFFORT": "medium",
+        "RUNPOD_API_KEY": "rp_secret",
+        "HF_TOKEN": "hf_secret",
+    }
+    proxy_url = "http://ci-vllm-proxy:8080/v1"
+    cenv = swebench_task_runner.collect_container_env(
+        host_env,
+        isolated_proxy_url=proxy_url,
+    )
+    assert cenv["COMMANDINFER_BASE_URL"] == proxy_url
+    assert cenv["OPENAI_BASE_URL"] == proxy_url
+    assert cenv["COMMANDINFER_API_KEY"] == vllm_proxy.PROXY_PLACEHOLDER_API_KEY
+    assert cenv["OPENAI_API_KEY"] == vllm_proxy.PROXY_PLACEHOLDER_API_KEY
+    assert cenv["COMMANDINFER_MODEL"] == "qwen3.8-27b-nvfp4"
+    assert "ci-real-vllm-secret-token" not in json.dumps(cenv)
+    assert "secretpod99-8000.proxy.runpod.net" not in json.dumps(cenv)
+    assert "RUNPOD_API_KEY" not in cenv
+    assert "HF_TOKEN" not in cenv
+
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("fix", encoding="utf-8")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[preset.commandinfer-swebench]\n", encoding="utf-8")
+    run_dir = tmp_path / "run"
+    patch_file = tmp_path / "patches" / "django__django-10097.patch"
+
+    task_cmd = swebench_task_runner.build_docker_run_cmd(
+        container_name="ci-sweb-django-iso",
+        image="swebench/sweb.eval.x86_64.django_1776_django-10097:latest",
+        platform="linux/amd64",
+        instance_id="django__django-10097",
+        commandagent_bin=ca_bin,
+        prompt_file=prompt,
+        config_toml=cfg,
+        run_dir=run_dir,
+        patch_file=patch_file,
+        container_env=cenv,
+        batch_id="ci-batch-iso",
+        docker_network="ci-net-iso-1234",
+    )
+    net_idx = task_cmd.index("--network")
+    assert task_cmd[net_idx + 1] == "ci-net-iso-1234"
+    joined_task = " ".join(task_cmd)
+    assert "ci-real-vllm-secret-token" not in joined_task
+    assert "secretpod99-8000.proxy.runpod.net" not in joined_task
+    assert f"COMMANDINFER_BASE_URL={proxy_url}" in task_cmd
+    assert f"OPENAI_BASE_URL={proxy_url}" in task_cmd
+
+    sidecar_cmd = vllm_proxy.build_proxy_docker_create_cmd(
+        container_name="ci-proxy-batch-1234",
+        upstream_url="https://secretpod99-8000.proxy.runpod.net/v1",
+        batch_id="ci-batch-iso",
+        has_api_key=True,
+    )
+    assert sidecar_cmd[:2] == ["docker", "create"]
+    assert "--network" in sidecar_cmd and sidecar_cmd[sidecar_cmd.index("--network") + 1] == "bridge"
+    assert "--cap-drop=ALL" in sidecar_cmd
+    assert "--read-only" in sidecar_cmd
+    assert "--memory" in sidecar_cmd and "256m" in sidecar_cmd
+    assert "managed_by=commandinfer" in sidecar_cmd
+    assert "commandinfer.batch_id=ci-batch-iso" in sidecar_cmd
+    # Secret MUST be inherited via value-less `-e COMMANDINFER_API_KEY`, never in argv
+    assert "COMMANDINFER_API_KEY" in sidecar_cmd
+    assert "ci-real-vllm-secret-token" not in " ".join(sidecar_cmd)
+    assert any(arg.endswith(":/app/vllm_proxy.py:ro") for arg in sidecar_cmd)
+
+
+def test_vllm_proxy_allowlist_ssrf_redirects_and_sse_streaming() -> None:
+    import http.client
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    upstream_hits: list[dict[str, Any]] = []
+
+    class _MockVLLMHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            upstream_hits.append(
+                {
+                    "method": "GET",
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "ua": self.headers.get("User-Agent"),
+                    "host": self.headers.get("Host"),
+                }
+            )
+            if self.path == "/v1/models":
+                if self.headers.get("X-Request-Id") == "trigger-redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil-exfil.example.com/steal")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = json.dumps({"object": "list", "data": [{"id": "qwen3.8"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            req_body = self.rfile.read(length)
+            upstream_hits.append(
+                {
+                    "method": "POST",
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "ua": self.headers.get("User-Agent"),
+                    "host": self.headers.get("Host"),
+                    "body": req_body.decode("utf-8"),
+                }
+            )
+            if self.path == "/v1/chat/completions":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                events = [
+                    b'data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}\n\n',
+                    b'data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"app.py\\"}"}}]}}]}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+                for ev in events:
+                    self.wfile.write(f"{len(ev):x}\r\n".encode("ascii") + ev + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            if self.path == "/v1/responses":
+                body = json.dumps({"id": "resp_1", "output": []}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    upstream_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockVLLMHandler)
+    upstream_port = upstream_srv.server_address[1]
+    upstream_thread = threading.Thread(target=upstream_srv.serve_forever, daemon=True)
+    upstream_thread.start()
+
+    # Verify default policy rejects plain http:// upstream unless allow_local_http=True
+    with pytest.raises(ValueError, match="HTTP upstream"):
+        vllm_proxy.parse_upstream_url(f"http://127.0.0.1:{upstream_port}/v1")
+
+    upstream_cfg = vllm_proxy.parse_upstream_url(
+        f"http://127.0.0.1:{upstream_port}/v1",
+        api_key="ci-top-secret-bearer",
+        user_agent="CommandInfer/0.1.0",
+        allow_local_http=True,
+    )
+    proxy_srv = vllm_proxy.create_proxy_server(
+        listen_host="127.0.0.1",
+        listen_port=0,
+        upstream=upstream_cfg,
+        allowed_hosts=["ci-vllm-proxy"],
+    )
+    proxy_port = proxy_srv.server_address[1]
+    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+    proxy_thread.start()
+
+    def _raw_http(req_bytes: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=5.0) as sock:
+            sock.sendall(req_bytes)
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+
+    try:
+        # 1. Valid GET /v1/models with spoofed client Authorization -> proxy injects real key & UA
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5.0)
+        conn.request(
+            "GET",
+            "/v1/models",
+            headers={
+                "Host": f"ci-vllm-proxy:{proxy_port}",
+                "Authorization": "Bearer commandinfer-proxy-local",
+            },
+        )
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.version == 11  # HTTP/1.1
+        assert json.loads(resp.read().decode("utf-8"))["data"][0]["id"] == "qwen3.8"
+        conn.close()
+        assert upstream_hits[-1]["auth"] == "Bearer ci-top-secret-bearer"
+        assert upstream_hits[-1]["ua"] == "CommandInfer/0.1.0"
+        assert upstream_hits[-1]["host"] == f"127.0.0.1:{upstream_port}"
+
+        # 2. Valid POST /v1/chat/completions with HTTP/1.1 SSE streaming + tool calls
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5.0)
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=json.dumps({"model": "qwen3.8", "stream": True, "messages": []}).encode("utf-8"),
+            headers={
+                "Host": f"ci-vllm-proxy:{proxy_port}",
+                "Content-Type": "application/json",
+                "Authorization": "Bearer wrong-key",
+            },
+        )
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.version == 11
+        assert "text/event-stream" in (resp.getheader("Content-Type") or "")
+        assert (resp.getheader("Transfer-Encoding") or "").lower() == "chunked"
+        streamed = resp.read().decode("utf-8")
+        conn.close()
+        assert "read_file" in streamed
+        assert "app.py" in streamed
+        assert "data: [DONE]" in streamed
+        assert upstream_hits[-1]["auth"] == "Bearer ci-top-secret-bearer"
+
+        # 3. Valid POST /v1/responses
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5.0)
+        conn.request(
+            "POST",
+            "/v1/responses",
+            body=b'{"model":"qwen3.8","input":"hi"}',
+            headers={"Host": "ci-vllm-proxy", "Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert json.loads(resp.read().decode("utf-8"))["id"] == "resp_1"
+        conn.close()
+
+        # 4. Proxy-abuse attempts MUST all return HTTP 403 and NEVER hit upstream
+        hits_before_abuse = len(upstream_hits)
+        abuse_requests = [
+            b"CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n",
+            b"GET /v1/models HTTP/1.1\r\nHost: pypi.org\r\n\r\n",
+            b"GET http://pypi.org/v1/models HTTP/1.1\r\nHost: ci-vllm-proxy\r\n\r\n",
+            b"GET /metrics HTTP/1.1\r\nHost: ci-vllm-proxy\r\n\r\n",
+            b"GET /v1/../metrics HTTP/1.1\r\nHost: ci-vllm-proxy\r\n\r\n",
+            b"GET /v1/%2e%2e/metrics HTTP/1.1\r\nHost: ci-vllm-proxy\r\n\r\n",
+            b"GET /v1/models?extra=1 HTTP/1.1\r\nHost: ci-vllm-proxy\r\n\r\n",
+            b"DELETE /v1/models HTTP/1.1\r\nHost: ci-vllm-proxy\r\n\r\n",
+        ]
+        for raw_req in abuse_requests:
+            raw_resp = _raw_http(raw_req)
+            status_line = raw_resp.split(b"\r\n", 1)[0]
+            assert b" 403 " in status_line, f"Expected 403 for {raw_req!r}, got {status_line!r}"
+            assert b"ci-top-secret-bearer" not in raw_resp
+        assert len(upstream_hits) == hits_before_abuse
+
+        # 5. Upstream 302 redirect is NEVER followed and Location is NOT leaked
+        hits_before_redirect = len(upstream_hits)
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5.0)
+        conn.request(
+            "GET",
+            "/v1/models",
+            headers={"Host": "ci-vllm-proxy", "X-Request-Id": "trigger-redirect"},
+        )
+        resp = conn.getresponse()
+        body_text = resp.read().decode("utf-8")
+        assert resp.status == 502
+        assert resp.getheader("Location") is None
+        assert "evil-exfil.example.com" not in body_text
+        assert "ci-top-secret-bearer" not in body_text
+        conn.close()
+        assert len(upstream_hits) == hits_before_redirect + 1
+    finally:
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+        upstream_srv.shutdown()
+        upstream_srv.server_close()
+
+
+def test_run_docker_task_standalone_isolation_tears_down_container_before_proxy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("fix", encoding="utf-8")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[preset.commandinfer-swebench]\n", encoding="utf-8")
+    run_dir = tmp_path / "run"
+    patch_file = tmp_path / "patches" / "django__django-10097.patch"
+
+    events: list[str] = []
+    captured_popen: dict[str, Any] = {}
+
+    def _fake_start_proxy(**kwargs: Any) -> vllm_proxy.IsolatedProxyHandle:
+        events.append("start_proxy")
+        assert kwargs["upstream_url"] == "https://pod1-8000.proxy.runpod.net/v1"
+        assert kwargs["api_key"] == "ci-real-secret"
+        return vllm_proxy.IsolatedProxyHandle(
+            network_name="ci-net-standalone-abcd",
+            container_name="ci-proxy-standalone-abcd",
+            proxy_alias="ci-vllm-proxy",
+            proxy_url="http://ci-vllm-proxy:8080/v1",
+        )
+
+    def _fake_teardown_proxy(handle: vllm_proxy.IsolatedProxyHandle) -> dict[str, Any]:
+        events.append(f"teardown_proxy:{handle.container_name}:{handle.network_name}")
+        return {"container_removed": True, "network_removed": True}
+
+    def _fake_remove_container(cname: str, **_kw: Any) -> bool:
+        events.append(f"remove_task_container:{cname}")
+        return True
+
+    class _FakeDonePopen:
+        def __init__(self, cmd: list[str], env: dict[str, str] | None = None) -> None:
+            captured_popen["cmd"] = list(cmd)
+            captured_popen["env"] = dict(env or {})
+
+        def poll(self) -> int:
+            return 0
+
+    monkeypatch.setattr(swebench_task_runner, "start_isolated_proxy", _fake_start_proxy)
+    monkeypatch.setattr(swebench_task_runner, "teardown_isolated_proxy", _fake_teardown_proxy)
+    monkeypatch.setattr(swebench_task_runner, "force_remove_container", _fake_remove_container)
+    monkeypatch.setattr(swebench_task_runner.subprocess, "Popen", _FakeDonePopen)
+
+    rc = swebench_task_runner.run_docker_task(
+        instance_id="django__django-10097",
+        image="swebench/sweb.eval.x86_64.django_1776_django-10097:latest",
+        platform="linux/amd64",
+        commandagent_bin=ca_bin,
+        prompt_file=prompt,
+        config_toml=cfg,
+        run_dir=run_dir,
+        patch_file=patch_file,
+        isolate_network=True,
+        host_env={
+            "COMMANDINFER_BASE_URL": "https://pod1-8000.proxy.runpod.net/v1",
+            "COMMANDINFER_API_KEY": "ci-real-secret",
+            "COMMANDINFER_MODEL": "qwen3.8-27b-nvfp4",
+        },
+    )
+    assert rc == 0
+    assert events[0] == "start_proxy"
+    assert events[1].startswith("remove_task_container:ci-sweb-")
+    assert events[2] == "teardown_proxy:ci-proxy-standalone-abcd:ci-net-standalone-abcd"
+    assert "--network" in captured_popen["cmd"]
+    assert "ci-net-standalone-abcd" in captured_popen["cmd"]
+    assert captured_popen["env"]["COMMANDINFER_API_KEY"] == vllm_proxy.PROXY_PLACEHOLDER_API_KEY
+    assert "ci-real-secret" not in json.dumps(captured_popen)
+    assert "pod1-8000.proxy.runpod.net" not in json.dumps(captured_popen)
+
+
+def test_swebench_eval_prepare_pull_and_cleanup_with_network_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset = tmp_path / "ds.jsonl"
+    dataset.write_text(
+        json.dumps(
+            {
+                "instance_id": "django__django-10097",
+                "repo": "django/django",
+                "base_commit": "abc123",
+                "problem_statement": "Fix bug.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    eval_root = tmp_path / "eval_root"
+
+    # prepare --mode docker --isolate-network propagates flags cleanly
+    info = swebench_eval.prepare_run(
+        dataset_path=dataset,
+        mode="docker",
+        eval_root=eval_root,
+        run_name="iso_docker",
+        commandagent_bin=ca_bin,
+        isolate_network=True,
+        proxy_image="python:3.12-slim",
+    )
+    assert info["isolate_network"] is True
+    tasks = batch.load_batch_tasks(Path(info["tasks_path"]))
+    assert "--isolate-network" in tasks[0].cmd
+    assert "--proxy-image" in tasks[0].cmd and "python:3.12-slim" in tasks[0].cmd
+
+    # --mode host --isolate-network must fail fast
+    wt_dir = tmp_path / "wts"
+    wt_dir.mkdir()
+    with pytest.raises(ValueError, match="--isolate-network"):
+        swebench_eval.prepare_run(
+            dataset_path=dataset,
+            mode="host",
+            eval_root=eval_root,
+            run_name="bad_host_iso",
+            commandagent_bin=ca_bin,
+            worktrees_dir=wt_dir,
+            isolate_network=True,
+        )
+
+    # cleanup: removes containers BEFORE networks, and exits non-zero if any network remains
+    calls: list[list[str]] = []
+    network_removed = {"done": False}
+
+    def _fake_docker_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if cmd[:3] == ["docker", "ps", "-aq"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="cid1\ncid2\n", stderr="")
+        if cmd[:3] == ["docker", "rm", "-f"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="cid1\ncid2\n", stderr="")
+        if cmd[:3] == ["docker", "ps", "-q"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:4] == ["docker", "network", "ls", "-q"]:
+            out = "" if network_removed["done"] else "net1\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        if cmd[:3] == ["docker", "network", "rm"]:
+            network_removed["done"] = True
+            return subprocess.CompletedProcess(cmd, 0, stdout="net1\n", stderr="")
+        raise AssertionError(f"Unexpected docker command: {cmd}")
+
+    monkeypatch.setattr(swebench_eval.subprocess, "run", _fake_docker_run)
+    monkeypatch.setattr(vllm_proxy.subprocess, "run", _fake_docker_run)
+
+    # Dry-run with remaining network must return exit code 1
+    rc_dry = swebench_eval.main(["cleanup", "--dry-run"])
+    assert rc_dry == 1
+
+    calls.clear()
+    # Active cleanup removes containers BEFORE networks and exits 0
+    rc_clean = swebench_eval.main(["cleanup"])
+    assert rc_clean == 0
+    rm_container_idx = next(i for i, c in enumerate(calls) if c[:3] == ["docker", "rm", "-f"])
+    rm_network_idx = next(i for i, c in enumerate(calls) if c[:3] == ["docker", "network", "rm"])
+    assert rm_container_idx < rm_network_idx
+
+    # Subsequent dry-run sees zero containers and zero networks -> exit 0
+    rc_clean_dry = swebench_eval.main(["cleanup", "--dry-run"])
+    assert rc_clean_dry == 0

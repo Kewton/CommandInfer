@@ -31,6 +31,14 @@ from typing import Any
 import httpx
 
 from providers.runpod import DEFAULT_USER_AGENT, get_default_hourly_rate
+from scripts.vllm_proxy import (
+    DEFAULT_PROXY_IMAGE,
+    PROXY_PLACEHOLDER_API_KEY,
+    IsolatedProxyHandle,
+    cleanup_managed_docker_networks,
+    start_isolated_proxy,
+    teardown_isolated_proxy,
+)
 
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
@@ -90,11 +98,12 @@ def cleanup_batch_docker_containers(
     docker_bin: str = "docker",
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Force-remove any leftover Docker containers labeled with ``commandinfer.batch_id``.
+    """Force-remove leftover Docker containers FIRST, then managed networks for ``batch_id``.
 
     Never raises so pod termination is never blocked if Docker is unavailable.
     """
-    label_filter = f"label={DOCKER_BATCH_LABEL}={batch_id}"
+    label_kv = f"{DOCKER_BATCH_LABEL}={batch_id}"
+    label_filter = f"label={label_kv}"
     try:
         listed = subprocess.run(
             [docker_bin, "ps", "-aq", "--filter", label_filter],
@@ -108,6 +117,8 @@ def cleanup_batch_docker_containers(
             "batch_id": batch_id,
             "swept_container_ids": [],
             "unstopped_containers": None,
+            "swept_network_ids": [],
+            "leftover_networks": [],
             "error": str(exc),
         }
 
@@ -116,6 +127,8 @@ def cleanup_batch_docker_containers(
             "batch_id": batch_id,
             "swept_container_ids": [],
             "unstopped_containers": None,
+            "swept_network_ids": [],
+            "leftover_networks": [],
             "error": listed.stderr.strip() or f"docker ps exited {listed.returncode}",
         }
 
@@ -155,10 +168,22 @@ def cleanup_batch_docker_containers(
         if rm_error is None:
             rm_error = str(exc)
 
+    # Remove managed internal networks strictly AFTER containers are removed.
+    net_res = cleanup_managed_docker_networks(
+        label_kv,
+        dry_run=False,
+        docker_bin=docker_bin,
+        timeout=timeout,
+    )
+    if rm_error is None and net_res.get("error"):
+        rm_error = str(net_res["error"])
+
     return {
         "batch_id": batch_id,
         "swept_container_ids": container_ids,
         "unstopped_containers": unstopped,
+        "swept_network_ids": list(net_res.get("swept_network_ids") or []),
+        "leftover_networks": list(net_res.get("leftover_networks") or []),
         "error": rm_error,
     }
 
@@ -615,6 +640,12 @@ def run_batch_pool(
     health_check_fn: Callable[[], bool] | None = None,
     metrics_fetch_fn: Callable[[], str | None] | None = None,
     docker_cleanup_fn: Callable[[str], dict[str, Any]] | None = None,
+    isolate_network: bool = False,
+    proxy_image: str = DEFAULT_PROXY_IMAGE,
+    allow_local_upstream: bool = False,
+    docker_proxy_factory: Callable[..., IsolatedProxyHandle] | None = None,
+    docker_proxy_teardown_fn: Callable[[IsolatedProxyHandle], dict[str, Any]] | None = None,
+    docker_bin: str = "docker",
     batch_id: str | None = None,
     skipped_count: int = 0,
     total_manifest_tasks: int | None = None,
@@ -648,6 +679,9 @@ def run_batch_pool(
     docker_sem = (
         threading.Semaphore(docker_concurrency) if docker_concurrency is not None else None
     )
+
+    batch_proxy: IsolatedProxyHandle | None = None
+    isolated_child_base_env: dict[str, str] | None = None
 
     total_to_run = len(tasks)
     manifest_total = (
@@ -763,7 +797,12 @@ def run_batch_pool(
 
             stdout_log_path = logs_dir / f"{task.id}.stdout.log"
             stderr_log_path = logs_dir / f"{task.id}.stderr.log"
-            child_env = build_task_env(effective_base_env, task.env)
+            task_base_env = (
+                isolated_child_base_env
+                if (isolated_child_base_env is not None and task.mode != "host")
+                else effective_base_env
+            )
+            child_env = build_task_env(task_base_env, task.env)
             effective_timeout = (
                 task.timeout_s if task.timeout_s is not None else float(task_timeout)
             )
@@ -998,6 +1037,40 @@ def run_batch_pool(
     docker_cleanup_result: dict[str, Any] | None = None
 
     try:
+        if isolate_network:
+            upstream_url = (
+                effective_base_env.get("COMMANDINFER_BASE_URL")
+                or effective_base_env.get("OPENAI_BASE_URL")
+                or ""
+            )
+            upstream_api_key = (
+                effective_base_env.get("COMMANDINFER_API_KEY")
+                or effective_base_env.get("OPENAI_API_KEY")
+                or ""
+            )
+            proxy_starter = docker_proxy_factory or start_isolated_proxy
+            batch_proxy = proxy_starter(
+                upstream_url=upstream_url,
+                api_key=upstream_api_key,
+                tag=effective_batch_id,
+                batch_id=effective_batch_id,
+                proxy_image=proxy_image,
+                user_agent=DEFAULT_USER_AGENT,
+                allow_local_upstream=allow_local_upstream,
+                log_path=logs_dir / "vllm_proxy.stderr.log",
+                docker_bin=docker_bin,
+            )
+            isolated_child_base_env = dict(effective_base_env)
+            isolated_child_base_env["COMMANDINFER_DOCKER_NETWORK"] = batch_proxy.network_name
+            isolated_child_base_env["COMMANDINFER_PROXY_URL"] = batch_proxy.proxy_url
+            isolated_child_base_env["COMMANDINFER_BASE_URL"] = batch_proxy.proxy_url
+            isolated_child_base_env["COMMANDINFER_API_KEY"] = PROXY_PLACEHOLDER_API_KEY
+            print(
+                f"[batch] Isolated Docker network ready: network={batch_proxy.network_name} "
+                f"proxy={batch_proxy.proxy_url} sidecar={batch_proxy.container_name}",
+                file=sys.stderr,
+            )
+
         for t in threads:
             t.start()
         monitor_thread.start()
@@ -1009,13 +1082,35 @@ def run_batch_pool(
         _trigger_stop("sigint", abort_active=True)
         _kill_all_active_procs()
         for t in threads:
-            t.join(timeout=5.0)
+            if t.is_alive():
+                t.join(timeout=5.0)
     finally:
         workers_done.set()
-        monitor_thread.join(timeout=2.0)
+        if monitor_thread.is_alive():
+            monitor_thread.join(timeout=2.0)
         _kill_all_active_procs()
-        if docker_cleanup_fn is not None or has_docker_tasks or docker_concurrency is not None:
-            cleaner = docker_cleanup_fn or cleanup_batch_docker_containers
+        if batch_proxy is not None:
+            teardown_fn = docker_proxy_teardown_fn or teardown_isolated_proxy
+            try:
+                teardown_fn(batch_proxy)
+            except Exception as exc:
+                print(
+                    f"[batch] WARNING: Failed to tear down vLLM proxy sidecar/network ({exc}); "
+                    "continuing with label-based Docker sweep.",
+                    file=sys.stderr,
+                )
+        if (
+            docker_cleanup_fn is not None
+            or has_docker_tasks
+            or docker_concurrency is not None
+            or isolate_network
+        ):
+            if docker_cleanup_fn is not None:
+                cleaner = docker_cleanup_fn
+            elif docker_bin == "docker":
+                cleaner = cleanup_batch_docker_containers
+            else:
+                cleaner = lambda bid: cleanup_batch_docker_containers(bid, docker_bin=docker_bin)  # noqa: E731
             try:
                 docker_cleanup_result = cleaner(effective_batch_id)
             except Exception as exc:
@@ -1023,19 +1118,35 @@ def run_batch_pool(
                     "batch_id": effective_batch_id,
                     "swept_container_ids": [],
                     "unstopped_containers": None,
+                    "swept_network_ids": [],
+                    "leftover_networks": [],
                     "error": str(exc),
                 }
             swept = docker_cleanup_result.get("swept_container_ids") or []
             unstopped = docker_cleanup_result.get("unstopped_containers")
+            swept_nets = docker_cleanup_result.get("swept_network_ids") or []
+            leftover_nets = docker_cleanup_result.get("leftover_networks") or []
             if swept:
                 print(
                     f"[batch] Swept {len(swept)} leftover Docker container(s) for batch {effective_batch_id}: "
                     f"{', '.join(str(cid) for cid in swept)}",
                     file=sys.stderr,
                 )
+            if swept_nets:
+                print(
+                    f"[batch] Swept {len(swept_nets)} leftover Docker network(s) for batch {effective_batch_id}: "
+                    f"{', '.join(str(nid) for nid in swept_nets)}",
+                    file=sys.stderr,
+                )
             if unstopped not in (None, 0):
                 print(
                     f"[batch] WARNING: {unstopped} Docker container(s) still running for batch {effective_batch_id}!",
+                    file=sys.stderr,
+                )
+            if leftover_nets:
+                print(
+                    f"[batch] WARNING: {len(leftover_nets)} Docker network(s) still remain for batch {effective_batch_id}: "
+                    f"{', '.join(str(nid) for nid in leftover_nets)}",
                     file=sys.stderr,
                 )
         if is_main_thread:
@@ -1110,6 +1221,7 @@ def run_batch_pool(
         "cloud_type": cloud_type,
         "concurrency": concurrency,
         "docker_concurrency": docker_concurrency,
+        "isolate_network": isolate_network,
         "total_manifest_tasks": manifest_total,
         "skipped_completed": skipped_count,
         "scheduled_tasks": total_to_run,
@@ -1162,8 +1274,12 @@ def run_batch_pool(
     if docker_cleanup_result is not None:
         unstopped = docker_cleanup_result.get("unstopped_containers")
         swept_n = len(docker_cleanup_result.get("swept_container_ids") or [])
+        leftover_nets_n = len(docker_cleanup_result.get("leftover_networks") or [])
         unstopped_str = str(unstopped) if unstopped is not None else "n/a"
-        docker_summary = f" | docker_swept={swept_n} unstopped_containers={unstopped_str}"
+        docker_summary = (
+            f" | docker_swept={swept_n} unstopped_containers={unstopped_str} "
+            f"leftover_networks={leftover_nets_n}"
+        )
     print(
         f"[batch] Summary: stop_reason={summary['stop_reason']} | "
         f"ok={succeeded_count}/{total_to_run} fail={failed_count} unstarted={remaining_unstarted} | "

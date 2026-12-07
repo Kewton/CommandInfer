@@ -980,7 +980,10 @@ def test_batch_docker_concurrency_caps_concurrent_docker_tasks_and_injects_batch
 def test_cleanup_batch_docker_containers_sweeps_leaked_and_handles_missing_docker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from scripts import vllm_proxy
+
     calls: list[list[str]] = []
+    network_removed = {"done": False}
 
     class _FakeCompleted:
         def __init__(self, rc: int = 0, stdout: str = "", stderr: str = "") -> None:
@@ -996,23 +999,163 @@ def test_cleanup_batch_docker_containers_sweeps_leaked_and_handles_missing_docke
             return _FakeCompleted(0, stdout="abc123\ndef456\n")
         if cmd[:3] == ["docker", "ps", "-q"]:
             return _FakeCompleted(0, stdout="")
+        if cmd[:4] == ["docker", "network", "ls", "-q"]:
+            return _FakeCompleted(0, stdout="" if network_removed["done"] else "net789\n")
+        if cmd[:3] == ["docker", "network", "rm"]:
+            network_removed["done"] = True
+            return _FakeCompleted(0, stdout="net789\n")
         raise AssertionError(f"Unexpected command: {cmd}")
 
     monkeypatch.setattr(batch.subprocess, "run", _fake_run)
+    monkeypatch.setattr(vllm_proxy.subprocess, "run", _fake_run)
     res = batch.cleanup_batch_docker_containers("ci-test-123")
     assert res["batch_id"] == "ci-test-123"
     assert res["swept_container_ids"] == ["abc123", "def456"]
     assert res["unstopped_containers"] == 0
+    assert res["swept_network_ids"] == ["net789"]
+    assert res["leftover_networks"] == []
     assert res["error"] is None
-    assert calls[1] == ["docker", "rm", "-f", "abc123", "def456"]
+    rm_c_idx = next(i for i, c in enumerate(calls) if c[:3] == ["docker", "rm", "-f"])
+    rm_n_idx = next(i for i, c in enumerate(calls) if c[:3] == ["docker", "network", "rm"])
+    assert rm_c_idx < rm_n_idx
+    assert calls[rm_c_idx] == ["docker", "rm", "-f", "abc123", "def456"]
+    assert calls[rm_n_idx] == ["docker", "network", "rm", "net789"]
 
     # Missing docker binary must degrade safely without raising
     def _missing_docker(*_a: Any, **_kw: Any) -> Any:
         raise FileNotFoundError("docker not found")
 
     monkeypatch.setattr(batch.subprocess, "run", _missing_docker)
+    monkeypatch.setattr(vllm_proxy.subprocess, "run", _missing_docker)
     err_res = batch.cleanup_batch_docker_containers("ci-test-456")
     assert err_res["swept_container_ids"] == []
     assert err_res["unstopped_containers"] is None
+    assert err_res["swept_network_ids"] == []
+    assert err_res["leftover_networks"] == []
     assert "docker not found" in (err_res["error"] or "")
+
+
+def test_batch_isolate_network_injects_proxy_env_keeps_host_health_and_tears_down(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import vllm_proxy
+
+    health_urls: list[tuple[str, str | None]] = []
+    metrics_urls: list[tuple[str, str | None]] = []
+    started_proxies: list[dict[str, Any]] = []
+    torn_down: list[str] = []
+
+    monkeypatch.setattr(
+        batch,
+        "check_vllm_health",
+        lambda url, key=None, **_kw: (health_urls.append((url, key)) or True),
+    )
+    monkeypatch.setattr(
+        batch,
+        "fetch_vllm_metrics",
+        lambda url, key=None, **_kw: (metrics_urls.append((url, key)) or None),
+    )
+
+    def _fake_start_proxy(**kwargs: Any) -> vllm_proxy.IsolatedProxyHandle:
+        started_proxies.append(dict(kwargs))
+        return vllm_proxy.IsolatedProxyHandle(
+            network_name="ci-net-batch-iso",
+            container_name="ci-proxy-batch-iso",
+            proxy_alias="ci-vllm-proxy",
+            proxy_url="http://ci-vllm-proxy:8080/v1",
+        )
+
+    def _fake_teardown_proxy(handle: vllm_proxy.IsolatedProxyHandle) -> dict[str, Any]:
+        torn_down.append(f"{handle.container_name}->{handle.network_name}")
+        return {"container_removed": True, "network_removed": True}
+
+    def _fake_cleanup(bid: str, **_kw: Any) -> dict[str, Any]:
+        return {
+            "batch_id": bid,
+            "swept_container_ids": [],
+            "unstopped_containers": 0,
+            "swept_network_ids": [],
+            "leftover_networks": [],
+            "error": None,
+        }
+
+    monkeypatch.setattr(batch, "start_isolated_proxy", _fake_start_proxy)
+    monkeypatch.setattr(batch, "teardown_isolated_proxy", _fake_teardown_proxy)
+    monkeypatch.setattr(batch, "cleanup_batch_docker_containers", _fake_cleanup)
+
+    dump_path = tmp_path / "isolated_child_env.json"
+    child_script = (
+        "import json, os; "
+        f"open({str(dump_path)!r}, 'w').write(json.dumps({{"
+        "'net': os.environ.get('COMMANDINFER_DOCKER_NETWORK'), "
+        "'proxy_url': os.environ.get('COMMANDINFER_PROXY_URL'), "
+        "'base_url': os.environ.get('COMMANDINFER_BASE_URL'), "
+        "'api_key': os.environ.get('COMMANDINFER_API_KEY'), "
+        "'batch_id': os.environ.get('COMMANDINFER_BATCH_ID')"
+        "}))"
+    )
+    tasks_file = _write_tasks(
+        tmp_path / "iso_tasks.jsonl",
+        [
+            {
+                "id": "iso_t1",
+                "mode": "docker",
+                "cmd": [sys.executable, "-c", child_script],
+                "env": {
+                    # Attempt to spoof reserved COMMANDINFER_* keys (must be blocked)
+                    "COMMANDINFER_DOCKER_NETWORK": "bridge",
+                    "COMMANDINFER_PROXY_URL": "https://evil.example/v1",
+                },
+            }
+        ],
+    )
+    fake = FakeBatchProvider(cost_usd=0.10)
+    out_dir = tmp_path / "out_iso_batch"
+
+    rc = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+            "--isolate-network",
+            "--proxy-image",
+            "python:3.12-slim",
+            "--concurrency",
+            "1",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert fake.terminated_ids == ["pod_batch_001"]
+
+    # Sidecar received the REAL RunPod upstream URL and API key, and logs go under output_dir/logs
+    assert len(started_proxies) == 1
+    assert started_proxies[0]["upstream_url"] == "https://pod_batch_001-8000.proxy.runpod.net/v1"
+    assert started_proxies[0]["api_key"] == "ci-batch-secret-token"
+    assert started_proxies[0]["proxy_image"] == "python:3.12-slim"
+    assert started_proxies[0]["log_path"] == out_dir / "logs" / "vllm_proxy.stderr.log"
+
+    # Host-side /metrics kept using the REAL RunPod URL & key
+    assert len(metrics_urls) >= 2
+    assert metrics_urls[0] == ("https://pod_batch_001-8000.proxy.runpod.net/v1", "ci-batch-secret-token")
+
+    # Child task got isolated network & proxy URL, placeholder key, and NEVER the real secret/host
+    dumped = json.loads(dump_path.read_text(encoding="utf-8"))
+    assert dumped["net"] == "ci-net-batch-iso"
+    assert dumped["proxy_url"] == "http://ci-vllm-proxy:8080/v1"
+    assert dumped["base_url"] == "http://ci-vllm-proxy:8080/v1"
+    assert dumped["api_key"] == vllm_proxy.PROXY_PLACEHOLDER_API_KEY
+    assert "ci-batch-secret-token" not in json.dumps(dumped)
+    assert "pod_batch_001-8000.proxy.runpod.net" not in json.dumps(dumped)
+
+    # Proxy sidecar and internal network were torn down cleanly
+    assert torn_down == ["ci-proxy-batch-iso->ci-net-batch-iso"]
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["isolate_network"] is True
+    assert summary["docker_cleanup"]["unstopped_containers"] == 0
+    assert summary["docker_cleanup"]["leftover_networks"] == []
+
 

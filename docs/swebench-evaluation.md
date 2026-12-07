@@ -20,22 +20,40 @@ CommandInfer の `commandinfer batch` と専用評価パイプライン（`scrip
 
 ---
 
-## 2. コンテナライフサイクルと 3 重クリーンアップ設計
+## 2. コンテナライフサイクル・ネットワーク隔離と 3 重クリーンアップ設計
 
-Docker モードでは、タスクの非ゼロ終了・タイムアウト・`SIGINT` / `SIGTERM`・予算停止・サーキットブレーカー発動のいずれの経路でも **`Unstopped containers: 0`** を保証するため、3 層の安全機構を組み込んでいます。
+### 2.1 カーネルレベルの外部通信遮断（`--isolate-network`、非汚染計測に推奨）
+
+Docker モードで外部パッケージレジストリ（PyPI / GitHub 等）からの解答取得・データ汚染をエージェント実装に依存せずカーネル層で遮断するため、オプトインの **`--isolate-network`** モードを提供しています（既存の `--mode host` および非隔離 `--mode docker` とは 100% 後方互換です）。
+
+- **外部経路ゼロの `--internal` Docker ネットワーク**:
+  - タスクコンテナは `docker network create --internal` で作成した内部専用ネットワークのみに接続され、外部インターネットへのデフォルトゲートウェイも外部 DNS 解決も持ちません。
+  - コンテナ内からの `pip download`、`git clone` / `git ls-remote`、`curl`、Python の `socket.create_connection` / `socket.getaddrinfo` はすべてカーネルネットワーク層で即座に失敗します。
+- **単一エンドポイント HTTP/1.1 + SSE リバースプロキシサイドカー (`scripts/vllm_proxy.py`)**:
+  - ネイティブアーキテクチャの軽量イメージ（既定: `python:3.12-slim`、`--proxy-image` で変更可）上に標準ライブラリのみで実装されたプロキシを起動し、`--cap-drop=ALL --read-only --memory 256m` と `:ro` マウントでハードニングします。
+  - サイドカーのみが `bridge`（外部 RunPod vLLM 向け）と `--internal` ネットワークの双方に接続し、タスクコンテナには `http://ci-vllm-proxy:8080/v1` のみを公開します。
+  - **厳格な許可リスト & SSRF 防御**: 許可ルートは `GET /v1/models`・`POST /v1/chat/completions`・`POST /v1/responses` のみ。`CONNECT`、異種 `Host` ヘッダ、絶対 URL プロキシ要求、`/metrics` や `/v1/../metrics` などの許可外パスはすべて HTTP `403` で拒否し、上流からの `3xx` リダイレクトも決して追従しません。
+  - **HTTP/1.1 SSE ストリーミング**: `protocol_version = "HTTP/1.1"`・`TCP_NODELAY`・即時 `flush()` により、`CommandAgent` のツール呼び出し付き `text/event-stream` ストリーミングを低遅延で中継します。
+  - **バッチ共有と単独実行**: `commandinfer batch --isolate-network` ではバッチ全体で 1 つの `--internal` ネットワークとサイドカーを共有し（ログは `<output_dir>/logs/vllm_proxy.stderr.log`）、ホスト側の `/v1/models` ヘルスチェックや `/metrics` 収集は実 RunPod エンドポイントへ直接アクセスします。`swebench_task_runner.py --isolate-network` の単独起動時はタスク専用ネットワーク＋サイドカーを自動生成・自動破棄します。
+
+### 2.2 3 重クリーンアップ設計（コンテナ → ネットワーク順序保証）
+
+Docker モードでは、タスクの非ゼロ終了・タイムアウト・`SIGINT` / `SIGTERM`・予算停止・サーキットブレーカー発動のいずれの経路でも **`Unstopped containers: 0`** および **`leftover_networks: []`** を保証するため、**必ず全コンテナを強制削除してから管理ネットワークを削除する** 3 層の安全機構を組み込んでいます。
 
 1. **ランナー内部タイムアウト & シグナルハンドリング (`scripts/swebench_task_runner.py`)**:
    - 各コンテナには一意な名前（`ci-sweb-<instance>-<rand>`）およびラベル（`managed_by=commandinfer`, `commandinfer.mode=swebench`, `commandinfer.instance_id=...`, `commandinfer.batch_id=<COMMANDINFER_BATCH_ID>`）を付与します。
-   - `prepare` 時に `--container-timeout` を `task_timeout - 15s` に設定するため、外側の `batch.py` タイムアウトより前にランナー自身が `git -C /testbed diff` を救出し、`finally` で `docker rm -f <container_name>` を実行します。
+   - `prepare` 時に `--container-timeout` を `task_timeout - 15s` に設定するため、外側の `batch.py` タイムアウトより前にランナー自身が `git -C /testbed diff` を救出し、`finally` で `docker rm -f <container_name>` を実行します（単独 `--isolate-network` 時は続けてプロキシサイドカー削除 → `--internal` ネットワーク削除を実行）。
 2. **バッチプール終了時のラベル一掃スイーパー (`batch.py`)**:
-   - `commandinfer batch` はバッチごとに予約環境変数 `COMMANDINFER_BATCH_ID` を自動注入し、プール終了時（`finally`）に `docker ps -aq --filter label=commandinfer.batch_id=<id>` を検査して残存コンテナがあれば `docker rm -f` で強制削除します。
-   - 掃除結果（`swept_container_ids`, `unstopped_containers`）は `{output_dir}/summary.json` の `docker_cleanup` フィールドおよび stderr サマリーへ自動記録されます。
+   - `commandinfer batch` はバッチごとに予約環境変数 `COMMANDINFER_BATCH_ID` を自動注入し、プール終了時（`finally`）にサイドカーおよび残存タスクコンテナを `docker rm -f` で強制削除したあと、`label=commandinfer.batch_id=<id>` の `--internal` ネットワークを `docker network rm` で削除します。
+   - 掃除結果（`swept_container_ids`, `unstopped_containers`, `swept_network_ids`, `leftover_networks`）は `{output_dir}/summary.json` の `docker_cleanup` フィールドおよび stderr サマリーへ自動記録されます。
 3. **手動検査・緊急掃除ユーティリティ (`scripts/swebench_eval.py cleanup`)**:
-   - 万一のホスト強制再起動後なども `python3 scripts/swebench_eval.py cleanup` で `managed_by=commandinfer` コンテナを一括検査・削除できます。
+   - 万一のホスト強制再起動後なども `python3 scripts/swebench_eval.py cleanup` で `managed_by=commandinfer` コンテナと管理ネットワークを順序通りに一括検査・削除できます。`unstopped_containers == 0` かつ `leftover_networks == []` のときのみ終了コード `0` を返します。
 
-### 環境変数注入とシークレット保護
-- コンテナへは `COMMANDINFER_BASE_URL`, `COMMANDINFER_API_KEY`, `COMMANDINFER_MODEL`, `COMMANDINFER_CONTEXT_BUDGET` に加え、OpenAI 互換クライアント向けの **`OPENAI_BASE_URL` / `OPENAI_API_KEY`** および任意の **`COMMANDAGENT_*`**（例: `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT`）を自動注入します。
-- `COMMANDINFER_API_KEY` / `OPENAI_API_KEY` は `docker run -e KEY`（値なし・環境継承形式）で渡すため、`ps aux` やコマンドログへ実値が露出しません。
+### 2.3 環境変数注入とシークレット保護
+- 非隔離モードでは `COMMANDINFER_BASE_URL`, `COMMANDINFER_API_KEY`, `COMMANDINFER_MODEL`, `COMMANDINFER_CONTEXT_BUDGET` に加え、`OPENAI_BASE_URL` / `OPENAI_API_KEY` および任意の `COMMANDAGENT_*` を注入します（`COMMANDINFER_API_KEY` / `OPENAI_API_KEY` は `docker run -e KEY` の環境継承形式で渡し、`ps aux` やコマンドログへ露出しません）。
+- **`--isolate-network` モードではシークレット完全非露出**:
+  - 実 `COMMANDINFER_API_KEY` はプロキシサイドカーのみへ値なし `-e COMMANDINFER_API_KEY`（環境継承）で渡し、サイドカーが上流リクエストへ `Authorization: Bearer <KEY>` を強制上書き注入します。
+  - タスクコンテナには `COMMANDINFER_BASE_URL=http://ci-vllm-proxy:8080/v1` と非シークレットのプレースホルダー鍵（`commandinfer-proxy-local`）のみを注入するため、**実 API キーも RunPod プロキシホスト名もタスクコンテナの `env` や `docker inspect` に一切現れません**。
 - `RUNPOD_API_KEY` と `HF_TOKEN` はホスト側およびコンテナ側の双方で完全に遮断されます。
 
 ---
@@ -71,10 +89,11 @@ gh release download v0.1.8 -R Kewton/CommandAgent \
 tar -xzf "$EVAL_ROOT/bin_v018_linux"/commandagent-*-x86_64-unknown-linux-musl.tar.gz \
   -C "$EVAL_ROOT/bin_v018_linux"
 
-# 3. 対象タスクの公式 SWE-bench linux/amd64 イメージを事前 pull
+# 3. 対象タスクの公式 SWE-bench linux/amd64 イメージ（および --isolate-network 用のネイティブプロキシイメージ）を事前 pull
 python3 scripts/swebench_eval.py pull \
   --dataset "$EVAL_ROOT/datasets/swebench_24.jsonl" \
   --platform linux/amd64 \
+  --isolate-network \
   --workers 4
 ```
 
@@ -83,9 +102,10 @@ python3 scripts/swebench_eval.py pull \
 #### Docker モード（`conda testbed` 環境あり）
 
 ```bash
-# 3–4 問スモーク用（--instance-ids 省略時はデータセット全件）
+# 3–4 問スモーク用（--instance-ids 省略時はデータセット全件；非汚染計測には --isolate-network を推奨）
 python3 scripts/swebench_eval.py prepare \
   --mode docker \
+  --isolate-network \
   --dataset "$EVAL_ROOT/datasets/swebench_24.jsonl" \
   --eval-root "$EVAL_ROOT" \
   --run-name v018_docker_smoke \
@@ -95,10 +115,13 @@ python3 scripts/swebench_eval.py prepare \
   --task-timeout 1200 \
   --docker-cpus 2 \
   --docker-memory 4g \
+  --extra-arg=--offline \
   --instance-ids "django__django-10097,sphinx-doc__sphinx-10323,pydata__xarray-2905,pytest-dev__pytest-10051"
 ```
 
 > **補足（`/testbed` マウント方針）**: 既定では各 SWE-bench イメージ内蔵の `/testbed`（該当 `base_commit` にチェックアウト済み・完全な `.git` 付き）を直接利用し、終了時に `git -C /testbed diff` をホスト側の `patches_<run_name>/<instance_id>.patch` へ抽出します。macOS ホストの `git worktree` は `.git` ファイルがホスト絶対パスを指すためそのままマウントするとコンテナ内で `git` が失敗します。独立クローン済みディレクトリをマウントしたい場合のみ `--worktrees-dir <dir> --mount-worktree` を指定してください。
+>
+> **補足（追加フラグ転送 `--extra-arg`）**: `commandagent` へ `--offline` 等の追加オプションを渡したい場合は、`prepare` に `--extra-arg=--offline` のように `=` 形式で指定します（複数回指定可）。先頭が `-` の値でも `argparse` 競合を起こさずに `swebench_task_runner.py` 経由でコンテナ内 `commandagent` へ転送されます。
 
 #### Host モード（比較用ベースライン）
 
@@ -123,12 +146,13 @@ python3 scripts/swebench_eval.py prepare \
 ```bash
 set -a && source .env && set +a
 
-# Docker モード実行（--docker-concurrency でローカル Docker 同時実行数を制御）
+# Docker モード実行（--docker-concurrency でローカル Docker 同時実行数を制御、--isolate-network で共有内部ネットワーク+プロキシを有効化）
 python3 cli.py batch \
   --config qwen3.8-27b-nvfp4-131k \
   --tasks "$EVAL_ROOT/datasets/tasks_v018_docker_smoke.jsonl" \
   --concurrency 16 \
   --docker-concurrency 4 \
+  --isolate-network \
   --task-timeout 1200 \
   --max-budget-usd 1.2 \
   --max-consecutive-errors 0 \
@@ -144,8 +168,8 @@ python3 cli.py batch \
 
 バッチ終了後に確認する項目：
 1. RunPod 残存 Pod 0 台（`list-pods` が空）と実行前後残高の差分。
-2. `$EVAL_ROOT/batch_<run_name>/summary.json` の `vllm_metrics`（APC / MTP / `num_preemptions` / TPS）および `docker_cleanup.unstopped_containers == 0`。
-3. `python3 scripts/swebench_eval.py cleanup --dry-run` で `found_containers: []` / `unstopped_containers: 0`。
+2. `$EVAL_ROOT/batch_<run_name>/summary.json` の `vllm_metrics`（APC / MTP / `num_preemptions` / TPS）および `docker_cleanup.unstopped_containers == 0`・`docker_cleanup.leftover_networks == []`。
+3. `python3 scripts/swebench_eval.py cleanup --dry-run` で `found_containers: []` / `unstopped_containers: 0` / `leftover_networks: []`（終了コード `0`）。
 
 ### Step 3: 公式 SWE-bench Docker ハーネス採点（ローカル・GPU 課金 `$0`）
 
