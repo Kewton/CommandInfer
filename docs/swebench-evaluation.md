@@ -197,11 +197,82 @@ python3 scripts/swebench_eval.py compare \
   --run "Q3.8 v0.1.8 Docker=$EVAL_ROOT/batch_v018_docker_smoke:$EVAL_ROOT/eval_results/commandagent-v0.1.8-docker__qwen3.8-27b-nvfp4.commandinfer_qwen38_v018_docker_smoke.json:$EVAL_ROOT/patches_v018_docker_smoke"
 ```
 
-Resolved 率、非空パッチ数、パッチ精度（Resolved / 非空）、wall time、並列数（Docker 枠）、APC / MTP / `num_preemptions` / 実効出力 TPS、推定コスト、`unstopped_containers` を統一フォーマットの Markdown 表（`--json` 指定時は JSON）で出力します。
+Resolved 率、非空パッチ数、パッチ精度（Resolved / 非空）、サンプル数（`N=1` / `Best-of-N`）、wall time、並列数（Docker 枠）、APC / MTP / `num_preemptions` / 実効出力 TPS、推定総コスト、**`$/Task`・`$/Resolved`**、`unstopped_containers` を統一フォーマットの Markdown 表（`--json` 指定時は JSON）で出力します。
 
 ---
 
-## 5. トラブルシューティング
+## 5. Best-of-N 並列サンプリング（`--samples N`）と 4 段階ゼロリーク自動選択（`select`）
+
+CommandInfer の低コスト並列推論を活かし、同一モデルまたは異種モデル（例: `Qwen3.8 + Qwen4`）から問題ごとに `N` 個の独立トラジェクトリを生成して、ゴールドテスト／ゴールドパッチを一切参照しない **4 段階ゼロリーク自動選択** を行うワークフローです。
+
+### 5.1 並列 N サンプル生成（`prepare --samples N`）
+
+- `--samples N`（`N > 1`）は `--mode docker`（かつ `--mount-worktree` なし）専用です（`--mode host` または `--mount-worktree` ではホスト作業ツリー競合を防ぐためエラー終了します）。`--samples 1` は従来と 100% 同一のレイアウトです。
+- 同一 `instance_id` の `N` サンプル（`<iid>__s1` .. `<iid>__sN`）を `tasks.jsonl` 内で連続配置し、vLLM Automatic Prefix Caching（APC）のヒット率を最大化します。
+- 各サンプルの出力先は完全に分離されます：
+  - パッチ: `patches_<run_name>/samples/<instance_id>/s<k>.patch`
+  - 実行ログ・イベント: `runs_<run_name>/<instance_id>__s<k>/events.jsonl`
+- 任意の多様化オプションとして `--sample-prompt-styles minimal,thorough` や `--sample-reasoning-efforts medium,high` をサンプル間で巡回割当できます。
+
+```bash
+python3 scripts/swebench_eval.py prepare \
+  --mode docker \
+  --isolate-network \
+  --samples 3 \
+  --sample-prompt-styles minimal,thorough,minimal \
+  --dataset "$EVAL_ROOT/datasets/swebench_24.jsonl" \
+  --eval-root "$EVAL_ROOT" \
+  --run-name q38_bon3 \
+  --commandagent-bin "$EVAL_ROOT/bin_v0111_linux/commandagent" \
+  --reasoning-effort medium \
+  --extra-arg=--offline
+```
+
+### 5.2 4 段階ゼロリーク自動選択（`select`）
+
+`scripts/swebench_eval.py select` はデータセットから **`instance_id` とイメージ解決メタデータのみ** を読み込み、ゴールド `patch` / `test_patch` / `FAIL_TO_PASS` / `PASS_TO_PASS` には一切アクセスしません。すべての検証コンテナは `--network none`・`--cpus 2`・`--memory 4g`・`managed_by=commandinfer`・`commandinfer.mode=swebench-select` で実行され、`shell=False`・タイムアウト・`finally: docker rm -f`・`SIGINT`/`SIGTERM` 一括掃除を保証します。
+
+1. **Stage 1（有効性・プロダクション差分フィルタ）**: 差分を `(code_patch, test_patch, doc_patch)` へ分離し、空・ドキュメントのみ・`git apply --check` 失敗候補を除外。生存候補が 1 件以下ならコンテナ起動 0 台の高速経路で即採用します。
+2. **Stage 2（既存リポジトリ回帰チェック）**: `events.jsonl` から厳格サニタイズした共有テストコマンド（またはリポジトリ対応フォールバック：`pytest`, `tests/runtests.py`, `bin/test`）を全生存候補へ同一実行し、バイナリ `rc == 0` ではなく **`(errors + failed)` の最小化**（同率時は `passed` 最大化、かつ 0 テスト実行は非パス扱い）で絞り込みます。
+3. **Stage 3（自己バイアス排除クロステスト検証）**: 候補記述の `test_patch` $T_j$ を各生存候補 $C_i$ へ適用検証し、**検証（$i \neq j$ で他候補 1 件以上が厳密 PASS した場合のみ採択）** と **スコアリング（採択された $T_j$ について $i = j$ を含む全生存候補で集計）** を分離することで、バグ入り自己正当化テストを排除しつつ正当なテスト著者への不利益を防ぎます。
+4. **Stage 4（インデント保持コード差分コンセンサス & 最小差分タイブレーカー）**: Python の先頭インデントを保持したままコメント・空行・末尾空白のみ正規化してクラスタ投票数と平均類似度を算出し、最終タイブレーカーとして変更プロダクションコード行数の最小候補を採用します。
+
+既定では選択候補の **`code_patch` のみ** を `<out-patches-dir>/<instance_id>.patch` へ出力するため（`--keep-test-patch` でフルパッチ維持も可）、そのまま `scripts/swebench_eval.py score` へ渡しても SWE-bench 公式 `test_patch` と適用競合しません。
+
+```bash
+# パターン A: 単一 --samples N 実行から自動選択（ローカル Docker 検証・GPU 課金 $0）
+python3 scripts/swebench_eval.py select \
+  --dataset "$EVAL_ROOT/datasets/swebench_24.jsonl" \
+  --samples-dir "$EVAL_ROOT/patches_q38_bon3/samples" \
+  --runs-dir "$EVAL_ROOT/runs_q38_bon3" \
+  --batch-dir "$EVAL_ROOT/batch_q38_bon3" \
+  --out-patches-dir "$EVAL_ROOT/patches_q38_bon3_selected" \
+  --max-workers 4
+
+# パターン B: 複数ラン／異種モデルアンサンブルのオフラインリプレイ（GPU 課金 $0）
+python3 scripts/swebench_eval.py select \
+  --dataset "$EVAL_ROOT/datasets/swebench_24.jsonl" \
+  --candidate-dir "q38_40=$EVAL_ROOT/patches_q38_40:$EVAL_ROOT/runs_q38_40:$EVAL_ROOT/batch_q38_40" \
+  --candidate-dir "q4_40=$EVAL_ROOT/patches_q4_40:$EVAL_ROOT/runs_q4_40:$EVAL_ROOT/batch_q4_40" \
+  --candidate-dir "q38_60=$EVAL_ROOT/patches_q38_60:$EVAL_ROOT/runs_q38_60:$EVAL_ROOT/batch_q38_60" \
+  --out-patches-dir "$EVAL_ROOT/patches_ensemble_3" \
+  --max-workers 4
+```
+
+### 5.3 Pass@1 vs Best-of-N の透明な比較報告（`compare`）
+
+`compare` は実問題数（`total_instances`）と総サンプル数（`total_samples`）を分離して集計するため、`--samples 3` や複数バッチアンサンブルでも分母が `N×` に水増しされず、全サンプル合算コストに基づく `$/Task`・`$/Resolved` を `N=1` と並べて透明に比較できます。
+
+```bash
+python3 scripts/swebench_eval.py compare \
+  --run "Q3.8 Pass@1=$EVAL_ROOT/batch_q38_40:$EVAL_ROOT/eval_results/q38_40.json:$EVAL_ROOT/patches_q38_40" \
+  --run "Q3.8 Best-of-3=$EVAL_ROOT/batch_q38_bon3:$EVAL_ROOT/eval_results/q38_bon3.json:$EVAL_ROOT/patches_q38_bon3_selected" \
+  --run "Q3.8+Q4 Ensemble=$EVAL_ROOT/batch_q38_40,$EVAL_ROOT/batch_q4_40,$EVAL_ROOT/batch_q38_60:$EVAL_ROOT/eval_results/ens3.json:$EVAL_ROOT/patches_ensemble_3"
+```
+
+---
+
+## 6. トラブルシューティング
 
 - **残存コンテナの検査・強制削除**:
   ```bash

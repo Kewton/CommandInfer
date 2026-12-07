@@ -2,11 +2,12 @@
 """End-to-end SWE-bench evaluation pipeline helper for CommandInfer (Host & Docker modes).
 
 Subcommands:
-    prepare   Generate prompts, CommandAgent config.toml, and an Issue #9/#12 compliant tasks.jsonl.
+    prepare   Generate prompts, CommandAgent config.toml, and an Issue #9/#12/#14 compliant tasks.jsonl.
     pull      Pre-pull official per-instance SWE-bench linux/amd64 Docker images in parallel.
+    select    Run 4-stage zero-leakage automated patch selection over Best-of-N or multi-run candidates.
     score     Assemble predictions.jsonl from extracted patches and run swebench.harness.run_evaluation.
-    compare   Compare Host vs. Docker (or multi-model) batch summaries and official SWE-bench results.
-    cleanup   Inspect and force-remove any leftover CommandInfer-managed SWE-bench containers.
+    compare   Compare Host vs. Docker (or Pass@1 vs. Best-of-N / multi-model) runs transparently.
+    cleanup   Inspect and force-remove any leftover CommandInfer-managed SWE-bench containers/networks.
 """
 
 from __future__ import annotations
@@ -34,6 +35,13 @@ from scripts.swebench_task_runner import (  # noqa: E402
 from scripts.vllm_proxy import (  # noqa: E402
     DEFAULT_PROXY_IMAGE,
     cleanup_managed_docker_networks,
+)
+from scripts.swebench_select import (  # noqa: E402
+    DEFAULT_CMD_TIMEOUT,
+    DEFAULT_VERIFY_CPUS,
+    DEFAULT_VERIFY_MEMORY,
+    parse_candidate_dir_spec,
+    select_patches,
 )
 
 RUNNER_SCRIPT = REPO_ROOT / "scripts" / "swebench_task_runner.py"
@@ -183,6 +191,9 @@ def prepare_run(
     tasks_out: Path | None = None,
     overwrite_prompts: bool = False,
     prompt_style: str = DEFAULT_PROMPT_STYLE,
+    samples: int = 1,
+    sample_prompt_styles: Sequence[str] | None = None,
+    sample_reasoning_efforts: Sequence[str] | None = None,
     verify_clean_worktrees: bool = True,
     extra_commandagent_args: Sequence[str] = (),
 ) -> dict[str, Any]:
@@ -193,6 +204,23 @@ def prepare_run(
         raise ValueError(
             f"Invalid prompt_style {prompt_style!r}; choose one of {PROMPT_STYLES}"
         )
+    if samples < 1:
+        raise ValueError(f"--samples must be >= 1, got {samples}")
+    if samples > 1 and mode != "docker":
+        raise ValueError(
+            "--samples > 1 is only supported with --mode docker (without --mount-worktree)"
+        )
+    if samples > 1 and mount_worktree:
+        raise ValueError(
+            "--samples > 1 cannot be combined with --mount-worktree because parallel samples "
+            "would corrupt the same host worktree"
+        )
+    if sample_prompt_styles:
+        for st in sample_prompt_styles:
+            if st not in PROMPT_STYLES:
+                raise ValueError(
+                    f"Invalid entry {st!r} in --sample-prompt-styles; choose from {PROMPT_STYLES}"
+                )
     if mode == "host" and worktrees_dir is None:
         raise ValueError("--worktrees-dir is required for --mode host")
     if mode == "host" and isolate_network:
@@ -203,25 +231,33 @@ def prepare_run(
     items = load_dataset_items(dataset_path, instance_ids=instance_ids, limit=limit)
 
     eval_root = eval_root.resolve()
-    prompts_dir_name = (
-        f"prompts_{mode}"
-        if prompt_style == DEFAULT_PROMPT_STYLE
-        else f"prompts_{mode}_{prompt_style}"
-    )
-    prompts_dir = eval_root / "datasets" / prompts_dir_name
+
+    def _prompts_dir_for_style(style: str) -> Path:
+        name = (
+            f"prompts_{mode}"
+            if style == DEFAULT_PROMPT_STYLE
+            else f"prompts_{mode}_{style}"
+        )
+        d = eval_root / "datasets" / name
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    prompts_dir = _prompts_dir_for_style(prompt_style)
     configs_dir = eval_root / "configs"
     runs_dir = eval_root / f"runs_{run_name}"
     patches_dir = eval_root / f"patches_{run_name}"
+    samples_patches_dir = patches_dir / "samples"
     tasks_path = (
         tasks_out.resolve()
         if tasks_out is not None
         else (eval_root / "datasets" / f"tasks_{run_name}.jsonl")
     )
 
-    prompts_dir.mkdir(parents=True, exist_ok=True)
     configs_dir.mkdir(parents=True, exist_ok=True)
     runs_dir.mkdir(parents=True, exist_ok=True)
     patches_dir.mkdir(parents=True, exist_ok=True)
+    if samples > 1:
+        samples_patches_dir.mkdir(parents=True, exist_ok=True)
     tasks_path.parent.mkdir(parents=True, exist_ok=True)
 
     config_toml_path = configs_dir / f"{run_name}.config.toml"
@@ -235,120 +271,143 @@ def prepare_run(
         encoding="utf-8",
     )
 
-    task_env: dict[str, str] = {}
-    if reasoning_effort:
-        task_env["COMMANDAGENT_COMPATIBLE_REASONING_EFFORT"] = reasoning_effort
-
     # Leave a small buffer inside the container runner so diff rescue + docker rm -f
     # finishes cleanly before batch.py's outer task_timeout fires.
     inner_container_timeout = max(30.0, float(task_timeout) - 15.0)
 
     tasks: list[dict[str, Any]] = []
+    # Group samples of the same instance_id consecutively (APC-friendly ordering).
     for item in items:
         iid = str(item["instance_id"])
-        prompt_file = prompts_dir / f"{iid}.txt"
-        if overwrite_prompts or not prompt_file.exists():
-            prompt_file.write_text(
-                build_issue_prompt(item, mode=mode, prompt_style=prompt_style),
-                encoding="utf-8",
+        for sample_idx in range(1, samples + 1):
+            style_k = (
+                sample_prompt_styles[(sample_idx - 1) % len(sample_prompt_styles)]
+                if sample_prompt_styles
+                else prompt_style
             )
-
-        task_run_dir = runs_dir / iid
-        patch_file = patches_dir / f"{iid}.patch"
-
-        cmd: list[str] = [
-            python_bin,
-            str(RUNNER_SCRIPT.resolve()),
-            "--mode",
-            mode,
-            "--instance-id",
-            iid,
-            "--commandagent-bin",
-            str(commandagent_bin.resolve()),
-            "--prompt-file",
-            str(prompt_file),
-            "--config-toml",
-            str(config_toml_path),
-            "--run-dir",
-            str(task_run_dir),
-            "--patch-file",
-            str(patch_file),
-            "--preset",
-            preset,
-            "--max-iterations",
-            str(max_iterations),
-            "--chat-timeout-secs",
-            str(chat_timeout_secs),
-        ]
-
-        task_cwd = str(eval_root)
-        if mode == "docker":
-            image = resolve_instance_image(item, arch=docker_arch)
-            cmd.extend(
-                [
-                    "--image",
-                    image,
-                    "--platform",
-                    docker_platform,
-                    "--container-timeout",
-                    f"{inner_container_timeout:g}",
-                ]
+            effort_k = (
+                sample_reasoning_efforts[(sample_idx - 1) % len(sample_reasoning_efforts)]
+                if sample_reasoning_efforts
+                else reasoning_effort
             )
-            if docker_cpus is not None:
-                cmd.extend(["--docker-cpus", f"{docker_cpus:g}"])
-            if docker_memory:
-                cmd.extend(["--docker-memory", docker_memory])
-            if isolate_network:
-                cmd.append("--isolate-network")
-                if proxy_image:
-                    cmd.extend(["--proxy-image", proxy_image])
-            if mount_worktree and worktrees_dir is not None:
+            style_prompts_dir = _prompts_dir_for_style(style_k)
+            prompt_file = style_prompts_dir / f"{iid}.txt"
+            if overwrite_prompts or not prompt_file.exists():
+                prompt_file.write_text(
+                    build_issue_prompt(item, mode=mode, prompt_style=style_k),
+                    encoding="utf-8",
+                )
+
+            if samples == 1:
+                task_id = iid
+                task_run_dir = runs_dir / iid
+                patch_file = patches_dir / f"{iid}.patch"
+            else:
+                task_id = f"{iid}__s{sample_idx}"
+                task_run_dir = runs_dir / task_id
+                inst_sample_dir = samples_patches_dir / iid
+                inst_sample_dir.mkdir(parents=True, exist_ok=True)
+                patch_file = inst_sample_dir / f"s{sample_idx}.patch"
+
+            cmd: list[str] = [
+                python_bin,
+                str(RUNNER_SCRIPT.resolve()),
+                "--mode",
+                mode,
+                "--instance-id",
+                iid,
+                "--commandagent-bin",
+                str(commandagent_bin.resolve()),
+                "--prompt-file",
+                str(prompt_file),
+                "--config-toml",
+                str(config_toml_path),
+                "--run-dir",
+                str(task_run_dir),
+                "--patch-file",
+                str(patch_file),
+                "--preset",
+                preset,
+                "--max-iterations",
+                str(max_iterations),
+                "--chat-timeout-secs",
+                str(chat_timeout_secs),
+            ]
+
+            task_cwd = str(eval_root)
+            if mode == "docker":
+                image = resolve_instance_image(item, arch=docker_arch)
+                cmd.extend(
+                    [
+                        "--image",
+                        image,
+                        "--platform",
+                        docker_platform,
+                        "--container-timeout",
+                        f"{inner_container_timeout:g}",
+                    ]
+                )
+                if docker_cpus is not None:
+                    cmd.extend(["--docker-cpus", f"{docker_cpus:g}"])
+                if docker_memory:
+                    cmd.extend(["--docker-memory", docker_memory])
+                if isolate_network:
+                    cmd.append("--isolate-network")
+                    if proxy_image:
+                        cmd.extend(["--proxy-image", proxy_image])
+                if mount_worktree and worktrees_dir is not None:
+                    wt = (worktrees_dir / iid).resolve()
+                    if not wt.is_dir():
+                        raise FileNotFoundError(f"Worktree not found for {iid}: {wt}")
+                    cmd.extend(["--worktree", str(wt), "--mount-worktree"])
+            else:
+                assert worktrees_dir is not None
                 wt = (worktrees_dir / iid).resolve()
                 if not wt.is_dir():
                     raise FileNotFoundError(f"Worktree not found for {iid}: {wt}")
-                cmd.extend(["--worktree", str(wt), "--mount-worktree"])
-        else:
-            assert worktrees_dir is not None
-            wt = (worktrees_dir / iid).resolve()
-            if not wt.is_dir():
-                raise FileNotFoundError(f"Worktree not found for {iid}: {wt}")
-            if verify_clean_worktrees:
-                status = subprocess.run(
-                    ["git", "-C", str(wt), "status", "--porcelain"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if status.returncode == 0 and status.stdout.strip():
-                    raise RuntimeError(
-                        f"Host worktree is dirty for {iid}: {wt}\n{status.stdout.strip()}"
+                if verify_clean_worktrees:
+                    status = subprocess.run(
+                        ["git", "-C", str(wt), "status", "--porcelain"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
                     )
-            cmd.extend(["--worktree", str(wt)])
-            task_cwd = str(wt)
+                    if status.returncode == 0 and status.stdout.strip():
+                        raise RuntimeError(
+                            f"Host worktree is dirty for {iid}: {wt}\n{status.stdout.strip()}"
+                        )
+                cmd.extend(["--worktree", str(wt)])
+                task_cwd = str(wt)
 
-        for extra in extra_commandagent_args:
-            cmd.append(f"--extra-arg={extra}")
+            for extra in extra_commandagent_args:
+                cmd.append(f"--extra-arg={extra}")
 
-        entry: dict[str, Any] = {
-            "id": iid,
-            "mode": mode,
-            "cmd": cmd,
-            "cwd": task_cwd,
-            "timeout_s": float(task_timeout),
-        }
-        if task_env:
-            entry["env"] = dict(task_env)
-        tasks.append(entry)
+            task_env: dict[str, str] = {}
+            if effort_k:
+                task_env["COMMANDAGENT_COMPATIBLE_REASONING_EFFORT"] = effort_k
+
+            entry: dict[str, Any] = {
+                "id": task_id,
+                "mode": mode,
+                "cmd": cmd,
+                "cwd": task_cwd,
+                "timeout_s": float(task_timeout),
+            }
+            if task_env:
+                entry["env"] = dict(task_env)
+            tasks.append(entry)
 
     with tasks_path.open("w", encoding="utf-8") as f:
         for entry in tasks:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    return {
+    info: dict[str, Any] = {
         "mode": mode,
         "run_name": run_name,
         "isolate_network": isolate_network,
         "prompt_style": prompt_style,
+        "samples": samples,
+        "instance_count": len(items),
         "task_count": len(tasks),
         "tasks_path": str(tasks_path),
         "config_toml": str(config_toml_path),
@@ -357,6 +416,9 @@ def prepare_run(
         "patches_dir": str(patches_dir),
         "batch_out_dir": str(eval_root / f"batch_{run_name}"),
     }
+    if samples > 1:
+        info["samples_dir"] = str(samples_patches_dir)
+    return info
 
 
 def pull_images(
@@ -560,20 +622,69 @@ def _count_events_turns(events_path: Path) -> int | None:
 def summarize_run(
     *,
     label: str,
-    batch_dir: Path,
+    batch_dir: Path | None = None,
     eval_json: Path | None = None,
     patches_dir: Path | None = None,
+    selection_report: Path | None = None,
+    extra_batch_dirs: Sequence[Path] = (),
 ) -> dict[str, Any]:
-    """Collect comparable metrics from a batch summary.json and optional SWE-bench eval report."""
-    summary_path = batch_dir / "summary.json"
-    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+    """Collect comparable metrics from batch summary.json, selection_report.json, and eval JSON.
+
+    Separates ``total_instances`` (true SWE-bench instance denominator) from
+    ``total_samples`` (total batch manifest tasks across Best-of-N / ensembles)
+    and aggregates Best-of-N cost transparently.
+    """
+    batch_dirs: list[Path] = []
+    if batch_dir is not None:
+        batch_dirs.append(batch_dir)
+    for extra in extra_batch_dirs:
+        if extra not in batch_dirs:
+            batch_dirs.append(extra)
+
+    summaries: list[dict[str, Any]] = []
+    for bdir in batch_dirs:
+        sp = bdir / "summary.json"
+        if sp.is_file():
+            summaries.append(json.loads(sp.read_text(encoding="utf-8")))
+    summary = summaries[0] if len(summaries) == 1 else {}
+
     eval_data = (
         json.loads(eval_json.read_text(encoding="utf-8"))
         if (eval_json is not None and eval_json.is_file())
         else {}
     )
 
-    total = int(summary.get("total_manifest_tasks") or eval_data.get("total_instances") or 0)
+    sel_path = selection_report
+    if sel_path is None and patches_dir is not None:
+        candidate_sel = patches_dir / "selection_report.json"
+        if candidate_sel.is_file():
+            sel_path = candidate_sel
+    sel_data = (
+        json.loads(sel_path.read_text(encoding="utf-8"))
+        if (sel_path is not None and sel_path.is_file())
+        else {}
+    )
+
+    # Separate total_samples (total generated trajectories) from total_instances (true problem count)
+    batch_manifest_sum = sum(int(s.get("total_manifest_tasks") or 0) for s in summaries)
+    total_samples = int(sel_data.get("total_samples") or batch_manifest_sum or eval_data.get("total_instances") or 0)
+    total_instances = int(
+        eval_data.get("total_instances")
+        or sel_data.get("total_instances")
+        or (batch_manifest_sum if len(summaries) <= 1 else 0)
+        or 0
+    )
+    if total_instances == 0 and total_samples > 0:
+        total_instances = total_samples
+
+    samples_val: int | float = 1
+    if sel_data.get("samples_per_instance"):
+        raw_s = sel_data["samples_per_instance"]
+        samples_val = int(raw_s) if float(raw_s).is_integer() else round(float(raw_s), 2)
+    elif total_instances > 0 and total_samples > total_instances:
+        ratio = total_samples / total_instances
+        samples_val = int(round(ratio)) if abs(ratio - round(ratio)) < 1e-6 else round(ratio, 2)
+
     resolved_ids = eval_data.get("resolved_ids") or []
     resolved = len(resolved_ids)
     completed_non_empty = int(eval_data.get("completed_instances") or 0)
@@ -585,39 +696,76 @@ def summarize_run(
         )
 
     precision = (resolved / completed_non_empty) if completed_non_empty > 0 else None
-    resolved_rate = (resolved / total) if total > 0 else None
+    resolved_rate = (resolved / total_instances) if total_instances > 0 else None
+
+    # Aggregate wall_s, cost, and unstopped containers across all contributing batch summaries
+    wall_vals = [float(s["wall_s"]) for s in summaries if s.get("wall_s") is not None]
+    wall_s = round(sum(wall_vals), 3) if wall_vals else None
+
+    cost_vals = [float(s["estimated_cost_usd"]) for s in summaries if s.get("estimated_cost_usd") is not None]
+    if cost_vals:
+        est_cost: float | None = round(sum(cost_vals), 6)
+    elif sel_data.get("aggregated_cost_usd") is not None:
+        est_cost = round(float(sel_data["aggregated_cost_usd"]), 6)
+    else:
+        est_cost = None
+
+    cost_per_task = (
+        round(est_cost / total_instances, 6)
+        if (est_cost is not None and total_instances > 0)
+        else None
+    )
+    cost_per_resolved = (
+        round(est_cost / resolved, 6)
+        if (est_cost is not None and resolved > 0)
+        else None
+    )
+
     vm = summary.get("vllm_metrics") or {}
-    docker_cleanup = summary.get("docker_cleanup") or {}
+    unstopped_vals = [
+        int((s.get("docker_cleanup") or {})["unstopped_containers"])
+        for s in summaries
+        if (s.get("docker_cleanup") or {}).get("unstopped_containers") is not None
+    ]
+    if sel_data.get("unstopped_containers") is not None:
+        unstopped_vals.append(int(sel_data["unstopped_containers"]))
+    unstopped_total: int | None = sum(unstopped_vals) if unstopped_vals else None
 
     return {
         "label": label,
-        "total": total,
+        "total": total_instances,
+        "total_instances": total_instances,
+        "total_samples": total_samples,
+        "samples": samples_val,
         "resolved": resolved,
         "resolved_rate": round(resolved_rate, 4) if resolved_rate is not None else None,
         "non_empty_patches": completed_non_empty,
         "patch_precision": round(precision, 4) if precision is not None else None,
-        "batch_ok": summary.get("succeeded"),
-        "batch_failed": summary.get("failed"),
-        "batch_timed_out": summary.get("timed_out"),
+        "batch_ok": sum(int(s.get("succeeded") or 0) for s in summaries) if summaries else None,
+        "batch_failed": sum(int(s.get("failed") or 0) for s in summaries) if summaries else None,
+        "batch_timed_out": sum(int(s.get("timed_out") or 0) for s in summaries) if summaries else None,
         "concurrency": summary.get("concurrency"),
         "docker_concurrency": summary.get("docker_concurrency"),
-        "wall_s": summary.get("wall_s"),
-        "estimated_cost_usd": summary.get("estimated_cost_usd"),
+        "wall_s": wall_s,
+        "estimated_cost_usd": est_cost,
+        "cost_per_task_usd": cost_per_task,
+        "cost_per_resolved_usd": cost_per_resolved,
         "apc_hit_rate": vm.get("apc_hit_rate"),
         "mtp_acceptance_rate": vm.get("mtp_acceptance_rate"),
         "num_preemptions": vm.get("num_preemptions"),
         "effective_output_tps": vm.get("effective_output_tps"),
-        "unstopped_containers": docker_cleanup.get("unstopped_containers"),
+        "unstopped_containers": unstopped_total,
     }
 
 
 def format_comparison_markdown(rows: Sequence[Mapping[str, Any]]) -> str:
-    """Format run summaries as a comparable Markdown table (Host vs. Docker / multi-model)."""
+    """Format run summaries as a comparable Markdown table (Pass@1 vs Best-of-N / Host vs Docker)."""
     headers = [
         "Run",
         "Resolved",
         "Non-empty",
         "Precision",
+        "Samples",
         "Wall (m)",
         "Conc (Docker)",
         "APC",
@@ -625,18 +773,22 @@ def format_comparison_markdown(rows: Sequence[Mapping[str, Any]]) -> str:
         "Preempt",
         "TPS",
         "Est Cost",
+        "$/Task",
+        "$/Resolved",
         "Unstopped",
     ]
     lines = [
         "| " + " | ".join(headers) + " |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in rows:
-        total = r.get("total") or 0
+        total = r.get("total_instances") or r.get("total") or 0
         res = r.get("resolved") or 0
         res_pct = f"{(res / total) * 100:.1f}%" if total else "n/a"
         non_empty = r.get("non_empty_patches") or 0
         prec = f"{r['patch_precision'] * 100:.1f}%" if r.get("patch_precision") is not None else "n/a"
+        s_val = r.get("samples", 1)
+        samples_str = f"Best-of-{s_val:g}" if isinstance(s_val, (int, float)) and s_val > 1 else "N=1"
         wall = f"{r['wall_s'] / 60:.1f}" if r.get("wall_s") is not None else "n/a"
         conc = str(r.get("concurrency") or "n/a")
         if r.get("docker_concurrency") is not None:
@@ -646,6 +798,8 @@ def format_comparison_markdown(rows: Sequence[Mapping[str, Any]]) -> str:
         preempt = str(r["num_preemptions"]) if r.get("num_preemptions") is not None else "n/a"
         tps = f"{r['effective_output_tps']:.1f}" if r.get("effective_output_tps") is not None else "n/a"
         cost = f"${r['estimated_cost_usd']:.4f}" if r.get("estimated_cost_usd") is not None else "n/a"
+        cpt = f"${r['cost_per_task_usd']:.4f}" if r.get("cost_per_task_usd") is not None else "n/a"
+        cpr = f"${r['cost_per_resolved_usd']:.4f}" if r.get("cost_per_resolved_usd") is not None else "n/a"
         unstopped = (
             str(r["unstopped_containers"])
             if r.get("unstopped_containers") is not None
@@ -653,7 +807,8 @@ def format_comparison_markdown(rows: Sequence[Mapping[str, Any]]) -> str:
         )
         lines.append(
             f"| {r['label']} | {res}/{total} ({res_pct}) | {non_empty}/{total} | {prec} | "
-            f"{wall} | {conc} | {apc} | {mtp} | {preempt} | {tps} | {cost} | {unstopped} |"
+            f"{samples_str} | {wall} | {conc} | {apc} | {mtp} | {preempt} | {tps} | "
+            f"{cost} | {cpt} | {cpr} | {unstopped} |"
         )
     return "\n".join(lines)
 
@@ -789,6 +944,25 @@ def build_parser() -> argparse.ArgumentParser:
             "(adds sibling-path search and end-to-end public API/CLI verification checks)."
         ),
     )
+    p_prep.add_argument(
+        "--samples",
+        type=int,
+        default=1,
+        help=(
+            "Number of parallel Best-of-N samples per instance_id (default: 1; "
+            "values > 1 require --mode docker without --mount-worktree)."
+        ),
+    )
+    p_prep.add_argument(
+        "--sample-prompt-styles",
+        default=None,
+        help="Optional comma-separated prompt styles cycled across samples 1..N (e.g. minimal,thorough).",
+    )
+    p_prep.add_argument(
+        "--sample-reasoning-efforts",
+        default=None,
+        help="Optional comma-separated reasoning efforts cycled across samples 1..N (e.g. medium,high).",
+    )
     p_prep.add_argument("--skip-clean-check", action="store_true", help="Skip host worktree cleanliness check.")
     p_prep.add_argument(
         "--extra-arg",
@@ -821,6 +995,63 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Explicit native-architecture vLLM proxy sidecar image to pre-pull (implies --include-proxy-image).",
     )
 
+    # select
+    p_sel = sub.add_parser(
+        "select",
+        help="Run 4-stage zero-leakage patch selection over --samples N or multi-run --candidate-dir sets.",
+    )
+    p_sel.add_argument("--dataset", required=True, type=Path, help="SWE-bench JSONL dataset (only instance_id/image read).")
+    p_sel.add_argument("--out-patches-dir", required=True, type=Path, help="Output directory for selected <instance_id>.patch files.")
+    p_sel.add_argument(
+        "--samples-dir",
+        type=Path,
+        default=None,
+        help="Single-batch Best-of-N samples directory (e.g. patches_<run>/samples).",
+    )
+    p_sel.add_argument(
+        "--runs-dir",
+        type=Path,
+        default=None,
+        help="Optional single-batch runs directory containing <iid>__s<k>/events.jsonl.",
+    )
+    p_sel.add_argument(
+        "--batch-dir",
+        type=Path,
+        default=None,
+        help="Optional single-batch output directory containing summary.json and results.jsonl.",
+    )
+    p_sel.add_argument(
+        "--candidate-dir",
+        action="append",
+        default=[],
+        help="Repeatable multi-run candidate spec: '[label=]patches_dir[:runs_dir[:batch_dir]]'.",
+    )
+    p_sel.add_argument(
+        "--report-out",
+        type=Path,
+        default=None,
+        help="Output path for selection_report.json (default: <out-patches-dir>/selection_report.json).",
+    )
+    p_sel.add_argument(
+        "--verify-docker",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run Stage 1-3 Docker (--network none) verification (use --no-verify-docker for instant metadata-only mode).",
+    )
+    p_sel.add_argument(
+        "--keep-test-patch",
+        action="store_true",
+        help="Emit full raw candidate patch instead of stripping test_patch/doc_patch (default strips them for clean scoring).",
+    )
+    p_sel.add_argument("--max-workers", type=int, default=4)
+    p_sel.add_argument("--cmd-timeout", type=float, default=DEFAULT_CMD_TIMEOUT)
+    p_sel.add_argument("--platform", default=DEFAULT_PLATFORM)
+    p_sel.add_argument("--docker-arch", default="x86_64")
+    p_sel.add_argument("--docker-cpus", type=float, default=DEFAULT_VERIFY_CPUS)
+    p_sel.add_argument("--docker-memory", default=DEFAULT_VERIFY_MEMORY)
+    p_sel.add_argument("--instance-ids", default=None)
+    p_sel.add_argument("--limit", type=int, default=None)
+
     # score
     p_score = sub.add_parser("score", help="Build predictions.jsonl and run official swebench Docker evaluation.")
     p_score.add_argument("--dataset", required=True, type=Path)
@@ -848,7 +1079,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--run",
         action="append",
         required=True,
-        help="Run spec: 'label=batch_dir[:eval_json[:patches_dir]]' (repeatable).",
+        help="Run spec: 'label=batch_dir[,batch_dir2][:eval_json[:patches_dir[:selection_report]]]' (repeatable).",
     )
     p_cmp.add_argument("--json", action="store_true", dest="as_json", help="Print JSON instead of Markdown.")
 
@@ -892,6 +1123,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             tasks_out=args.tasks_out,
             overwrite_prompts=args.overwrite_prompts,
             prompt_style=args.prompt_style,
+            samples=args.samples,
+            sample_prompt_styles=_parse_csv_ids(args.sample_prompt_styles),
+            sample_reasoning_efforts=_parse_csv_ids(args.sample_reasoning_efforts),
             verify_clean_worktrees=not args.skip_clean_check,
             extra_commandagent_args=args.extra_arg,
         )
@@ -914,6 +1148,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(stats, indent=2))
         return 0
+
+    if args.subcommand == "select":
+        sources = [
+            parse_candidate_dir_spec(spec, index=idx)
+            for idx, spec in enumerate(args.candidate_dir, start=1)
+        ]
+        report = select_patches(
+            dataset_path=args.dataset,
+            out_patches_dir=args.out_patches_dir,
+            samples_dir=args.samples_dir,
+            runs_dir=args.runs_dir,
+            batch_dir=args.batch_dir,
+            candidate_sources=sources,
+            report_out=args.report_out,
+            verify_docker=args.verify_docker,
+            keep_test_patch=args.keep_test_patch,
+            max_workers=args.max_workers,
+            cmd_timeout=args.cmd_timeout,
+            platform=args.platform,
+            docker_arch=args.docker_arch,
+            docker_cpus=args.docker_cpus,
+            docker_memory=args.docker_memory,
+            instance_ids=_parse_csv_ids(args.instance_ids),
+            limit=args.limit,
+        )
+        summary_out = {k: v for k, v in report.items() if k != "instances"}
+        print(json.dumps(summary_out, indent=2, ensure_ascii=False))
+        return 0 if report["unstopped_containers"] == 0 else 1
 
     if args.subcommand == "score":
         res = score_predictions(
@@ -939,18 +1201,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         rows = []
         for spec in args.run:
             if "=" not in spec:
-                parser.error(f"Invalid --run spec (expected label=batch_dir[:eval_json[:patches_dir]]): {spec!r}")
+                parser.error(
+                    "Invalid --run spec (expected label=batch_dir[,batch_dir2][:eval_json[:patches_dir[:selection_report]]]): "
+                    f"{spec!r}"
+                )
             label, rest = spec.split("=", 1)
             parts = rest.split(":")
-            batch_dir = Path(parts[0])
-            eval_json = Path(parts[1]) if len(parts) >= 2 and parts[1] else None
-            patches_dir = Path(parts[2]) if len(parts) >= 3 and parts[2] else None
+            batch_part = parts[0].strip() if parts else ""
+            batch_list = [Path(p.strip()) for p in batch_part.split(",") if p.strip()]
+            batch_dir = batch_list[0] if batch_list else None
+            extra_batches = batch_list[1:] if len(batch_list) > 1 else []
+            eval_json = Path(parts[1]) if len(parts) >= 2 and parts[1].strip() else None
+            patches_dir = Path(parts[2]) if len(parts) >= 3 and parts[2].strip() else None
+            sel_report = Path(parts[3]) if len(parts) >= 4 and parts[3].strip() else None
             rows.append(
                 summarize_run(
                     label=label,
                     batch_dir=batch_dir,
                     eval_json=eval_json,
                     patches_dir=patches_dir,
+                    selection_report=sel_report,
+                    extra_batch_dirs=extra_batches,
                 )
             )
         if args.as_json:
