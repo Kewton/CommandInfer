@@ -139,6 +139,7 @@ _EDIT_TOOL_NAMES: frozenset[str] = frozenset(
 # Must remain Python 3.5+ compatible (older SWE-bench testbed images ship Python 3.6,
 # which does not support subprocess.run(..., capture_output=True, text=True)).
 CONTAINER_VERIFY_HARNESS = r"""
+import glob
 import json
 import os
 import subprocess
@@ -151,6 +152,59 @@ def _as_text(val):
         return val.decode("utf-8", errors="replace")
     return val
 
+def _resolve_fallback_command(argv, base_cwd):
+    if not argv:
+        return argv, False
+    target_indices = []
+    for i in range(len(argv)):
+        tok = argv[i]
+        if i == 0 or tok.startswith("-"):
+            continue
+        if tok.endswith(".py") and tok not in ("tests/runtests.py", "./tests/runtests.py", "bin/test", "./bin/test"):
+            target_indices.append(i)
+    if not target_indices:
+        return argv, False
+
+    prefix = [argv[i] for i in range(len(argv)) if i not in target_indices]
+    resolved_targets = []
+    for idx in target_indices:
+        target = argv[idx]
+        abs_target = target if os.path.isabs(target) else os.path.join(base_cwd, target)
+        if os.path.isfile(abs_target):
+            if target not in resolved_targets:
+                resolved_targets.append(target)
+            continue
+        base_name = os.path.basename(target)
+        stem = base_name[:-3]
+        if stem.startswith("test_"):
+            stem = stem[5:]
+        matches = []
+        if stem:
+            patterns = [
+                os.path.join(base_cwd, "tests", "test_" + stem + ".py"),
+                os.path.join(base_cwd, "tests", "test_*_" + stem + ".py"),
+                os.path.join(base_cwd, "tests", "*", "test_" + stem + ".py"),
+                os.path.join(base_cwd, "tests", "*", "test_*_" + stem + ".py"),
+                os.path.join(base_cwd, "*", "tests", "test_" + stem + ".py"),
+            ]
+            seen_m = set()
+            for pat in patterns:
+                for m in sorted(glob.glob(pat)):
+                    if os.path.isfile(m):
+                        rel_m = os.path.relpath(m, base_cwd).replace(os.sep, "/")
+                        if rel_m not in seen_m:
+                            seen_m.add(rel_m)
+                            matches.append(rel_m)
+                if len(matches) >= 3:
+                    break
+        for rel_m in matches[:3]:
+            if rel_m not in resolved_targets:
+                resolved_targets.append(rel_m)
+
+    if not resolved_targets:
+        return argv, True
+    return prefix + resolved_targets[:3], False
+
 with open("/in/spec.json", "r", encoding="utf-8") as f:
     spec = json.load(f)
 
@@ -158,7 +212,20 @@ cwd = "/testbed"
 code_patch = spec.get("code_patch")
 test_patch = spec.get("test_patch")
 commands = spec.get("commands") or []
+commands_are_fallback = bool(spec.get("commands_are_fallback", False))
 cmd_timeout = float(spec.get("cmd_timeout") or 150.0)
+
+# Resolve fallback paths strictly against unpatched base /testbed BEFORE git apply
+# so every candidate for an instance executes the exact same deterministic test set.
+resolved_plan = []
+for argv in commands:
+    if not isinstance(argv, list) or not argv:
+        continue
+    if commands_are_fallback:
+        r_argv, skipped_missing = _resolve_fallback_command(argv, cwd)
+        resolved_plan.append((r_argv, skipped_missing))
+    else:
+        resolved_plan.append((argv, False))
 
 out = {
     "apply_ok": True,
@@ -206,8 +273,18 @@ if test_patch:
         print(json.dumps(out))
         sys.exit(0)
 
-for argv in commands:
-    if not isinstance(argv, list) or not argv:
+for argv, skipped_missing in resolved_plan:
+    if skipped_missing:
+        out["results"].append(
+            {
+                "argv": argv,
+                "returncode": 0,
+                "stdout": "",
+                "stderr": "fallback target not found in base /testbed",
+                "timed_out": False,
+                "skipped_missing": True,
+            }
+        )
         continue
     try:
         res = subprocess.run(
@@ -225,6 +302,7 @@ for argv in commands:
                 "stdout": _as_text(res.stdout)[-8000:],
                 "stderr": _as_text(res.stderr)[-4000:],
                 "timed_out": False,
+                "skipped_missing": False,
             }
         )
     except subprocess.TimeoutExpired as exc:
@@ -235,6 +313,7 @@ for argv in commands:
                 "stdout": _as_text(exc.stdout)[-4000:],
                 "stderr": _as_text(exc.stderr)[-2000:],
                 "timed_out": True,
+                "skipped_missing": False,
             }
         )
     except OSError as exc:
@@ -245,6 +324,7 @@ for argv in commands:
                 "stdout": "",
                 "stderr": str(exc)[-1000:],
                 "timed_out": False,
+                "skipped_missing": False,
             }
         )
 
@@ -755,49 +835,317 @@ def sanitize_test_command(raw_cmd: str) -> list[str] | None:
     return [*normalized, *rest]
 
 
-_SAFE_OUTPUT_FILTER_STAGE_RE = re.compile(
-    r"^\s*(?:tail|head|grep|egrep|fgrep)\b[^;&|`$><\r\n]*$"
+_SAFE_OUTPUT_FILTER_BINS: frozenset[str] = frozenset(
+    {"tail", "head", "grep", "egrep", "fgrep"}
+)
+_SAFE_GIT_STATUS_FLAGS: frozenset[str] = frozenset(
+    {"-s", "--short", "--porcelain", "-b", "--branch", "-u", "-uno", "--untracked-files=no"}
+)
+_SAFE_GIT_DIFF_FLAGS: frozenset[str] = frozenset(
+    {"--stat", "--name-only", "--name-status", "--shortstat", "--cached", "--staged", "--"}
+)
+_BASH_TOOL_NAMES: frozenset[str] = frozenset({"", "bash", "run_shell", "shell"})
+_TOP_LEVEL_TESTS_REPOS: tuple[str, ...] = (
+    "sphinx",
+    "pylint",
+    "seaborn",
+    "requests",
+    "flask",
+    "click",
+    "marshmallow",
 )
 
 
-def _unwrap_readonly_test_wrapper(raw_cmd: str) -> tuple[str, bool]:
-    """Strip strictly allowlisted read-only shell wrappers from an event command string.
+def _split_and_chain(raw_cmd: str) -> list[str] | None:
+    """Split a shell command string on quote-aware ``&&`` while rejecting unsafe operators.
 
-    Only removes:
-    - Exact leading ``cd /testbed && `` or ``cd /testbed/tests && (python|python3) runtests.py``
-    - Trailing ``2>&1`` and/or read-only pipe stages whose executables are strictly in
-      ``{tail, head, grep, egrep, fgrep}`` with no redirections or chaining operators.
-
-    The returned base command is still validated strictly by ``sanitize_test_command``
-    (which rejects all remaining shell metacharacters). Returns ``(base_cmd, was_piped)``.
+    Rejects ``;``, ``||``, backticks, ``$``, newlines, NUL, file redirections
+    (``>``, ``>>``, ``<`` except ``2>&1``), standalone ``&``, and unclosed quotes.
     """
     cmd = raw_cmd.strip()
     if not cmd:
+        return None
+    if any(ch in cmd for ch in ("`", "$", "\n", "\r", "\x00")):
+        return None
+
+    segments: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(cmd)
+
+    while i < n:
+        ch = cmd[i]
+        if in_quote is not None:
+            buf.append(ch)
+            if in_quote == '"' and escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+
+        if ch in ("'", '"'):
+            in_quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch in (";", "<"):
+            return None
+
+        # Reject `||` while allowing single `|` for later read-only output filter checks
+        if ch == "|":
+            if i + 1 < n and cmd[i + 1] == "|":
+                return None
+            buf.append(ch)
+            i += 1
+            continue
+
+        # Allow `2>&1` ONLY as an exact token; reject all other `>` redirections
+        if ch == ">":
+            prev_is_2 = len(buf) >= 1 and buf[-1] == "2" and (len(buf) == 1 or buf[-2].isspace())
+            next_is_amp1 = (
+                i + 2 < n
+                and cmd[i + 1] == "&"
+                and cmd[i + 2] == "1"
+                and (i + 3 == n or cmd[i + 3].isspace() or cmd[i + 3] in ("|", "&"))
+            )
+            if prev_is_2 and next_is_amp1:
+                buf.append(">&1")
+                i += 3
+                continue
+            return None
+
+        if ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&":
+                seg = "".join(buf).strip()
+                if not seg:
+                    return None
+                segments.append(seg)
+                buf = []
+                i += 2
+                continue
+            return None
+
+        buf.append(ch)
+        i += 1
+
+    if in_quote is not None:
+        return None
+    last_seg = "".join(buf).strip()
+    if not last_seg:
+        return None
+    segments.append(last_seg)
+    return segments
+
+
+def _split_pipes_quote_aware(seg: str) -> list[str] | None:
+    """Split a single segment on quote-aware single ``|``."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    for ch in seg:
+        if in_quote is not None:
+            buf.append(ch)
+            if in_quote == '"' and escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            buf.append(ch)
+            continue
+        if ch == "|":
+            part = "".join(buf).strip()
+            if not part:
+                return None
+            parts.append(part)
+            buf = []
+            continue
+        buf.append(ch)
+    if in_quote is not None:
+        return None
+    last = "".join(buf).strip()
+    if not last:
+        return None
+    parts.append(last)
+    return parts
+
+
+def _is_safe_rel_path(tok: str) -> bool:
+    if not tok or tok.startswith(("/", "~", "-")):
+        return False
+    if any(ch in tok for ch in ("*", "?", "[", "]", "\\", "\x00")):
+        return False
+    if ".." in tok.split("/"):
+        return False
+    return True
+
+
+def _is_safe_output_filter_stage(stage: str) -> bool:
+    """Return True if a single pipe stage is a read-only output filter (tail/head/grep).
+
+    Allows regex alternations like ``grep -E "^(OK|FAILED|Ran)"`` inside quotes
+    while rejecting any unquoted shell metacharacters, redirections, or other binaries.
+    """
+    s = stage.strip()
+    if not s or any(ch in s for ch in ("`", "$", "\n", "\r", "\x00")):
+        return False
+    in_quote: str | None = None
+    escaped = False
+    for ch in s:
+        if in_quote is not None:
+            if in_quote == '"' and escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            continue
+        if ch in (";", "&", "|", ">", "<"):
+            return False
+    if in_quote is not None:
+        return False
+    try:
+        tokens = shlex.split(s, posix=True)
+    except ValueError:
+        return False
+    return bool(tokens) and tokens[0] in _SAFE_OUTPUT_FILTER_BINS
+
+
+def _is_harmless_chain_segment(seg: str) -> tuple[bool, str | None]:
+    """Validate strictly harmless non-test ``&&`` chain segments.
+
+    Allows ONLY:
+      - ``cd /testbed`` or ``cd /testbed/tests``
+      - workspace-relative temp-file cleanup ``rm [-f] <rel_path>...``
+      - strictly read-only ``git status`` / ``git diff``
+
+    Returns ``(is_harmless, new_subdir_or_none)``.
+    """
+    if "|" in seg:
+        return False, None
+    cleaned = seg[:-5].strip() if seg.endswith(" 2>&1") else seg.strip()
+    if cleaned == "cd /testbed":
+        return True, ""
+    if cleaned == "cd /testbed/tests":
+        return True, "tests"
+
+    try:
+        tokens = shlex.split(cleaned, posix=True)
+    except ValueError:
+        return False, None
+    if not tokens:
+        return False, None
+
+    if tokens[0] == "rm":
+        targets: list[str] = []
+        for tok in tokens[1:]:
+            if tok == "-f":
+                continue
+            if tok.startswith("-"):
+                # Reject -r, -R, -rf, -fr, --recursive, etc.
+                return False, None
+            if not _is_safe_rel_path(tok):
+                return False, None
+            targets.append(tok)
+        return (len(targets) >= 1), None
+
+    if tokens[0] == "git" and len(tokens) >= 2:
+        sub = tokens[1]
+        if sub == "status":
+            if all(tok in _SAFE_GIT_STATUS_FLAGS for tok in tokens[2:]):
+                return True, None
+            return False, None
+        if sub == "diff":
+            for tok in tokens[2:]:
+                if tok in _SAFE_GIT_DIFF_FLAGS:
+                    continue
+                if tok.startswith("-"):
+                    return False, None
+                if not _is_safe_rel_path(tok):
+                    return False, None
+            return True, None
+        return False, None
+
+    return False, None
+
+
+def _unwrap_readonly_test_segments(raw_cmd: str) -> list[tuple[str, bool]]:
+    """Safely extract test command(s) from allowlisted ``&&``-chained Bash wrappers.
+
+    Every non-test segment in the chain MUST match ``_is_harmless_chain_segment``
+    (``cd /testbed``, ``cd /testbed/tests``, single workspace-relative
+    ``rm [-f] <rel_path>``, or read-only ``git status`` / ``git diff``).
+    Every test segment may carry ``2>&1`` and/or strictly read-only pipe filters
+    (``tail``, ``head``, ``grep``, ``egrep``, ``fgrep``), and MUST pass
+    ``sanitize_test_command``.
+
+    Returns a list of ``(base_test_cmd, was_piped)`` tuples (empty if any segment
+    violates the safety invariants).
+    """
+    segments = _split_and_chain(raw_cmd)
+    if not segments:
+        return []
+
+    current_subdir = ""
+    extracted: list[tuple[str, bool]] = []
+
+    for seg in segments:
+        harmless, maybe_subdir = _is_harmless_chain_segment(seg)
+        if harmless:
+            if maybe_subdir is not None:
+                current_subdir = maybe_subdir
+            continue
+
+        # Must be a valid test segment (optionally with trailing read-only pipe filter)
+        seg_piped = False
+        base_part = seg
+        if "|" in seg:
+            pipe_parts = _split_pipes_quote_aware(seg)
+            if not pipe_parts or len(pipe_parts) < 2:
+                return []
+            pipe_stages = pipe_parts[1:]
+            if not all(_is_safe_output_filter_stage(s) for s in pipe_stages):
+                return []
+            base_part = pipe_parts[0].strip()
+            seg_piped = True
+
+        if base_part.endswith(" 2>&1"):
+            base_part = base_part[:-5].strip()
+
+        if current_subdir == "tests":
+            m_rt = re.match(r"^(?:(python3?)\s+)?(?:\./)?runtests\.py\b(.*)$", base_part)
+            if m_rt:
+                py_bin = m_rt.group(1) or "python"
+                base_part = f"{py_bin} tests/runtests.py{m_rt.group(2)}".strip()
+
+        if sanitize_test_command(base_part) is None:
+            # Unknown or unsafe segment in the `&&` chain -> reject entire chain.
+            return []
+
+        extracted.append((base_part, seg_piped))
+
+    return extracted
+
+
+def _unwrap_readonly_test_wrapper(raw_cmd: str) -> tuple[str, bool]:
+    """Return the first safely extracted ``(base_cmd, was_piped)`` from ``raw_cmd``."""
+    extracted = _unwrap_readonly_test_segments(raw_cmd)
+    if not extracted:
         return "", False
-
-    if cmd.startswith("cd /testbed && "):
-        cmd = cmd[len("cd /testbed && "):].strip()
-    elif cmd.startswith("cd /testbed/tests && "):
-        rest = cmd[len("cd /testbed/tests && "):].strip()
-        m_rt = re.match(r"^(?:(python3?)\s+)?(?:\./)?runtests\.py\b(.*)$", rest)
-        if m_rt:
-            py_bin = m_rt.group(1) or "python"
-            cmd = f"{py_bin} tests/runtests.py{m_rt.group(2)}".strip()
-
-    was_piped = False
-    # Split off trailing read-only output filter pipes (e.g. `2>&1 | tail -20`, `2>&1 | grep ... | head -60`)
-    if "|" in cmd:
-        parts = cmd.split("|")
-        base_part = parts[0].strip()
-        pipe_stages = parts[1:]
-        if pipe_stages and all(_SAFE_OUTPUT_FILTER_STAGE_RE.fullmatch(s) for s in pipe_stages):
-            cmd = base_part
-            was_piped = True
-
-    if cmd.endswith(" 2>&1"):
-        cmd = cmd[:-5].strip()
-
-    return cmd, was_piped
+    return extracted[0]
 
 
 def _extract_command_strings_from_event(ev: Mapping[str, Any]) -> list[tuple[str, bool]]:
@@ -809,9 +1157,9 @@ def _extract_command_strings_from_event(ev: Mapping[str, Any]) -> list[tuple[str
     found: list[tuple[str, bool]] = []
 
     def _add_raw(val: str) -> None:
-        cleaned, was_piped = _unwrap_readonly_test_wrapper(val)
-        if cleaned:
-            found.append((cleaned, was_piped))
+        for cleaned, was_piped in _unwrap_readonly_test_segments(val):
+            if cleaned:
+                found.append((cleaned, was_piped))
 
     def _visit(obj: Any) -> None:
         if isinstance(obj, Mapping):
@@ -850,16 +1198,56 @@ def _extract_command_strings_from_event(ev: Mapping[str, Any]) -> list[tuple[str
     return found
 
 
-def extract_events_telemetry(events_path: Path | None) -> EventsTelemetry:
+def _extract_edit_target_path(ev: Mapping[str, Any]) -> str | None:
+    """Extract target file path from an Edit/Write tool_call_raw or tool event, if present."""
+    for direct_key in ("path", "file_path"):
+        val = ev.get(direct_key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    args = ev.get("arguments")
+    if isinstance(args, Mapping):
+        for direct_key in ("path", "file_path"):
+            val = args.get(direct_key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        summaries = args.get("argument_summaries")
+        if isinstance(summaries, Mapping):
+            for direct_key in ("path", "file_path"):
+                entry = summaries.get(direct_key)
+                if isinstance(entry, Mapping):
+                    prev = entry.get("preview")
+                    if isinstance(prev, str) and prev.strip():
+                        return prev.strip()
+    return None
+
+
+def _norm_repo_rel_path(raw: str) -> str:
+    p = raw.strip().replace("\\", "/")
+    if p.startswith("/testbed/"):
+        p = p[len("/testbed/") :]
+    return p.lstrip("./")
+
+
+def extract_events_telemetry(
+    events_path: Path | None,
+    *,
+    code_files: Sequence[str] | None = None,
+) -> EventsTelemetry:
     """Extract sanitized test commands and post-edit test telemetry from ``events.jsonl``."""
     telemetry = EventsTelemetry()
     if events_path is None or not events_path.is_file():
         return telemetry
 
+    norm_code_files = (
+        [_norm_repo_rel_path(cf) for cf in code_files if cf and cf.strip()]
+        if code_files
+        else []
+    )
     seen_all: set[tuple[str, ...]] = set()
     seen_ok: set[tuple[str, ...]] = set()
     saw_edit = False
-    pending_test_cmd: tuple[list[str], bool] | None = None
+    pending_edit_path: str | None = None
+    pending_test_cmds: list[tuple[list[str], bool]] | None = None
 
     try:
         with events_path.open("r", encoding="utf-8", errors="replace") as f:
@@ -883,7 +1271,25 @@ def extract_events_telemetry(events_path: Path | None) -> EventsTelemetry:
                 event_kind = str(ev.get("event") or ev.get("type") or "").strip().lower()
 
                 if tool_name in _EDIT_TOOL_NAMES:
-                    saw_edit = True
+                    ev_path = _extract_edit_target_path(ev)
+                    if event_kind == "tool_call_raw":
+                        pending_edit_path = ev_path
+                        continue
+                    target_path = ev_path or pending_edit_path
+                    pending_edit_path = None
+                    # If we know the candidate's production code_files and the edited path is
+                    # explicitly an unrelated temporary helper script (e.g. `fix_check.py`),
+                    # do not invalidate a passing post-edit test on the real code change.
+                    affects_code = True
+                    if norm_code_files and target_path:
+                        norm_tp = _norm_repo_rel_path(target_path)
+                        affects_code = any(
+                            cf == norm_tp or cf.startswith(norm_tp)
+                            for cf in norm_code_files
+                        )
+                    if affects_code:
+                        saw_edit = True
+                        telemetry.post_edit_test_ok = False
 
                 raw_cmds = _extract_command_strings_from_event(ev)
                 sanitized_in_ev: list[tuple[list[str], bool]] = []
@@ -896,7 +1302,7 @@ def extract_events_telemetry(events_path: Path | None) -> EventsTelemetry:
                             seen_all.add(key)
                             telemetry.commands.append(argv)
 
-                # Track command success (inline exit_code / ok / status="ok", or following tool_execute/tool_result event)
+                # Track command outcome (inline exit_code / ok / status, or following Bash tool_execute/result)
                 ev_exit = ev.get("exit_code")
                 ev_ok = ev.get("ok")
                 ev_status = str(ev.get("status") or "").strip().lower()
@@ -905,9 +1311,14 @@ def extract_events_telemetry(events_path: Path | None) -> EventsTelemetry:
                     or (ev_ok is True and ev_exit is None)
                     or (ev_status == "ok" and ev_exit is None and ev_ok is None)
                 )
+                is_failure = (
+                    (ev_exit is not None and ev_exit != 0)
+                    or (ev_ok is False)
+                    or (ev_status in ("error", "failed", "timeout"))
+                )
 
                 if sanitized_in_ev:
-                    pending_test_cmd = sanitized_in_ev[-1]
+                    pending_test_cmds = list(sanitized_in_ev)
                     if is_success:
                         for argv, was_piped in sanitized_in_ev:
                             if not was_piped:
@@ -917,23 +1328,34 @@ def extract_events_telemetry(events_path: Path | None) -> EventsTelemetry:
                                     telemetry.succeeded_commands.append(argv)
                                 if saw_edit:
                                     telemetry.post_edit_test_ok = True
-                        pending_test_cmd = None
-                elif pending_test_cmd is not None and (
-                    "result" in event_kind
-                    or event_kind == "tool_execute"
-                    or ev_exit is not None
-                    or ev_ok is not None
-                    or ev_status in ("ok", "error", "failed")
-                ):
-                    argv, was_piped = pending_test_cmd
-                    if is_success and not was_piped:
-                        key = tuple(argv)
-                        if key not in seen_ok:
-                            seen_ok.add(key)
-                            telemetry.succeeded_commands.append(argv)
+                        pending_test_cmds = None
+                    elif is_failure:
                         if saw_edit:
-                            telemetry.post_edit_test_ok = True
-                    pending_test_cmd = None
+                            telemetry.post_edit_test_ok = False
+                        pending_test_cmds = None
+                elif pending_test_cmds is not None and (
+                    tool_name in _BASH_TOOL_NAMES
+                    and (
+                        "result" in event_kind
+                        or event_kind == "tool_execute"
+                        or ev_exit is not None
+                        or ev_ok is not None
+                        or ev_status in ("ok", "error", "failed", "timeout")
+                    )
+                ):
+                    if is_success:
+                        for argv, was_piped in pending_test_cmds:
+                            if not was_piped:
+                                key = tuple(argv)
+                                if key not in seen_ok:
+                                    seen_ok.add(key)
+                                    telemetry.succeeded_commands.append(argv)
+                                if saw_edit:
+                                    telemetry.post_edit_test_ok = True
+                    elif is_failure:
+                        if saw_edit:
+                            telemetry.post_edit_test_ok = False
+                    pending_test_cmds = None
     except OSError:
         pass
 
@@ -991,10 +1413,10 @@ def build_fallback_test_commands(
             test_rel = str(p.parent / "tests" / f"test_{stem}.py")
             _add(["python", "bin/test", test_rel])
         else:
-            # Standard pytest repos (`pkg/sub/mod.py` -> `pkg/sub/tests/test_mod.py` or `testing/test_mod.py`)
+            # Standard pytest repos: top-level `tests/` repos vs package-local `tests/` repos
             if "pytest" in repo_hint and norm.startswith("src/_pytest/"):
                 _add(["pytest", "-q", f"testing/test_{stem}.py"])
-            elif norm.startswith("src/"):
+            elif norm.startswith("src/") or any(tok in repo_hint for tok in _TOP_LEVEL_TESTS_REPOS):
                 _add(["pytest", "-q", f"tests/test_{stem}.py"])
             else:
                 _add(["pytest", "-q", str(p.parent / "tests" / f"test_{stem}.py")])
@@ -1004,7 +1426,7 @@ def build_fallback_test_commands(
     return commands
 
 
-def build_shared_regression_commands(
+def build_shared_regression_plan(
     instance_id: str,
     candidates: Sequence[CandidatePatch],
     telemetry_by_id: Mapping[str, EventsTelemetry],
@@ -1012,8 +1434,8 @@ def build_shared_regression_commands(
     *,
     repo: str | None = None,
     max_commands: int = MAX_SHARED_COMMANDS,
-) -> list[list[str]]:
-    """Construct ONE shared, deterministic test command set run identically on all candidates."""
+) -> tuple[list[list[str]], bool]:
+    """Construct ``(commands, is_fallback)`` for Stage 2 shared regression checks."""
     counts: Counter[tuple[str, ...]] = Counter()
     ok_counts: Counter[tuple[str, ...]] = Counter()
 
@@ -1032,7 +1454,7 @@ def build_shared_regression_commands(
             counts.keys(),
             key=lambda cmd: (-ok_counts[cmd], -counts[cmd], len(cmd), cmd),
         )
-        return [list(cmd) for cmd in ranked[:max_commands]]
+        return [list(cmd) for cmd in ranked[:max_commands]], False
 
     # Fallback: deterministic edited-module -> existing test-file mapping
     all_code_files: list[str] = []
@@ -1042,7 +1464,28 @@ def build_shared_regression_commands(
             for fpath in dp.code_files:
                 if fpath not in all_code_files:
                     all_code_files.append(fpath)
-    return build_fallback_test_commands(instance_id, all_code_files, repo=repo)[:max_commands]
+    return build_fallback_test_commands(instance_id, all_code_files, repo=repo)[:max_commands], True
+
+
+def build_shared_regression_commands(
+    instance_id: str,
+    candidates: Sequence[CandidatePatch],
+    telemetry_by_id: Mapping[str, EventsTelemetry],
+    diff_parts_by_id: Mapping[str, DiffParts],
+    *,
+    repo: str | None = None,
+    max_commands: int = MAX_SHARED_COMMANDS,
+) -> list[list[str]]:
+    """Construct ONE shared, deterministic test command set run identically on all candidates."""
+    cmds, _is_fallback = build_shared_regression_plan(
+        instance_id,
+        candidates,
+        telemetry_by_id,
+        diff_parts_by_id,
+        repo=repo,
+        max_commands=max_commands,
+    )
+    return cmds
 
 
 def build_cross_test_commands(
@@ -1287,6 +1730,7 @@ def run_docker_verification(
     code_patch: str,
     test_patch: str | None = None,
     commands: Sequence[Sequence[str]] = (),
+    commands_are_fallback: bool = False,
     cmd_timeout: float = DEFAULT_CMD_TIMEOUT,
     platform: str = DEFAULT_PLATFORM,
     docker_cpus: float = DEFAULT_VERIFY_CPUS,
@@ -1312,6 +1756,7 @@ def run_docker_verification(
             "code_patch": "/in/code.patch",
             "test_patch": None,
             "commands": [list(c) for c in commands],
+            "commands_are_fallback": bool(commands_are_fallback),
             "cmd_timeout": float(cmd_timeout),
         }
         if test_patch is not None:
@@ -1405,6 +1850,20 @@ def run_docker_verification(
 
     parsed_results: list[TestRunResult] = []
     for raw_res in payload.get("results") or []:
+        if raw_res.get("skipped_missing"):
+            parsed_results.append(
+                TestRunResult(
+                    argv=list(raw_res.get("argv") or []),
+                    returncode=0,
+                    passed=0,
+                    failed=0,
+                    errors=0,
+                    timed_out=False,
+                    apply_failed=False,
+                    runner="skipped",
+                )
+            )
+            continue
         parsed_results.append(
             parse_test_output(
                 raw_res.get("argv") or [],
@@ -1601,7 +2060,7 @@ def select_patch_for_instance(
     cand_reports: dict[str, dict[str, Any]] = {}
     for cand in candidates:
         dp = split_unified_diff(cand.raw_patch)
-        tel = extract_events_telemetry(cand.events_path)
+        tel = extract_events_telemetry(cand.events_path, code_files=dp.code_files)
         norm_code = normalize_code_patch(dp.code_patch)
         norm_hash = hash_normalized_code(norm_code)
         diff_parts_by_id[cand.candidate_id] = dp
@@ -1663,24 +2122,35 @@ def select_patch_for_instance(
 
     # --- Stage 2: Existing Repository Regression Check (includes Stage 1 git apply --check) ---
     if verify_docker and verify_fn is not None:
-        shared_cmds = build_shared_regression_commands(
+        shared_cmds, shared_is_fallback = build_shared_regression_plan(
             iid,
             surviving,
             telemetry_by_id,
             diff_parts_by_id,
             repo=item.repo,
         )
+        accepts_fallback = bool(getattr(verify_fn, "_accepts_fallback_flag", False))
         stage2_stats: dict[str, dict[str, Any]] = {}
         applicable: list[CandidatePatch] = []
         for cand in surviving:
             dp = diff_parts_by_id[cand.candidate_id]
-            apply_ok, _t_ok, cmd_results = verify_fn(
-                iid,
-                item.image,
-                dp.code_patch,
-                None,
-                shared_cmds,
-            )
+            if accepts_fallback:
+                apply_ok, _t_ok, cmd_results = verify_fn(  # type: ignore[call-arg]
+                    iid,
+                    item.image,
+                    dp.code_patch,
+                    None,
+                    shared_cmds,
+                    commands_are_fallback=shared_is_fallback,
+                )
+            else:
+                apply_ok, _t_ok, cmd_results = verify_fn(
+                    iid,
+                    item.image,
+                    dp.code_patch,
+                    None,
+                    shared_cmds,
+                )
             if not apply_ok:
                 cand_reports[cand.candidate_id]["stage1_valid"] = False
                 cand_reports[cand.candidate_id]["stage2_regression"] = {"apply_ok": False}
@@ -1826,9 +2296,9 @@ def select_patch_for_instance(
         post_edit_ok = 1 if rep["post_edit_test_ok"] else 0
         return (
             -int(rep["stage4_cluster_votes"]),
-            -round(float(rep["stage4_mean_similarity"]), 6),
             -post_edit_ok,
             -completed_ok,
+            -round(float(rep["stage4_mean_similarity"]), 6),
             int(rep["code_changed_lines"]),
             c.candidate_id,
         )
@@ -1939,6 +2409,8 @@ def select_patches(
             code_patch: str,
             test_patch: str | None,
             cmds: Sequence[Sequence[str]],
+            *,
+            commands_are_fallback: bool = False,
         ) -> tuple[bool, bool, list[TestRunResult]]:
             return run_docker_verification(
                 instance_id=iid,
@@ -1946,6 +2418,7 @@ def select_patches(
                 code_patch=code_patch,
                 test_patch=test_patch,
                 commands=cmds,
+                commands_are_fallback=commands_are_fallback,
                 cmd_timeout=cmd_timeout,
                 platform=platform,
                 docker_cpus=docker_cpus,
@@ -1954,6 +2427,7 @@ def select_patches(
                 registry=registry,
             )
 
+        _docker_verify._accepts_fallback_flag = True  # type: ignore[attr-defined]
         effective_verify_fn = _docker_verify
 
     started = time.monotonic()

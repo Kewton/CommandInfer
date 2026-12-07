@@ -665,13 +665,22 @@ def summarize_run(
         else {}
     )
 
-    # Separate total_samples (total generated trajectories) from total_instances (true problem count)
+    # Separate total_samples (total generated trajectories) from total_instances (true problem count).
+    # Official SWE-bench subset eval JSONs record `total_instances=500` alongside `submitted_instances=24`,
+    # so prefer selection_report / submitted_instances / single-batch manifest count over eval_data.total_instances.
     batch_manifest_sum = sum(int(s.get("total_manifest_tasks") or 0) for s in summaries)
-    total_samples = int(sel_data.get("total_samples") or batch_manifest_sum or eval_data.get("total_instances") or 0)
+    eval_subset_instances = eval_data.get("submitted_instances") or eval_data.get("total_instances")
+    total_samples = int(
+        sel_data.get("total_samples")
+        or batch_manifest_sum
+        or eval_subset_instances
+        or 0
+    )
     total_instances = int(
-        eval_data.get("total_instances")
-        or sel_data.get("total_instances")
+        sel_data.get("total_instances")
+        or eval_data.get("submitted_instances")
         or (batch_manifest_sum if len(summaries) <= 1 else 0)
+        or eval_data.get("total_instances")
         or 0
     )
     if total_instances == 0 and total_samples > 0:

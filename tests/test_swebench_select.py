@@ -802,6 +802,9 @@ def test_container_verify_harness_is_python36_compatible() -> None:
     harness = swebench_select.CONTAINER_VERIFY_HARNESS
     assert "capture_output=" not in harness
     assert "text=True" not in harness
+    assert ":=" not in harness
+    assert "removeprefix" not in harness
+    assert "removesuffix" not in harness
     assert "stdout=subprocess.PIPE" in harness
     assert "stderr=subprocess.PIPE" in harness
     compile(harness, "<CONTAINER_VERIFY_HARNESS>", "exec")
@@ -862,6 +865,417 @@ def test_extract_events_telemetry_supports_commandagent_runtime_bash_policy_and_
     assert ["python", "tests/runtests.py", "dates"] not in tel.succeeded_commands
     assert all("test_a.py" not in " ".join(c) for c in tel.commands)
     assert all("git" not in c for c in tel.commands)
+
+
+# ---------------------------------------------------------------------------
+# Issue #17 regression tests (Bugs 1–4)
+# ---------------------------------------------------------------------------
+
+
+def test_bug1_stage4_prioritizes_post_edit_test_ok_and_completed_over_similarity_while_keeping_consensus(
+    tmp_path: Path,
+) -> None:
+    """Bug 1: On votes==1, post_edit_test_ok & completed_ok beat small similarity noise; consensus >=2 stays #1."""
+    item = swebench_select.SelectionDatasetItem(
+        instance_id="sympy__sympy-11618",
+        image="swebench/sweb.eval.x86_64.sympy_1776_sympy-11618:latest",
+        repo="sympy/sympy",
+    )
+    ev_pass = tmp_path / "s3_events.jsonl"
+    ev_pass.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && python bin/test sympy/geometry/tests/test_point.py",
+                        "tool_name": "Bash",
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # s1 and s2 are lexically closer to each other, while s3 is the ONLY one with post_edit_test_ok=True
+    p_s1 = _make_diff("sympy/geometry/point.py", "    return a", "    return sqrt(sum((x - y)**2 for x, y in zip(a, b)))")
+    p_s2 = _make_diff("sympy/geometry/point.py", "    return a", "    return sqrt(sum((x - y)**2 for x, y in zip(a, b)) + 0)")
+    p_s3 = _make_diff(
+        "sympy/geometry/point.py",
+        "    return a",
+        "    from itertools import zip_longest\n+    return sqrt(sum((x - y)**2 for x, y in zip_longest(a, b, fillvalue=0)))",
+    )
+
+    cands = [
+        swebench_select.CandidatePatch("s1", "s1", item.instance_id, p_s1, batch_status="ok", batch_exit_code=0),
+        swebench_select.CandidatePatch("s2", "s2", item.instance_id, p_s2, batch_status="ok", batch_exit_code=0),
+        swebench_select.CandidatePatch("s3", "s3", item.instance_id, p_s3, events_path=ev_pass, batch_status="ok", batch_exit_code=0),
+    ]
+    _, report = swebench_select.select_patch_for_instance(item, cands, verify_docker=False)
+    by_id = {c["candidate_id"]: c for c in report["candidates"]}
+    # Confirm s1 had higher raw similarity than s3, yet s3 wins because post_edit_test_ok=True
+    assert by_id["s1"]["stage4_mean_similarity"] > by_id["s3"]["stage4_mean_similarity"]
+    assert by_id["s3"]["post_edit_test_ok"] is True
+    assert report["selected_candidate_id"] == "s3"
+
+    # Now verify exact consensus cluster (votes >= 2) STILL beats a solo post_edit_test_ok candidate
+    cands_consensus = [
+        swebench_select.CandidatePatch("c1", "c1", item.instance_id, p_s1, batch_status="ok", batch_exit_code=0),
+        swebench_select.CandidatePatch("c2", "c2", item.instance_id, p_s1, batch_status="ok", batch_exit_code=0),
+        swebench_select.CandidatePatch("c3", "c3", item.instance_id, p_s3, events_path=ev_pass, batch_status="ok", batch_exit_code=0),
+    ]
+    _, rep_cons = swebench_select.select_patch_for_instance(item, cands_consensus, verify_docker=False)
+    assert rep_cons["selected_candidate_id"] in ("c1", "c2")
+    assert rep_cons["selection_reason"] == "stage4_consensus_cluster"
+
+
+def test_bug1_extract_events_telemetry_resets_post_edit_test_ok_on_later_edit_or_failure(
+    tmp_path: Path,
+) -> None:
+    """Bug 1: Stale early post_edit_test_ok must reset on later Edit/Write or failing test."""
+    # Case A: Edit -> passing test -> later Edit (no subsequent test) => False
+    ef_edit = tmp_path / "later_edit.jsonl"
+    ef_edit.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
+                json.dumps({"event": "runtime_bash_policy", "command_summary": "cd /testbed && pytest tests/test_a.py", "tool_name": "Bash"}),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+                json.dumps({"event": "tool_execute", "name": "Write", "status": "ok"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert swebench_select.extract_events_telemetry(ef_edit).post_edit_test_ok is False
+
+    # Case B: Edit -> passing test -> later failing test => False
+    ef_fail = tmp_path / "later_fail.jsonl"
+    ef_fail.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
+                json.dumps({"event": "runtime_bash_policy", "command_summary": "cd /testbed && pytest tests/test_a.py", "tool_name": "Bash"}),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+                json.dumps({"event": "runtime_bash_policy", "command_summary": "cd /testbed && pytest tests/test_b.py", "tool_name": "Bash"}),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "error"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert swebench_select.extract_events_telemetry(ef_fail).post_edit_test_ok is False
+
+    # Case C: Non-Bash tool_execute (e.g. Read) must NOT falsely satisfy or clear pending Bash test
+    ef_interleaved = tmp_path / "interleaved_read.jsonl"
+    ef_interleaved.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
+                json.dumps({"event": "runtime_bash_policy", "command_summary": "cd /testbed && pytest tests/test_a.py", "tool_name": "Bash"}),
+                json.dumps({"event": "tool_execute", "name": "Read", "status": "ok"}),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "error"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert swebench_select.extract_events_telemetry(ef_interleaved).post_edit_test_ok is False
+
+    # Case D: Writing an unrelated temporary check script (fix_check.py) after passing tests does NOT
+    # reset post_edit_test_ok when code_files is known, while editing a production file DOES reset it.
+    ef_tmp_write = tmp_path / "tmp_script_write.jsonl"
+    ef_tmp_write.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event": "tool_call_raw",
+                        "name": "Edit",
+                        "arguments": {"argument_summaries": {"path": {"preview": "sympy/geometry/point.py"}}},
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
+                json.dumps({"event": "runtime_bash_policy", "command_summary": "python -m pytest sympy/geometry/tests/test_point.py -q", "tool_name": "Bash"}),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+                json.dumps(
+                    {
+                        "event": "tool_call_raw",
+                        "name": "Write",
+                        "arguments": {"argument_summaries": {"path": {"preview": "fix_check.py"}}},
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Write", "status": "ok"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        swebench_select.extract_events_telemetry(
+            ef_tmp_write, code_files=["sympy/geometry/point.py"]
+        ).post_edit_test_ok
+        is True
+    )
+    # Without code_files context, conservatively resets to False
+    assert swebench_select.extract_events_telemetry(ef_tmp_write).post_edit_test_ok is False
+
+
+def test_bug2_compound_and_chain_extraction_and_strict_rejections(tmp_path: Path) -> None:
+    """Bug 2: Extract allowlisted && chains (rm -f <rel>, git status/diff) with strict piped vs unpiped distinction."""
+    ef = tmp_path / "compound_events.jsonl"
+    ef.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
+                # 1. Piped test + trailing temp cleanup -> commands ONLY (NOT succeeded_commands / post_edit_test_ok)
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && python -m pytest sklearn/decomposition/tests/test_dict_learning.py -q 2>&1 | tail -3 && rm check_fix_tmp.py",
+                        "tool_name": "Bash",
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+                # 2. Piped pytest with quoted -k expression -> commands ONLY
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": 'cd /testbed && python -m pytest xarray/tests/test_variable.py -k "copy or index" -q 2>&1 | tail -20',
+                        "tool_name": "Bash",
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+                # 3. Piped grep -E with quoted '|' alternation + multi-file rm -f -> commands ONLY
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": 'rm -f check_cds.py check_cds2.py && python tests/runtests.py validators 2>&1 | grep -E "^(OK|FAILED|Ran)"',
+                        "tool_name": "Bash",
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+                # 4. Unpiped && chain with rm -f <rel> and read-only git status -> commands + succeeded_commands + post_edit_test_ok
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && rm -f _verify_fix.py && python -m pytest testing/test_conftest.py -q && git status --short",
+                        "tool_name": "Bash",
+                    }
+                ),
+                json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tel = swebench_select.extract_events_telemetry(ef)
+    assert tel.post_edit_test_ok is True
+    assert ["python", "-m", "pytest", "sklearn/decomposition/tests/test_dict_learning.py", "-q"] in tel.commands
+    assert ["python", "-m", "pytest", "sklearn/decomposition/tests/test_dict_learning.py", "-q"] not in tel.succeeded_commands
+    assert ["python", "-m", "pytest", "xarray/tests/test_variable.py", "-k", "copy or index", "-q"] in tel.commands
+    assert ["python", "-m", "pytest", "xarray/tests/test_variable.py", "-k", "copy or index", "-q"] not in tel.succeeded_commands
+    assert ["python", "tests/runtests.py", "validators"] in tel.commands
+    assert ["python", "tests/runtests.py", "validators"] not in tel.succeeded_commands
+    assert ["python", "-m", "pytest", "testing/test_conftest.py", "-q"] in tel.succeeded_commands
+
+    # Unsafe chains MUST all be rejected completely
+    unsafe_chains = [
+        "cd /testbed && git stash && pytest tests/test_a.py",
+        "cd /testbed && rm -rf tmp_dir && pytest tests/test_a.py",
+        "cd /testbed && rm -r tmp_dir && pytest tests/test_a.py",
+        "cd /testbed && rm /tmp/evil.py && pytest tests/test_a.py",
+        "cd /testbed && rm ../outside.py && pytest tests/test_a.py",
+        "cd /testbed && rm *.py && pytest tests/test_a.py",
+        "cd /testbed && pytest tests/test_a.py; echo hi",
+        "cd /testbed && pytest tests/test_a.py || true",
+        "cd /testbed && pytest tests/test_a.py > out.log",
+        "cd /testbed && pytest tests/test_a.py && echo done",
+        "cd /testbed && git diff --output=foo.patch && pytest tests/test_a.py",
+        "cd /testbed && git checkout -- a.py && pytest tests/test_a.py",
+    ]
+    for bad in unsafe_chains:
+        assert swebench_select._unwrap_readonly_test_segments(bad) == [], f"Should reject: {bad!r}"
+
+
+def test_bug3_fallback_test_commands_and_base_testbed_resolution_and_skipping(tmp_path: Path) -> None:
+    """Bug 3: Top-level tests/ repos map to tests/test_<stem>.py; harness resolves on base /testbed & skips missing."""
+    # Sphinx / pylint / seaborn map to top-level tests/test_<stem>.py (deduplicating stems)
+    sphinx_cmds = swebench_select.build_fallback_test_commands(
+        "sphinx-doc__sphinx-10673",
+        [
+            "sphinx/environment/adapters/toctree.py",
+            "sphinx/directives/other.py",
+            "sphinx/environment/collectors/toctree.py",
+        ],
+        repo="sphinx-doc/sphinx",
+    )
+    assert sphinx_cmds == [
+        ["pytest", "-q", "tests/test_toctree.py"],
+        ["pytest", "-q", "tests/test_other.py"],
+    ]
+
+    # Exercise the actual CONTAINER_VERIFY_HARNESS fallback resolver against a mock base /testbed
+    base_testbed = tmp_path / "testbed"
+    (base_testbed / "tests").mkdir(parents=True)
+    (base_testbed / "tests" / "test_environment_toctree.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    (base_testbed / "tests" / "test_directive_other.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    # Extract _resolve_fallback_command directly from CONTAINER_VERIFY_HARNESS source
+    ns: dict[str, Any] = {}
+    prefix_src = swebench_select.CONTAINER_VERIFY_HARNESS.split('with open("/in/spec.json"', 1)[0]
+    exec(compile(prefix_src, "<harness_resolver>", "exec"), ns)
+    resolver = ns["_resolve_fallback_command"]
+
+    # Resolves missing tests/test_toctree.py -> tests/test_environment_toctree.py deterministically
+    resolved_toc, skipped_toc = resolver(["pytest", "-q", "tests/test_toctree.py"], str(base_testbed))
+    assert skipped_toc is False
+    assert resolved_toc == ["pytest", "-q", "tests/test_environment_toctree.py"]
+
+    resolved_other, skipped_other = resolver(["pytest", "-q", "tests/test_other.py"], str(base_testbed))
+    assert skipped_other is False
+    assert resolved_other == ["pytest", "-q", "tests/test_directive_other.py"]
+
+    # Nonexistent fallback target is cleanly marked skipped_missing=True (never rc=4 -> errors=1)
+    resolved_miss, skipped_miss = resolver(["pytest", "-q", "tests/test_nonexistent_xyz.py"], str(base_testbed))
+    assert skipped_miss is True
+    assert resolved_miss == ["pytest", "-q", "tests/test_nonexistent_xyz.py"]
+
+    # Confirm run_docker_verification translates skipped_missing=True into errors=0, zero_tests=True
+    fake_stdout = json.dumps(
+        {
+            "apply_ok": True,
+            "test_apply_ok": True,
+            "results": [
+                {
+                    "argv": ["pytest", "-q", "tests/test_nonexistent_xyz.py"],
+                    "returncode": 0,
+                    "stdout": "",
+                    "stderr": "fallback target not found in base /testbed",
+                    "timed_out": False,
+                    "skipped_missing": True,
+                }
+            ],
+        }
+    )
+
+    class _FakeRun:
+        returncode = 0
+        stdout = fake_stdout
+        stderr = ""
+
+    orig_run = swebench_select.subprocess.run
+    orig_rm = swebench_select.force_remove_container
+    try:
+        swebench_select.subprocess.run = lambda *_a, **_kw: _FakeRun()  # type: ignore[assignment]
+        swebench_select.force_remove_container = lambda *_a, **_kw: True  # type: ignore[assignment]
+        apply_ok, _t_ok, results = swebench_select.run_docker_verification(
+            instance_id="sphinx-doc__sphinx-10673",
+            image="swebench/sweb.eval.x86_64.sphinx-doc_1776_sphinx-10673:latest",
+            code_patch=_make_diff("a.py", "x=1", "x=2"),
+            commands=[["pytest", "-q", "tests/test_nonexistent_xyz.py"]],
+            commands_are_fallback=True,
+        )
+    finally:
+        swebench_select.subprocess.run = orig_run
+        swebench_select.force_remove_container = orig_rm
+
+    assert apply_ok is True
+    assert len(results) == 1
+    assert results[0].errors == 0
+    assert results[0].failed == 0
+    assert results[0].zero_tests is True
+    assert results[0].runner == "skipped"
+
+
+def test_bug4_compare_uses_submitted_instances_24_instead_of_full_dataset_total_500(
+    tmp_path: Path,
+) -> None:
+    """Bug 4: Official SWE-bench subset eval JSON has total_instances=500 and submitted_instances=24."""
+    # Case 1: Best-of-3 with selection_report + batch(72) + official subset eval JSON (500/24)
+    b3 = tmp_path / "batch_bon3"
+    b3.mkdir()
+    (b3 / "summary.json").write_text(
+        json.dumps(
+            {
+                "total_manifest_tasks": 72,
+                "succeeded": 70,
+                "failed": 2,
+                "wall_s": 3636.0,
+                "estimated_cost_usd": 3.0162,
+                "docker_cleanup": {"unstopped_containers": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev_subset = tmp_path / "eval_subset_500_24.json"
+    ev_subset.write_text(
+        json.dumps(
+            {
+                "total_instances": 500,
+                "submitted_instances": 24,
+                "completed_instances": 22,
+                "resolved_ids": ["x"] * 12,
+            }
+        ),
+        encoding="utf-8",
+    )
+    p3 = tmp_path / "patches_bon3"
+    p3.mkdir()
+    (p3 / "selection_report.json").write_text(
+        json.dumps(
+            {
+                "total_instances": 24,
+                "total_samples": 72,
+                "samples_per_instance": 3,
+                "aggregated_cost_usd": 3.0162,
+                "unstopped_containers": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    row_bon3 = swebench_eval.summarize_run(
+        label="Bon3 Subset",
+        batch_dir=b3,
+        eval_json=ev_subset,
+        patches_dir=p3,
+    )
+    assert row_bon3["total_instances"] == 24
+    assert row_bon3["total"] == 24
+    assert row_bon3["total_samples"] == 72
+    assert row_bon3["samples"] == 3
+    assert row_bon3["resolved_rate"] == pytest.approx(0.5)
+    assert row_bon3["cost_per_task_usd"] == pytest.approx(3.0162 / 24, abs=1e-4)
+
+    # Case 2: Best-of-3 WITHOUT selection_report (relies on eval_data.submitted_instances=24)
+    row_no_sel = swebench_eval.summarize_run(
+        label="Bon3 NoSel",
+        batch_dir=b3,
+        eval_json=ev_subset,
+    )
+    assert row_no_sel["total_instances"] == 24
+    assert row_no_sel["total_samples"] == 72
+    assert row_no_sel["samples"] == 3
+
+    # Case 3: eval_json ONLY (no batch_dir, no selection_report) -> both total_instances & total_samples == 24 (NOT 500!)
+    row_eval_only = swebench_eval.summarize_run(
+        label="Eval Only",
+        batch_dir=None,
+        eval_json=ev_subset,
+    )
+    assert row_eval_only["total_instances"] == 24
+    assert row_eval_only["total_samples"] == 24
+    assert row_eval_only["samples"] == 1
+
+    md = swebench_eval.format_comparison_markdown([row_bon3, row_eval_only])
+    assert "| Bon3 Subset | 12/24 (50.0%) | 22/24 | 54.5% | Best-of-3 |" in md
+    assert "| Eval Only | 12/24 (50.0%) | 22/24 | 54.5% | N=1 |" in md
+    assert "/500" not in md
+
 
 
 
