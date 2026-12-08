@@ -60,6 +60,19 @@ COMMANDINFER_FORWARD_KEYS = (
     "COMMANDINFER_MODEL",
     "COMMANDINFER_CONTEXT_BUDGET",
 )
+KEV_FORWARD_KEYS = (
+    "KEV_ENABLED",
+    "KEV_BASE_URL",
+    "KEV_SESSION_ID",
+    "KEV_TIMEOUT_MS",
+    "KEV_BUDGET_TOKENS",
+    "KEV_BYPASS_TOKENS",
+    "KEV_MODE",
+)
+
+
+def _is_truthy(val: str | None) -> bool:
+    return (val or "").strip().lower() in {"1", "true", "yes", "on"}
 
 # Executed via `bash -c <script> -- <preset> <max_iterations> <chat_timeout_secs> <patch_filename> [extra_args...]`
 CONTAINER_ENTRYPOINT_SCRIPT = r"""
@@ -130,6 +143,7 @@ def collect_container_env(
     conda_prefix: str = DEFAULT_CONDA_PREFIX,
     container_path: str = DEFAULT_CONTAINER_PATH,
     isolated_proxy_url: str | None = None,
+    instance_id: str | None = None,
 ) -> dict[str, str]:
     """Build least-privilege environment variables to inject into the SWE-bench container.
 
@@ -167,6 +181,21 @@ def collect_container_env(
     for key, val in host_env.items():
         if key.startswith("COMMANDAGENT_") and key != "COMMANDAGENT_EVAL_EVENTS":
             env[key] = val
+
+    # Opt-in CommandKev Fast Signal Lane forwarding (zero change when KEV_ENABLED is unset/false)
+    if _is_truthy(host_env.get("KEV_ENABLED")):
+        for key in KEV_FORWARD_KEYS:
+            val = host_env.get(key)
+            if val is not None:
+                env[key] = val
+        env["KEV_ENABLED"] = "true"
+        if isolated_proxy_url:
+            proxy_origin = isolated_proxy_url.rstrip("/")
+            if proxy_origin.endswith("/v1"):
+                proxy_origin = proxy_origin[:-3]
+            env["KEV_BASE_URL"] = proxy_origin
+        if instance_id and not env.get("KEV_SESSION_ID"):
+            env["KEV_SESSION_ID"] = instance_id
 
     env["COMMANDAGENT_EVAL_EVENTS"] = events_path_in_container
     env["CONDA_DEFAULT_ENV"] = conda_env
@@ -425,6 +454,11 @@ def run_docker_task(
                 src_env.get("COMMANDINFER_PROXY_ALLOW_LOCAL_UPSTREAM", "").strip().lower()
                 in {"1", "true", "yes"}
             )
+            kev_upstream = (
+                (src_env.get("KEV_UPSTREAM_URL") or src_env.get("KEV_BASE_URL") or "").strip()
+                if _is_truthy(src_env.get("KEV_ENABLED"))
+                else None
+            )
             owned_proxy = start_isolated_proxy(
                 upstream_url=upstream_url,
                 api_key=upstream_api_key,
@@ -435,6 +469,7 @@ def run_docker_task(
                 log_path=run_dir / "vllm_proxy.stderr.log",
                 docker_bin=docker_bin,
                 host_env=src_env,
+                kev_upstream_url=kev_upstream or None,
             )
             effective_network = owned_proxy.network_name
             effective_proxy_url = owned_proxy.proxy_url
@@ -442,6 +477,7 @@ def run_docker_task(
         container_env = collect_container_env(
             src_env,
             isolated_proxy_url=effective_proxy_url if isolation_active else None,
+            instance_id=instance_id,
         )
 
         docker_cmd = build_docker_run_cmd(

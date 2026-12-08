@@ -74,6 +74,30 @@ ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
+KEV_STATIC_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/v1/kev/health"),
+        ("GET", "/v1/kev/metrics"),
+        ("POST", "/v1/kev/score_spans"),
+        ("POST", "/v1/kev/guard"),
+    }
+)
+_KEV_SESSION_EVENTS_RE = re.compile(r"^/v1/kev/sessions/[A-Za-z0-9._-]{1,128}/events$")
+_KEV_SESSION_DELETE_RE = re.compile(r"^/v1/kev/sessions/[A-Za-z0-9._-]{1,128}$")
+DEFAULT_KEV_UPSTREAM_TIMEOUT = 1.5
+
+
+def is_kev_route(method: str, raw_path: str) -> bool:
+    """Return True if `(method, raw_path)` matches an allowlisted `/v1/kev/*` Fast Signal Lane route."""
+    m = method.upper()
+    if (m, raw_path) in KEV_STATIC_ROUTES:
+        return True
+    if m == "POST" and _KEV_SESSION_EVENTS_RE.match(raw_path):
+        return True
+    if m == "DELETE" and _KEV_SESSION_DELETE_RE.match(raw_path):
+        return True
+    return False
+
 LOCAL_UPSTREAM_HOSTS: frozenset[str] = frozenset(
     {
         "host.docker.internal",
@@ -256,6 +280,7 @@ def validate_inbound_request(
     raw_path: str,
     host_headers: list[str],
     allowed_hosts: frozenset[str],
+    allow_kev_routes: bool = False,
 ) -> tuple[bool, str]:
     """Validate method, raw request target, and Host header against strict allowlists.
 
@@ -279,10 +304,11 @@ def validate_inbound_request(
         if token in lowered:
             return False, "disallowed_path_token"
 
-    if (method.upper(), raw_path) not in ALLOWED_ROUTES:
-        return False, "route_not_allowlisted"
-
-    return True, "ok"
+    if (method.upper(), raw_path) in ALLOWED_ROUTES:
+        return True, "ok"
+    if allow_kev_routes and is_kev_route(method, raw_path):
+        return True, "ok_kev"
+    return False, "route_not_allowlisted"
 
 
 class _VLLMProxyServer(ThreadingHTTPServer):
@@ -297,8 +323,10 @@ class _VLLMProxyServer(ThreadingHTTPServer):
         upstream: UpstreamConfig,
         allowed_hosts: frozenset[str],
         ssl_context: ssl.SSLContext | None = None,
+        kev_upstream: UpstreamConfig | None = None,
     ) -> None:
         self.upstream = upstream
+        self.kev_upstream = kev_upstream
         self.allowed_hosts = allowed_hosts
         self.ssl_context = ssl_context or ssl.create_default_context()
         super().__init__(server_address, handler_cls)
@@ -357,7 +385,10 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         self._reject_forbidden()
 
     def do_DELETE(self) -> None:
-        self._reject_forbidden()
+        if self.server.kev_upstream is not None:
+            self._handle_proxy_request()
+        else:
+            self._reject_forbidden()
 
     def do_PATCH(self) -> None:
         self._reject_forbidden()
@@ -438,20 +469,20 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             return None, 400, "truncated request body"
         return body, None, None
 
-    def _open_upstream(self) -> http.client.HTTPConnection:
-        cfg = self.server.upstream
-        if cfg.scheme == "https":
+    def _open_upstream(self, cfg: UpstreamConfig | None = None) -> http.client.HTTPConnection:
+        target = cfg if cfg is not None else self.server.upstream
+        if target.scheme == "https":
             conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                cfg.host,
-                cfg.port,
-                timeout=cfg.timeout,
+                target.host,
+                target.port,
+                timeout=target.timeout,
                 context=self.server.ssl_context,
             )
         else:
             conn = http.client.HTTPConnection(
-                cfg.host,
-                cfg.port,
-                timeout=cfg.timeout,
+                target.host,
+                target.port,
+                timeout=target.timeout,
             )
         conn.connect()
         if conn.sock is not None:
@@ -464,11 +495,13 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
     def _handle_proxy_request(self) -> None:
         self.close_connection = True
         host_headers = self.headers.get_all("Host") or []
+        allow_kev = self.server.kev_upstream is not None
         ok, reason = validate_inbound_request(
             method=self.command,
             raw_path=self.path,
             host_headers=host_headers,
             allowed_hosts=self.server.allowed_hosts,
+            allow_kev_routes=allow_kev,
         )
         if not ok:
             self.log_message(
@@ -485,7 +518,9 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             self._send_json_error(err_status or 400, err_msg or "bad request")
             return
 
-        cfg = self.server.upstream
+        is_kev = reason == "ok_kev" and self.server.kev_upstream is not None
+        cfg = self.server.kev_upstream if is_kev else self.server.upstream
+        assert cfg is not None
         upstream_path = f"{cfg.base_prefix}{self.path}"
 
         # Build sanitized upstream headers: never forward inbound Authorization or Proxy-*
@@ -500,7 +535,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 out_headers[key] = value
         if body or self.command == "POST":
             out_headers["Content-Length"] = str(len(body))
-        if cfg.api_key:
+        if cfg.api_key and not is_kev:
             out_headers["Authorization"] = f"Bearer {cfg.api_key}"
 
         conn: http.client.HTTPConnection | None = None
@@ -508,7 +543,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         started = time.monotonic()
 
         try:
-            conn = self._open_upstream()
+            conn = self._open_upstream(cfg)
             conn.request(
                 self.command,
                 upstream_path,
@@ -603,6 +638,7 @@ def create_proxy_server(
     upstream: UpstreamConfig,
     allowed_hosts: Iterable[str] | None = None,
     ssl_context: ssl.SSLContext | None = None,
+    kev_upstream: UpstreamConfig | None = None,
 ) -> _VLLMProxyServer:
     """Create a configured ThreadingHTTPServer for the single-endpoint vLLM proxy."""
     hosts = {h.strip().lower() for h in (allowed_hosts or ()) if h and h.strip()}
@@ -613,6 +649,7 @@ def create_proxy_server(
         upstream=upstream,
         allowed_hosts=frozenset(hosts),
         ssl_context=ssl_context,
+        kev_upstream=kev_upstream,
     )
 
 
@@ -670,6 +707,7 @@ def build_proxy_docker_create_cmd(
     allow_local_upstream: bool = False,
     add_host_gateway: bool = False,
     memory_limit: str = DEFAULT_PROXY_MEMORY,
+    kev_upstream_url: str | None = None,
 ) -> list[str]:
     """Build hardened ``docker create`` argv for the vLLM reverse-proxy sidecar.
 
@@ -730,6 +768,8 @@ def build_proxy_docker_create_cmd(
     )
     if allow_local_upstream:
         cmd.extend(["-e", "VLLM_PROXY_ALLOW_LOCAL_UPSTREAM=1"])
+    if kev_upstream_url:
+        cmd.extend(["-e", f"VLLM_PROXY_KEV_UPSTREAM_URL={kev_upstream_url}"])
     if has_api_key:
         # Value-less -e: inherited from subprocess env, never exposed in CLI argv / ps.
         cmd.extend(["-e", "COMMANDINFER_API_KEY"])
@@ -817,6 +857,7 @@ def start_isolated_proxy(
     ready_timeout: float = 30.0,
     docker_bin: str = "docker",
     host_env: Mapping[str, str] | None = None,
+    kev_upstream_url: str | None = None,
 ) -> IsolatedProxyHandle:
     """Create an ``--internal`` Docker network and start the hardened vLLM proxy sidecar.
 
@@ -835,6 +876,20 @@ def start_isolated_proxy(
         user_agent=user_agent,
         allow_local_http=allow_local_upstream,
     )
+
+    container_kev_upstream: str | None = None
+    if kev_upstream_url and kev_upstream_url.strip():
+        container_kev_upstream, kev_uses_gw = rewrite_upstream_for_container(
+            kev_upstream_url, allow_local_upstream=True
+        )
+        uses_host_gateway = uses_host_gateway or kev_uses_gw
+        parse_upstream_url(
+            container_kev_upstream,
+            api_key="",
+            user_agent=user_agent,
+            timeout=DEFAULT_KEV_UPSTREAM_TIMEOUT,
+            allow_local_http=True,
+        )
 
     network_name = build_isolated_network_name(tag)
     container_name = build_proxy_container_name(tag)
@@ -889,6 +944,7 @@ def start_isolated_proxy(
             user_agent=user_agent,
             allow_local_upstream=allow_local_upstream,
             add_host_gateway=add_host_gateway,
+            kev_upstream_url=container_kev_upstream,
         )
         docker_env = dict(os.environ if host_env is None else host_env)
         if api_key:
@@ -1176,6 +1232,11 @@ def main(argv: list[str] | None = None) -> int:
         in {"1", "true", "yes"},
         help="Allow http://host.docker.internal or loopback upstream for local E2E tests.",
     )
+    parser.add_argument(
+        "--kev-upstream",
+        default=os.environ.get("VLLM_PROXY_KEV_UPSTREAM_URL", ""),
+        help="Optional opt-in CommandKev Fast Signal Lane upstream URL for /v1/kev/* routes.",
+    )
     args = parser.parse_args(argv)
 
     api_key = os.environ.get("COMMANDINFER_API_KEY", "")
@@ -1186,12 +1247,22 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.upstream_timeout,
         allow_local_http=args.allow_local_upstream,
     )
+    kev_upstream: UpstreamConfig | None = None
+    if args.kev_upstream and args.kev_upstream.strip():
+        kev_upstream = parse_upstream_url(
+            args.kev_upstream,
+            api_key="",
+            user_agent=args.user_agent,
+            timeout=DEFAULT_KEV_UPSTREAM_TIMEOUT,
+            allow_local_http=True,
+        )
     allowed_hosts = [h.strip() for h in args.allowed_hosts.split(",") if h.strip()]
     server = create_proxy_server(
         listen_host=args.listen_host,
         listen_port=args.listen_port,
         upstream=upstream,
         allowed_hosts=allowed_hosts,
+        kev_upstream=kev_upstream,
     )
 
     def _shutdown_handler(_signum: int, _frame: Any) -> None:
