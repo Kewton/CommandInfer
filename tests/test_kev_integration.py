@@ -148,3 +148,73 @@ def test_collect_container_env_feature_flag_gating() -> None:
     assert env_on["KEV_ENABLED"] == "true"
     assert env_on["KEV_BASE_URL"] == "http://ci-vllm-proxy:8080"
     assert env_on["KEV_SESSION_ID"] == "pytest-dev__pytest-10051"
+
+
+def test_batch_isolated_proxy_forwards_kev_upstream_only_when_enabled(tmp_path) -> None:
+    import sys
+
+    import batch
+    from scripts.vllm_proxy import IsolatedProxyHandle
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _fake_proxy_starter(**kwargs: object) -> IsolatedProxyHandle:
+        captured_calls.append(dict(kwargs))
+        return IsolatedProxyHandle(
+            network_name="ci-net-test",
+            container_name="ci-proxy-test",
+            proxy_alias="ci-vllm-proxy",
+            proxy_url="http://ci-vllm-proxy:8080/v1",
+        )
+
+    tasks = [
+        batch.BatchTask(
+            id="t1",
+            cmd=[sys.executable, "-c", "print('ok')"],
+            mode="docker",
+        )
+    ]
+
+    # 1. KEV_ENABLED unset: kev_upstream_url must NOT be forwarded even if KEV_UPSTREAM_URL is set
+    out_off = tmp_path / "batch_off"
+    rc_off, summary_off = batch.run_batch_pool(
+        tasks,
+        base_exec_env={
+            "COMMANDINFER_BASE_URL": "https://example.proxy.runpod.net/v1",
+            "COMMANDINFER_API_KEY": "secret-key",
+            "KEV_UPSTREAM_URL": "http://127.0.0.1:18081",
+        },
+        output_dir=out_off,
+        concurrency=1,
+        isolate_network=True,
+        docker_proxy_factory=_fake_proxy_starter,
+        docker_proxy_teardown_fn=lambda _h: None,
+        docker_cleanup_fn=lambda bid: {"batch_id": bid, "swept_container_ids": [], "unstopped_containers": 0},
+    )
+    assert rc_off == 0
+    assert summary_off["kev_enabled"] is False
+    assert len(captured_calls) == 1
+    assert "kev_upstream_url" not in captured_calls[0]
+
+    # 2. KEV_ENABLED=true: kev_upstream_url must be forwarded to the batch-scoped proxy starter
+    captured_calls.clear()
+    out_on = tmp_path / "batch_on"
+    rc_on, summary_on = batch.run_batch_pool(
+        tasks,
+        base_exec_env={
+            "COMMANDINFER_BASE_URL": "https://example.proxy.runpod.net/v1",
+            "COMMANDINFER_API_KEY": "secret-key",
+            "KEV_ENABLED": "true",
+            "KEV_UPSTREAM_URL": "http://127.0.0.1:18081",
+        },
+        output_dir=out_on,
+        concurrency=1,
+        isolate_network=True,
+        docker_proxy_factory=_fake_proxy_starter,
+        docker_proxy_teardown_fn=lambda _h: None,
+        docker_cleanup_fn=lambda bid: {"batch_id": bid, "swept_container_ids": [], "unstopped_containers": 0},
+    )
+    assert rc_on == 0
+    assert summary_on["kev_enabled"] is True
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["kev_upstream_url"] == "http://127.0.0.1:18081"

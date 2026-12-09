@@ -1035,6 +1035,19 @@ def run_batch_pool(
     ]
     monitor_thread = threading.Thread(target=_monitor, name="batch-monitor", daemon=True)
     docker_cleanup_result: dict[str, Any] | None = None
+    kev_enabled = (
+        (effective_base_env.get("KEV_ENABLED") or "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+    kev_upstream_url = (
+        (
+            effective_base_env.get("KEV_UPSTREAM_URL")
+            or effective_base_env.get("KEV_BASE_URL")
+            or ""
+        ).strip()
+        if kev_enabled
+        else ""
+    )
 
     try:
         if isolate_network:
@@ -1048,26 +1061,36 @@ def run_batch_pool(
                 or effective_base_env.get("OPENAI_API_KEY")
                 or ""
             )
+            if kev_enabled and not kev_upstream_url:
+                print(
+                    "[batch] WARNING: KEV_ENABLED=true with --isolate-network, but neither "
+                    "KEV_UPSTREAM_URL nor KEV_BASE_URL is set; /v1/kev/* routes will return 403.",
+                    file=sys.stderr,
+                )
             proxy_starter = docker_proxy_factory or start_isolated_proxy
-            batch_proxy = proxy_starter(
-                upstream_url=upstream_url,
-                api_key=upstream_api_key,
-                tag=effective_batch_id,
-                batch_id=effective_batch_id,
-                proxy_image=proxy_image,
-                user_agent=DEFAULT_USER_AGENT,
-                allow_local_upstream=allow_local_upstream,
-                log_path=logs_dir / "vllm_proxy.stderr.log",
-                docker_bin=docker_bin,
-            )
+            proxy_kwargs: dict[str, Any] = {
+                "upstream_url": upstream_url,
+                "api_key": upstream_api_key,
+                "tag": effective_batch_id,
+                "batch_id": effective_batch_id,
+                "proxy_image": proxy_image,
+                "user_agent": DEFAULT_USER_AGENT,
+                "allow_local_upstream": allow_local_upstream,
+                "log_path": logs_dir / "vllm_proxy.stderr.log",
+                "docker_bin": docker_bin,
+            }
+            if kev_upstream_url:
+                proxy_kwargs["kev_upstream_url"] = kev_upstream_url
+            batch_proxy = proxy_starter(**proxy_kwargs)
             isolated_child_base_env = dict(effective_base_env)
             isolated_child_base_env["COMMANDINFER_DOCKER_NETWORK"] = batch_proxy.network_name
             isolated_child_base_env["COMMANDINFER_PROXY_URL"] = batch_proxy.proxy_url
             isolated_child_base_env["COMMANDINFER_BASE_URL"] = batch_proxy.proxy_url
             isolated_child_base_env["COMMANDINFER_API_KEY"] = PROXY_PLACEHOLDER_API_KEY
+            kev_info = f" kev_upstream={kev_upstream_url}" if kev_upstream_url else ""
             print(
                 f"[batch] Isolated Docker network ready: network={batch_proxy.network_name} "
-                f"proxy={batch_proxy.proxy_url} sidecar={batch_proxy.container_name}",
+                f"proxy={batch_proxy.proxy_url} sidecar={batch_proxy.container_name}{kev_info}",
                 file=sys.stderr,
             )
 
@@ -1222,6 +1245,7 @@ def run_batch_pool(
         "concurrency": concurrency,
         "docker_concurrency": docker_concurrency,
         "isolate_network": isolate_network,
+        "kev_enabled": kev_enabled,
         "total_manifest_tasks": manifest_total,
         "skipped_completed": skipped_count,
         "scheduled_tasks": total_to_run,
