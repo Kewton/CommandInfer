@@ -5,10 +5,11 @@ from __future__ import annotations
 import http.client
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 from scripts.swebench_task_runner import collect_container_env
 from scripts.vllm_proxy import (
+    DEFAULT_KEV_UPSTREAM_TIMEOUT,
     create_proxy_server,
     parse_upstream_url,
     validate_inbound_request,
@@ -218,3 +219,217 @@ def test_batch_isolated_proxy_forwards_kev_upstream_only_when_enabled(tmp_path) 
     assert summary_on["kev_enabled"] is True
     assert len(captured_calls) == 1
     assert captured_calls[0]["kev_upstream_url"] == "http://127.0.0.1:18081"
+
+
+def test_kev_proxy_reuses_http11_keepalive_connection_and_recovers_from_stale_socket() -> None:
+    seen_peers: list[tuple[str, int]] = []
+    server_sockets: list[object] = []
+
+    class _KeepAliveKevHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _reply(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            seen_peers.append((self.client_address[0], int(self.client_address[1])))
+            server_sockets.append(self.connection)
+            payload = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+
+        def do_GET(self) -> None:
+            self._reply()
+
+        def do_POST(self) -> None:
+            self._reply()
+
+    llm_srv, llm_port = _start_mock()
+    kev_srv = ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveKevHandler)
+    kev_port = int(kev_srv.server_address[1])
+    threading.Thread(target=kev_srv.serve_forever, daemon=True).start()
+
+    proxy = create_proxy_server(
+        listen_host="127.0.0.1",
+        listen_port=0,
+        upstream=parse_upstream_url(
+            f"http://127.0.0.1:{llm_port}/v1",
+            api_key="super-secret-llm-key",
+            allow_local_http=True,
+        ),
+        kev_upstream=parse_upstream_url(
+            f"http://127.0.0.1:{kev_port}",
+            api_key="",
+            timeout=DEFAULT_KEV_UPSTREAM_TIMEOUT,
+            allow_local_http=True,
+        ),
+        allowed_hosts=["127.0.0.1", "localhost"],
+    )
+    proxy_port = int(proxy.server_address[1])
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+    def _call_proxy(method: str, path: str, body: bytes | None = None) -> int:
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3.0)
+        try:
+            hdrs = {"Host": f"127.0.0.1:{proxy_port}", "Content-Type": "application/json"}
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status
+        finally:
+            conn.close()
+
+    try:
+        assert DEFAULT_KEV_UPSTREAM_TIMEOUT == 3.0
+        # 3 sequential Kev calls MUST reuse the exact same upstream keep-alive TCP socket.
+        assert _call_proxy("GET", "/v1/kev/health") == 200
+        assert _call_proxy("POST", "/v1/kev/guard", b'{"proposed_action":"pytest"}') == 200
+        assert _call_proxy("POST", "/v1/kev/sessions/t1/events", b'{"event_type":"action"}') == 200
+        assert len(seen_peers) == 3
+        assert len(set(seen_peers)) == 1
+
+        # Simulate upstream idle-closing the pooled keep-alive socket on the server side.
+        import socket
+
+        last_sock = server_sockets[-1]
+        assert isinstance(last_sock, socket.socket)
+        try:
+            last_sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        last_sock.close()
+
+        # Next request MUST transparently discard the stale socket, reconnect once, and return 200.
+        assert _call_proxy("POST", "/v1/kev/guard", b'{"proposed_action":"ls"}') == 200
+        assert len(seen_peers) == 4
+        assert len(set(seen_peers)) == 2
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        assert proxy.kev_pool.empty()
+        llm_srv.shutdown()
+        llm_srv.server_close()
+        kev_srv.shutdown()
+        kev_srv.server_close()
+
+
+def test_kev_proxy_retries_transient_connect_timeout_once_and_logs_phase(
+    monkeypatch, capsys
+) -> None:
+    import time
+
+    llm_srv, llm_port = _start_mock()
+
+    slow_mode = {"sleep_s": 0.0}
+
+    class _SlowableKevHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if slow_mode["sleep_s"] > 0:
+                time.sleep(slow_mode["sleep_s"])
+            payload = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+                self.wfile.flush()
+            except OSError:
+                pass
+
+    kev_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowableKevHandler)
+    kev_port = int(kev_srv.server_address[1])
+    threading.Thread(target=kev_srv.serve_forever, daemon=True).start()
+
+    proxy = create_proxy_server(
+        listen_host="127.0.0.1",
+        listen_port=0,
+        upstream=parse_upstream_url(
+            f"http://127.0.0.1:{llm_port}/v1",
+            api_key="super-secret-llm-key",
+            allow_local_http=True,
+        ),
+        kev_upstream=parse_upstream_url(
+            f"http://127.0.0.1:{kev_port}",
+            api_key="",
+            timeout=0.2,
+            allow_local_http=True,
+        ),
+        allowed_hosts=["127.0.0.1", "localhost"],
+    )
+    proxy_port = int(proxy.server_address[1])
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+    real_connect = http.client.HTTPConnection.connect
+    fail_budget = {"remaining": 1}
+    kev_connect_calls = {"count": 0}
+
+    def _flaky_connect(self: http.client.HTTPConnection) -> None:
+        if self.port == kev_port:
+            kev_connect_calls["count"] += 1
+            if fail_budget["remaining"] > 0:
+                fail_budget["remaining"] -= 1
+                raise TimeoutError("simulated transient SYN drop")
+        real_connect(self)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", _flaky_connect)
+
+    def _get_health() -> tuple[int, dict[str, object]]:
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3.0)
+        try:
+            conn.request("GET", "/v1/kev/health", headers={"Host": f"127.0.0.1:{proxy_port}"})
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            return resp.status, body
+        finally:
+            conn.close()
+
+    try:
+        # 1. Single transient connect timeout MUST recover transparently via 1 automatic retry.
+        status, body = _get_health()
+        assert status == 200
+        assert body["ok"] is True
+        assert kev_connect_calls["count"] == 2
+
+        # 2. Persistent connect timeout MUST return 504 and log phase=connect + reused=false.
+        capsys.readouterr()
+        kev_connect_calls["count"] = 0
+        fail_budget["remaining"] = 10
+        status, body = _get_health()
+        assert status == 504
+        assert body["error"] == "upstream timeout"
+        assert kev_connect_calls["count"] == 2
+        err_connect = capsys.readouterr().err
+        assert "UPSTREAM_TIMEOUT phase=connect ms=" in err_connect
+        assert "reused=false" in err_connect
+
+        # 3. Upstream slow response MUST return 504 and log phase=response (distinct from connect).
+        fail_budget["remaining"] = 0
+        slow_mode["sleep_s"] = 0.45
+        status, body = _get_health()
+        assert status == 504
+        assert body["error"] == "upstream timeout"
+        err_resp = capsys.readouterr().err
+        assert "UPSTREAM_TIMEOUT phase=response ms=" in err_resp
+    finally:
+        slow_mode["sleep_s"] = 0.0
+        proxy.shutdown()
+        proxy.server_close()
+        llm_srv.shutdown()
+        llm_srv.server_close()
+        kev_srv.shutdown()
+        kev_srv.server_close()

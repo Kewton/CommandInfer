@@ -36,6 +36,7 @@ import argparse
 import http.client
 import json
 import os
+import queue
 import re
 import secrets
 import signal
@@ -84,7 +85,10 @@ KEV_STATIC_ROUTES: frozenset[tuple[str, str]] = frozenset(
 )
 _KEV_SESSION_EVENTS_RE = re.compile(r"^/v1/kev/sessions/[A-Za-z0-9._-]{1,128}/events$")
 _KEV_SESSION_DELETE_RE = re.compile(r"^/v1/kev/sessions/[A-Za-z0-9._-]{1,128}$")
-DEFAULT_KEV_UPSTREAM_TIMEOUT = 1.5
+DEFAULT_KEV_UPSTREAM_TIMEOUT = 3.0
+DEFAULT_KEV_CONNECT_TIMEOUT = 0.35
+DEFAULT_KEV_CONNECT_RETRIES = 1
+DEFAULT_KEV_POOL_SIZE = 16
 
 
 def is_kev_route(method: str, raw_path: str) -> bool:
@@ -329,7 +333,36 @@ class _VLLMProxyServer(ThreadingHTTPServer):
         self.kev_upstream = kev_upstream
         self.allowed_hosts = allowed_hosts
         self.ssl_context = ssl_context or ssl.create_default_context()
+        self.kev_pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(
+            maxsize=DEFAULT_KEV_POOL_SIZE
+        )
         super().__init__(server_address, handler_cls)
+
+    def acquire_kev_conn(self) -> http.client.HTTPConnection | None:
+        try:
+            return self.kev_pool.get_nowait()
+        except queue.Empty:
+            return None
+
+    def release_kev_conn(self, conn: http.client.HTTPConnection) -> None:
+        try:
+            self.kev_pool.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def server_close(self) -> None:
+        while True:
+            conn = self.acquire_kev_conn()
+            if conn is None:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
+        super().server_close()
 
 
 class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
@@ -469,28 +502,58 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             return None, 400, "truncated request body"
         return body, None, None
 
-    def _open_upstream(self, cfg: UpstreamConfig | None = None) -> http.client.HTTPConnection:
+    def _open_upstream(
+        self,
+        cfg: UpstreamConfig | None = None,
+        *,
+        connect_timeout: float | None = None,
+        connect_retries: int = 0,
+    ) -> http.client.HTTPConnection:
         target = cfg if cfg is not None else self.server.upstream
-        if target.scheme == "https":
-            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                target.host,
-                target.port,
-                timeout=target.timeout,
-                context=self.server.ssl_context,
-            )
-        else:
-            conn = http.client.HTTPConnection(
-                target.host,
-                target.port,
-                timeout=target.timeout,
-            )
-        conn.connect()
-        if conn.sock is not None:
+        effective_connect_timeout = (
+            min(float(connect_timeout), target.timeout)
+            if connect_timeout is not None
+            else target.timeout
+        )
+        attempts = max(1, int(connect_retries) + 1)
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            if target.scheme == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    target.host,
+                    target.port,
+                    timeout=effective_connect_timeout,
+                    context=self.server.ssl_context,
+                )
+            else:
+                conn = http.client.HTTPConnection(
+                    target.host,
+                    target.port,
+                    timeout=effective_connect_timeout,
+                )
             try:
-                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-        return conn
+                conn.connect()
+                if conn.sock is not None:
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                    try:
+                        conn.sock.settimeout(target.timeout)
+                    except OSError:
+                        pass
+                conn.timeout = target.timeout
+                return conn
+            except (TimeoutError, OSError) as exc:
+                last_exc = exc
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if attempt + 1 >= attempts:
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
     def _handle_proxy_request(self) -> None:
         self.close_connection = True
@@ -527,7 +590,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         out_headers: dict[str, str] = {
             "Host": cfg.host_header,
             "User-Agent": cfg.user_agent,
-            "Connection": "close",
+            "Connection": "keep-alive" if is_kev else "close",
         }
         for key, value in self.headers.items():
             lower_key = key.lower()
@@ -540,17 +603,64 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
 
         conn: http.client.HTTPConnection | None = None
         headers_sent = False
+        reused = False
+        return_to_pool = False
+        phase = "connect"
         started = time.monotonic()
+        req_body = body if (body or self.command == "POST") else None
 
         try:
-            conn = self._open_upstream(cfg)
-            conn.request(
-                self.command,
-                upstream_path,
-                body=body if (body or self.command == "POST") else None,
-                headers=out_headers,
-            )
-            resp = conn.getresponse()
+            resp: http.client.HTTPResponse | None = None
+            if is_kev:
+                pooled = self.server.acquire_kev_conn()
+                if pooled is not None:
+                    conn = pooled
+                    reused = True
+                    try:
+                        phase = "request"
+                        conn.request(
+                            self.command,
+                            upstream_path,
+                            body=req_body,
+                            headers=out_headers,
+                        )
+                        phase = "response"
+                        resp = conn.getresponse()
+                    except (
+                        http.client.RemoteDisconnected,
+                        http.client.BadStatusLine,
+                        http.client.CannotSendRequest,
+                        BrokenPipeError,
+                        ConnectionResetError,
+                    ):
+                        # Stale idle keep-alive socket closed by upstream: discard and reconnect once.
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                        reused = False
+                        resp = None
+
+            if resp is None:
+                phase = "connect"
+                if is_kev:
+                    conn = self._open_upstream(
+                        cfg,
+                        connect_timeout=DEFAULT_KEV_CONNECT_TIMEOUT,
+                        connect_retries=DEFAULT_KEV_CONNECT_RETRIES,
+                    )
+                else:
+                    conn = self._open_upstream(cfg)
+                phase = "request"
+                conn.request(
+                    self.command,
+                    upstream_path,
+                    body=req_body,
+                    headers=out_headers,
+                )
+                phase = "response"
+                resp = conn.getresponse()
 
             # Never follow redirects and never leak upstream Location / hostname.
             if 300 <= resp.status < 400:
@@ -584,6 +694,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             headers_sent = True
+            phase = "stream"
 
             if use_chunked:
                 while True:
@@ -604,6 +715,14 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                     self.wfile.flush()
 
+            if (
+                is_kev
+                and not resp.will_close
+                and resp.isclosed()
+                and (resp.getheader("Connection") or "").strip().lower() != "close"
+            ):
+                return_to_pool = True
+
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self.log_message(
                 "OK %d method=%s path=%s sse=%s ms=%d",
@@ -614,21 +733,52 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 elapsed_ms,
             )
         except (BrokenPipeError, ConnectionResetError):
-            self.log_message("CLIENT_DISCONNECT method=%s path=%s", self.command, self.path)
+            if headers_sent:
+                self.log_message("CLIENT_DISCONNECT method=%s path=%s", self.command, self.path)
+            else:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                self.log_message(
+                    "UPSTREAM_ERROR phase=%s ms=%d reused=%s method=%s path=%s",
+                    phase,
+                    elapsed_ms,
+                    str(reused).lower(),
+                    self.command,
+                    self.path,
+                )
+                self._send_json_error(502, "upstream unavailable")
         except TimeoutError:
-            self.log_message("UPSTREAM_TIMEOUT method=%s path=%s", self.command, self.path)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self.log_message(
+                "UPSTREAM_TIMEOUT phase=%s ms=%d reused=%s method=%s path=%s",
+                phase,
+                elapsed_ms,
+                str(reused).lower(),
+                self.command,
+                self.path,
+            )
             if not headers_sent:
                 self._send_json_error(504, "upstream timeout")
         except (http.client.HTTPException, OSError, ssl.SSLError):
-            self.log_message("UPSTREAM_ERROR method=%s path=%s", self.command, self.path)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self.log_message(
+                "UPSTREAM_ERROR phase=%s ms=%d reused=%s method=%s path=%s",
+                phase,
+                elapsed_ms,
+                str(reused).lower(),
+                self.command,
+                self.path,
+            )
             if not headers_sent:
                 self._send_json_error(502, "upstream unavailable")
         finally:
             if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                if return_to_pool:
+                    self.server.release_kev_conn(conn)
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
 
 def create_proxy_server(
@@ -1237,6 +1387,14 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("VLLM_PROXY_KEV_UPSTREAM_URL", ""),
         help="Optional opt-in CommandKev Fast Signal Lane upstream URL for /v1/kev/* routes.",
     )
+    parser.add_argument(
+        "--kev-timeout",
+        type=float,
+        default=float(
+            os.environ.get("VLLM_PROXY_KEV_TIMEOUT", str(DEFAULT_KEV_UPSTREAM_TIMEOUT))
+        ),
+        help="Upstream socket timeout in seconds for /v1/kev/* routes.",
+    )
     args = parser.parse_args(argv)
 
     api_key = os.environ.get("COMMANDINFER_API_KEY", "")
@@ -1253,7 +1411,7 @@ def main(argv: list[str] | None = None) -> int:
             args.kev_upstream,
             api_key="",
             user_agent=args.user_agent,
-            timeout=DEFAULT_KEV_UPSTREAM_TIMEOUT,
+            timeout=args.kev_timeout,
             allow_local_http=True,
         )
     allowed_hosts = [h.strip() for h in args.allowed_hosts.split(",") if h.strip()]
