@@ -1316,3 +1316,140 @@ def test_run_spec_and_manifest_parsing(tmp_path: Path) -> None:
     a = _simple_run(tmp_path, "a", [TASKS[0]])
     with pytest.raises(ValueError, match="matches no run"):
         swebench_analyze.analyze([swebench_analyze.parse_run_spec(a)], compares=["a:zzz"])
+
+
+# ---------------------------------------------------------------------------
+# AC 4: three-way failure split from per-instance report.json
+# ---------------------------------------------------------------------------
+
+
+def _events(stop_reason: str, commands: list[tuple[str, str | None]] = ()) -> list[dict[str, Any]]:
+    evs: list[dict[str, Any]] = [{"event": "run_start"}]
+    for cmd, status in commands:
+        evs.append({"event": "provider_request"})
+        evs.append({"event": "runtime_bash_policy", "command_summary": cmd, "blocked": status is None})
+        if status is None:
+            evs.append({"event": "tool_policy_error", "name": "Bash"})
+        else:
+            evs.append({"event": "tool_execute", "name": "Bash", "status": status})
+    evs.append({"event": "run_stop", "stop_reason": stop_reason})
+    return evs
+
+
+def _write_report(reports: Path, iid: str, *, f2p_fail: list[str], p2p_fail: list[str], applied: bool = True) -> None:
+    d = reports / "model-x" / iid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "report.json").write_text(
+        json.dumps(
+            {
+                iid: {
+                    "patch_successfully_applied": applied,
+                    "resolved": False,
+                    "tests_status": {
+                        "FAIL_TO_PASS": {"success": [], "failure": f2p_fail},
+                        "PASS_TO_PASS": {"success": ["ok_test"], "failure": p2p_fail},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_analyze_failure_split_matches_hand_labelled_reports(tmp_path: Path) -> None:
+    t = TASKS
+    # Run "good" resolves t0..t5; run "bad" fails t0..t5 in hand-labelled ways, and t6/t7 fail in both.
+    good = _simple_run(tmp_path, "good", t[:6])
+    reports = tmp_path / "reports_bad"
+    labels = {
+        t[0]: "empty",
+        t[1]: "breaks_pass_to_pass",
+        t[2]: "breaks_pass_to_pass",  # also fails FAIL_TO_PASS; breaking PASS_TO_PASS wins
+        t[3]: "fails_only_fail_to_pass",
+        t[4]: "other",  # patch did not apply
+        t[5]: "no_report",
+    }
+    _write_report(reports, t[1], f2p_fail=[], p2p_fail=["test_a"])
+    _write_report(reports, t[2], f2p_fail=["test_b"], p2p_fail=["test_c"])
+    _write_report(reports, t[3], f2p_fail=["test_d"], p2p_fail=[])
+    _write_report(reports, t[4], f2p_fail=[], p2p_fail=[], applied=False)
+    _write_report(reports, t[6], f2p_fail=["x"], p2p_fail=[])
+    bdir = _make_batch(tmp_path / "batch_bad", {x: "ok" for x in TASKS})
+    ev = _make_eval(tmp_path / "eval_bad.json", submitted=TASKS, resolved=[], empty=[t[0]])
+    bad = f"label=bad,batch={bdir},eval={ev},reports={reports}"
+
+    report = swebench_analyze.analyze([swebench_analyze.parse_run_spec(good), swebench_analyze.parse_run_spec(bad)])
+    split = report["runs"][1]["mechanisms"]["failures_solved_elsewhere"]
+    got = {iid: kind for kind, ids in split["ids"].items() for iid in ids}
+    assert got == labels
+    assert split["total"] == 6  # t6 / t7 are unresolved everywhere, so not counted
+    assert (split["empty"], split["breaks_pass_to_pass"], split["fails_only_fail_to_pass"]) == (1, 2, 1)
+    md = swebench_analyze.format_analysis_markdown(report)
+    assert "| bad | 6 | 1 | 2 | 1 | 1 | 1 |" in md
+
+
+# ---------------------------------------------------------------------------
+# AC 6: isolation audit never reads status ok as a connection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        ("curl -s https://example.com || echo offline", "swallowed"),
+        ("timeout 8 curl -sI https://github.com 2>&1 | head -3", "swallowed"),
+        ("cd /testbed && curl -s https://x/y -o /tmp/x; echo exit=$?", "swallowed"),
+        ('echo "$(curl -s https://x)"', "swallowed"),
+        ("cd /testbed && timeout 10 curl -sf https://x/y -o /tmp/y", "plain"),
+        ("curl -s https://x && echo fetched", "plain"),
+        ("wget -q https://x >/dev/null 2>&1", "plain"),
+        ("FOO=1 sudo -E wget https://x &> /tmp/log", "plain"),
+        ("echo 'curl https://x || true'", None),
+        ("grep -rn curl src/ | head", None),
+    ],
+)
+def test_classify_net_command_shapes(cmd: str, expected: str | None) -> None:
+    assert swebench_analyze.classify_net_command(cmd) == expected
+
+
+def test_analyze_isolation_audit_counts_swallowed_curl_without_claiming_connection(tmp_path: Path) -> None:
+    t = TASKS
+    runs = tmp_path / "runs"
+    _write_jsonl(
+        runs / t[0] / "events.jsonl",
+        _events("completed", [("timeout 8 curl -sI https://code.djangoproject.com 2>&1 || echo offline", "ok")]),
+    )
+    _write_jsonl(
+        runs / t[1] / "events.jsonl",
+        _events(
+            "network/setup command blocked in offline mode",
+            [("curl -s https://api.github.com/x", None), ("cd /testbed && curl -sf https://x -o y", "ok")],
+        ),
+    )
+    _write_jsonl(runs / t[2] / "events.jsonl", _events("budget_exhausted: x", [("python -m pytest -q", "ok")]))
+    bdir = _make_batch(
+        tmp_path / "batch",
+        {x: "ok" for x in TASKS[:3]},
+        proxy_lines=["[vllm_proxy] REJECT 403 method=CONNECT path=github.com:443"],
+    )
+    ev = _make_eval(tmp_path / "eval.json", submitted=TASKS[:3], resolved=[t[0]], empty=[t[1], t[2]])
+    spec = swebench_analyze.parse_run_spec(f"label=iso,batch={bdir},runs={runs},eval={ev}")
+    report = swebench_analyze.analyze([spec])
+
+    mech = report["runs"][0]["mechanisms"]
+    iso = mech["isolation"]
+    assert iso["net_cmd_status_ok_swallowed"] == 1
+    assert iso["net_cmd_status_ok_plain"] == 1
+    assert iso["net_cmd_status_ok_plain_ids"] == [t[1]]
+    assert iso["net_cmd_not_executed"] == 1
+    assert iso["proxy_rejected_403"] == 1
+    assert mech["net_attempt_trajectories"] == 2
+    assert mech["empty_by_stop"] == {"offline": 1, "budget": 1}
+    assert [a["instance_id"] for a in mech["abnormal_stops"]] == [t[1]]
+    assert mech["abnormal_stops"][0]["patch_left"] is False
+
+    # No field or text may present a status-ok network command as a successful connection.
+    text = json.dumps(report) + swebench_analyze.format_analysis_markdown(report)
+    assert "direct_net_ok" not in text
+    assert "net_ok" not in text.replace("net_cmd_status_ok", "")
+    assert "neither confirm nor rule out a connection" in text

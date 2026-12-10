@@ -7,7 +7,7 @@ Subcommands:
     select    Run 4-stage zero-leakage automated patch selection over Best-of-N or multi-run candidates.
     score     Assemble predictions.jsonl from extracted patches and run swebench.harness.run_evaluation.
     compare   Compare Host vs. Docker (or Pass@1 vs. Best-of-N / multi-model) runs transparently.
-    analyze   Per-task success over repeated runs, paired comparisons, sub-denominators.
+    analyze   Per-task success over repeated runs, paired comparisons, mechanism counts, isolation audit.
     cleanup   Inspect and force-remove any leftover CommandInfer-managed SWE-bench containers/networks.
 """
 
@@ -1097,7 +1097,7 @@ def build_parser() -> argparse.ArgumentParser:
     # analyze
     p_an = sub.add_parser(
         "analyze",
-        help="Analyze repeated runs: per-task k of N, paired comparisons, sub-denominators.",
+        help="Analyze repeated runs: per-task k of N, paired comparisons, mechanism counts, isolation audit.",
     )
     p_an.add_argument(
         "--run",
