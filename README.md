@@ -232,6 +232,7 @@ commandinfer batch \
 主な機能と契約:
 - **成果物（`--output-dir`）**: `results.jsonl`（排他ロック逐次追記）、`summary.json`（成否・停止理由・APC / MTP / プリエンプション回数・実効 TPS・推定単価）、`metrics_start.txt` / `metrics_end.txt`、`logs/<id>.stdout.log` / `<id>.stderr.log`。シークレットは一切出力されません。
 - **環境変数保護**: `COMMANDINFER_*` を自動注入（タスク個別 `env` による上書き不可）、`RUNPOD_API_KEY` / `HF_TOKEN` は最終段で必ず除去。
+- **再開（`--resume`）**: 既定（`--resume-mode success`）は `exit_code == 0` のタスクだけを飛ばします。終了コード 1 で終わったタスク（CommandAgent の反復上限など）も「完了」として飛ばすには `--resume-mode completed` を付けます（許可リストは `--resume-completed-exit-codes`、既定 `1`。`aborted`・`timeout`・`spawn_error` とそれ以外の終了コードは常に再実行）。各タスクは最後の記録で判断し、開始時に飛ばす件数と再実行する件数の内訳を表示します。
 - **安全停止・ゼロ課金ガード**: `--resume` で残タスク 0 件なら Pod を起動せず即 `exit 0`。`--max-budget-usd` からクラウド種別別レートでコンテナ側 `MAX_RUNTIME_SECONDS` も自動キャップし、正常終了・SIGINT・予算到達・サーキットブレーカー発動のどの経路でも孫プロセスグループ回収後に Pod を Terminate します（`--reuse` / `--instance-id` 指定時は非 Terminate）。
 - **Docker 実行モード（SWE-bench `conda testbed` 等）**: タスク定義に `"mode": "docker"` を指定し、`--docker-concurrency <N>` でローカル Docker の並列数を `--concurrency` と独立に制御できます。バッチ終了時には `COMMANDINFER_BATCH_ID` ラベルで残存コンテナを自動掃除し、`summary.json` に `docker_cleanup.unstopped_containers` を記録します。Host vs Docker の再現手順は [docs/swebench-evaluation.md](docs/swebench-evaluation.md) を参照してください。
 - **終了コード**: `0`（全件成功または残 0 件）、`1`（タスク失敗・予算到達・サーキットブレーカー停止）、`2`（引数・スキーマ・`COMMUNITY`＋Volume 併用エラー）、`130`（SIGINT 中断）。

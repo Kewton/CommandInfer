@@ -166,6 +166,8 @@ python3 cli.py batch \
   --resume
 ```
 
+> **`--resume` の 2 つの意味（`--resume-mode`）**: 既定の `--resume`（= `--resume-mode success`）が飛ばすのは、`results.jsonl` で `exit_code == 0` のタスクだけです。CommandAgent は反復上限に達したときやガードで止まったときに `exit 1` で終わるため、採点できるパッチを残して**終わった**タスクも再実行され、軌跡が上書きされて 1 つの Run に 2 回分の試行が混ざります（random 100 問では `exit 0` は 46〜60 問、解決は 72〜74 問）。途中で止めた Run を「続きから」再開するときは `--resume --resume-mode completed` を使ってください。`status=ok` に加えて、`status=failed` のうち終了コードが許可リスト（既定 `1`、`--resume-completed-exit-codes 1,3` で変更）にあるものを飛ばします。`aborted`・`timeout`・`spawn_error` と、それ以外の終了コードの `failed`（`docker run` 失敗 125〜127、OOM 137、ランナーの引数エラー 2、コンテナタイムアウト 124、130/143）は実際に走り切っていないので常に再実行します。同じタスクに複数の記録があれば最後の記録で判断します。開始時に `[batch] resume-mode=completed: skipping 72 (ok 37, failed rc=1 35); re-running 0 failed (other exit codes), 0 aborted, 0 timeout, 0 spawn_error; 28 not started` のように内訳を表示します。`--resume-mode` を `--resume` なしで、`--resume-completed-exit-codes` を `--resume-mode completed` なしで指定すると終了コード 2 で止まります。
+
 > **モデル別の `reasoning_effort` 注意**:
 > - `qwen3.8-27b-nvfp4-131k` → `--reasoning-effort medium`（有効値: `low` / `medium` / `xhigh`）
 > - `qwen4-35b-a3b-fp8` → `--reasoning-effort high`（有効値: `none` / `low` / `high` / `xhigh`；`medium` は HTTP 400）

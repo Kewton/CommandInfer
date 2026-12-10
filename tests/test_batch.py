@@ -1159,3 +1159,164 @@ def test_batch_isolate_network_injects_proxy_env_keeps_host_health_and_tears_dow
     assert summary["docker_cleanup"]["leftover_networks"] == []
 
 
+
+
+# ---------------------------------------------------------------------------
+# Issue #24: --resume-mode {success,completed}
+# ---------------------------------------------------------------------------
+
+_RESUME_RECORDS = [
+    {"id": "ok1", "status": "ok", "exit_code": 0},
+    {"id": "f1", "status": "failed", "exit_code": 1},
+    {"id": "f2", "status": "failed", "exit_code": 2},
+    {"id": "f3", "status": "failed", "exit_code": 3},
+    {"id": "f124", "status": "failed", "exit_code": 124},
+    {"id": "f125", "status": "failed", "exit_code": 125},
+    {"id": "f130", "status": "failed", "exit_code": 130},
+    {"id": "f137", "status": "failed", "exit_code": 137},
+    {"id": "f143", "status": "failed", "exit_code": 143},
+    {"id": "ab", "status": "aborted", "exit_code": 143},
+    {"id": "to", "status": "timeout", "exit_code": None},
+    {"id": "sp", "status": "spawn_error", "exit_code": None},
+]
+_RESUME_IDS = [r["id"] for r in _RESUME_RECORDS] + ["new1", "new2"]
+
+
+def _write_resume_results(path: Path, extra: str = "") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in _RESUME_RECORDS) + extra, encoding="utf-8")
+    return path
+
+
+def test_resume_success_mode_skips_only_exit_code_zero(tmp_path: Path) -> None:
+    # AC 1 (default unchanged)
+    res = _write_resume_results(tmp_path / "results.jsonl")
+    assert batch.load_completed_task_ids(res) == {"ok1"}
+    assert batch.load_completed_task_ids(res, mode="success") == {"ok1"}
+
+
+def test_resume_completed_mode_skips_failed_rc1_and_reruns_the_rest(tmp_path: Path) -> None:
+    # AC 2
+    res = _write_resume_results(tmp_path / "results.jsonl")
+    assert batch.load_completed_task_ids(res, mode="completed") == {"ok1", "f1"}
+    # AC 2b: allow-list override
+    assert batch.load_completed_task_ids(res, mode="completed", completed_exit_codes={1, 3}) == {"ok1", "f1", "f3"}
+
+
+@pytest.mark.parametrize("mode", ["success", "completed"])
+def test_resume_skips_corrupted_trailing_line_with_warning(
+    tmp_path: Path, mode: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # AC 4
+    res = _write_resume_results(tmp_path / "results.jsonl", extra='[1, 2]\n{"id": "f1", "status": "trunc\n')
+    expected = {"ok1"} if mode == "success" else {"ok1", "f1"}
+    assert batch.load_completed_task_ids(res, mode=mode) == expected
+    err = capsys.readouterr().err
+    assert "Skipping corrupted line 14" in err
+    assert "Skipping non-object line 13" in err
+
+
+@pytest.mark.parametrize("mode", ["success", "completed"])
+def test_resume_last_record_decides(tmp_path: Path, mode: str) -> None:
+    # AC 5
+    res = tmp_path / "results.jsonl"
+    res.write_text(
+        json.dumps({"id": "a", "status": "aborted", "exit_code": 143}) + "\n"
+        + json.dumps({"id": "b", "status": "ok", "exit_code": 0}) + "\n"
+        + json.dumps({"id": "a", "status": "ok", "exit_code": 0}) + "\n"
+        + json.dumps({"id": "b", "status": "failed", "exit_code": 125}) + "\n",
+        encoding="utf-8",
+    )
+    assert batch.load_completed_task_ids(res, mode=mode) == {"a"}
+
+
+def test_resume_plan_startup_line_reports_mode_and_counts(tmp_path: Path) -> None:
+    # AC 6
+    res = _write_resume_results(tmp_path / "results.jsonl")
+    skip, line = batch.plan_resume(_RESUME_IDS, res, mode="completed")
+    assert skip == {"ok1", "f1"}
+    assert line == (
+        "resume-mode=completed: skipping 2 (ok 1, failed rc=1 1); re-running 7 failed (other exit codes), "
+        "1 aborted, 1 timeout, 1 spawn_error; 2 not started"
+    )
+    skip, line = batch.plan_resume(_RESUME_IDS, res, mode="completed", completed_exit_codes={1, 3})
+    assert "skipping 3 (ok 1, failed rc=1 1, failed rc=3 1); re-running 6 failed (other exit codes)" in line
+    skip, line = batch.plan_resume(_RESUME_IDS, res)
+    assert skip == {"ok1"}
+    assert line == (
+        "resume-mode=success: skipping 1 (exit_code 0 1); re-running 8 failed, 1 aborted, 1 timeout, "
+        "1 spawn_error; 2 not started"
+    )
+    # Records for tasks outside the manifest are not counted.
+    _, line = batch.plan_resume(["ok1", "zzz"], res, mode="completed")
+    assert line.endswith("skipping 1 (ok 1); re-running 0 failed (other exit codes), 0 aborted, 0 timeout, 0 spawn_error; 1 not started")
+
+
+def test_batch_cli_resume_mode_completed_runs_only_unfinished(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # AC 2 / 2b / 6 end-to-end through `commandinfer batch`
+    _patch_no_network(monkeypatch)
+    out_dir = tmp_path / "batch_out"
+    _write_resume_results(out_dir / "results.jsonl")
+    marker = tmp_path / "ran.log"
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [
+            {"id": tid, "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'a').write('{tid}\\n')"]}
+            for tid in _RESUME_IDS
+        ],
+    )
+    fake = FakeBatchProvider()
+    rc = cli.main(
+        [
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+            "--resume",
+            "--resume-mode",
+            "completed",
+            "--resume-completed-exit-codes",
+            "1,3",
+            "--concurrency",
+            "4",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    ran = sorted(marker.read_text(encoding="utf-8").splitlines())
+    assert ran == sorted(set(_RESUME_IDS) - {"ok1", "f1", "f3"})
+    err = capsys.readouterr().err
+    assert "[batch] resume-mode=completed: skipping 3 (ok 1, failed rc=1 1, failed rc=3 1)" in err
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--resume-mode", "completed"],  # AC 3: no --resume
+        ["--resume", "--resume-completed-exit-codes", "1,3"],  # AC 2b: mode is success
+        ["--resume-completed-exit-codes", "1"],  # no --resume at all
+        ["--resume", "--resume-mode", "completed", "--resume-completed-exit-codes", "x"],
+        ["--resume", "--resume-mode", "completed", "--resume-completed-exit-codes", "0"],
+    ],
+)
+def test_batch_cli_resume_option_errors_exit_2_before_provisioning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra: list[str],
+) -> None:
+    _patch_no_network(monkeypatch)
+    tasks_file = _write_tasks(tmp_path / "tasks.jsonl", [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}])
+    fake = FakeBatchProvider()
+    rc = cli.main(
+        ["batch", "--tasks", str(tasks_file), "--output-dir", str(tmp_path / "out"), *extra],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 2
+    assert fake.provision_calls == []
+    assert "[batch] ERROR:" in capsys.readouterr().err
