@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1453,3 +1454,424 @@ def test_analyze_isolation_audit_counts_swallowed_curl_without_claiming_connecti
     assert "direct_net_ok" not in text
     assert "net_ok" not in text.replace("net_cmd_status_ok", "")
     assert "neither confirm nor rule out a connection" in text
+
+
+# ---------------------------------------------------------------------------
+# Issue #22: `--retry-empty-patch` (runner tests use a fake docker binary)
+# ---------------------------------------------------------------------------
+
+FAKE_DOCKER_SCRIPT = r'''
+import json, os, signal, sys, time
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+args = sys.argv[1:]
+with (here / "calls.jsonl").open("a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\n")
+sub = args[0] if args else ""
+
+if sub == "run":
+    scenario = json.loads((here / "scenario.json").read_text(encoding="utf-8"))
+    counter = here / "counter.txt"
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    step = scenario[min(n, len(scenario) - 1)]
+    (here / "run.pid").write_text(str(os.getpid()))
+    mounts = {}
+    for i, a in enumerate(args):
+        if a == "-v":
+            host, _, rest = args[i + 1].partition(":")
+            mounts[rest.split(":")[0]] = Path(host)
+    dd = args.index("--")
+    patch_name = args[dd + 4]
+    run_dir, patch_dir = mounts["/out/run"], mounts["/out/patches"]
+    events = [{"event": "run_start", "attempt_marker": n + 1}]
+    events += [{"event": "provider_response", "tool_calls": 1}] * step.get("model_calls", 0)
+    if step.get("write_events", True):
+        (run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    (run_dir / "summary.md").write_text(f"attempt {n + 1}\n", encoding="utf-8")
+    if step.get("sleep"):
+        time.sleep(step["sleep"])
+    if step.get("write_patch", True):
+        (patch_dir / patch_name).write_text(step.get("patch", ""), encoding="utf-8")
+    sys.exit(step.get("rc", 0))
+
+if sub == "rm":
+    pid_file = here / "run.pid"
+    if pid_file.exists():
+        try:
+            os.kill(int(pid_file.read_text()), signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+        pid_file.unlink()
+sys.exit(0)
+'''
+
+
+def _fake_docker_env(tmp_path: Path, scenario: list[dict[str, Any]]) -> dict[str, Any]:
+    fake_dir = tmp_path / "fake_docker"
+    fake_dir.mkdir()
+    script = fake_dir / "fake_docker.py"
+    script.write_text(FAKE_DOCKER_SCRIPT, encoding="utf-8")
+    docker_bin = fake_dir / "docker"
+    docker_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {script} \"$@\"\n", encoding="utf-8")
+    docker_bin.chmod(0o755)
+    (fake_dir / "scenario.json").write_text(json.dumps(scenario), encoding="utf-8")
+
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("fix bug", encoding="utf-8")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[preset.commandinfer-swebench]\n", encoding="utf-8")
+    return {
+        "fake_dir": fake_dir,
+        "docker_bin": docker_bin,
+        "ca_bin": ca_bin,
+        "prompt": prompt,
+        "cfg": cfg,
+        "run_dir": tmp_path / "runs" / "django__django-10097",
+        "patch_file": tmp_path / "patches" / "django__django-10097.patch",
+    }
+
+
+def _fake_docker_runs(fx: Mapping[str, Any]) -> list[list[str]]:
+    calls_path = fx["fake_dir"] / "calls.jsonl"
+    if not calls_path.exists():
+        return []
+    calls = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [c for c in calls if c and c[0] == "run"]
+
+
+def _run_runner_main(fx: Mapping[str, Any], *extra: str) -> int:
+    return swebench_task_runner.main(
+        [
+            "--mode",
+            "docker",
+            "--instance-id",
+            "django__django-10097",
+            "--commandagent-bin",
+            str(fx["ca_bin"]),
+            "--prompt-file",
+            str(fx["prompt"]),
+            "--config-toml",
+            str(fx["cfg"]),
+            "--run-dir",
+            str(fx["run_dir"]),
+            "--patch-file",
+            str(fx["patch_file"]),
+            "--docker-bin",
+            str(fx["docker_bin"]),
+            *extra,
+        ]
+    )
+
+
+PATCH_TEXT = "diff --git a/foo.py b/foo.py\n+fixed\n"
+
+
+def _attempts(fx: Mapping[str, Any]) -> dict[str, Any]:
+    return json.loads((fx["run_dir"] / "attempts.json").read_text(encoding="utf-8"))
+
+
+def test_retry_empty_patch_default_zero_keeps_single_attempt_layout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # AC 1: default 0 -> one container, no attempts.json, no attempt dirs, unchanged summary line.
+    fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 3}])
+    assert _run_runner_main(fx) == 0
+    assert len(_fake_docker_runs(fx)) == 1
+    assert sorted(p.name for p in fx["run_dir"].iterdir()) == ["events.jsonl", "summary.md"]
+    err = capsys.readouterr().err
+    assert "attempts=" not in err and "attempt=" not in err
+    assert "patch_bytes=0" in err
+
+
+def test_retry_empty_patch_retries_once_and_archives_first_attempt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # AC 2 + AC 5
+    fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 4}, {"patch": PATCH_TEXT, "model_calls": 6}])
+    assert _run_runner_main(fx, "--retry-empty-patch", "1") == 0
+
+    runs = _fake_docker_runs(fx)
+    assert len(runs) == 2
+    names = [r[r.index("--name") + 1] for r in runs]
+    assert names[0] != names[1]  # a new container for the retry
+    assert runs[0][runs[0].index("bash") :] == runs[1][runs[1].index("bash") :]  # same prompt and settings
+
+    run_dir = fx["run_dir"]
+    first = run_dir / "attempt-1"
+    assert sorted(p.name for p in first.iterdir()) == ["events.jsonl", "summary.md"]
+    assert '"attempt_marker": 1' in (first / "events.jsonl").read_text(encoding="utf-8")
+    assert '"attempt_marker": 2' in (run_dir / "events.jsonl").read_text(encoding="utf-8")
+    assert fx["patch_file"].read_text(encoding="utf-8") == PATCH_TEXT
+
+    a = _attempts(fx)
+    assert a["attempts"] == 2 and a["retried"] is True and a["recovered"] is True
+    assert a["no_retry_reason"] is None
+    assert a["final_patch_bytes"] == len(PATCH_TEXT)
+    assert [(x["rc"], x["patch_bytes"], x["model_calls"]) for x in a["per_attempt"]] == [
+        (0, 0, 4),
+        (0, len(PATCH_TEXT), 6),
+    ]
+    assert a["per_attempt"][0]["archived_to"] == "attempt-1"
+
+    err = capsys.readouterr().err
+    assert "attempt=1" in err and "attempt=2" in err
+    assert f"patch_bytes={len(PATCH_TEXT)} attempts=2" in err
+
+
+def test_retry_empty_patch_stops_at_limit_and_submits_empty_patch(tmp_path: Path) -> None:
+    fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 2}])
+    assert _run_runner_main(fx, "--retry-empty-patch", "1") == 0
+    assert len(_fake_docker_runs(fx)) == 2
+    a = _attempts(fx)
+    assert a["attempts"] == 2 and a["recovered"] is False
+    assert a["no_retry_reason"] == "retry_limit"
+    assert fx["patch_file"].stat().st_size == 0
+    assert (fx["run_dir"] / "attempt-1" / "events.jsonl").is_file()
+    assert not (fx["run_dir"] / "attempt-2").exists()
+
+
+def test_retry_empty_patch_never_retries_non_empty_patch(tmp_path: Path) -> None:
+    # AC 3
+    fx = _fake_docker_env(tmp_path, [{"patch": PATCH_TEXT, "model_calls": 1, "rc": 1}])
+    assert _run_runner_main(fx, "--retry-empty-patch", "3") == 1
+    assert len(_fake_docker_runs(fx)) == 1
+    a = _attempts(fx)
+    assert a["attempts"] == 1 and a["retried"] is False and a["no_retry_reason"] is None
+    assert not (fx["run_dir"] / "attempt-1").exists()
+
+
+def test_retry_empty_patch_never_retries_timed_out_attempt(tmp_path: Path) -> None:
+    # AC 4 (timeout): the container is stopped by --container-timeout.
+    fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 2, "sleep": 30}])
+    assert _run_runner_main(fx, "--retry-empty-patch", "1", "--container-timeout", "0.5") == 124
+    assert len(_fake_docker_runs(fx)) == 1
+    assert _attempts(fx)["no_retry_reason"] == "timeout"
+
+
+@pytest.mark.parametrize("rc", [130, 143])
+def test_retry_empty_patch_never_retries_interrupted_exit_code(tmp_path: Path, rc: int) -> None:
+    # AC 4 (interrupted, by exit code)
+    fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 2, "rc": rc}])
+    assert _run_runner_main(fx, "--retry-empty-patch", "1") == rc
+    assert len(_fake_docker_runs(fx)) == 1
+    assert _attempts(fx)["no_retry_reason"] == "interrupted"
+
+
+def test_retry_empty_patch_never_retries_after_sigterm(tmp_path: Path) -> None:
+    # AC 4 (interrupted, by a real SIGTERM to the runner during the attempt)
+    import os
+    import signal
+    import threading
+
+    fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 2, "sleep": 30}])
+    timer = threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    timer.start()
+    try:
+        rc = _run_runner_main(fx, "--retry-empty-patch", "1")
+    finally:
+        timer.cancel()
+    assert rc == 143
+    assert len(_fake_docker_runs(fx)) == 1
+    assert _attempts(fx)["no_retry_reason"] == "interrupted"
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"patch": "", "model_calls": 0},  # agent started but never completed a model call
+        {"rc": 125, "write_events": False, "write_patch": False},  # docker run itself failed
+    ],
+)
+def test_retry_empty_patch_does_not_retry_without_model_call(tmp_path: Path, step: dict[str, Any]) -> None:
+    # AC 8
+    fx = _fake_docker_env(tmp_path, [step, {"patch": PATCH_TEXT, "model_calls": 1}])
+    _run_runner_main(fx, "--retry-empty-patch", "1")
+    assert len(_fake_docker_runs(fx)) == 1
+    a = _attempts(fx)
+    assert a["no_retry_reason"] == "no_model_call"
+    assert a["per_attempt"][0]["model_calls"] == 0
+
+
+def test_count_model_calls_and_no_retry_reason_order(tmp_path: Path) -> None:
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(
+        '{"event":"provider_request"}\n{"event":"provider_response"}\nnot json provider_response\n'
+        '{"event":"provider_response","x":1}\n{"event":"tool_execute","name":"provider_response"}\n',
+        encoding="utf-8",
+    )
+    assert swebench_task_runner.count_model_calls(ev) == 2
+    assert swebench_task_runner.count_model_calls(tmp_path / "missing.jsonl") == 0
+    reason = swebench_task_runner.empty_patch_no_retry_reason
+    assert reason(rc=0, model_calls=1, retries_made=0, max_retries=1) is None
+    assert reason(rc=1, model_calls=1, retries_made=0, max_retries=1) is None  # agent error exit still retried
+    assert reason(rc=143, model_calls=0, retries_made=0, max_retries=1) == "interrupted"
+    assert reason(rc=124, model_calls=0, retries_made=0, max_retries=1) == "timeout"
+    assert reason(rc=0, model_calls=0, retries_made=0, max_retries=1) == "no_model_call"
+    assert reason(rc=0, model_calls=5, retries_made=1, max_retries=1) == "retry_limit"
+
+
+def test_retry_empty_patch_rejected_for_host_and_mount_worktree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # AC 9 (runner side): returns 2 without starting anything.
+    fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 1}])
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    assert _run_runner_main(fx, "--retry-empty-patch", "1", "--worktree", str(wt), "--mount-worktree") == 2
+    rc_host = swebench_task_runner.main(
+        [
+            "--mode",
+            "host",
+            "--instance-id",
+            "django__django-10097",
+            "--commandagent-bin",
+            str(fx["ca_bin"]),
+            "--prompt-file",
+            str(fx["prompt"]),
+            "--run-dir",
+            str(fx["run_dir"]),
+            "--patch-file",
+            str(fx["patch_file"]),
+            "--worktree",
+            str(wt),
+            "--retry-empty-patch",
+            "1",
+        ]
+    )
+    assert rc_host == 2
+    assert _run_runner_main(fx, "--retry-empty-patch", "-1") == 2
+    assert _fake_docker_runs(fx) == []
+    assert "--retry-empty-patch" in capsys.readouterr().err
+
+
+def _retry_dataset(tmp_path: Path) -> tuple[Path, Path]:
+    dataset = tmp_path / "ds.jsonl"
+    dataset.write_text(
+        "".join(
+            json.dumps({"instance_id": iid, "repo": "django/django", "base_commit": "abc", "problem_statement": "Fix."})
+            + "\n"
+            for iid in ("django__django-10097", "django__django-11099")
+        ),
+        encoding="utf-8",
+    )
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    return dataset, ca_bin
+
+
+def test_prepare_retry_empty_patch_flag_info_and_timeouts(tmp_path: Path) -> None:
+    # AC 6 (+ AC 1 for prepare: default adds nothing to the commands)
+    dataset, ca_bin = _retry_dataset(tmp_path)
+    common = {"dataset_path": dataset, "mode": "docker", "eval_root": tmp_path / "er", "commandagent_bin": ca_bin}
+
+    base = swebench_eval.prepare_run(run_name="base", task_timeout=600.0, **common)
+    assert base["retry_empty_patch"] == 0
+    for t in batch.load_batch_tasks(Path(base["tasks_path"])):
+        assert "--retry-empty-patch" not in t.cmd
+        assert t.timeout_s == 600.0
+
+    info = swebench_eval.prepare_run(run_name="retry", task_timeout=600.0, retry_empty_patch=1, **common)
+    assert info["retry_empty_patch"] == 1
+    tasks = batch.load_batch_tasks(Path(info["tasks_path"]))
+    assert len(tasks) == 2
+    for t in tasks:
+        i = t.cmd.index("--retry-empty-patch")
+        assert t.cmd[i + 1] == "1"
+        # per-attempt limit unchanged; outer batch timeout covers both attempts
+        assert t.cmd[t.cmd.index("--container-timeout") + 1] == "585"
+        assert t.timeout_s == 1200.0
+
+
+def test_prepare_retry_empty_patch_rejects_unsupported_combinations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # AC 9 (prepare side)
+    dataset, ca_bin = _retry_dataset(tmp_path)
+    wts = tmp_path / "wts"
+    for iid in ("django__django-10097", "django__django-11099"):
+        (wts / iid).mkdir(parents=True)
+    common = {"dataset_path": dataset, "eval_root": tmp_path / "er", "commandagent_bin": ca_bin, "retry_empty_patch": 1}
+
+    with pytest.raises(ValueError, match="--retry-empty-patch.*--mode docker"):
+        swebench_eval.prepare_run(mode="host", run_name="h", worktrees_dir=wts, verify_clean_worktrees=False, **common)
+    with pytest.raises(ValueError, match="--retry-empty-patch.*--mount-worktree"):
+        swebench_eval.prepare_run(mode="docker", run_name="m", worktrees_dir=wts, mount_worktree=True, **common)
+    with pytest.raises(ValueError, match="--retry-empty-patch.*--samples"):
+        swebench_eval.prepare_run(mode="docker", run_name="s", samples=2, **common)
+
+    for extra in (["--mode", "host", "--worktrees-dir", str(wts)], ["--mode", "docker", "--worktrees-dir", str(wts), "--mount-worktree"]):
+        with pytest.raises(SystemExit) as exc:
+            swebench_eval.main(
+                [
+                    "prepare",
+                    "--dataset",
+                    str(dataset),
+                    "--eval-root",
+                    str(tmp_path / "er"),
+                    "--run-name",
+                    "cli",
+                    "--commandagent-bin",
+                    str(ca_bin),
+                    "--retry-empty-patch",
+                    "1",
+                    *extra,
+                ]
+            )
+        assert exc.value.code == 2
+        assert "--retry-empty-patch > 0 is only supported with --mode docker" in capsys.readouterr().err
+
+
+def test_analyze_reports_retried_and_recovered_counts(tmp_path: Path) -> None:
+    # AC 7
+    t = TASKS
+    bdir = _make_batch(tmp_path / "batch_r", {x: "ok" for x in t})
+    ev = _make_eval(tmp_path / "eval_r.json", submitted=t, resolved=[t[0], t[1]], empty=[t[3], t[4]])
+    runs_dir = tmp_path / "runs_r"
+
+    def _att(iid: str, n: int, final: int, reason: str | None) -> None:
+        d = runs_dir / iid
+        d.mkdir(parents=True)
+        (d / "attempts.json").write_text(
+            json.dumps(
+                {
+                    "instance_id": iid,
+                    "retry_empty_patch": 1,
+                    "attempts": n,
+                    "retried": n > 1,
+                    "recovered": n > 1 and final > 0,
+                    "final_patch_bytes": final,
+                    "no_retry_reason": None if final else reason,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _att(t[0], 1, 100, None)  # first attempt fine
+    _att(t[1], 2, 120, None)  # recovered and resolved
+    _att(t[2], 2, 80, None)  # recovered, not resolved
+    _att(t[3], 2, 0, "retry_limit")  # still empty
+    _att(t[4], 1, 0, "no_model_call")  # infrastructure failure, not retried
+
+    plain = _simple_run(tmp_path, "plain", [t[0]])
+    spec = swebench_analyze.parse_run_spec(f"label=retry,batch={bdir},eval={ev},runs={runs_dir}")
+    report = swebench_analyze.analyze([spec, swebench_analyze.parse_run_spec(plain)])
+
+    rt = report["runs"][0]["retries"]
+    assert rt["tasks_retried"] == 3
+    assert rt["extra_attempts"] == 3
+    assert rt["recovered_non_empty"] == 2
+    assert rt["recovered_resolved"] == 1
+    assert rt["still_empty_after_retry"] == 1
+    assert rt["empty_not_retried_by_reason"] == {"no_model_call": 1}
+    assert rt["recovered_ids"] == sorted([t[1], t[2]])
+    assert report["runs"][1]["retries"] is None
+    assert any("Pass@1 with empty-patch retry" in n and "3 task(s) retried" in n for n in report["notices"])
+
+    md = swebench_analyze.format_analysis_markdown(report)
+    assert "## Empty-patch retries" in md
+    assert "| retry | 1 | 3 | 3 | 2 | 1 | 1 | no_model_call 1 |" in md
+    assert "| plain |" not in md.split("## Empty-patch retries")[1].split("## Isolation audit")[0]

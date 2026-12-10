@@ -295,6 +295,21 @@ python3 scripts/swebench_eval.py analyze \
 
 `--manifest` の形式: `{"runs": [{"label": "A1", "group": "A", "batch_dirs": ["..."], "runs_dir": "...", "eval_json": "...", "reports_dir": "..."}]}`（相対パスはマニフェストの場所が基準）。バッチの所要時間・コスト・vLLM カウンタ・プロキシの `403` 拒否数と上流エラー数は全バッチを合算します。`reports_dir` は `logs/run_evaluation/<run_id>`（またはその下の `<model>`）で、`<instance_id>/report.json` を読みます。ゴールドパッチは読みません。
 
+`runs=` を与えた Run に `attempts.json`（5.5 節）があれば、「Empty-patch retries」表（再試行したタスク数・追加試行数・非空になった数・そのうち解決した数・再試行後も空の数・再試行しなかった空パッチの理由別件数）を出し、冒頭の注記でその Run が通常の Pass@1 ではないことを示します。
+
+### 5.5 空パッチの 1 回再試行（`--retry-empty-patch N`）
+
+0 バイトのパッチは採点で解決になり得ません。`prepare --retry-empty-patch N` を付けると、タスクランナーは試行のパッチが空のとき、同じプロンプト・同じ設定で**新しいコンテナ**（クリーンな `/testbed`）を起動して最大 N 回やり直します。ワーカー枠と Docker 枠はそのタスクが持ったままです。
+
+- **再試行する条件**（すべて満たすとき）: パッチが 0 バイト／試行が自分で終了した（中断 `rc` 130・143 でも、コンテナタイムアウト `rc` 124 でもない）／`events.jsonl` に `provider_response` が 1 件以上ある（モデル呼び出しが 1 回も完了していない試行は基盤側の失敗とみなして再試行しない）／再試行回数が N 未満。判断に使うのはパッチサイズとエージェント自身の記録だけで、テストやゴールドパッチは読みません。
+- **ファイル配置**: 再試行した試行のファイル（`events.jsonl`、プロキシログなど `runs_<run>/<id>/` 直下のもの）は `attempt-<n>/` に移し、最後の試行のファイルが直下に残ります。提出パッチは最後の試行のものです（再試行も空なら空のまま提出）。`runs_<run>/<id>/attempts.json` に試行数・各試行の `rc`・パッチバイト数・完了したモデル呼び出し数、空パッチで再試行しなかった場合はその理由（`interrupted` / `timeout` / `no_model_call` / `retry_limit`）を記録し、ランナーの stderr 要約行に `attempts=<n>` を出します。`--summary-json` は試行ごとに stdout（`batch` の `logs/<id>.stdout.log`）へ出るため、stdout ログを読む場合は複数の JSON があり得る点に注意してください。
+- **タイムアウト**: `--container-timeout`（`--task-timeout` − 15 秒）は試行ごとの上限のままで、`tasks.jsonl` の `timeout_s` を `(1 + N) × --task-timeout` に広げます。
+- **非対応**: `--mode host` と `--mount-worktree`（再試行が前の試行の残したホスト作業ツリーから始まってしまうため）、`--samples > 1`（Best-of-N と混ぜると Pass@1 とも Best-of-N とも言えなくなるため）。`prepare` はエラー終了し、ランナーを直接その形で呼ぶと終了コード 2 を返します。
+- **コスト**: 再試行分もバッチの所要時間に含まれるので、`$/Task`・`$/Resolved` に自動的に入ります。
+- **報告**: このフラグ付きの Run は通常の Pass@1 ではありません。「Pass@1 with one empty-patch retry」のように明記し、再試行したタスク数（`analyze` の表）を添えてください。`prepare` の出力 JSON にも `retry_empty_patch` を記録します。
+
+既存 4 Run（100 問 × 4）の空パッチ 23 件に、同じタスクを他の 3 Run が解いた割合を当てはめると、期待値は 100 問あたり +2.25 解決、追加実行は +5.8% です（Issue #22）。
+
 ---
 
 ## 6. トラブルシューティング

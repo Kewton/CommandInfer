@@ -14,6 +14,7 @@ non-zero exit, timeout, or SIGINT/SIGTERM.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import secrets
@@ -411,6 +412,7 @@ def run_docker_task(
     allow_local_upstream: bool = False,
     docker_bin: str = "docker",
     host_env: Mapping[str, str] | None = None,
+    attempt_label: str | None = None,
 ) -> int:
     """Execute a single SWE-bench task inside its official Docker container with strict cleanup."""
     src_env = os.environ if host_env is None else host_env
@@ -579,10 +581,173 @@ def run_docker_task(
     patch_bytes = patch_file.stat().st_size if patch_file.exists() else 0
     extra_flag = " timed_out=true" if timed_out else ""
     iso_flag = " isolated=true" if isolation_active else ""
+    attempt_flag = f" attempt={attempt_label}" if attempt_label is not None else ""
     print(
         f"[swebench_runner] mode=docker instance={instance_id} rc={rc} "
         f"patch_bytes={patch_bytes} container={container_name} cleaned={str(cleaned).lower()}"
-        f"{iso_flag}{extra_flag}",
+        f"{iso_flag}{extra_flag}{attempt_flag}",
+        file=sys.stderr,
+    )
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# Empty-patch retry (Issue #22)
+# ---------------------------------------------------------------------------
+
+INTERRUPTED_RCS = frozenset({130, 143})
+TIMEOUT_RC = 124
+ATTEMPTS_FILENAME = "attempts.json"
+ATTEMPT_DIR_PREFIX = "attempt-"
+NO_RETRY_INTERRUPTED = "interrupted"
+NO_RETRY_TIMEOUT = "timeout"
+NO_RETRY_NO_MODEL_CALL = "no_model_call"
+NO_RETRY_LIMIT = "retry_limit"
+
+
+def count_model_calls(events_path: Path) -> int:
+    """Count completed model calls (``provider_response`` events) in an ``events.jsonl``."""
+    if not events_path.is_file():
+        return 0
+    n = 0
+    with events_path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line or "provider_response" not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, dict) and ev.get("event") == "provider_response":
+                n += 1
+    return n
+
+
+def empty_patch_no_retry_reason(*, rc: int, model_calls: int, retries_made: int, max_retries: int) -> str | None:
+    """Return why an empty-patch attempt must not be retried, or ``None`` if it may be.
+
+    Only the attempt's own exit code and event log are consulted; nothing is read from
+    the tests or the gold patch.
+    """
+    if rc in INTERRUPTED_RCS:
+        return NO_RETRY_INTERRUPTED
+    if rc == TIMEOUT_RC:
+        return NO_RETRY_TIMEOUT
+    if model_calls < 1:
+        return NO_RETRY_NO_MODEL_CALL
+    if retries_made >= max_retries:
+        return NO_RETRY_LIMIT
+    return None
+
+
+def archive_attempt(run_dir: Path, attempt_no: int) -> Path:
+    """Move every file the attempt left in ``run_dir`` into ``run_dir/attempt-<n>/``.
+
+    Earlier ``attempt-*`` directories and ``attempts.json`` stay where they are.
+    Nothing is overwritten: an existing target directory is an error.
+    """
+    dest = run_dir / f"{ATTEMPT_DIR_PREFIX}{attempt_no}"
+    if dest.exists():
+        raise FileExistsError(f"attempt archive already exists: {dest}")
+    dest.mkdir(parents=True)
+    for entry in sorted(run_dir.iterdir()):
+        if entry == dest or entry.name == ATTEMPTS_FILENAME:
+            continue
+        if entry.is_dir() and entry.name.startswith(ATTEMPT_DIR_PREFIX):
+            continue
+        shutil.move(str(entry), str(dest / entry.name))
+    return dest
+
+
+def run_docker_task_with_retries(*, retry_empty_patch: int, **task_kwargs: Any) -> int:
+    """Run :func:`run_docker_task`, retrying up to ``retry_empty_patch`` times on an empty patch.
+
+    With ``retry_empty_patch == 0`` this is exactly :func:`run_docker_task` (no
+    ``attempts.json``, no extra summary line). Otherwise each attempt is a full new
+    container with the same prompt and settings; the files of a retried attempt are
+    moved to ``<run_dir>/attempt-<n>/`` and the final attempt's files stay at the top
+    of ``<run_dir>``. ``<run_dir>/attempts.json`` records every attempt.
+    """
+    if retry_empty_patch < 0:
+        raise ValueError(f"retry_empty_patch must be >= 0, got {retry_empty_patch}")
+    if retry_empty_patch == 0:
+        return run_docker_task(**task_kwargs)
+
+    run_dir: Path = task_kwargs["run_dir"]
+    patch_file: Path = task_kwargs["patch_file"]
+    instance_id: str = task_kwargs["instance_id"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    # A signal that arrives between attempts must stop the loop instead of killing the
+    # runner before attempts.json is written. During an attempt, run_docker_task
+    # installs its own handlers and restores these afterwards.
+    stop_signal: dict[str, int | None] = {"signum": None}
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_handlers: list[tuple[int, Any]] = []
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        stop_signal["signum"] = signum
+
+    if is_main_thread:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            prev_handlers.append((sig, signal.signal(sig, _handle_signal)))
+
+    attempts: list[dict[str, Any]] = []
+    no_retry_reason: str | None = None
+    rc = 1
+    try:
+        while True:
+            attempt_no = len(attempts) + 1
+            rc = run_docker_task(**task_kwargs, attempt_label=str(attempt_no))
+            patch_bytes = patch_file.stat().st_size if patch_file.exists() else 0
+            model_calls = count_model_calls(run_dir / "events.jsonl")
+            record: dict[str, Any] = {
+                "attempt": attempt_no,
+                "rc": rc,
+                "patch_bytes": patch_bytes,
+                "model_calls": model_calls,
+            }
+            attempts.append(record)
+            if patch_bytes > 0:
+                break
+            no_retry_reason = empty_patch_no_retry_reason(
+                rc=rc,
+                model_calls=model_calls,
+                retries_made=attempt_no - 1,
+                max_retries=retry_empty_patch,
+            )
+            if no_retry_reason is None and stop_signal["signum"] is not None:
+                no_retry_reason = NO_RETRY_INTERRUPTED
+                rc = 130 if stop_signal["signum"] == signal.SIGINT else 143
+            if no_retry_reason is not None:
+                break
+            record["archived_to"] = archive_attempt(run_dir, attempt_no).name
+    finally:
+        if is_main_thread:
+            for sig, prev in prev_handlers:
+                signal.signal(sig, prev)
+
+        final_bytes = attempts[-1]["patch_bytes"] if attempts else 0
+        summary = {
+            "instance_id": instance_id,
+            "retry_empty_patch": retry_empty_patch,
+            "attempts": len(attempts),
+            "retried": len(attempts) > 1,
+            "recovered": len(attempts) > 1 and final_bytes > 0,
+            "final_rc": rc,
+            "final_patch_bytes": final_bytes,
+            "no_retry_reason": None if final_bytes > 0 else no_retry_reason,
+            "per_attempt": attempts,
+        }
+        (run_dir / ATTEMPTS_FILENAME).write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+    reason_flag = f" no_retry_reason={summary['no_retry_reason']}" if summary["no_retry_reason"] else ""
+    print(
+        f"[swebench_runner] mode=docker instance={instance_id} rc={rc} "
+        f"patch_bytes={summary['final_patch_bytes']} attempts={len(attempts)}{reason_flag}",
         file=sys.stderr,
     )
     return rc
@@ -795,6 +960,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Additional argument forwarded to commandagent (repeatable).",
     )
+    parser.add_argument(
+        "--retry-empty-patch",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "Docker mode only (not with --mount-worktree): retry the task up to N times in a new "
+            "container when an attempt leaves a 0-byte patch, ended by itself (not interrupted, "
+            "not timed out) and completed at least one model call. --container-timeout applies "
+            "to each attempt; the caller's outer timeout must allow for N+1 attempts "
+            "('swebench_eval.py prepare' scales timeout_s accordingly). Earlier attempts are "
+            "moved to <run-dir>/attempt-<n>/ and <run-dir>/attempts.json records every attempt. "
+            "Default 0 (no retry)."
+        ),
+    )
     return parser
 
 
@@ -815,6 +995,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
+    if args.retry_empty_patch < 0:
+        print(
+            f"[swebench_runner] ERROR: --retry-empty-patch must be >= 0, got {args.retry_empty_patch}.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.retry_empty_patch > 0 and (args.mode != "docker" or args.mount_worktree):
+        print(
+            "[swebench_runner] ERROR: --retry-empty-patch > 0 is only supported with --mode docker "
+            "without --mount-worktree (a retry there would start in the worktree the first attempt "
+            "left behind).",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.mode == "docker":
         if args.config_toml is None or not args.config_toml.is_file():
             print(
@@ -829,7 +1024,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 2
         image = args.image or derive_swebench_image(args.instance_id)
-        return run_docker_task(
+        return run_docker_task_with_retries(
+            retry_empty_patch=args.retry_empty_patch,
             instance_id=args.instance_id,
             image=image,
             platform=args.platform,
