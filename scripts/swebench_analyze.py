@@ -40,6 +40,8 @@ from pathlib import Path
 from typing import Any
 
 FINISHED_STATUSES = frozenset({"ok", "failed", "timeout"})
+# Written by swebench_task_runner.py --retry-empty-patch (Issue #22).
+ATTEMPTS_FILENAME = "attempts.json"
 PROXY_LOG_NAME = "vllm_proxy.stderr.log"
 
 REPEATS_NOTE = (
@@ -613,6 +615,7 @@ class RunData:
     eval_errors: set[str]
     events: dict[str, dict[str, Any]]
     notices: list[str]
+    attempts: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def label(self) -> str:
@@ -670,6 +673,7 @@ def load_run(spec: RunSpec) -> RunData:
         notices.append(f"{spec.label}: {len(eval_errors)} finished task(s) had evaluation errors (counted as unresolved)")
 
     events: dict[str, dict[str, Any]] = {}
+    attempts: dict[str, dict[str, Any]] = {}
     if spec.runs_dir is not None:
         if not spec.runs_dir.is_dir():
             notices.append(f"{spec.label}: runs dir {spec.runs_dir} not found")
@@ -677,6 +681,15 @@ def load_run(spec: RunSpec) -> RunData:
             for iid in sorted(finished):
                 ep = spec.runs_dir / iid / "events.jsonl"
                 events[iid] = scan_events(ep) if ep.is_file() else {"stop_class": "no_events", "stop_reason": None}
+                ap = spec.runs_dir / iid / ATTEMPTS_FILENAME
+                if ap.is_file():
+                    try:
+                        data = json.loads(ap.read_text(encoding="utf-8"))
+                    except json.JSONDecodeError:
+                        notices.append(f"{spec.label}: unreadable {ap}")
+                        continue
+                    if isinstance(data, Mapping):
+                        attempts[iid] = dict(data)
 
     return RunData(
         spec=spec,
@@ -693,6 +706,7 @@ def load_run(spec: RunSpec) -> RunData:
         eval_errors=eval_errors,
         events=events,
         notices=notices,
+        attempts=attempts,
     )
 
 
@@ -917,6 +931,36 @@ def _mechanisms(run: RunData, runs: Sequence[RunData]) -> dict[str, Any]:
     }
 
 
+def _retries(run: RunData) -> dict[str, Any] | None:
+    """Empty-patch retry counts from ``<runs_dir>/<iid>/attempts.json`` (Issue #22).
+
+    ``None`` when the run has no ``attempts.json`` at all (it ran without
+    ``--retry-empty-patch``, or no runs dir was given).
+    """
+    if not run.attempts:
+        return None
+    retried = sorted(iid for iid, a in run.attempts.items() if int(a.get("attempts") or 1) > 1)
+    recovered = sorted(iid for iid in retried if int(run.attempts[iid].get("final_patch_bytes") or 0) > 0)
+    not_retried = Counter(
+        str(a.get("no_retry_reason"))
+        for iid, a in run.attempts.items()
+        if iid not in retried and a.get("no_retry_reason")
+    )
+    settings = sorted({int(a.get("retry_empty_patch") or 0) for a in run.attempts.values()})
+    return {
+        "tasks_with_attempts_json": len(run.attempts),
+        "retry_empty_patch": settings,
+        "tasks_retried": len(retried),
+        "extra_attempts": sum(int(run.attempts[iid].get("attempts") or 1) - 1 for iid in retried),
+        "recovered_non_empty": len(recovered),
+        "recovered_resolved": len(set(recovered) & run.resolved) if run.scored else None,
+        "still_empty_after_retry": len(retried) - len(recovered),
+        "empty_not_retried_by_reason": dict(sorted(not_retried.items())),
+        "retried_ids": retried,
+        "recovered_ids": recovered,
+    }
+
+
 def _failure_kind(run: RunData, iid: str) -> str:
     if iid in run.empty:
         return "empty"
@@ -965,6 +1009,13 @@ def analyze(
     notices: list[str] = []
     for r in runs:
         notices.extend(r.notices)
+        rt = _retries(r)
+        if rt is not None:
+            notices.append(
+                f"{r.label}: ran with --retry-empty-patch {'/'.join(map(str, rt['retry_empty_patch']))}; "
+                f"its figures are Pass@1 with empty-patch retry, not plain Pass@1 "
+                f"({rt['tasks_retried']} task(s) retried)"
+            )
         missing = universe - r.finished
         if missing:
             notices.append(
@@ -1007,6 +1058,7 @@ def analyze(
                 "proxy": r.proxy,
                 "figures": {name: _run_line(r, tasks) for name, tasks, _ in subsets},
                 "mechanisms": _mechanisms(r, runs),
+                "retries": _retries(r),
             }
         )
     for name, tasks, _ in subsets:
@@ -1282,6 +1334,39 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
         "`No report` means no reports directory or no `report.json` for that task."
     )
     out.append("")
+
+    retry_runs = [r for r in report["runs"] if r.get("retries")]
+    if retry_runs:
+        out.append("## Empty-patch retries")
+        out.append("")
+        hdr = [
+            "Run",
+            "N",
+            "Tasks retried",
+            "Extra attempts",
+            "Recovered (non-empty)",
+            "Recovered and resolved",
+            "Still empty",
+            "Empty, not retried",
+        ]
+        out.append("| " + " | ".join(hdr) + " |")
+        out.append("|---|" + "---:|" * (len(hdr) - 1))
+        for r in retry_runs:
+            rt = r["retries"]
+            nr = ", ".join(f"{k} {v}" for k, v in rt["empty_not_retried_by_reason"].items()) or "0"
+            out.append(
+                f"| {r['label']} | {'/'.join(map(str, rt['retry_empty_patch']))} | {rt['tasks_retried']} | "
+                f"{rt['extra_attempts']} | {rt['recovered_non_empty']} | {_fmt(rt['recovered_resolved'])} | "
+                f"{rt['still_empty_after_retry']} | {nr} |"
+            )
+        out.append("")
+        out.append(
+            "Read from `<runs_dir>/<task>/attempts.json`. A task is retried only when its patch is empty, the "
+            "attempt ended by itself and it completed at least one model call; nothing from the tests is used. "
+            "These runs are Pass@1 with empty-patch retry, not plain Pass@1. Extra attempts are included in the "
+            "batch wall time and cost."
+        )
+        out.append("")
 
     out.append("## Isolation audit")
     out.append("")

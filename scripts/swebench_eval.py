@@ -198,6 +198,7 @@ def prepare_run(
     sample_reasoning_efforts: Sequence[str] | None = None,
     verify_clean_worktrees: bool = True,
     extra_commandagent_args: Sequence[str] = (),
+    retry_empty_patch: int = 0,
 ) -> dict[str, Any]:
     """Generate prompts, config.toml, and a ``commandinfer batch`` tasks.jsonl manifest."""
     if mode not in ("host", "docker"):
@@ -216,6 +217,23 @@ def prepare_run(
         raise ValueError(
             "--samples > 1 cannot be combined with --mount-worktree because parallel samples "
             "would corrupt the same host worktree"
+        )
+    if retry_empty_patch < 0:
+        raise ValueError(f"--retry-empty-patch must be >= 0, got {retry_empty_patch}")
+    if retry_empty_patch > 0 and mode != "docker":
+        raise ValueError(
+            "--retry-empty-patch > 0 is only supported with --mode docker: in host mode the retry "
+            "would start in the worktree the first attempt left behind"
+        )
+    if retry_empty_patch > 0 and mount_worktree:
+        raise ValueError(
+            "--retry-empty-patch > 0 cannot be combined with --mount-worktree: the retry would "
+            "start in the host worktree the first attempt left behind"
+        )
+    if retry_empty_patch > 0 and samples > 1:
+        raise ValueError(
+            "--retry-empty-patch > 0 cannot be combined with --samples > 1: Best-of-N already "
+            "draws several attempts per task, and mixing both makes the run neither Pass@1 nor Best-of-N"
         )
     if sample_prompt_styles:
         for st in sample_prompt_styles:
@@ -276,6 +294,9 @@ def prepare_run(
     # Leave a small buffer inside the container runner so diff rescue + docker rm -f
     # finishes cleanly before batch.py's outer task_timeout fires.
     inner_container_timeout = max(30.0, float(task_timeout) - 15.0)
+    # With empty-patch retries, --container-timeout stays the per-attempt limit and the
+    # outer batch timeout covers every attempt the runner may make.
+    outer_task_timeout = float(task_timeout) * (1 + retry_empty_patch)
 
     tasks: list[dict[str, Any]] = []
     # Group samples of the same instance_id consecutively (APC-friendly ordering).
@@ -362,6 +383,8 @@ def prepare_run(
                     if not wt.is_dir():
                         raise FileNotFoundError(f"Worktree not found for {iid}: {wt}")
                     cmd.extend(["--worktree", str(wt), "--mount-worktree"])
+                if retry_empty_patch > 0:
+                    cmd.extend(["--retry-empty-patch", str(retry_empty_patch)])
             else:
                 assert worktrees_dir is not None
                 wt = (worktrees_dir / iid).resolve()
@@ -393,7 +416,7 @@ def prepare_run(
                 "mode": mode,
                 "cmd": cmd,
                 "cwd": task_cwd,
-                "timeout_s": float(task_timeout),
+                "timeout_s": outer_task_timeout,
             }
             if task_env:
                 entry["env"] = dict(task_env)
@@ -409,6 +432,7 @@ def prepare_run(
         "isolate_network": isolate_network,
         "prompt_style": prompt_style,
         "samples": samples,
+        "retry_empty_patch": retry_empty_patch,
         "instance_count": len(items),
         "task_count": len(tasks),
         "tasks_path": str(tasks_path),
@@ -974,6 +998,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional comma-separated reasoning efforts cycled across samples 1..N (e.g. medium,high).",
     )
+    p_prep.add_argument(
+        "--retry-empty-patch",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "Retry a task up to N times in a new container when its patch is empty and the "
+            "attempt ended by itself after at least one model call (default: 0, no retry). "
+            "Docker mode only; not with --mount-worktree or --samples > 1. --container-timeout "
+            "stays the per-attempt limit (task timeout - 15s) and the batch timeout_s becomes "
+            "(1 + N) * --task-timeout. A run with N > 0 is not a plain Pass@1 run: report it as "
+            "'Pass@1 with empty-patch retry' together with the number of retried tasks."
+        ),
+    )
     p_prep.add_argument("--skip-clean-check", action="store_true", help="Skip host worktree cleanliness check.")
     p_prep.add_argument(
         "--extra-arg",
@@ -1155,6 +1193,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.subcommand == "prepare":
+        if args.retry_empty_patch > 0 and (args.mode != "docker" or args.mount_worktree):
+            parser.error(
+                "--retry-empty-patch > 0 is only supported with --mode docker without "
+                "--mount-worktree: the retry would start in the worktree the first attempt left behind"
+            )
         info = prepare_run(
             dataset_path=args.dataset,
             mode=args.mode,
@@ -1187,6 +1230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sample_reasoning_efforts=_parse_csv_ids(args.sample_reasoning_efforts),
             verify_clean_worktrees=not args.skip_clean_check,
             extra_commandagent_args=args.extra_arg,
+            retry_empty_patch=args.retry_empty_patch,
         )
         print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
