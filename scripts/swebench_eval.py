@@ -7,6 +7,7 @@ Subcommands:
     select    Run 4-stage zero-leakage automated patch selection over Best-of-N or multi-run candidates.
     score     Assemble predictions.jsonl from extracted patches and run swebench.harness.run_evaluation.
     compare   Compare Host vs. Docker (or Pass@1 vs. Best-of-N / multi-model) runs transparently.
+    analyze   Per-task success over repeated runs, paired comparisons, sub-denominators.
     cleanup   Inspect and force-remove any leftover CommandInfer-managed SWE-bench containers/networks.
 """
 
@@ -36,6 +37,7 @@ from scripts.vllm_proxy import (  # noqa: E402
     DEFAULT_PROXY_IMAGE,
     cleanup_managed_docker_networks,
 )
+from scripts import swebench_analyze  # noqa: E402
 from scripts.swebench_select import (  # noqa: E402
     DEFAULT_CMD_TIMEOUT,
     DEFAULT_VERIFY_CPUS,
@@ -1092,6 +1094,54 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cmp.add_argument("--json", action="store_true", dest="as_json", help="Print JSON instead of Markdown.")
 
+    # analyze
+    p_an = sub.add_parser(
+        "analyze",
+        help="Analyze repeated runs: per-task k of N, paired comparisons, sub-denominators.",
+    )
+    p_an.add_argument(
+        "--run",
+        action="append",
+        default=[],
+        help=(
+            "Run spec 'label=A1,group=A,batch=DIR[,batch=DIR2],runs=DIR,eval=EVAL_JSON,reports=DIR' "
+            "(repeatable; repeat batch= for a run split over several batch directories)."
+        ),
+    )
+    p_an.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="JSON manifest: {\"runs\": [{\"label\", \"group\", \"batch_dirs\", \"runs_dir\", \"eval_json\", \"reports_dir\"}]}.",
+    )
+    p_an.add_argument(
+        "--compare",
+        action="append",
+        default=[],
+        help="Paired comparison 'A:B' of two run labels or two group tags (repeatable).",
+    )
+    p_an.add_argument(
+        "--exclude-ids",
+        action="append",
+        type=Path,
+        default=[],
+        help="File of instance ids (one per line); figures are also shown without them (repeatable).",
+    )
+    p_an.add_argument(
+        "--dataset",
+        type=Path,
+        default=None,
+        help="Optional dataset JSONL defining the task set (default: union of submitted and started tasks).",
+    )
+    p_an.add_argument(
+        "--per-task",
+        choices=("all", "flaky", "none"),
+        default="all",
+        help="Rows of the per-task table in Markdown output (default: all).",
+    )
+    p_an.add_argument("--json", action="store_true", dest="as_json", help="Print JSON instead of Markdown.")
+    p_an.add_argument("--json-out", type=Path, default=None, help="Also write the JSON report to this path.")
+
     # cleanup
     p_cln = sub.add_parser("cleanup", help="Inspect or force-remove CommandInfer-managed SWE-bench containers.")
     p_cln.add_argument("--batch-id", default=None, help="Optional specific COMMANDINFER_BATCH_ID to sweep.")
@@ -1237,6 +1287,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(rows, indent=2, ensure_ascii=False))
         else:
             print(format_comparison_markdown(rows))
+        return 0
+
+    if args.subcommand == "analyze":
+        try:
+            specs = [swebench_analyze.parse_run_spec(spec) for spec in args.run]
+            if args.manifest is not None:
+                specs.extend(swebench_analyze.load_run_manifest(args.manifest))
+            if not specs:
+                parser.error("analyze needs at least one --run or a --manifest")
+            report = swebench_analyze.analyze(
+                specs,
+                compares=args.compare,
+                exclude_files=args.exclude_ids,
+                dataset_ids=(
+                    swebench_analyze.load_dataset_ids(args.dataset) if args.dataset is not None else None
+                ),
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.as_json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print(swebench_analyze.format_analysis_markdown(report, per_task=args.per_task))
         return 0
 
     if args.subcommand == "cleanup":
