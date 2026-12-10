@@ -89,13 +89,25 @@ gh release download v0.1.8 -R Kewton/CommandAgent \
 tar -xzf "$EVAL_ROOT/bin_v018_linux"/commandagent-*-x86_64-unknown-linux-musl.tar.gz \
   -C "$EVAL_ROOT/bin_v018_linux"
 
-# 3. 対象タスクの公式 SWE-bench linux/amd64 イメージ（および --isolate-network 用のネイティブプロキシイメージ）を事前 pull
+# 3. 取得前チェック（容量と Docker Hub の取得枠。何も pull しない）
+docker login   # 未ログインなら推奨（Personal で 6 時間あたり 200 回）
+python3 scripts/swebench_eval.py pull \
+  --dataset "$EVAL_ROOT/datasets/swebench_24.jsonl" \
+  --isolate-network \
+  --preflight-only
+
+# 4. 対象タスクの公式 SWE-bench linux/amd64 イメージ（および --isolate-network 用のネイティブプロキシイメージ）を事前 pull
 python3 scripts/swebench_eval.py pull \
   --dataset "$EVAL_ROOT/datasets/swebench_24.jsonl" \
   --platform linux/amd64 \
   --isolate-network \
   --workers 4
 ```
+
+> **取得前チェック（`pull` の preflight、既定で有効）**: `pull` は取得を始める前に次を表示します（`--preflight-only` は表示して終了、`--no-preflight` で省略）。ローカルに全部あるときは従来どおり何も表示しません。
+> - **容量**: 未取得イメージ数 × 平均サイズ × 1.35（containerd のイメージストアは圧縮データと展開後データを両方持つため）を、Docker のデータ領域の空きと比べます。平均はローカルの SWE-bench イメージの「固有サイズ」（他イメージと共有しない分）の平均で、3 個未満なら 1.0 GB（`--avg-image-gb` で上書き）。空きは、macOS の Docker Desktop では `Docker.raw` の設定上限から割り当て済みを引いた値とホスト側ボリュームの空きの小さい方です（VM 内で消したイメージの領域は trim されるまで戻らないため少なめに出ることがあります）。Linux では `DockerRootDir` のファイルシステムの空きです。どちらも読めなければ `--free-gb` で与えます。**不足なら取得前に終了コード 1 で止まり**、`--force` で続行します。
+> - **Docker Hub の取得枠**: ログイン状態は Docker CLI 設定の `auths` の**レジストリ名だけ**で判定します（認証情報は読みません）。未ログインなら Docker が文書化している方法（`ratelimitpreview/test` への HEAD。取得回数を消費しない）で匿名の上限・残り・窓の長さを問い合わせ、ログイン済みや問い合わせ失敗時は文書の既定値（未ログイン 100 回・Personal 200 回／6 時間）を使います（`--pull-limit`・`--pull-window-hours` で上書き、`--no-registry-probe` で問い合わせなし）。2026-12-10 の実測ではヘッダーが `100;w=3600`（1 時間窓）で、文書の 6 時間とは異なっていました。今の窓に収まる数と全体に必要な窓数を表示します。枠を超えても警告だけで、下の 429 処理で待ちながら進みます。
+> - **HTTP 429 の扱い**: 1 つの取得失敗でプール全体を止めず、レート制限のエラーは全ワーカー共通のバックオフ（初回 `--rate-limit-wait` 60 秒、倍々で最大 30 分、成功で初期化）で再試行します（1 イメージあたり `--max-retries` 回、既定 8）。待ち時間の合計が `--max-rate-limit-wait`（既定は窓 1 つ分）を超えるときは新しい取得を始めず、「HH:MM 以降に `pull` を再実行」と表示します。最後まで取れなかったイメージは一覧を出して終了コード 1 で終わり、取得済みのイメージは残るので再実行で続きから取れます。
 
 ### Step 1: タスクマニフェスト生成（`prepare`）
 
