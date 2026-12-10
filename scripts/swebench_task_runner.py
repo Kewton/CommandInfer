@@ -48,6 +48,8 @@ DEFAULT_CONTAINER_PATH = (
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 DEFAULT_EVENTS_IN_CONTAINER = "/out/run/events.jsonl"
+EXECUTION_MODES = ("prompt", "plan-run", "ultra-plan-run")
+DEFAULT_EXECUTION_MODE = "prompt"
 MANAGED_BY_LABEL = "managed_by=commandinfer"
 DOCKER_MODE_LABEL = "commandinfer.mode=swebench"
 DOCKER_INSTANCE_LABEL = "commandinfer.instance_id"
@@ -75,14 +77,15 @@ KEV_FORWARD_KEYS = (
 def _is_truthy(val: str | None) -> bool:
     return (val or "").strip().lower() in {"1", "true", "yes", "on"}
 
-# Executed via `bash -c <script> -- <preset> <max_iterations> <chat_timeout_secs> <patch_filename> [extra_args...]`
+# Executed via `bash -c <script> -- <preset> <max_iterations> <chat_timeout_secs> <patch_filename> <execution_mode> [extra_args...]`
 CONTAINER_ENTRYPOINT_SCRIPT = r"""
 set -u
 PRESET="$1"
 MAX_ITER="$2"
 CHAT_TIMEOUT="$3"
 PATCH_FILENAME="$4"
-shift 4
+EXEC_MODE="$5"
+shift 5
 
 mkdir -p /testbed/.commandagent
 cp /in/config.toml /testbed/.commandagent/config.toml
@@ -93,17 +96,47 @@ if [ -d /testbed/.git/info ]; then
 fi
 
 PROMPT_TEXT="$(cat /in/prompt.txt)"
-/usr/local/bin/commandagent \
-  --cwd /testbed \
-  --preset "$PRESET" \
-  --prompt "$PROMPT_TEXT" \
-  --yes \
-  --max-iterations "$MAX_ITER" \
-  --chat-timeout-secs "$CHAT_TIMEOUT" \
-  --fresh-session \
-  --summary-json \
-  "$@"
+if [ "$EXEC_MODE" = "prompt" ]; then
+  /usr/local/bin/commandagent \
+    --cwd /testbed \
+    --preset "$PRESET" \
+    --prompt "$PROMPT_TEXT" \
+    --yes \
+    --max-iterations "$MAX_ITER" \
+    --chat-timeout-secs "$CHAT_TIMEOUT" \
+    --fresh-session \
+    --summary-json \
+    "$@"
+elif [ "$EXEC_MODE" = "plan-run" ] || [ "$EXEC_MODE" = "ultra-plan-run" ]; then
+  /usr/local/bin/commandagent \
+    --cwd /testbed \
+    --preset "$PRESET" \
+    "--${EXEC_MODE}" \
+    --yes \
+    --max-iterations "$MAX_ITER" \
+    --chat-timeout-secs "$CHAT_TIMEOUT" \
+    --summary-json \
+    "$@" \
+    -- \
+    "$PROMPT_TEXT"
+else
+  echo "[swebench_runner] ERROR: unsupported execution_mode: $EXEC_MODE" >&2
+  exit 2
+fi
 CA_RC=$?
+
+for _ca_dir in plans runs repairs; do
+  if [ -d "/testbed/.commandagent/${_ca_dir}" ]; then
+    mkdir -p "/out/run/${_ca_dir}" 2>/dev/null || true
+    cp -r "/testbed/.commandagent/${_ca_dir}/." "/out/run/${_ca_dir}/" 2>/dev/null || true
+  fi
+done
+if [ ! -s /out/run/events.jsonl ] && [ -d /out/run/runs ]; then
+  _ev_src="$(find /out/run/runs -maxdepth 2 -name events.jsonl -type f 2>/dev/null | head -n 1)"
+  if [ -n "$_ev_src" ]; then
+    cp "$_ev_src" /out/run/events.jsonl 2>/dev/null || true
+  fi
+fi
 
 TMP_PATCH="/out/patches/.${PATCH_FILENAME}.tmp.$$"
 git -C /testbed diff > "$TMP_PATCH" 2>/dev/null || true
@@ -226,6 +259,7 @@ def build_docker_run_cmd(
     preset: str = "commandinfer-swebench",
     max_iterations: int = 40,
     chat_timeout_secs: int = 600,
+    execution_mode: str = DEFAULT_EXECUTION_MODE,
     batch_id: str | None = None,
     docker_cpus: float | None = None,
     docker_memory: str | None = None,
@@ -234,6 +268,10 @@ def build_docker_run_cmd(
     extra_commandagent_args: Sequence[str] = (),
 ) -> list[str]:
     """Construct the ``docker run`` argv list (without ``--rm`` so cleanup/rescue is deterministic)."""
+    if execution_mode not in EXECUTION_MODES:
+        raise ValueError(
+            f"Invalid execution_mode {execution_mode!r}; choose one of {EXECUTION_MODES}"
+        )
     cmd: list[str] = [
         docker_bin,
         "run",
@@ -295,6 +333,7 @@ def build_docker_run_cmd(
             str(max_iterations),
             str(chat_timeout_secs),
             patch_file.name,
+            execution_mode,
             *extra_commandagent_args,
         ]
     )
@@ -400,6 +439,7 @@ def run_docker_task(
     preset: str = "commandinfer-swebench",
     max_iterations: int = 40,
     chat_timeout_secs: int = 600,
+    execution_mode: str = DEFAULT_EXECUTION_MODE,
     docker_cpus: float | None = None,
     docker_memory: str | None = None,
     container_timeout: float | None = None,
@@ -497,6 +537,7 @@ def run_docker_task(
             preset=preset,
             max_iterations=max_iterations,
             chat_timeout_secs=chat_timeout_secs,
+            execution_mode=execution_mode,
             batch_id=batch_id,
             docker_cpus=docker_cpus,
             docker_memory=docker_memory,
@@ -765,10 +806,15 @@ def run_host_task(
     preset: str = "commandinfer-swebench",
     max_iterations: int = 40,
     chat_timeout_secs: int = 600,
+    execution_mode: str = DEFAULT_EXECUTION_MODE,
     extra_commandagent_args: Sequence[str] = (),
     host_env: Mapping[str, str] | None = None,
 ) -> int:
     """Execute a single SWE-bench task directly on a host git worktree."""
+    if execution_mode not in EXECUTION_MODES:
+        raise ValueError(
+            f"Invalid execution_mode {execution_mode!r}; choose one of {EXECUTION_MODES}"
+        )
     src_env = os.environ if host_env is None else host_env
     run_dir.mkdir(parents=True, exist_ok=True)
     patch_file.parent.mkdir(parents=True, exist_ok=True)
@@ -787,23 +833,42 @@ def run_host_task(
     if "COMMANDINFER_API_KEY" in child_env:
         child_env.setdefault("OPENAI_API_KEY", child_env["COMMANDINFER_API_KEY"])
 
-    cmd = [
-        str(commandagent_bin),
-        "--cwd",
-        str(worktree),
-        "--preset",
-        preset,
-        "--prompt",
-        prompt_text,
-        "--yes",
-        "--max-iterations",
-        str(max_iterations),
-        "--chat-timeout-secs",
-        str(chat_timeout_secs),
-        "--fresh-session",
-        "--summary-json",
-        *extra_commandagent_args,
-    ]
+    if execution_mode == "prompt":
+        cmd = [
+            str(commandagent_bin),
+            "--cwd",
+            str(worktree),
+            "--preset",
+            preset,
+            "--prompt",
+            prompt_text,
+            "--yes",
+            "--max-iterations",
+            str(max_iterations),
+            "--chat-timeout-secs",
+            str(chat_timeout_secs),
+            "--fresh-session",
+            "--summary-json",
+            *extra_commandagent_args,
+        ]
+    else:
+        cmd = [
+            str(commandagent_bin),
+            "--cwd",
+            str(worktree),
+            "--preset",
+            preset,
+            f"--{execution_mode}",
+            "--yes",
+            "--max-iterations",
+            str(max_iterations),
+            "--chat-timeout-secs",
+            str(chat_timeout_secs),
+            "--summary-json",
+            *extra_commandagent_args,
+            "--",
+            prompt_text,
+        ]
 
     rc = 1
     try:
@@ -903,6 +968,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=600,
         help="CommandAgent --chat-timeout-secs value (default: 600).",
+    )
+    parser.add_argument(
+        "--execution-mode",
+        choices=EXECUTION_MODES,
+        default=DEFAULT_EXECUTION_MODE,
+        help=(
+            "CommandAgent action mode: 'prompt' (default minimal-loop), "
+            "'plan-run' (StepPlan), or 'ultra-plan-run' (UltraPlan planner + execution)."
+        ),
     )
     parser.add_argument(
         "--docker-cpus",
@@ -1037,6 +1111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             preset=args.preset,
             max_iterations=args.max_iterations,
             chat_timeout_secs=args.chat_timeout_secs,
+            execution_mode=args.execution_mode,
             docker_cpus=args.docker_cpus,
             docker_memory=args.docker_memory,
             container_timeout=args.container_timeout,
@@ -1074,6 +1149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         preset=args.preset,
         max_iterations=args.max_iterations,
         chat_timeout_secs=args.chat_timeout_secs,
+        execution_mode=args.execution_mode,
         extra_commandagent_args=args.extra_arg,
     )
 
