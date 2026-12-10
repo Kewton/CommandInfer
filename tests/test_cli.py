@@ -591,3 +591,29 @@ def test_cli_accepts_max_runtime_seconds_alias_on_up_and_exec() -> None:
         "ok",
     ])
     assert exec_args.max_runtime == 7200
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--resume-mode", "success"],
+        ["--resume-mode", "completed"],
+        ["--resume-completed-exit-codes", "1,3"],
+        ["--resume", "--resume-completed-exit-codes", "1,3"],
+        ["--resume", "--resume-mode", "success", "--resume-completed-exit-codes", "1"],
+    ],
+)
+def test_cli_batch_resume_mode_options_need_resume_and_completed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str]
+) -> None:
+    # Issue #24 AC 2b / AC 3: misuse is a config error (exit 2) before anything starts.
+    def _no_provider(**_kw: Any) -> Any:
+        raise AssertionError("provider must not be created")
+
+    rc = cli.main(
+        ["batch", "--tasks", str(tmp_path / "missing.jsonl"), "--output-dir", str(tmp_path / "out"), *extra],
+        provider_factory=_no_provider,
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "--resume" in err and "ERROR" in err

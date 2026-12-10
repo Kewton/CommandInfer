@@ -299,15 +299,24 @@ def load_batch_tasks(tasks_path: Path) -> list[BatchTask]:
     return tasks
 
 
-def load_completed_task_ids(results_path: Path) -> set[str]:
-    """Read completed task IDs (exit_code == 0) from an existing results.jsonl.
+RESUME_MODES = ("success", "completed")
+DEFAULT_RESUME_MODE = "success"
+# exit codes meaning "the task's own command ran to its end and reported failure"
+# (CommandAgent exits 1 when its iteration budget runs out or a guard stops it).
+DEFAULT_RESUME_COMPLETED_EXIT_CODES: frozenset[int] = frozenset({1})
+RERUN_STATUSES = ("aborted", "timeout", "spawn_error")
 
-    Corrupted/truncated trailing lines from an interrupted run are logged as
-    warnings to stderr and safely skipped.
+
+def load_last_task_records(results_path: Path) -> dict[str, dict[str, Any]]:
+    """Return the last record per task ID in ``results.jsonl`` (file order).
+
+    After an earlier resume a task can have several records; the last one decides.
+    Corrupted/truncated lines from an interrupted run are logged as warnings to
+    stderr and skipped.
     """
-    completed: set[str] = set()
+    last: dict[str, dict[str, Any]] = {}
     if not results_path.exists():
-        return completed
+        return last
 
     with results_path.open("r", encoding="utf-8", errors="replace") as f:
         for lineno, raw_line in enumerate(f, start=1):
@@ -329,10 +338,125 @@ def load_completed_task_ids(results_path: Path) -> set[str]:
                 )
                 continue
             tid = rec.get("id")
-            if isinstance(tid, str) and rec.get("exit_code") == 0:
-                completed.add(tid)
+            if isinstance(tid, str):
+                last[tid] = rec
+    return last
 
-    return completed
+
+def resume_decision(
+    rec: Mapping[str, Any],
+    *,
+    mode: str = DEFAULT_RESUME_MODE,
+    completed_exit_codes: frozenset[int] | set[int] = DEFAULT_RESUME_COMPLETED_EXIT_CODES,
+) -> tuple[bool, str]:
+    """Decide whether a task's last record lets ``--resume`` skip it.
+
+    Returns ``(skip, category)``. ``success``: skip only ``exit_code == 0``.
+    ``completed``: also skip ``status == "failed"`` whose ``exit_code`` is in
+    ``completed_exit_codes``; ``aborted`` / ``timeout`` / ``spawn_error`` and
+    ``failed`` with any other exit code (docker 125-127, OOM 137, runner 2,
+    container timeout 124, signals 130/143) are always run again.
+    """
+    if mode not in RESUME_MODES:
+        raise BatchConfigError(f"Invalid resume mode {mode!r}; choose one of {RESUME_MODES}")
+    status = str(rec.get("status"))
+    exit_code = rec.get("exit_code")
+    if mode == "success":
+        if exit_code == 0:
+            return True, "exit_code 0"
+    else:
+        if status == "ok":
+            return True, "ok"
+        if status == "failed" and isinstance(exit_code, int) and exit_code in completed_exit_codes:
+            return True, f"failed rc={exit_code}"
+    if status in RERUN_STATUSES:
+        return False, status
+    if status == "failed":
+        return False, "failed"
+    return False, "other"
+
+
+def load_completed_task_ids(
+    results_path: Path,
+    *,
+    mode: str = DEFAULT_RESUME_MODE,
+    completed_exit_codes: frozenset[int] | set[int] = DEFAULT_RESUME_COMPLETED_EXIT_CODES,
+) -> set[str]:
+    """Task IDs that ``--resume`` skips, judged on each task's last record.
+
+    ``mode="success"`` (default): ``exit_code == 0``. ``mode="completed"``: see
+    :func:`resume_decision`. Corrupted/truncated trailing lines are skipped with a
+    warning in both modes.
+    """
+    return {
+        tid
+        for tid, rec in load_last_task_records(results_path).items()
+        if resume_decision(rec, mode=mode, completed_exit_codes=completed_exit_codes)[0]
+    }
+
+
+def plan_resume(
+    task_ids: Sequence[str],
+    results_path: Path,
+    *,
+    mode: str = DEFAULT_RESUME_MODE,
+    completed_exit_codes: frozenset[int] | set[int] = DEFAULT_RESUME_COMPLETED_EXIT_CODES,
+) -> tuple[set[str], str]:
+    """Return ``(skip_ids, start-up line)`` for the manifest's task IDs."""
+    last = load_last_task_records(results_path)
+    skip_ids: set[str] = set()
+    skipped: dict[str, int] = {}
+    rerun = {"failed": 0, **{s: 0 for s in RERUN_STATUSES}, "other": 0}
+    not_started = 0
+    for tid in task_ids:
+        rec = last.get(tid)
+        if rec is None:
+            not_started += 1
+            continue
+        skip, cat = resume_decision(rec, mode=mode, completed_exit_codes=completed_exit_codes)
+        if skip:
+            skip_ids.add(tid)
+            skipped[cat] = skipped.get(cat, 0) + 1
+        else:
+            rerun[cat] += 1
+
+    def _skip_key(cat: str) -> tuple[int, int]:
+        if cat in ("ok", "exit_code 0"):
+            return (0, 0)
+        return (1, int(cat.rsplit("=", 1)[1]))
+
+    skip_parts = ", ".join(f"{cat} {n}" for cat, n in sorted(skipped.items(), key=lambda kv: _skip_key(kv[0])))
+    failed_label = "failed (other exit codes)" if mode == "completed" else "failed"
+    rerun_parts = [f"{rerun['failed']} {failed_label}"] + [f"{rerun[s]} {s}" for s in RERUN_STATUSES]
+    if rerun["other"]:
+        rerun_parts.append(f"{rerun['other']} other")
+    line = (
+        f"resume-mode={mode}: skipping {len(skip_ids)}"
+        + (f" ({skip_parts})" if skip_parts else "")
+        + f"; re-running {', '.join(rerun_parts)}; {not_started} not started"
+    )
+    return skip_ids, line
+
+
+def parse_exit_code_list(raw: str) -> frozenset[int]:
+    """Parse ``"1,3"`` into exit codes; raises :class:`BatchConfigError` on bad input."""
+    codes: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            code = int(part)
+        except ValueError as exc:
+            raise BatchConfigError(f"Invalid exit code {part!r} in --resume-completed-exit-codes") from exc
+        if code <= 0 or code > 255:
+            raise BatchConfigError(
+                f"--resume-completed-exit-codes takes exit codes 1-255, got {code}"
+            )
+        codes.add(code)
+    if not codes:
+        raise BatchConfigError("--resume-completed-exit-codes needs at least one exit code")
+    return frozenset(codes)
 
 
 def build_task_env(

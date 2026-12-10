@@ -368,6 +368,24 @@ def cmd_batch(
         )
         return 2
 
+    resume_mode = args.resume_mode or batch.DEFAULT_RESUME_MODE
+    if args.resume_mode is not None and not args.resume:
+        print("[batch] ERROR: --resume-mode requires --resume.", file=sys.stderr)
+        return 2
+    completed_exit_codes = batch.DEFAULT_RESUME_COMPLETED_EXIT_CODES
+    if args.resume_completed_exit_codes is not None:
+        if not args.resume or resume_mode != "completed":
+            print(
+                "[batch] ERROR: --resume-completed-exit-codes requires --resume --resume-mode completed.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            completed_exit_codes = batch.parse_exit_code_list(args.resume_completed_exit_codes)
+        except batch.BatchConfigError as exc:
+            print(f"[batch] ERROR: {exc}", file=sys.stderr)
+            return 2
+
     try:
         all_tasks = batch.load_batch_tasks(Path(args.tasks))
     except batch.BatchConfigError as exc:
@@ -377,7 +395,13 @@ def cmd_batch(
     output_dir = Path(args.output_dir)
     skipped_count = 0
     if args.resume:
-        completed_ids = batch.load_completed_task_ids(output_dir / "results.jsonl")
+        completed_ids, resume_line = batch.plan_resume(
+            [t.id for t in all_tasks],
+            output_dir / "results.jsonl",
+            mode=resume_mode,
+            completed_exit_codes=completed_exit_codes,
+        )
+        print(f"[batch] {resume_line}", file=sys.stderr)
         pending_tasks = [t for t in all_tasks if t.id not in completed_ids]
         skipped_count = len(all_tasks) - len(pending_tasks)
         if not pending_tasks:
@@ -945,7 +969,32 @@ def build_parser() -> argparse.ArgumentParser:
     batch_parser.add_argument(
         "--resume",
         action="store_true",
-        help="Skip task IDs already recorded with exit_code == 0 in <output-dir>/results.jsonl.",
+        help=(
+            "Skip tasks already finished in <output-dir>/results.jsonl (the last record of each task "
+            "decides). What counts as finished is set by --resume-mode: 'success' (default) skips "
+            "only exit_code == 0, so tasks that exited non-zero are run again."
+        ),
+    )
+    batch_parser.add_argument(
+        "--resume-mode",
+        choices=batch.RESUME_MODES,
+        default=None,
+        help=(
+            "With --resume: 'success' (default) skips only exit_code == 0; 'completed' also skips "
+            "status=failed records whose exit code means the task's own command ran to its end "
+            "(default allow-list: 1, e.g. CommandAgent's iteration budget). aborted, timeout, "
+            "spawn_error and failed with any other exit code (docker 125-127, OOM 137, runner 2, "
+            "container timeout 124, 130/143) are always run again. Requires --resume."
+        ),
+    )
+    batch_parser.add_argument(
+        "--resume-completed-exit-codes",
+        default=None,
+        metavar="CODES",
+        help=(
+            "Comma-separated exit codes skipped by --resume-mode completed for status=failed "
+            "records (default: 1). Requires --resume --resume-mode completed."
+        ),
     )
     batch_parser.add_argument(
         "--progress-interval",
