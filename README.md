@@ -92,7 +92,7 @@ CommandInfer/
 ├── scripts/
 │   ├── download_models.py              # Network Volume へのモデル事前ダウンロードスクリプト
 │   ├── swebench_eval.py                # SWE-bench 評価パイプライン CLI（prepare / pull / score / compare / analyze / cleanup）
-│   ├── swebench_analyze.py             # 反復 Run の分析（analyze: タスク別 k/N・対応比較・部分分母）
+│   ├── swebench_analyze.py             # 反復 Run の分析（analyze: タスク別 k/N・対応比較・停止要因・隔離監査）
 │   └── swebench_task_runner.py         # SWE-bench タスクランナー（Docker conda testbed / Host 両モード）
 ├── tests/                              # ユニットテスト
 │   ├── test_batch.py

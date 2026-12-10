@@ -276,7 +276,9 @@ python3 scripts/swebench_eval.py compare \
 
 1. **タスク別の成功回数**: 各タスクが N Run 中 k 回解決された表と、k の分布（flaky = 0 < k < N）。
 2. **対応比較**（`--compare A:B`、Run ラベルまたは `group` タグ）: 両側で**完了した**タスクだけを比較し、分母と除外数を表示します。どちらかが未完了なら冒頭に明示します。1 対 1 は McNemar 正確検定、グループ対グループは同じタスクの反復を 1 つの表に混ぜず、タスク単位の平均解決率の差に対する符号検定と並べ替え検定を出します（Run 数が同じなら指定順で組にした 1 対 1 の McNemar も併記）。
-3. **部分分母**（`--exclude-ids FILE`、複数可）: 指定タスクを除いた数値を全体の数値と並べて出します（統合はしません）。
+3. **停止要因の集計**: 空パッチの停止理由別内訳、完了・反復上限以外の停止（パッチが残ったか）、他 Run では解けたタスクの失敗の 3 分類（空パッチ / `PASS_TO_PASS` を壊した / `FAIL_TO_PASS` だけ失敗。公式の `report.json` から読む）、ネットワーク系コマンドを試みた軌跡の数。
+4. **部分分母**（`--exclude-ids FILE`、複数可）: 指定タスクを除いた数値を全体の数値と並べて出します（統合はしません）。
+5. **隔離監査**: `events.jsonl` にはツール出力がないため、終了ステータス `ok` を接続成功とは扱いません。`curl` / `wget` を形で `net_cmd_status_ok_swallowed`（`||`・`;`・`&`・パイプ途中など、ステータスが自分のものでない）と `net_cmd_status_ok_plain` に分け、隔離の証拠としてはプロキシ側の `403` 拒否数と上流エラー数（全バッチのプロキシログの合計）を出します。
 
 Run の入力は `--run`（繰り返し可）または `--manifest`（JSON）で与えます。途中で止めて別バッチで再実行した Run は `batch=` を繰り返して 1 つの Run として合算します。各タスクは状態が `ok` / `failed` / `timeout` のときだけ「完了」とし、未着手・中断は未解決に数えません。
 
@@ -291,7 +293,7 @@ python3 scripts/swebench_eval.py analyze \
   --exclude-ids hard3.txt --exclude-ids hard6.txt
 ```
 
-`--manifest` の形式: `{"runs": [{"label": "A1", "group": "A", "batch_dirs": ["..."], "runs_dir": "...", "eval_json": "...", "reports_dir": "..."}]}`（相対パスはマニフェストの場所が基準）。バッチの所要時間・コスト・vLLM カウンタ・プロキシの `403` 拒否数と上流エラー数は全バッチを合算します。`runs_dir`（`events.jsonl`）と `reports_dir`（`logs/run_evaluation/<run_id>`）は停止要因の集計と隔離監査（Issue #21 Part 2）で使います。ゴールドパッチは読みません。
+`--manifest` の形式: `{"runs": [{"label": "A1", "group": "A", "batch_dirs": ["..."], "runs_dir": "...", "eval_json": "...", "reports_dir": "..."}]}`（相対パスはマニフェストの場所が基準）。バッチの所要時間・コスト・vLLM カウンタ・プロキシの `403` 拒否数と上流エラー数は全バッチを合算します。`reports_dir` は `logs/run_evaluation/<run_id>`（またはその下の `<model>`）で、`<instance_id>/report.json` を読みます。ゴールドパッチは読みません。
 
 ---
 

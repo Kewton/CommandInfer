@@ -13,17 +13,26 @@ Outputs (Markdown or JSON):
    1-vs-1: exact McNemar. Group-vs-group: per-task mean resolve-rate difference
    with an exact task-level sign test and paired sign-flip permutation test
    (repeats of one task are never pooled into one McNemar table).
+3. Mechanism counts per run: empty patches by stop reason, abnormal stops,
+   failures on tasks solved in another run (empty / breaks ``PASS_TO_PASS`` /
+   fails only ``FAIL_TO_PASS``), trajectories with a network command attempt.
 4. Sub-denominators (``--exclude-ids FILE``): full and reduced figures side by side.
+5. Isolation audit. ``events.jsonl`` holds no tool output, so exit status 0 of a
+   network command is never reported as a connection. Commands are split by
+   shape into ``net_cmd_status_ok_swallowed`` / ``net_cmd_status_ok_plain``; the
+   proxy-side counts (sidecar ``403`` refusals, upstream errors) are the actual
+   isolation evidence.
 
-Batch-level metrics (wall time, cost, vLLM counters, proxy refusals and upstream
-errors) are summed over all batch directories of a run, and rates are recomputed
-from the summed counters.
+Nothing here reads the gold patch. ``PASS_TO_PASS`` / ``FAIL_TO_PASS`` results come
+from the official evaluation output of a finished run and are only reported.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
+import shlex
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -40,6 +49,34 @@ REPEATS_NOTE = (
     "24 for 2 tasks."
 )
 
+STOP_CLASSES = (
+    "completed",
+    "budget",
+    "wall_clock",
+    "guard",
+    "offline",
+    "hidden_path",
+    "policy_blocked",
+    "stream",
+    "other",
+    "no_stop_event",
+    "no_events",
+)
+NORMAL_STOP_CLASSES = frozenset({"completed", "budget"})
+FAILURE_SPLIT_KEYS = ("empty", "breaks_pass_to_pass", "fails_only_fail_to_pass", "other", "no_report")
+
+NET_ATTEMPT_RE = re.compile(
+    r"\b(?:curl|wget)\b"
+    r"|\bpip3?\s+(?:download|index)\b"
+    r"|\bgit\s+(?:fetch|clone|pull|push|ls-remote)\b"
+    r"|\b(?:urlopen|urllib\.request|requests\.(?:get|post|head)|httpx\.(?:get|post)|socket\.create_connection)\b"
+)
+NET_COMMANDS = frozenset({"curl", "wget"})
+_SUBST_NET_RE = re.compile(r"(?:\$\(|`)\s*(?:[^`)]*?\s)?(?:curl|wget)\b")
+# Operators after a network command that make the command's exit status not its own.
+SWALLOWING_OPERATORS = frozenset({"||", ";", "|", "|&", "&", "\n"})
+_WRAPPER_COMMANDS = frozenset({"sudo", "command", "exec", "nohup", "time", "env", "stdbuf", "nice"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +114,7 @@ def parse_run_spec(spec: str) -> RunSpec:
 
     ``batch`` may repeat (a run split over several batch directories). ``runs`` (the
     ``events.jsonl`` directory) and ``reports`` (official per-instance evaluation logs)
-    are accepted for the mechanism counts and isolation audit (Issue #21 Part 2).
+    are read by the mechanism counts and isolation audit.
     """
     fields: dict[str, Any] = {"batch": []}
     for raw in spec.split(","):
@@ -185,8 +222,184 @@ def load_dataset_ids(path: Path) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Shell command shape (isolation audit)
+# ---------------------------------------------------------------------------
+
+
+def split_shell_segments(cmd: str) -> list[tuple[str, str | None]]:
+    """Split a shell command into top-level simple commands.
+
+    Returns ``(segment, operator_after)`` pairs. Quotes, ``$(...)`` and backticks
+    are respected; redirections such as ``2>&1`` / ``&>`` are not operators.
+    """
+    segments: list[tuple[str, str | None]] = []
+    buf: list[str] = []
+    i = 0
+    n = len(cmd)
+    quote: str | None = None
+    depth = 0
+    in_backtick = False
+
+    def flush(op: str | None) -> None:
+        seg = "".join(buf).strip()
+        buf.clear()
+        if seg or op is not None:
+            segments.append((seg, op))
+
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(cmd[i : i + 2])
+            i += 2
+            continue
+        if quote == '"':
+            buf.append(ch)
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "`":
+            in_backtick = not in_backtick
+            buf.append(ch)
+            i += 1
+            continue
+        if cmd.startswith("$(", i):
+            depth += 1
+            buf.append("$(")
+            i += 2
+            continue
+        if ch == "(" and depth > 0:
+            depth += 1
+        if ch == ")" and depth > 0:
+            depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if depth > 0 or in_backtick:
+            buf.append(ch)
+            i += 1
+            continue
+        two = cmd[i : i + 2]
+        if two in ("||", "&&", "|&"):
+            flush(two)
+            i += 2
+            continue
+        if ch == "|":
+            flush("|")
+            i += 1
+            continue
+        if ch in (";", "\n"):
+            flush(ch)
+            i += 1
+            continue
+        if ch == "&":
+            prev = cmd[i - 1] if i > 0 else ""
+            nxt = cmd[i + 1] if i + 1 < n else ""
+            if prev in "<>" or nxt == ">":
+                buf.append(ch)
+                i += 1
+                continue
+            flush("&")
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    flush(None)
+    # Drop a trailing empty segment created by a terminating ';' / '&'.
+    while segments and not segments[-1][0] and segments[-1][1] is None:
+        segments.pop()
+    return segments
+
+
+def _command_word(segment: str) -> str | None:
+    try:
+        words = shlex.split(segment, comments=False, posix=True)
+    except ValueError:
+        words = segment.split()
+    idx = 0
+    while idx < len(words):
+        w = words[idx]
+        if w in ("(", "{", "!"):
+            idx += 1
+            continue
+        w = w.lstrip("({")
+        if not w or _ENV_ASSIGN_RE.match(w):
+            idx += 1
+            continue
+        base = w.rsplit("/", 1)[-1]
+        if base == "timeout":
+            idx += 1
+            while idx < len(words) and words[idx].startswith("-"):
+                idx += 2 if words[idx] in ("-s", "-k", "--signal", "--kill-after") else 1
+            idx += 1  # duration
+            continue
+        if base in _WRAPPER_COMMANDS:
+            idx += 1
+            while idx < len(words) and (words[idx].startswith("-") or _ENV_ASSIGN_RE.match(words[idx])):
+                idx += 1
+            continue
+        return base
+    return None
+
+
+def classify_net_command(cmd: str) -> str | None:
+    """Classify a command containing ``curl``/``wget`` by shape.
+
+    Returns ``"plain"`` if some ``curl``/``wget`` invocation is followed only by
+    ``&&`` (so a status of 0 is its own), ``"swallowed"`` if every invocation is
+    followed by ``||``, ``;``, ``&`` or a pipe, or sits inside a command
+    substitution, and ``None`` if the command runs neither.
+    """
+    segments = split_shell_segments(cmd)
+    found = False
+    for idx, (seg, _op) in enumerate(segments):
+        if _command_word(seg) in NET_COMMANDS:
+            found = True
+            later_ops = [op for _s, op in segments[idx:] if op is not None]
+            if not any(op in SWALLOWING_OPERATORS for op in later_ops):
+                return "plain"
+        elif _SUBST_NET_RE.search(seg):
+            found = True
+    return "swallowed" if found else None
+
+
+# ---------------------------------------------------------------------------
 # Loading one run
 # ---------------------------------------------------------------------------
+
+
+def classify_stop_reason(reason: str | None) -> str:
+    if reason is None:
+        return "no_stop_event"
+    r = str(reason).strip().lower()
+    if not r:
+        return "no_stop_event"
+    if r.startswith("completed"):
+        return "completed"
+    if r.startswith("budget_exhausted") or "max_iterations" in r or "iteration budget" in r:
+        return "budget"
+    if "wall_clock" in r:
+        return "wall_clock"
+    if "offline" in r:
+        return "offline"
+    if r.startswith("workspace_policy_blocked"):
+        return "hidden_path" if "hidden" in r else "policy_blocked"
+    if "stream" in r:
+        return "stream"
+    if any(k in r for k in ("stagnation", "loop_progress_exhausted", "repeated")):
+        return "guard"
+    return "other"
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -324,6 +537,66 @@ def _merge_proxy(batch_dirs: Sequence[Path]) -> dict[str, Any]:
     return {"proxy_logs": logs, **total}
 
 
+def scan_events(path: Path) -> dict[str, Any]:
+    """Per-trajectory facts from ``events.jsonl`` (stop reason, network commands)."""
+    stop_reason: str | None = None
+    net_attempts = 0
+    cmd_counts = Counter()
+    plain_examples: list[str] = []
+    pending_cmd: str | None = None
+
+    def settle(status: str | None) -> None:
+        nonlocal pending_cmd
+        if pending_cmd is None:
+            return
+        shape = classify_net_command(pending_cmd)
+        if shape is not None:
+            if status is None:
+                cmd_counts["net_cmd_not_executed"] += 1
+            elif status == "ok":
+                cmd_counts[f"net_cmd_status_ok_{shape}"] += 1
+                if shape == "plain":
+                    plain_examples.append(pending_cmd[:300])
+            else:
+                cmd_counts["net_cmd_status_error"] += 1
+        pending_cmd = None
+
+    for ev in _read_jsonl(path):
+        kind = ev.get("event")
+        if kind == "runtime_bash_policy":
+            settle(None)
+            cmd = str(ev.get("command_summary") or "")
+            if NET_ATTEMPT_RE.search(cmd):
+                net_attempts += 1
+            pending_cmd = cmd
+        elif kind == "tool_execute" and ev.get("name") == "Bash":
+            settle(str(ev.get("status") or ""))
+        elif kind in ("tool_policy_error", "tool_validation_error", "provider_request", "bash_path_confinement_rejected"):
+            settle(None)
+        elif kind == "run_stop":
+            stop_reason = str(ev.get("stop_reason") or "")
+    settle(None)
+    return {
+        "stop_reason": stop_reason,
+        "stop_class": classify_stop_reason(stop_reason),
+        "net_attempt_commands": net_attempts,
+        "net_cmd_status_ok_swallowed": cmd_counts["net_cmd_status_ok_swallowed"],
+        "net_cmd_status_ok_plain": cmd_counts["net_cmd_status_ok_plain"],
+        "net_cmd_status_error": cmd_counts["net_cmd_status_error"],
+        "net_cmd_not_executed": cmd_counts["net_cmd_not_executed"],
+        "plain_examples": plain_examples,
+    }
+
+
+def _find_report(reports_dir: Path, iid: str) -> Path | None:
+    direct = reports_dir / iid / "report.json"
+    if direct.is_file():
+        return direct
+    for p in sorted(reports_dir.glob(f"*/{iid}/report.json")):
+        return p
+    return None
+
+
 @dataclass
 class RunData:
     spec: RunSpec
@@ -338,11 +611,21 @@ class RunData:
     resolved: set[str]
     empty: set[str]
     eval_errors: set[str]
+    events: dict[str, dict[str, Any]]
     notices: list[str]
 
     @property
     def label(self) -> str:
         return self.spec.label
+
+    def report_for(self, iid: str) -> dict[str, Any] | None:
+        if self.spec.reports_dir is None:
+            return None
+        p = _find_report(self.spec.reports_dir, iid)
+        if p is None:
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data.get(iid) if isinstance(data, Mapping) and iid in data else data
 
 
 def load_run(spec: RunSpec) -> RunData:
@@ -386,6 +669,15 @@ def load_run(spec: RunSpec) -> RunData:
     if eval_errors:
         notices.append(f"{spec.label}: {len(eval_errors)} finished task(s) had evaluation errors (counted as unresolved)")
 
+    events: dict[str, dict[str, Any]] = {}
+    if spec.runs_dir is not None:
+        if not spec.runs_dir.is_dir():
+            notices.append(f"{spec.label}: runs dir {spec.runs_dir} not found")
+        else:
+            for iid in sorted(finished):
+                ep = spec.runs_dir / iid / "events.jsonl"
+                events[iid] = scan_events(ep) if ep.is_file() else {"stop_class": "no_events", "stop_reason": None}
+
     return RunData(
         spec=spec,
         results=results,
@@ -399,6 +691,7 @@ def load_run(spec: RunSpec) -> RunData:
         resolved=resolved,
         empty=empty,
         eval_errors=eval_errors,
+        events=events,
         notices=notices,
     )
 
@@ -561,6 +854,87 @@ def _compare(side_a: Sequence[RunData], side_b: Sequence[RunData], tasks: set[st
     return out
 
 
+def _mechanisms(run: RunData, runs: Sequence[RunData]) -> dict[str, Any]:
+    fin = run.finished
+    empty_by_stop: Counter[str] = Counter()
+    abnormal: list[dict[str, Any]] = []
+    net_traj = 0
+    iso = Counter()
+    plain_tasks: list[str] = []
+    have_events = bool(run.events)
+    for iid in sorted(fin):
+        ev = run.events.get(iid) or {"stop_class": "no_events", "stop_reason": None}
+        cls = ev["stop_class"]
+        if iid in run.empty:
+            empty_by_stop[cls] += 1
+        if have_events and cls not in NORMAL_STOP_CLASSES:
+            abnormal.append(
+                {
+                    "instance_id": iid,
+                    "stop_class": cls,
+                    "stop_reason": (ev.get("stop_reason") or "")[:160],
+                    "patch_left": (iid not in run.empty) if run.scored else None,
+                    "resolved": (iid in run.resolved) if run.scored else None,
+                }
+            )
+        if ev.get("net_attempt_commands"):
+            net_traj += 1
+        for key in ("net_cmd_status_ok_swallowed", "net_cmd_status_ok_plain", "net_cmd_status_error", "net_cmd_not_executed"):
+            iso[key] += int(ev.get(key) or 0)
+        if ev.get("net_cmd_status_ok_plain"):
+            plain_tasks.append(iid)
+
+    split: dict[str, Any] | None = None
+    if run.scored:
+        others = [r for r in runs if r is not run and r.scored]
+        split = {k: 0 for k in FAILURE_SPLIT_KEYS}
+        ids: dict[str, list[str]] = {k: [] for k in FAILURE_SPLIT_KEYS}
+        for iid in sorted(fin - run.resolved):
+            if not any(iid in r.resolved for r in others):
+                continue
+            key = _failure_kind(run, iid)
+            split[key] += 1
+            ids[key].append(iid)
+        split["total"] = sum(split[k] for k in FAILURE_SPLIT_KEYS)
+        split["ids"] = ids
+
+    return {
+        "empty_patches": len(run.empty) if run.scored else None,
+        "empty_by_stop": dict(empty_by_stop),
+        "abnormal_stops": abnormal,
+        "failures_solved_elsewhere": split,
+        "net_attempt_trajectories": net_traj if have_events else None,
+        "isolation": {
+            **{k: (iso[k] if have_events else None) for k in (
+                "net_cmd_status_ok_plain",
+                "net_cmd_status_ok_swallowed",
+                "net_cmd_status_error",
+                "net_cmd_not_executed",
+            )},
+            "net_cmd_status_ok_plain_ids": plain_tasks,
+            **{k: v for k, v in run.proxy.items()},
+        },
+    }
+
+
+def _failure_kind(run: RunData, iid: str) -> str:
+    if iid in run.empty:
+        return "empty"
+    rep = run.report_for(iid)
+    if rep is None:
+        return "no_report"
+    if not rep.get("patch_successfully_applied", True):
+        return "other"
+    ts = rep.get("tests_status") or {}
+    p2p_fail = (ts.get("PASS_TO_PASS") or {}).get("failure") or []
+    f2p_fail = (ts.get("FAIL_TO_PASS") or {}).get("failure") or []
+    if p2p_fail:
+        return "breaks_pass_to_pass"
+    if f2p_fail:
+        return "fails_only_fail_to_pass"
+    return "other"
+
+
 def analyze(
     specs: Sequence[RunSpec],
     *,
@@ -632,6 +1006,7 @@ def analyze(
                 "batch_metrics": r.batch_metrics,
                 "proxy": r.proxy,
                 "figures": {name: _run_line(r, tasks) for name, tasks, _ in subsets},
+                "mechanisms": _mechanisms(r, runs),
             }
         )
     for name, tasks, _ in subsets:
@@ -841,4 +1216,111 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
                             f"{p['only_a']} | {p['only_b']} | {p['p_value']:.4f} |"
                         )
                 out.append("")
+
+    # Mechanisms
+    out.append("## Mechanism counts")
+    out.append("")
+    classes_present = [
+        c for c in STOP_CLASSES if any(r["mechanisms"]["empty_by_stop"].get(c) for r in report["runs"])
+    ]
+    hdr = ["Run", "Empty patches"] + [f"empty: {c}" for c in classes_present] + ["Abnormal stops (patch left)", "Network-attempt trajectories"]
+    out.append("| " + " | ".join(hdr) + " |")
+    out.append("|---|" + "---:|" * (len(hdr) - 1))
+    for r in report["runs"]:
+        m = r["mechanisms"]
+        ab = m["abnormal_stops"]
+        left = sum(1 for a in ab if a["patch_left"])
+        cells = [r["label"], _fmt(m["empty_patches"])]
+        cells += [str(m["empty_by_stop"].get(c, 0)) for c in classes_present]
+        cells += [f"{len(ab)} ({left})", _fmt(m["net_attempt_trajectories"])]
+        out.append("| " + " | ".join(cells) + " |")
+    out.append("")
+    out.append(
+        "Stop classes come from the last `run_stop` event. Abnormal stops are those other than "
+        "`completed` and the iteration budget."
+    )
+    out.append("")
+    ab_rows = [(r["label"], a) for r in report["runs"] for a in r["mechanisms"]["abnormal_stops"]]
+    if ab_rows:
+        out.append("<details><summary>Abnormal stops</summary>")
+        out.append("")
+        out.append("| Run | Task | Stop class | Patch left | Resolved | Stop reason |")
+        out.append("|---|---|---|---|---|---|")
+        for label, a in ab_rows:
+            reason = a["stop_reason"].replace("|", "\\|")
+            out.append(
+                f"| {label} | {a['instance_id']} | {a['stop_class']} | {_fmt(a['patch_left'])} | "
+                f"{_fmt(a['resolved'])} | {reason} |"
+            )
+        out.append("")
+        out.append("</details>")
+        out.append("")
+
+    out.append("### Failures on tasks resolved in another run")
+    out.append("")
+    out.append("| Run | Total | Empty patch | Breaks PASS_TO_PASS | Fails only FAIL_TO_PASS | Other | No report |")
+    out.append("|---|---:|---:|---:|---:|---:|---:|")
+    totals = Counter()
+    for r in report["runs"]:
+        s = r["mechanisms"]["failures_solved_elsewhere"]
+        if s is None:
+            out.append(f"| {r['label']} | unscored | | | | | |")
+            continue
+        for k in (*FAILURE_SPLIT_KEYS, "total"):
+            totals[k] += s[k]
+        out.append(
+            f"| {r['label']} | {s['total']} | {s['empty']} | {s['breaks_pass_to_pass']} | "
+            f"{s['fails_only_fail_to_pass']} | {s['other']} | {s['no_report']} |"
+        )
+    out.append(
+        f"| **all** | {totals['total']} | {totals['empty']} | {totals['breaks_pass_to_pass']} | "
+        f"{totals['fails_only_fail_to_pass']} | {totals['other']} | {totals['no_report']} |"
+    )
+    out.append("")
+    out.append(
+        "Split read from the official per-instance `report.json` of the finished run (reporting only). "
+        "`No report` means no reports directory or no `report.json` for that task."
+    )
+    out.append("")
+
+    out.append("## Isolation audit")
+    out.append("")
+    hdr = [
+        "Run",
+        "net_cmd_status_ok_plain",
+        "net_cmd_status_ok_swallowed",
+        "net cmd status error",
+        "net cmd not executed",
+        "Proxy logs",
+        "Proxy 403",
+        "Proxy redirect refused",
+        "Upstream error",
+        "Upstream timeout",
+    ]
+    out.append("| " + " | ".join(hdr) + " |")
+    out.append("|---|" + "---:|" * (len(hdr) - 1))
+    for r in report["runs"]:
+        i = r["mechanisms"]["isolation"]
+        out.append(
+            f"| {r['label']} | {_fmt(i['net_cmd_status_ok_plain'])} | {_fmt(i['net_cmd_status_ok_swallowed'])} | "
+            f"{_fmt(i['net_cmd_status_error'])} | {_fmt(i['net_cmd_not_executed'])} | {i['proxy_logs']} | "
+            f"{i['proxy_rejected_403']} | {i['proxy_rejected_redirect']} | {i['proxy_upstream_error']} | "
+            f"{i['proxy_upstream_timeout']} |"
+        )
+    out.append("")
+    out.append(
+        "`events.jsonl` records only a tool's name and status, not its output, so these counts neither confirm "
+        "nor rule out a connection. `curl`/`wget` commands executed with status `ok` are split by shape: "
+        "`swallowed` when the command is followed by `||`, `;`, `&` or is not the last stage of a pipe (the status "
+        "is not its own), `plain` otherwise. A non-zero `plain` count is a prompt to read that trajectory, not a "
+        "verdict. The proxy counts (sidecar `403` refusals and upstream errors, summed over all batch proxy logs) "
+        "are the isolation evidence."
+    )
+    plain = [(r["label"], r["mechanisms"]["isolation"]["net_cmd_status_ok_plain_ids"]) for r in report["runs"]]
+    plain = [(lb, ids) for lb, ids in plain if ids]
+    if plain:
+        out.append("")
+        for lb, ids in plain:
+            out.append(f"- {lb}: trajectories to read: {', '.join(ids)}")
+    out.append("")
     return "\n".join(out)
