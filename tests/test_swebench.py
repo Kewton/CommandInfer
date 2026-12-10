@@ -1020,6 +1020,96 @@ def test_swebench_eval_prompt_style_minimal_vs_thorough(tmp_path: Path) -> None:
         )
 
 
+def test_prepare_and_runner_ultra_plan_run_mode(tmp_path: Path) -> None:
+    dataset = tmp_path / "ds.jsonl"
+    dataset.write_text(
+        json.dumps(
+            {
+                "instance_id": "sphinx-doc__sphinx-7462",
+                "repo": "sphinx-doc/sphinx",
+                "base_commit": "abc1234",
+                "problem_statement": "Empty tuple annotation fails.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    eval_root = tmp_path / "eval_root"
+
+    rc = swebench_eval.main(
+        [
+            "prepare",
+            "--mode",
+            "docker",
+            "--isolate-network",
+            "--allow-local-upstream",
+            "--dataset",
+            str(dataset),
+            "--eval-root",
+            str(eval_root),
+            "--run-name",
+            "run_ultra",
+            "--commandagent-bin",
+            str(ca_bin),
+            "--execution-mode",
+            "ultra-plan-run",
+            "--context-budget",
+            "245760",
+            "--step-wall-clock-cap-secs",
+            "1800",
+            "--extra-arg=--offline",
+            "--extra-arg=--profile",
+            "--extra-arg=generic",
+            "--extra-arg=--intent",
+            "--extra-arg=fix",
+            "--extra-arg=--recovery-plan-auto-runs",
+            "--extra-arg=1",
+        ]
+    )
+    assert rc == 0
+
+    cfg_text = (eval_root / "configs" / "run_ultra.config.toml").read_text(encoding="utf-8")
+    assert 'planner_provider = "openai-compatible"' in cfg_text
+    assert 'planner_model = "${COMMANDINFER_MODEL}"' in cfg_text
+    assert "context_budget = 245760" in cfg_text
+    assert "step_wall_clock_cap_secs = 1800" in cfg_text
+
+    tasks = batch.load_batch_tasks(eval_root / "datasets" / "tasks_run_ultra.jsonl")
+    assert len(tasks) == 1
+    cmd = tasks[0].cmd
+    assert "--execution-mode" in cmd and "ultra-plan-run" in cmd
+    assert "--allow-local-upstream" in cmd
+
+    docker_cmd = swebench_task_runner.build_docker_run_cmd(
+        container_name="ci-sweb-sphinx-7462-deadbeef",
+        image="swebench/sweb.eval.x86_64.sphinx-doc_1776_sphinx-7462:latest",
+        platform="linux/amd64",
+        instance_id="sphinx-doc__sphinx-7462",
+        commandagent_bin=ca_bin,
+        prompt_file=eval_root / "datasets" / "prompts_docker" / "sphinx-doc__sphinx-7462.txt",
+        config_toml=eval_root / "configs" / "run_ultra.config.toml",
+        run_dir=eval_root / "runs_run_ultra" / "sphinx-doc__sphinx-7462",
+        patch_file=eval_root / "patches_run_ultra" / "sphinx-doc__sphinx-7462.patch",
+        container_env={},
+        execution_mode="ultra-plan-run",
+        extra_commandagent_args=("--offline", "--profile", "generic"),
+    )
+    assert "ultra-plan-run" in docker_cmd
+    assert "--${EXEC_MODE}" in swebench_task_runner.CONTAINER_ENTRYPOINT_SCRIPT
+
+    with pytest.raises(ValueError, match="Invalid execution_mode"):
+        swebench_eval.prepare_run(
+            dataset_path=dataset,
+            mode="docker",
+            eval_root=eval_root,
+            run_name="run_bad_mode",
+            commandagent_bin=ca_bin,
+            execution_mode="bogus",
+        )
+
+
 # ===========================================================================
 # Issue #21: `swebench_eval.py analyze` over repeated, partial and split runs
 # ===========================================================================

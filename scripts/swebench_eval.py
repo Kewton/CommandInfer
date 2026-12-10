@@ -27,8 +27,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.swebench_task_runner import (  # noqa: E402
+    DEFAULT_EXECUTION_MODE,
     DEFAULT_PLATFORM,
     DOCKER_BATCH_LABEL,
+    EXECUTION_MODES,
     MANAGED_BY_LABEL,
     derive_swebench_image,
 )
@@ -55,23 +57,37 @@ def render_config_toml(
     context_budget: int = 65536,
     num_predict: int = 16384,
     chat_timeout_secs: int = 600,
+    planner_model: str | None = None,
+    planner_provider: str | None = None,
+    step_wall_clock_cap_secs: int | None = None,
 ) -> str:
     """Render a CommandAgent config.toml preset referencing COMMANDINFER_* env vars."""
-    return (
-        f"[preset.{preset}]\n"
-        'provider = "openai-compatible"\n'
-        'base_url = "${COMMANDINFER_BASE_URL}"\n'
-        'api_key_env = "COMMANDINFER_API_KEY"\n'
-        'model = "${COMMANDINFER_MODEL}"\n'
-        f"context_budget = {int(context_budget)}\n"
-        'api = "chat_completions"\n'
-        'tool_protocol = "native"\n'
-        'stream = "on"\n'
-        "classifier_disable_thinking = true\n"
-        "compatible_reasoning_replay = true\n"
-        f"num_predict = {int(num_predict)}\n"
-        f"chat_timeout_secs = {int(chat_timeout_secs)}\n"
+    lines = [
+        f"[preset.{preset}]",
+        'provider = "openai-compatible"',
+        'base_url = "${COMMANDINFER_BASE_URL}"',
+        'api_key_env = "COMMANDINFER_API_KEY"',
+        'model = "${COMMANDINFER_MODEL}"',
+    ]
+    if planner_provider:
+        lines.append(f'planner_provider = "{planner_provider}"')
+    if planner_model:
+        lines.append(f'planner_model = "{planner_model}"')
+    lines.extend(
+        [
+            f"context_budget = {int(context_budget)}",
+            'api = "chat_completions"',
+            'tool_protocol = "native"',
+            'stream = "on"',
+            "classifier_disable_thinking = true",
+            "compatible_reasoning_replay = true",
+            f"num_predict = {int(num_predict)}",
+            f"chat_timeout_secs = {int(chat_timeout_secs)}",
+        ]
     )
+    if step_wall_clock_cap_secs is not None:
+        lines.append(f"step_wall_clock_cap_secs = {int(step_wall_clock_cap_secs)}")
+    return "\n".join(lines) + "\n"
 
 
 PROMPT_STYLES = ("minimal", "thorough")
@@ -191,6 +207,9 @@ def prepare_run(
     num_predict: int = 16384,
     max_iterations: int = 40,
     chat_timeout_secs: int = 600,
+    execution_mode: str = DEFAULT_EXECUTION_MODE,
+    planner_model: str | None = None,
+    step_wall_clock_cap_secs: int | None = None,
     reasoning_effort: str | None = None,
     task_timeout: float = 1800.0,
     docker_platform: str = DEFAULT_PLATFORM,
@@ -198,6 +217,7 @@ def prepare_run(
     docker_cpus: float | None = None,
     docker_memory: str | None = None,
     isolate_network: bool = False,
+    allow_local_upstream: bool = False,
     proxy_image: str | None = None,
     instance_ids: Sequence[str] | None = None,
     limit: int | None = None,
@@ -216,6 +236,10 @@ def prepare_run(
     """Generate prompts, config.toml, and a ``commandinfer batch`` tasks.jsonl manifest."""
     if mode not in ("host", "docker"):
         raise ValueError(f"Invalid mode {mode!r}; choose 'host' or 'docker'")
+    if execution_mode not in EXECUTION_MODES:
+        raise ValueError(
+            f"Invalid execution_mode {execution_mode!r}; choose one of {EXECUTION_MODES}"
+        )
     if prompt_style not in PROMPT_STYLES:
         raise ValueError(
             f"Invalid prompt_style {prompt_style!r}; choose one of {PROMPT_STYLES}"
@@ -303,6 +327,12 @@ def prepare_run(
         samples_patches_dir.mkdir(parents=True, exist_ok=True)
     tasks_path.parent.mkdir(parents=True, exist_ok=True)
 
+    effective_planner_model = planner_model or (
+        "${COMMANDINFER_MODEL}" if execution_mode != DEFAULT_EXECUTION_MODE else None
+    )
+    effective_planner_provider = (
+        "openai-compatible" if effective_planner_model is not None else None
+    )
     config_toml_path = configs_dir / f"{run_name}.config.toml"
     config_toml_path.write_text(
         render_config_toml(
@@ -310,6 +340,9 @@ def prepare_run(
             context_budget=context_budget,
             num_predict=num_predict,
             chat_timeout_secs=chat_timeout_secs,
+            planner_model=effective_planner_model,
+            planner_provider=effective_planner_provider,
+            step_wall_clock_cap_secs=step_wall_clock_cap_secs,
         ),
         encoding="utf-8",
     )
@@ -381,6 +414,8 @@ def prepare_run(
                 "--chat-timeout-secs",
                 str(chat_timeout_secs),
             ]
+            if execution_mode != DEFAULT_EXECUTION_MODE:
+                cmd.extend(["--execution-mode", execution_mode])
 
             task_cwd = str(eval_root)
             if mode == "docker":
@@ -401,6 +436,8 @@ def prepare_run(
                     cmd.extend(["--docker-memory", docker_memory])
                 if isolate_network:
                     cmd.append("--isolate-network")
+                    if allow_local_upstream:
+                        cmd.append("--allow-local-upstream")
                     if proxy_image:
                         cmd.extend(["--proxy-image", proxy_image])
                 if mount_worktree and worktrees_dir is not None:
@@ -454,6 +491,7 @@ def prepare_run(
     info: dict[str, Any] = {
         "mode": mode,
         "run_name": run_name,
+        "execution_mode": execution_mode,
         "isolate_network": isolate_network,
         "prompt_style": prompt_style,
         "samples": samples,
@@ -953,6 +991,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--max-iterations", type=int, default=40)
     p_prep.add_argument("--chat-timeout-secs", type=int, default=600)
     p_prep.add_argument(
+        "--execution-mode",
+        choices=EXECUTION_MODES,
+        default=DEFAULT_EXECUTION_MODE,
+        help=(
+            "CommandAgent action mode: 'prompt' (default minimal-loop), "
+            "'plan-run' (StepPlan), or 'ultra-plan-run' (UltraPlan planner + execution)."
+        ),
+    )
+    p_prep.add_argument(
+        "--planner-model",
+        default=None,
+        help="Optional planner_model written into config.toml (defaults to ${COMMANDINFER_MODEL} for plan modes).",
+    )
+    p_prep.add_argument(
+        "--step-wall-clock-cap-secs",
+        type=int,
+        default=None,
+        help="Optional step_wall_clock_cap_secs written into config.toml.",
+    )
+    p_prep.add_argument(
         "--reasoning-effort",
         default=None,
         help="Optional COMMANDAGENT_COMPATIBLE_REASONING_EFFORT value (e.g. medium for Qwen3.8, high for Qwen4).",
@@ -969,6 +1027,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Enable kernel-level outbound network isolation (--internal Docker network + "
             "single-endpoint vLLM proxy sidecar) for --mode docker tasks."
         ),
+    )
+    p_prep.add_argument(
+        "--allow-local-upstream",
+        action="store_true",
+        help="Allow loopback/host.docker.internal upstream in isolated proxy sidecar (for local oMLX/Ollama testing).",
     )
     p_prep.add_argument(
         "--proxy-image",
@@ -1308,6 +1371,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             num_predict=args.num_predict,
             max_iterations=args.max_iterations,
             chat_timeout_secs=args.chat_timeout_secs,
+            execution_mode=args.execution_mode,
+            planner_model=args.planner_model,
+            step_wall_clock_cap_secs=args.step_wall_clock_cap_secs,
             reasoning_effort=args.reasoning_effort,
             task_timeout=args.task_timeout,
             docker_platform=args.docker_platform,
@@ -1315,6 +1381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             docker_cpus=args.docker_cpus,
             docker_memory=args.docker_memory,
             isolate_network=args.isolate_network,
+            allow_local_upstream=args.allow_local_upstream,
             proxy_image=args.proxy_image,
             instance_ids=_parse_csv_ids(args.instance_ids),
             limit=args.limit,
