@@ -83,6 +83,11 @@ THOROUGH_EXTRA_INSTRUCTIONS = (
     "- Verify your fix end-to-end through the public API or CLI entry point described in the issue "
     "(including exact return values, stdout/stderr output, and exceptions), not only internal helper functions.\n"
 )
+# Statement about the environment (Issue #23), not advice on how to work.
+NETWORK_NOTICE_LINE = (
+    "- This environment has no network access. Do not try `curl`, `wget`, `pip download`, "
+    "`git fetch` or `git clone`; work only with the files in this repository.\n"
+)
 
 
 def build_issue_prompt(
@@ -90,8 +95,14 @@ def build_issue_prompt(
     *,
     mode: str = "host",
     prompt_style: str = DEFAULT_PROMPT_STYLE,
+    network_notice: bool = False,
 ) -> str:
-    """Build a leakage-free SWE-bench problem prompt from a dataset record."""
+    """Build a leakage-free SWE-bench problem prompt from a dataset record.
+
+    ``network_notice`` adds :data:`NETWORK_NOTICE_LINE` right after the environment
+    hint (after the explore line in host mode); off by default so the prompt is
+    byte-identical to earlier runs.
+    """
     if prompt_style not in PROMPT_STYLES:
         raise ValueError(
             f"Invalid prompt_style {prompt_style!r}; choose one of {PROMPT_STYLES}"
@@ -103,11 +114,13 @@ def build_issue_prompt(
         else ""
     )
     extra_instructions = THOROUGH_EXTRA_INSTRUCTIONS if prompt_style == "thorough" else ""
+    net_line = NETWORK_NOTICE_LINE if network_notice else ""
     return (
         "You are fixing a real bug/issue in this repository.\n"
         "Instructions:\n"
         "- Explore the repository to locate the root cause and all affected files.\n"
         f"{env_hint}"
+        f"{net_line}"
         f"{extra_instructions}"
         "- Apply minimal, accurate edits directly to the working tree to resolve the issue.\n"
         "- Do NOT run `git commit` or `git reset`; leave your final changes as unstaged modifications in the working tree.\n"
@@ -199,6 +212,7 @@ def prepare_run(
     verify_clean_worktrees: bool = True,
     extra_commandagent_args: Sequence[str] = (),
     retry_empty_patch: int = 0,
+    network_notice: bool = False,
 ) -> dict[str, Any]:
     """Generate prompts, config.toml, and a ``commandinfer batch`` tasks.jsonl manifest."""
     if mode not in ("host", "docker"):
@@ -247,6 +261,13 @@ def prepare_run(
         raise ValueError("--isolate-network is only supported with --mode docker")
     if mode == "docker" and mount_worktree and worktrees_dir is None:
         raise ValueError("--worktrees-dir is required when --mount-worktree is set")
+    if network_notice and not (isolate_network or "--offline" in extra_commandagent_args):
+        # The notice states a fact about the environment, so it must be true: either the
+        # container has no route out (--isolate-network) or CommandAgent runs --offline.
+        raise ValueError(
+            "--network-notice tells the model the network is unavailable; it requires "
+            "--isolate-network (docker) or --extra-arg=--offline (docker or host)"
+        )
 
     items = load_dataset_items(dataset_path, instance_ids=instance_ids, limit=limit)
 
@@ -258,6 +279,9 @@ def prepare_run(
             if style == DEFAULT_PROMPT_STYLE
             else f"prompts_{mode}_{style}"
         )
+        if network_notice:
+            # Separate cache so baseline prompts are never reused or overwritten.
+            name += "_netnotice"
         d = eval_root / "datasets" / name
         d.mkdir(parents=True, exist_ok=True)
         return d
@@ -317,7 +341,9 @@ def prepare_run(
             prompt_file = style_prompts_dir / f"{iid}.txt"
             if overwrite_prompts or not prompt_file.exists():
                 prompt_file.write_text(
-                    build_issue_prompt(item, mode=mode, prompt_style=style_k),
+                    build_issue_prompt(
+                        item, mode=mode, prompt_style=style_k, network_notice=network_notice
+                    ),
                     encoding="utf-8",
                 )
 
@@ -432,6 +458,7 @@ def prepare_run(
         "isolate_network": isolate_network,
         "prompt_style": prompt_style,
         "samples": samples,
+        "network_notice": network_notice,
         "retry_empty_patch": retry_empty_patch,
         "instance_count": len(items),
         "task_count": len(tasks),
@@ -980,6 +1007,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_prep.add_argument(
+        "--network-notice",
+        action="store_true",
+        help=(
+            "Add one prompt line saying the environment has no network access (default: off). "
+            "Requires --isolate-network or --extra-arg=--offline so the statement is true. "
+            "Prompts go to a separate prompts_<mode>[_<style>]_netnotice directory. A prompt "
+            "change: runs with and without it are not strictly comparable for small differences."
+        ),
+    )
+    p_prep.add_argument(
         "--samples",
         type=int,
         default=1,
@@ -1225,6 +1262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tasks_out=args.tasks_out,
             overwrite_prompts=args.overwrite_prompts,
             prompt_style=args.prompt_style,
+            network_notice=args.network_notice,
             samples=args.samples,
             sample_prompt_styles=_parse_csv_ids(args.sample_prompt_styles),
             sample_reasoning_efforts=_parse_csv_ids(args.sample_reasoning_efforts),
