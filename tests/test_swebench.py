@@ -1875,3 +1875,178 @@ def test_analyze_reports_retried_and_recovered_counts(tmp_path: Path) -> None:
     assert "## Empty-patch retries" in md
     assert "| retry | 1 | 3 | 3 | 2 | 1 | 1 | no_model_call 1 |" in md
     assert "| plain |" not in md.split("## Empty-patch retries")[1].split("## Isolation audit")[0]
+
+
+# ---------------------------------------------------------------------------
+# Issue #23: `--network-notice`
+# ---------------------------------------------------------------------------
+
+_NET_ITEM = {
+    "instance_id": "django__django-10097",
+    "repo": "django/django",
+    "base_commit": "abc123",
+    "problem_statement": "Fix URLValidator regex.",
+}
+_NET_ENV_HINT = (
+    "- You are running inside the repository's preconfigured test environment (`conda testbed` on PATH). "
+    "Run targeted tests to verify your diagnosis and fix.\n"
+)
+_NET_THOROUGH = (
+    "- Before finalizing, search the repository for sibling implementations, parallel code paths, "
+    "or other files handling the same construct so you do not fix only one of multiple affected locations.\n"
+    "- Verify your fix end-to-end through the public API or CLI entry point described in the issue "
+    "(including exact return values, stdout/stderr output, and exceptions), not only internal helper functions.\n"
+)
+_NET_LINE = (
+    "- This environment has no network access. Do not try `curl`, `wget`, `pip download`, "
+    "`git fetch` or `git clone`; work only with the files in this repository.\n"
+)
+
+
+def _expected_prompt(mode: str, style: str, notice: bool) -> str:
+    # Literal copy of the pre-#23 prompt, with the notice slotted in after the env hint.
+    return (
+        "You are fixing a real bug/issue in this repository.\n"
+        "Instructions:\n"
+        "- Explore the repository to locate the root cause and all affected files.\n"
+        + (_NET_ENV_HINT if mode == "docker" else "")
+        + (_NET_LINE if notice else "")
+        + (_NET_THOROUGH if style == "thorough" else "")
+        + "- Apply minimal, accurate edits directly to the working tree to resolve the issue.\n"
+        "- Do NOT run `git commit` or `git reset`; leave your final changes as unstaged modifications in the working tree.\n"
+        "- Do NOT edit files outside this repository.\n\n"
+        "Repository: django/django\n"
+        "Base commit: abc123\n\n"
+        "Issue description:\n"
+        "Fix URLValidator regex.\n"
+    )
+
+
+@pytest.mark.parametrize("mode", ["docker", "host"])
+@pytest.mark.parametrize("style", ["minimal", "thorough"])
+def test_network_notice_default_prompt_is_byte_identical(mode: str, style: str) -> None:
+    # AC 1
+    got = swebench_eval.build_issue_prompt(_NET_ITEM, mode=mode, prompt_style=style)
+    assert got == _expected_prompt(mode, style, notice=False)
+    assert "network" not in got
+
+
+@pytest.mark.parametrize("mode", ["docker", "host"])
+@pytest.mark.parametrize("style", ["minimal", "thorough"])
+def test_network_notice_line_position(mode: str, style: str) -> None:
+    # AC 2
+    got = swebench_eval.build_issue_prompt(_NET_ITEM, mode=mode, prompt_style=style, network_notice=True)
+    assert got == _expected_prompt(mode, style, notice=True)
+    assert got.count(_NET_LINE) == 1
+    lines = got.splitlines()
+    i = lines.index(_NET_LINE.rstrip("\n"))
+    prev = lines[i - 1]
+    if mode == "docker":
+        assert prev == _NET_ENV_HINT.rstrip("\n")
+    else:
+        assert prev.startswith("- Explore the repository")
+    assert lines[i + 1].startswith("- Before finalizing" if style == "thorough" else "- Apply minimal")
+
+
+def test_prepare_network_notice_uses_separate_prompt_cache_and_records_flag(tmp_path: Path) -> None:
+    # AC 3 + AC 4
+    dataset = tmp_path / "ds.jsonl"
+    dataset.write_text(json.dumps(_NET_ITEM) + "\n", encoding="utf-8")
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    eval_root = tmp_path / "er"
+    common = {"dataset_path": dataset, "mode": "docker", "eval_root": eval_root, "commandagent_bin": ca_bin}
+    iid = _NET_ITEM["instance_id"]
+
+    base = swebench_eval.prepare_run(run_name="base", isolate_network=True, **common)
+    assert base["network_notice"] is False
+    base_file = Path(base["prompts_dir"]) / f"{iid}.txt"
+    base_text = base_file.read_text(encoding="utf-8")
+    assert _NET_LINE not in base_text
+
+    for style, dirname in (("minimal", "prompts_docker_netnotice"), ("thorough", "prompts_docker_thorough_netnotice")):
+        info = swebench_eval.prepare_run(
+            run_name=f"net_{style}",
+            isolate_network=True,
+            network_notice=True,
+            prompt_style=style,
+            overwrite_prompts=True,
+            **common,
+        )
+        assert info["network_notice"] is True
+        assert Path(info["prompts_dir"]).name == dirname
+        text = (Path(info["prompts_dir"]) / f"{iid}.txt").read_text(encoding="utf-8")
+        assert text.count(_NET_LINE) == 1
+        task = batch.load_batch_tasks(Path(info["tasks_path"]))[0]
+        assert str(Path(info["prompts_dir"]) / f"{iid}.txt") in task.cmd
+
+    # Baseline cache neither reused nor overwritten (even with --overwrite-prompts above).
+    assert base_file.read_text(encoding="utf-8") == base_text
+    # A later baseline run still gets the baseline prompt.
+    again = swebench_eval.prepare_run(run_name="base2", isolate_network=True, **common)
+    assert (Path(again["prompts_dir"]) / f"{iid}.txt").read_text(encoding="utf-8") == base_text
+
+    # --extra-arg=--offline also satisfies the requirement (docker without isolation, and host).
+    off = swebench_eval.prepare_run(
+        run_name="off", network_notice=True, extra_commandagent_args=["--offline"], **common
+    )
+    assert off["network_notice"] is True
+    wts = tmp_path / "wts"
+    (wts / iid).mkdir(parents=True)
+    host = swebench_eval.prepare_run(
+        dataset_path=dataset,
+        mode="host",
+        eval_root=eval_root,
+        commandagent_bin=ca_bin,
+        run_name="host_off",
+        worktrees_dir=wts,
+        verify_clean_worktrees=False,
+        network_notice=True,
+        extra_commandagent_args=["--offline"],
+    )
+    assert Path(host["prompts_dir"]).name == "prompts_host_netnotice"
+
+
+def test_prepare_network_notice_requires_isolation_or_offline(tmp_path: Path) -> None:
+    dataset = tmp_path / "ds.jsonl"
+    dataset.write_text(json.dumps(_NET_ITEM) + "\n", encoding="utf-8")
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    with pytest.raises(ValueError, match="--network-notice"):
+        swebench_eval.prepare_run(
+            dataset_path=dataset,
+            mode="docker",
+            eval_root=tmp_path / "er",
+            run_name="bad",
+            commandagent_bin=ca_bin,
+            network_notice=True,
+        )
+    assert not (tmp_path / "er" / "datasets").exists()
+
+
+def test_prepare_cli_network_notice_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    dataset = tmp_path / "ds.jsonl"
+    dataset.write_text(json.dumps(_NET_ITEM) + "\n", encoding="utf-8")
+    ca_bin = tmp_path / "commandagent"
+    ca_bin.write_bytes(b"\x7fELF")
+    rc = swebench_eval.main(
+        [
+            "prepare",
+            "--dataset",
+            str(dataset),
+            "--mode",
+            "docker",
+            "--eval-root",
+            str(tmp_path / "er"),
+            "--run-name",
+            "cli",
+            "--commandagent-bin",
+            str(ca_bin),
+            "--isolate-network",
+            "--network-notice",
+        ]
+    )
+    assert rc == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["network_notice"] is True
+    assert Path(info["prompts_dir"]).name == "prompts_docker_netnotice"

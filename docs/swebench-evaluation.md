@@ -125,6 +125,8 @@ python3 scripts/swebench_eval.py prepare \
 >
 > **補足（タスクプロンプト拡張 `--prompt-style`）**: 既定の `--prompt-style minimal`（従来の 6 行ベースライン）に加え、オプトインの `--prompt-style thorough` を指定すると、汎用的な 2 項目の確認指針（リポジトリ内の類似実装・別経路の横断検索、および公開 API / CLI エントリポイントの戻り値・標準出力・例外までのエンドツーエンド検証）が追加されます。プロンプトファイルは `datasets/prompts_<mode>_thorough/` へ分離出力されるため、従来の `minimal` ベースライン資産を上書きしません。
 
+> **補足（ネットワーク不可の明示 `--network-notice`）**: オプトインの `--network-notice` を付けると、環境ヒントの直後（Host モードでは探索指示の直後）に「この環境はネットワークに接続できない。`curl`・`wget`・`pip download`・`git fetch`・`git clone` を試さず、リポジトリ内のファイルだけで作業する」という 1 行を加えます。作業の進め方の助言ではなく環境についての事実なので、それが真になる `--isolate-network` か `--extra-arg=--offline` のどちらかが必要です（どちらもなければエラー終了。Host モードでは `--extra-arg=--offline` が必要）。プロンプトは `datasets/prompts_<mode>[_<style>]_netnotice/` に分けて出力し、ベースラインのキャッシュを再利用も上書きもしません。`prepare` の出力 JSON に `network_notice` を記録します。既定は計測が済むまでオフです。効果は解決数ではなく `analyze` の `events.jsonl` 集計（`curl`/`wget` を試みた軌跡数と試行数、`--offline` 拒否で終わった Run 数。基準は 100 問あたり 13.75 / 18 / 0.75）で判断し、この行の有無が混ざる比較ではプロンプトが違うことを明記してください（Issue #23）。
+
 #### Host モード（比較用ベースライン）
 
 ```bash
