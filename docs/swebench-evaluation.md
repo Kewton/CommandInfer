@@ -270,6 +270,29 @@ python3 scripts/swebench_eval.py compare \
   --run "Q3.8+Q4 Ensemble=$EVAL_ROOT/batch_q38_40,$EVAL_ROOT/batch_q4_40,$EVAL_ROOT/batch_q38_60:$EVAL_ROOT/eval_results/ens3.json:$EVAL_ROOT/patches_ensemble_3"
 ```
 
+### 5.4 反復 Run の分析（`analyze`）
+
+単発 Run の合計は揺れが大きく（100 問 × 4 Run で 29 問が Run ごとに結果が変わる）、2〜3 問の差は見えません。`analyze` は同じタスク集合を複数回実行した Run をまとめて読み、次を Markdown（`--json` で JSON、`--json-out` でファイルにも保存）で出力します。
+
+1. **タスク別の成功回数**: 各タスクが N Run 中 k 回解決された表と、k の分布（flaky = 0 < k < N）。
+2. **対応比較**（`--compare A:B`、Run ラベルまたは `group` タグ）: 両側で**完了した**タスクだけを比較し、分母と除外数を表示します。どちらかが未完了なら冒頭に明示します。1 対 1 は McNemar 正確検定、グループ対グループは同じタスクの反復を 1 つの表に混ぜず、タスク単位の平均解決率の差に対する符号検定と並べ替え検定を出します（Run 数が同じなら指定順で組にした 1 対 1 の McNemar も併記）。
+3. **部分分母**（`--exclude-ids FILE`、複数可）: 指定タスクを除いた数値を全体の数値と並べて出します（統合はしません）。
+
+Run の入力は `--run`（繰り返し可）または `--manifest`（JSON）で与えます。途中で止めて別バッチで再実行した Run は `batch=` を繰り返して 1 つの Run として合算します。各タスクは状態が `ok` / `failed` / `timeout` のときだけ「完了」とし、未着手・中断は未解決に数えません。
+
+```bash
+L=logs/run_evaluation
+python3 scripts/swebench_eval.py analyze \
+  --dataset "$EVAL_ROOT/datasets/tasks_100_seed42.jsonl" \
+  --run "label=A1,group=A,batch=$EVAL_ROOT/batch_a1,runs=$EVAL_ROOT/runs_a1,eval=$EVAL_ROOT/eval_results/a1.json,reports=$L/a1" \
+  --run "label=B1,group=B,batch=$EVAL_ROOT/batch_b1,batch=$EVAL_ROOT/batch_b1_part2,runs=$EVAL_ROOT/runs_b1,eval=$EVAL_ROOT/eval_results/b1_merged.json,reports=$L/b1_merged" \
+  --run "label=A2,group=A,..." --run "label=B2,group=B,..." \
+  --compare A1:B1 --compare A:B \
+  --exclude-ids hard3.txt --exclude-ids hard6.txt
+```
+
+`--manifest` の形式: `{"runs": [{"label": "A1", "group": "A", "batch_dirs": ["..."], "runs_dir": "...", "eval_json": "...", "reports_dir": "..."}]}`（相対パスはマニフェストの場所が基準）。バッチの所要時間・コスト・vLLM カウンタ・プロキシの `403` 拒否数と上流エラー数は全バッチを合算します。`runs_dir`（`events.jsonl`）と `reports_dir`（`logs/run_evaluation/<run_id>`）は停止要因の集計と隔離監査（Issue #21 Part 2）で使います。ゴールドパッチは読みません。
+
 ---
 
 ## 6. トラブルシューティング

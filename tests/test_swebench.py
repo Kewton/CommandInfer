@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 import batch
-from scripts import swebench_eval, swebench_task_runner, vllm_proxy
+from scripts import swebench_analyze, swebench_eval, swebench_task_runner, vllm_proxy
 
 
 def test_derive_swebench_image_and_container_name() -> None:
@@ -1018,3 +1018,301 @@ def test_swebench_eval_prompt_style_minimal_vs_thorough(tmp_path: Path) -> None:
             prompt_style="unknown",
         )
 
+
+# ===========================================================================
+# Issue #21: `swebench_eval.py analyze` over repeated, partial and split runs
+# ===========================================================================
+
+TASKS = [f"repo__repo-{i}" for i in range(1, 9)]
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def _summary(*, wall: float, cost: float, hit: float, query: float, acc: float, draft: float, gen: int) -> dict[str, Any]:
+    return {
+        "wall_s": wall,
+        "estimated_cost_usd": cost,
+        "stop_reason": "completed",
+        "vllm_metrics": {
+            "available": True,
+            "apc_cache_hit_tokens": hit,
+            "apc_cache_query_tokens": query,
+            "spec_decode_accepted_tokens": acc,
+            "spec_decode_draft_tokens": draft,
+            "prompt_tokens": int(query),
+            "generation_tokens": gen,
+            "num_preemptions": 0,
+        },
+        "docker_cleanup": {"unstopped_containers": 0, "leftover_networks": []},
+    }
+
+
+def _make_batch(
+    bdir: Path,
+    statuses: dict[str, str],
+    *,
+    ended: str = "2026-12-09T10:00:00+00:00",
+    summary: dict[str, Any] | None = None,
+    proxy_lines: list[str] | None = None,
+) -> Path:
+    _write_jsonl(
+        bdir / "results.jsonl",
+        [{"id": iid, "status": st, "exit_code": 0 if st == "ok" else 1, "ended_at": ended} for iid, st in statuses.items()],
+    )
+    (bdir / "summary.json").write_text(
+        json.dumps(summary or _summary(wall=60, cost=1.0, hit=90, query=100, acc=5, draft=10, gen=600)),
+        encoding="utf-8",
+    )
+    (bdir / "logs").mkdir(parents=True, exist_ok=True)
+    (bdir / "logs" / "vllm_proxy.stderr.log").write_text("\n".join(proxy_lines or []) + "\n", encoding="utf-8")
+    return bdir
+
+
+def _make_eval(path: Path, *, submitted: list[str], resolved: list[str], empty: list[str] = ()) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                "submitted_ids": list(submitted),
+                "resolved_ids": list(resolved),
+                "empty_patch_ids": list(empty),
+                "error_ids": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _simple_run(tmp: Path, label: str, resolved: list[str], *, finished: list[str] = TASKS, group: str | None = None) -> str:
+    bdir = _make_batch(tmp / f"batch_{label}", {t: "ok" for t in finished})
+    ev = _make_eval(tmp / f"eval_{label}.json", submitted=TASKS, resolved=resolved)
+    spec = f"label={label},batch={bdir},eval={ev}"
+    return spec + (f",group={group}" if group else "")
+
+
+# ---------------------------------------------------------------------------
+# AC 1: per-task distribution and flaky set
+# ---------------------------------------------------------------------------
+
+
+def test_analyze_four_runs_distribution_and_flaky_set(tmp_path: Path) -> None:
+    t = TASKS
+    resolved = {
+        "r1": [t[0], t[1], t[2], t[3]],
+        "r2": [t[0], t[1], t[2], t[4]],
+        "r3": [t[0], t[1], t[5]],
+        "r4": [t[0], t[2]],
+    }
+    specs = [swebench_analyze.parse_run_spec(_simple_run(tmp_path, lb, res)) for lb, res in resolved.items()]
+    report = swebench_analyze.analyze(specs)
+
+    dist = report["distribution"]["full"]
+    # t0: 4, t1: 3, t2: 3, t3/t4/t5: 1, t6/t7: 0
+    assert dist["k_counts"] == {"4": 1, "3": 2, "2": 0, "1": 3, "0": 2}
+    assert dist["flaky_ids"] == sorted([t[1], t[2], t[3], t[4], t[5]])
+    assert dist["union_resolved"] == 6
+    assert dist["mean_resolved_per_run"] == 3.25
+    row = next(r for r in report["per_task"] if r["instance_id"] == t[1])
+    assert (row["k"], row["n"]) == (3, 4)
+    assert report["notices"] == []
+
+    md = swebench_analyze.format_analysis_markdown(report)
+    assert "| 4 of 4 | 1 |" in md
+    assert "| flaky (0 < k < N) | 5 |" in md
+    assert "11 repeats" in md
+
+
+# ---------------------------------------------------------------------------
+# AC 2: complete vs partial run
+# ---------------------------------------------------------------------------
+
+
+def test_analyze_compare_complete_vs_partial_uses_shared_finished_tasks(tmp_path: Path) -> None:
+    t = TASKS
+    full = _simple_run(tmp_path, "full", [t[0], t[1], t[2], t[3], t[4], t[5]])
+    # Partial run: stopped after 4 tasks (one aborted, three unstarted). The eval JSON was built from
+    # all 8 submitted ids, so the unstarted tasks show up as unresolved there.
+    bdir = _make_batch(
+        tmp_path / "batch_part",
+        {t[0]: "ok", t[1]: "ok", t[2]: "failed", t[3]: "ok", t[4]: "aborted"},
+    )
+    ev = _make_eval(tmp_path / "eval_part.json", submitted=TASKS, resolved=[t[0], t[1], t[3]], empty=t[4:])
+    part = f"label=part,batch={bdir},eval={ev}"
+
+    report = swebench_analyze.analyze(
+        [swebench_analyze.parse_run_spec(full), swebench_analyze.parse_run_spec(part)],
+        compares=["full:part"],
+    )
+    c = report["comparisons"][0]["by_subset"]["full"]
+    assert c["method"] == "mcnemar_exact"
+    assert c["shared_finished_tasks"] == 4
+    assert c["dropped_unfinished_tasks"] == 4
+    assert (c["a_resolved"], c["b_resolved"]) == (4, 3)
+    assert (c["only_a"], c["only_b"]) == (1, 0)
+    assert c["incomplete_runs"] == ["part"]
+
+    part_fig = next(r for r in report["runs"] if r["label"] == "part")["figures"]["full"]
+    assert part_fig == {
+        "tasks": 8,
+        "finished": 4,
+        "unfinished": 4,
+        "resolved": 3,
+        "resolved_rate_of_finished": 0.75,
+        "empty_patches": 0,
+    }
+    md = swebench_analyze.format_analysis_markdown(report)
+    head = md.split("## Runs")[0]
+    assert "Incomplete runs" in head and "part finished 4 of 8" in head
+    assert "**Incomplete:** part" in md
+    assert "| full | 4 of 8 | 4 | 4 | 3 |" in md
+
+
+# ---------------------------------------------------------------------------
+# AC 3: one run split over two batch directories == same data in one
+# ---------------------------------------------------------------------------
+
+
+def test_analyze_split_batches_match_single_batch(tmp_path: Path) -> None:
+    t = TASKS
+    proxy_1 = [
+        "[vllm_proxy] OK 200 method=POST path=/v1/chat/completions sse=true ms=10",
+        "[vllm_proxy] REJECT 403 method=GET path=/admin",
+        '[vllm_proxy] "GET /admin HTTP/1.1" 403 -',
+        "[vllm_proxy] UPSTREAM_TIMEOUT phase=response ms=3000 reused=true method=POST path=/v1/kev/score_spans",
+    ]
+    proxy_2 = [
+        "[vllm_proxy] UPSTREAM_ERROR phase=stream ms=95000 reused=false method=POST path=/v1/chat/completions",
+        "[vllm_proxy] REJECT 403 reason=host method=POST path=/v1/chat/completions",
+    ]
+    s1 = _summary(wall=100, cost=1.0, hit=80, query=100, acc=30, draft=60, gen=1000)
+    s2 = _summary(wall=50, cost=0.5, hit=45, query=50, acc=10, draft=40, gen=500)
+    part1 = {t[0]: "ok", t[1]: "failed", t[2]: "aborted", t[3]: "ok", t[4]: "aborted"}
+    part2 = {t[2]: "ok", t[4]: "failed", t[5]: "ok", t[6]: "ok", t[7]: "failed"}
+    b1 = _make_batch(tmp_path / "b1", part1, ended="2026-12-09T10:00:00+00:00", summary=s1, proxy_lines=proxy_1)
+    b2 = _make_batch(tmp_path / "b2", part2, ended="2026-12-09T12:00:00+00:00", summary=s2, proxy_lines=proxy_2)
+
+    # Same data as a single batch directory: final rows only, summed counters, concatenated proxy log.
+    merged = {**{k: v for k, v in part1.items() if v != "aborted"}, **part2}
+    s_one = _summary(wall=150, cost=1.5, hit=125, query=150, acc=40, draft=100, gen=1500)
+    one = _make_batch(tmp_path / "one", merged, summary=s_one, proxy_lines=proxy_1 + proxy_2)
+
+    ev = _make_eval(tmp_path / "eval.json", submitted=TASKS, resolved=[t[0], t[2], t[5]], empty=[t[7]])
+    split_spec = swebench_analyze.parse_run_spec(f"label=split,batch={b1},batch={b2},eval={ev}")
+    one_spec = swebench_analyze.parse_run_spec(f"label=one,batch={one},eval={ev}")
+    report = swebench_analyze.analyze([split_spec, one_spec], compares=["split:one"])
+    split, single = report["runs"]
+
+    assert split["reran_ids"] == sorted([t[2], t[4]])
+    assert split["status_counts"] == single["status_counts"] == {"ok": 5, "failed": 3}
+    assert split["figures"] == single["figures"]
+    assert split["figures"]["full"]["finished"] == 8
+    assert report["notices"] == []
+
+    keys = ["wall_s", "estimated_cost_usd", "apc_hit_rate", "mtp_acceptance_rate", "effective_output_tps", "generation_tokens"]
+    assert {k: split["batch_metrics"][k] for k in keys} == {k: single["batch_metrics"][k] for k in keys}
+    assert split["batch_metrics"]["apc_hit_rate"] == round(125 / 150, 4)
+    assert split["batch_metrics"]["effective_output_tps"] == 10.0
+
+    iso_split = split["proxy"]
+    iso_one = single["proxy"]
+    for key in ("proxy_rejected_403", "proxy_upstream_error", "proxy_upstream_timeout", "proxy_upstream_error_kev_lane"):
+        assert iso_split[key] == iso_one[key]
+    assert (iso_split["proxy_rejected_403"], iso_split["proxy_upstream_error"], iso_split["proxy_upstream_timeout"]) == (2, 1, 1)
+    assert iso_split["proxy_logs"] == 2
+
+    c = report["comparisons"][0]["by_subset"]["full"]
+    assert (c["shared_finished_tasks"], c["only_a"], c["only_b"]) == (8, 0, 0)
+
+
+
+
+# ---------------------------------------------------------------------------
+# AC 5: --exclude-ids prints full and reduced figures side by side
+# ---------------------------------------------------------------------------
+
+
+def test_analyze_exclude_ids_shows_full_and_reduced_side_by_side(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    t = TASKS
+    a = _simple_run(tmp_path, "a", [t[0], t[1], t[2]], group="ga")
+    b = _simple_run(tmp_path, "b", [t[0], t[3]], group="gb")
+    excl = tmp_path / "hard.txt"
+    excl.write_text(f"# gold-coupled tasks\n{t[2]}\n{t[3]}  # comment\n\n", encoding="utf-8")
+
+    rc = swebench_eval.main(
+        ["analyze", "--run", a, "--run", b, "--compare", "a:b", "--exclude-ids", str(excl), "--per-task", "none"]
+    )
+    assert rc == 0
+    md = capsys.readouterr().out
+    assert "Resolved / finished (full, 8) | Resolved / finished (excl:hard.txt, 6)" in md
+    assert "| a | ga | 1 | 3 / 8 | 2 / 6 |" in md
+    assert "| b | gb | 1 | 2 / 8 | 1 / 6 |" in md
+    assert "| full | 8 of 8 | 0 | 3 | 2 |" in md
+    assert "| excl:hard.txt | 6 of 6 | 0 | 2 | 1 |" in md
+
+    report = swebench_analyze.analyze(
+        [swebench_analyze.parse_run_spec(a), swebench_analyze.parse_run_spec(b)], exclude_files=[excl]
+    )
+    assert [s["tasks"] for s in report["subsets"]] == [8, 6]
+    assert report["distribution"]["full"]["flaky_count"] == 3
+    assert report["distribution"]["excl:hard.txt"]["flaky_count"] == 1
+
+
+
+
+# ---------------------------------------------------------------------------
+# Statistics, group comparison, input handling
+# ---------------------------------------------------------------------------
+
+
+def test_mcnemar_and_permutation_p_values() -> None:
+    assert swebench_analyze.mcnemar_exact(0, 0) == 1.0
+    assert round(swebench_analyze.mcnemar_exact(11, 9), 4) == 0.8238
+    assert round(swebench_analyze.mcnemar_exact(10, 0), 6) == round(2 / 1024, 6)
+    assert swebench_analyze.sign_flip_permutation_p([0, 0]) == 1.0
+    # Four equal positive differences: only all-plus / all-minus reach |S| = 4.
+    assert swebench_analyze.sign_flip_permutation_p([1, 1, 1, 1]) == 2 / 16
+    assert swebench_analyze.sign_flip_permutation_p([2, -2]) == 1.0
+
+
+def test_analyze_group_comparison_is_task_level_not_pooled(tmp_path: Path) -> None:
+    t = TASKS
+    specs = [
+        _simple_run(tmp_path, "a1", [t[0]], group="A"),
+        _simple_run(tmp_path, "a2", [t[0], t[1]], group="A"),
+        _simple_run(tmp_path, "b1", [t[0], t[1], t[2], t[3]], group="B"),
+        _simple_run(tmp_path, "b2", [t[0], t[1], t[2], t[3]], group="B"),
+    ]
+    report = swebench_analyze.analyze([swebench_analyze.parse_run_spec(s) for s in specs], compares=["A:B"])
+    c = report["comparisons"][0]["by_subset"]["full"]
+    assert c["method"] == "task_level_paired"
+    assert (c["a_mean_resolved_per_run"], c["b_mean_resolved_per_run"]) == (1.5, 4.0)
+    assert (c["tasks_b_higher"], c["tasks_a_higher"], c["tasks_equal"]) == (3, 0, 5)
+    assert c["sign_test_p"] == 0.25
+    assert c["permutation_p"] == 0.25
+    assert [(p["a"], p["b"]) for p in c["paired_by_order"]] == [("a1", "b1"), ("a2", "b2")]
+
+
+def test_run_spec_and_manifest_parsing(tmp_path: Path) -> None:
+    spec = swebench_analyze.parse_run_spec("label=B1,group=B,batch=/x/b1,batch=/x/b2,runs=/x/r,eval=/x/e.json,reports=/x/l")
+    assert spec.batch_dirs == [Path("/x/b1"), Path("/x/b2")]
+    assert (spec.group, spec.runs_dir, spec.eval_json, spec.reports_dir) == ("B", Path("/x/r"), Path("/x/e.json"), Path("/x/l"))
+    with pytest.raises(ValueError, match="Unknown --run key"):
+        swebench_analyze.parse_run_spec("label=x,patches=/p")
+    with pytest.raises(ValueError, match="no label"):
+        swebench_analyze.parse_run_spec("batch=/p")
+
+    manifest = tmp_path / "m.json"
+    manifest.write_text(
+        json.dumps({"runs": [{"label": "A1", "group": "A", "batch_dirs": ["b1", "/abs/b2"], "eval_json": "e.json"}]}),
+        encoding="utf-8",
+    )
+    (m,) = swebench_analyze.load_run_manifest(manifest)
+    assert m.batch_dirs == [tmp_path / "b1", Path("/abs/b2")]
+    assert m.eval_json == tmp_path / "e.json"
+
+    a = _simple_run(tmp_path, "a", [TASKS[0]])
+    with pytest.raises(ValueError, match="matches no run"):
+        swebench_analyze.analyze([swebench_analyze.parse_run_spec(a)], compares=["a:zzz"])
