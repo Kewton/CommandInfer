@@ -14,7 +14,6 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import json
 import os
 import subprocess
@@ -37,7 +36,7 @@ from scripts.vllm_proxy import (  # noqa: E402
     DEFAULT_PROXY_IMAGE,
     cleanup_managed_docker_networks,
 )
-from scripts import swebench_analyze  # noqa: E402
+from scripts import swebench_analyze, swebench_pull  # noqa: E402
 from scripts.swebench_select import (  # noqa: E402
     DEFAULT_CMD_TIMEOUT,
     DEFAULT_VERIFY_CPUS,
@@ -481,48 +480,28 @@ def pull_images(
     max_workers: int = 4,
     docker_bin: str = "docker",
     proxy_image: str | None = None,
+    max_retries: int = swebench_pull.DEFAULT_MAX_RETRIES,
+    rate_limit_wait_s: float = swebench_pull.DEFAULT_RATE_LIMIT_WAIT_S,
+    max_rate_limit_wait_s: float = swebench_pull.DEFAULT_PULL_WINDOW_S,
 ) -> dict[str, Any]:
     """Ensure all specified Docker images exist locally, pulling missing ones in parallel.
 
     When ``proxy_image`` is specified, also ensures the native-architecture vLLM
     proxy sidecar image is pulled locally (without forcing ``--platform linux/amd64``).
+    A failed pull does not abort the others: rate-limit errors are retried with a
+    shared backoff and images that still fail are listed under ``"failed"`` (see
+    :func:`scripts.swebench_pull.pull_images`).
     """
-    unique_images = list(dict.fromkeys(images))
-    stats: dict[str, Any] = {"total": len(unique_images), "cached": 0, "pulled": 0}
-
-    def _ensure(img: str) -> str:
-        chk = subprocess.run(
-            [docker_bin, "image", "inspect", img],
-            capture_output=True,
-            check=False,
-        )
-        if chk.returncode == 0:
-            return "cached"
-        print(f"[pull] Pulling {img} ({platform})...", file=sys.stderr, flush=True)
-        subprocess.run(
-            [docker_bin, "pull", "--platform", platform, img],
-            check=True,
-        )
-        return "pulled"
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as ex:
-        for result in ex.map(_ensure, unique_images):
-            stats[result] += 1
-
-    if proxy_image:
-        chk = subprocess.run(
-            [docker_bin, "image", "inspect", proxy_image],
-            capture_output=True,
-            check=False,
-        )
-        if chk.returncode == 0:
-            stats["proxy_image"] = {"image": proxy_image, "status": "cached"}
-        else:
-            print(f"[pull] Pulling native proxy image {proxy_image}...", file=sys.stderr, flush=True)
-            subprocess.run([docker_bin, "pull", proxy_image], check=True)
-            stats["proxy_image"] = {"image": proxy_image, "status": "pulled"}
-
-    return stats
+    return swebench_pull.pull_images(
+        images,
+        platform=platform,
+        max_workers=max_workers,
+        docker_bin=docker_bin,
+        proxy_image=proxy_image,
+        max_retries=max_retries,
+        rate_limit_wait_s=rate_limit_wait_s,
+        max_rate_limit_wait_s=max_rate_limit_wait_s,
+    )
 
 
 def build_predictions_jsonl(
@@ -616,7 +595,11 @@ def score_predictions(
             for it in items
             if str(it["instance_id"]) in non_empty_set
         ]
-        pull_images(images, platform=platform, max_workers=min(4, max_workers), docker_bin=docker_bin)
+        pulled = pull_images(images, platform=platform, max_workers=min(4, max_workers), docker_bin=docker_bin)
+        if pulled.get("failed"):
+            for line in swebench_pull.format_failures(pulled):
+                print(line, file=sys.stderr, flush=True)
+            raise RuntimeError(f"{len(pulled['failed'])} image(s) could not be pulled; scoring aborted")
 
     report_dir.mkdir(parents=True, exist_ok=True)
     eval_cmd: list[str] = [
@@ -1080,6 +1063,83 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Explicit native-architecture vLLM proxy sidecar image to pre-pull (implies --include-proxy-image).",
     )
+    p_pull.add_argument("--docker-bin", default="docker", help="Docker CLI executable (default: docker).")
+    p_pull.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="Print the preflight figures (missing images, space, Docker Hub allowance) as JSON and exit.",
+    )
+    p_pull.add_argument(
+        "--no-preflight",
+        action="store_true",
+        help="Skip the preflight checks (space and Docker Hub allowance) and pull directly.",
+    )
+    p_pull.add_argument(
+        "--force",
+        action="store_true",
+        help="Pull even when the preflight estimates that the images do not fit.",
+    )
+    p_pull.add_argument(
+        "--avg-image-gb",
+        type=float,
+        default=None,
+        help=(
+            "Average unique size of one image in GB for the space estimate (default: mean of local "
+            f"SWE-bench images, else {swebench_pull.DEFAULT_AVG_IMAGE_GB:g}); multiplied by "
+            f"{swebench_pull.CONTAINERD_OVERHEAD} for the containerd image store."
+        ),
+    )
+    p_pull.add_argument(
+        "--free-gb",
+        type=float,
+        default=None,
+        help="Free space of Docker's data root in GB, when it cannot be read (e.g. remote daemon).",
+    )
+    p_pull.add_argument(
+        "--pull-limit",
+        type=int,
+        default=None,
+        help=(
+            "Docker Hub pulls allowed per window (default: from the registry's rate-limit headers "
+            f"via an anonymous probe that uses no pull; else {swebench_pull.ANON_PULL_LIMIT} when not "
+            f"logged in, {swebench_pull.AUTH_PULL_LIMIT} when logged in)."
+        ),
+    )
+    p_pull.add_argument(
+        "--pull-window-hours",
+        type=float,
+        default=None,
+        help="Length of the Docker Hub allowance window in hours (default: from the probe, else 6).",
+    )
+    p_pull.add_argument(
+        "--no-registry-probe",
+        action="store_true",
+        help="Do not contact Docker Hub for the rate-limit headers; use the documented defaults.",
+    )
+    p_pull.add_argument(
+        "--max-retries",
+        type=int,
+        default=swebench_pull.DEFAULT_MAX_RETRIES,
+        help=f"Retries per image after HTTP 429 (default: {swebench_pull.DEFAULT_MAX_RETRIES}).",
+    )
+    p_pull.add_argument(
+        "--rate-limit-wait",
+        type=float,
+        default=swebench_pull.DEFAULT_RATE_LIMIT_WAIT_S,
+        help=(
+            "First wait in seconds after HTTP 429; doubles on each further 429 up to 30 min and is "
+            f"shared by all workers (default: {swebench_pull.DEFAULT_RATE_LIMIT_WAIT_S:g})."
+        ),
+    )
+    p_pull.add_argument(
+        "--max-rate-limit-wait",
+        type=float,
+        default=None,
+        help=(
+            "Total seconds to wait through rate limiting before stopping with a time to resume "
+            "(default: one allowance window, from the probe or 6 h)."
+        ),
+    )
 
     # select
     p_sel = sub.add_parser(
@@ -1281,13 +1341,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         images = [resolve_instance_image(it, arch=args.docker_arch) for it in items]
         pull_proxy_img = args.proxy_image or (DEFAULT_PROXY_IMAGE if args.include_proxy_image else None)
+        window_s: float = swebench_pull.DEFAULT_PULL_WINDOW_S
+        if not args.no_preflight or args.preflight_only:
+            pre = swebench_pull.preflight(
+                images,
+                proxy_image=pull_proxy_img,
+                docker_bin=args.docker_bin,
+                avg_image_gb=args.avg_image_gb,
+                free_gb=args.free_gb,
+                pull_limit=args.pull_limit,
+                pull_window_s=args.pull_window_hours * 3600 if args.pull_window_hours else None,
+                probe=not args.no_registry_probe,
+            )
+            if pre["missing"] or args.preflight_only:
+                for line in swebench_pull.format_preflight(pre):
+                    print(line, file=sys.stderr, flush=True)
+            if args.preflight_only:
+                print(json.dumps(pre, indent=2, ensure_ascii=False))
+                return 1 if pre.get("space_short") else 0
+            if pre.get("space_short") and not args.force:
+                return 1
+            if pre.get("pull_window_hours"):
+                window_s = float(pre["pull_window_hours"]) * 3600
         stats = pull_images(
             images,
             platform=args.platform,
             max_workers=args.workers,
+            docker_bin=args.docker_bin,
             proxy_image=pull_proxy_img,
+            max_retries=args.max_retries,
+            rate_limit_wait_s=args.rate_limit_wait,
+            max_rate_limit_wait_s=args.max_rate_limit_wait if args.max_rate_limit_wait is not None else window_s,
         )
         print(json.dumps(stats, indent=2))
+        if stats.get("failed"):
+            for line in swebench_pull.format_failures(stats):
+                print(line, file=sys.stderr, flush=True)
+            return 1
         return 0
 
     if args.subcommand == "select":
