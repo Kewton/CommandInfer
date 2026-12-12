@@ -326,6 +326,16 @@ python3 scripts/swebench_eval.py analyze \
 
 既存 4 Run（100 問 × 4）の空パッチ 23 件に、同じタスクを他の 3 Run が解いた割合を当てはめると、期待値は 100 問あたり +2.25 解決、追加実行は +5.8% です（Issue #22）。
 
+### 5.6 CommandKev Fast Signal Lane 連携（`KEV_ENABLED=true`）
+
+Docker モードで `KEV_ENABLED=true`（およびホスト側 `KEV_UPSTREAM_URL=http://127.0.0.1:18081`）を設定すると、隔離プロキシの `/v1/kev/*` ルート経由でローカル `CommandKev` サイドカーが有効になります（`KEV_ENABLED` 未設定時はコンテナへ `KEV_*` 環境変数を一切渡しません）。
+
+- **既定セッション ID（コンテナ／試行ごとに一意）**: 呼び出し元が `KEV_SESSION_ID` を明示していない場合、`swebench_task_runner.py` はコンテナ固有の 8 桁 hex サフィックスを付けた **`<instance_id>-<8-hex>`**（プロキシ許可パターン `[A-Za-z0-9._-]{1,128}` 準拠）を自動生成します。これにより、同一バッチ内で同じ `instance_id` を複数アーム／反復実行する場合や、`--retry-empty-patch` の再試行コンテナ間でも `CommandKev` のセッション状態（`source_edit_count` や停滞カウンタ等）が共有・汚染されません。
+- **明示指定時の責務**: 呼び出し元が非空の `KEV_SESSION_ID` を明示した場合はその値がそのまま転送されます。その場合、`--retry-empty-patch` の再試行を含む一意性の管理は呼び出し元責務となります（なお、本既定の自動付与は Docker モード対象です）。
+- **ログ・トレース**: 使用したセッション ID はタスクランナーの stderr 要約行（`kev_session=<id>`）および `--retry-empty-patch` 使用時の `runs_<run>/<id>/attempts.json`（`per_attempt[].kev_session_id`）に記録され、`/v1/kev/metrics` の `sessions` エントリと 1 対 1 で突合できます。
+- **試行終了時のセッション解放**: 各 Docker 試行の終了後（タイムアウト・中断を含む）、ランナーはホスト側から `KEV_UPSTREAM_URL`（未設定時は `KEV_BASE_URL`）へ best-effort で `DELETE /v1/kev/sessions/<id>` を送り、ライブセッション状態（`active_sessions`）を解放します。大規模バッチでも `CommandKev` の `max_sessions`（既定 256）を圧迫せず、DELETE 失敗時もタスクの終了コードには影響しません（また `/v1/kev/metrics` の `sessions` 集計辞書は保持されます）。
+- **バッチ終了後の確認（推奨）**: バッチ前後に取得した `/v1/kev/metrics` の `sessions` キー差分（クリーン起動した `kev serve` なら終了後の `len(metrics["sessions"])`）が、そのバッチの **Kev ON 試行総数（リトライ試行を含む）と一致すること** を確認してください。
+
 ---
 
 ## 6. トラブルシューティング
