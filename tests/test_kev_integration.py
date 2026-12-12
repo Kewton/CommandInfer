@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
-from scripts.swebench_task_runner import collect_container_env
+from scripts.swebench_task_runner import (
+    build_kev_session_id,
+    collect_container_env,
+    delete_kev_session,
+)
 from scripts.vllm_proxy import (
     DEFAULT_KEV_UPSTREAM_TIMEOUT,
     create_proxy_server,
@@ -127,28 +132,121 @@ def test_proxy_forwards_kev_routes_without_leaking_vllm_api_key() -> None:
 
 
 def test_collect_container_env_feature_flag_gating() -> None:
-    # Default OFF: zero KEV_* injected
-    env_off = collect_container_env(
-        {"COMMANDINFER_BASE_URL": "http://127.0.0.1:18000/v1", "KEV_BASE_URL": "http://127.0.0.1:18081"},
-        isolated_proxy_url="http://ci-vllm-proxy:8080/v1",
-        instance_id="pytest-dev__pytest-10051",
-    )
-    assert "KEV_ENABLED" not in env_off
-    assert "KEV_BASE_URL" not in env_off
+    session_id_re = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
-    # Opt-in ON: rewrites KEV_BASE_URL to proxy origin & populates KEV_SESSION_ID
-    env_on = collect_container_env(
+    # Default OFF: zero KEV_* injected (AC #4)
+    env_off = collect_container_env(
         {
             "COMMANDINFER_BASE_URL": "http://127.0.0.1:18000/v1",
-            "KEV_ENABLED": "true",
             "KEV_BASE_URL": "http://127.0.0.1:18081",
+            "KEV_SESSION_ID": "ignored-when-off",
         },
         isolated_proxy_url="http://ci-vllm-proxy:8080/v1",
         instance_id="pytest-dev__pytest-10051",
     )
-    assert env_on["KEV_ENABLED"] == "true"
-    assert env_on["KEV_BASE_URL"] == "http://ci-vllm-proxy:8080"
-    assert env_on["KEV_SESSION_ID"] == "pytest-dev__pytest-10051"
+    assert not any(k.startswith("KEV_") for k in env_off)
+
+    # Opt-in ON without KEV_SESSION_ID: rewrites KEV_BASE_URL & generates unique per-call session IDs (AC #1)
+    base_on = {
+        "COMMANDINFER_BASE_URL": "http://127.0.0.1:18000/v1",
+        "KEV_ENABLED": "true",
+        "KEV_BASE_URL": "http://127.0.0.1:18081",
+    }
+    env_on_1 = collect_container_env(
+        base_on,
+        isolated_proxy_url="http://ci-vllm-proxy:8080/v1",
+        instance_id="pytest-dev__pytest-10051",
+    )
+    env_on_2 = collect_container_env(
+        base_on,
+        isolated_proxy_url="http://ci-vllm-proxy:8080/v1",
+        instance_id="pytest-dev__pytest-10051",
+    )
+    assert env_on_1["KEV_ENABLED"] == "true"
+    assert env_on_1["KEV_BASE_URL"] == "http://ci-vllm-proxy:8080"
+    sid1 = env_on_1["KEV_SESSION_ID"]
+    sid2 = env_on_2["KEV_SESSION_ID"]
+    assert sid1 != sid2
+    for sid in (sid1, sid2):
+        assert sid.startswith("pytest-dev__pytest-10051-")
+        assert session_id_re.match(sid)
+        ok, reason = validate_inbound_request(
+            method="POST",
+            raw_path=f"/v1/kev/sessions/{sid}/events",
+            host_headers=["ci-vllm-proxy:8080"],
+            allowed_hosts=frozenset({"ci-vllm-proxy", "localhost"}),
+            allow_kev_routes=True,
+        )
+        assert ok is True, reason
+
+    # Whitespace-only KEV_SESSION_ID falls back to generated unique ID
+    env_ws = collect_container_env(
+        {**base_on, "KEV_SESSION_ID": "   "},
+        isolated_proxy_url="http://ci-vllm-proxy:8080/v1",
+        instance_id="pytest-dev__pytest-10051",
+    )
+    assert env_ws["KEV_SESSION_ID"].startswith("pytest-dev__pytest-10051-")
+    assert session_id_re.match(env_ws["KEV_SESSION_ID"])
+
+    # Explicit KEV_SESSION_ID is preserved verbatim (AC #3)
+    env_explicit = collect_container_env(
+        {**base_on, "KEV_SESSION_ID": "custom-session-42"},
+        isolated_proxy_url="http://ci-vllm-proxy:8080/v1",
+        instance_id="pytest-dev__pytest-10051",
+    )
+    assert env_explicit["KEV_SESSION_ID"] == "custom-session-42"
+
+    # Long / uppercase / special-char instance IDs are sanitized and bounded to <= 128 chars
+    long_id = "Org_Name/Repo-With Space!" + ("A" * 160)
+    sanitized_sid = build_kev_session_id(long_id, unique_suffix="deadbeef")
+    assert len(sanitized_sid) <= 128
+    assert sanitized_sid.startswith("Org_Name-Repo-With-Space-")
+    assert sanitized_sid.endswith("-deadbeef")
+    assert session_id_re.match(sanitized_sid)
+    ok, reason = validate_inbound_request(
+        method="DELETE",
+        raw_path=f"/v1/kev/sessions/{sanitized_sid}",
+        host_headers=["ci-vllm-proxy:8080"],
+        allowed_hosts=frozenset({"ci-vllm-proxy", "localhost"}),
+        allow_kev_routes=True,
+    )
+    assert ok is True, reason
+
+
+def test_delete_kev_session_best_effort_handles_success_and_errors() -> None:
+    seen_deletes: list[str] = []
+
+    class _DeleteHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_DELETE(self) -> None:
+            seen_deletes.append(self.path)
+            status = 500 if "fail" in self.path else 200
+            body = b'{"ok":true}' if status == 200 else b'{"error":"boom"}'
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _DeleteHandler)
+    port = int(srv.server_address[1])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert delete_kev_session(f"http://127.0.0.1:{port}/v1/kev", "django__django-10097-a1b2c3d4") is True
+        assert delete_kev_session(f"http://127.0.0.1:{port}", "django__django-10097-fail") is False
+        assert seen_deletes == [
+            "/v1/kev/sessions/django__django-10097-a1b2c3d4",
+            "/v1/kev/sessions/django__django-10097-fail",
+        ]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Connection error / unreachable server never raises
+    assert delete_kev_session(f"http://127.0.0.1:{port}", "after-close", timeout=0.5) is False
+    assert delete_kev_session("", "empty-url") is False
 
 
 def test_batch_isolated_proxy_forwards_kev_upstream_only_when_enabled(tmp_path) -> None:

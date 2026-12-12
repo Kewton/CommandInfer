@@ -24,6 +24,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -158,6 +160,56 @@ def derive_swebench_image(
     return f"{namespace}/sweb.eval.{arch}.{slug}:{tag}"
 
 
+KEV_SESSION_ID_MAX_LEN = 128
+KEV_DELETE_TIMEOUT_SECS = 3.0
+
+
+def build_kev_session_id(instance_id: str, *, unique_suffix: str | None = None) -> str:
+    """Build a unique per-container CommandKev session ID matching ``[A-Za-z0-9._-]{1,128}``.
+
+    Preserves case so the returned ID starts with ``instance_id`` for standard
+    SWE-bench IDs (e.g., ``django__django-10097-a1b2c3d4``), while sanitizing
+    disallowed characters and truncating to stay within the proxy allowlist.
+    """
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", instance_id.strip()).strip(".-")
+    if not sanitized:
+        sanitized = "session"
+    raw_suffix = (unique_suffix or secrets.token_hex(4)).strip()
+    suffix = re.sub(r"[^A-Za-z0-9._-]+", "", raw_suffix)[:32] or secrets.token_hex(4)
+    max_body = max(1, KEV_SESSION_ID_MAX_LEN - 1 - len(suffix))
+    body = sanitized[:max_body].rstrip(".-") or "session"
+    return f"{body}-{suffix}"
+
+
+def delete_kev_session(
+    kev_url: str,
+    session_id: str,
+    *,
+    timeout: float = KEV_DELETE_TIMEOUT_SECS,
+) -> bool:
+    """Send a best-effort ``DELETE /v1/kev/sessions/<session_id>`` to the host Kev server.
+
+    Evicts live per-session state after a container attempt finishes so large
+    mixed batches do not hit CommandKev's ``max_sessions`` limit. Never raises;
+    a failed DELETE must not fail the task.
+    """
+    base = kev_url.strip().rstrip("/")
+    if not base or not session_id:
+        return False
+    if base.endswith("/v1/kev"):
+        base = base[:-7]
+    elif base.endswith("/v1"):
+        base = base[:-3]
+    url = f"{base}/v1/kev/sessions/{session_id}"
+    req = urllib.request.Request(url, method="DELETE")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+            return 200 <= int(getattr(resp, "status", 200)) < 300
+    except Exception:
+        return False
+
+
 def build_container_name(instance_id: str, *, unique_suffix: str | None = None) -> str:
     """Build a valid, unique Docker container name for a SWE-bench task."""
     sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "-", instance_id).strip(".-").lower()
@@ -178,6 +230,7 @@ def collect_container_env(
     container_path: str = DEFAULT_CONTAINER_PATH,
     isolated_proxy_url: str | None = None,
     instance_id: str | None = None,
+    session_suffix: str | None = None,
 ) -> dict[str, str]:
     """Build least-privilege environment variables to inject into the SWE-bench container.
 
@@ -228,8 +281,14 @@ def collect_container_env(
             if proxy_origin.endswith("/v1"):
                 proxy_origin = proxy_origin[:-3]
             env["KEV_BASE_URL"] = proxy_origin
-        if instance_id and not env.get("KEV_SESSION_ID"):
-            env["KEV_SESSION_ID"] = instance_id
+        explicit_session_id = (env.get("KEV_SESSION_ID") or "").strip()
+        if explicit_session_id:
+            env["KEV_SESSION_ID"] = explicit_session_id
+        else:
+            env["KEV_SESSION_ID"] = build_kev_session_id(
+                instance_id or "session",
+                unique_suffix=session_suffix,
+            )
 
     env["COMMANDAGENT_EVAL_EVENTS"] = events_path_in_container
     env["CONDA_DEFAULT_ENV"] = conda_env
@@ -453,6 +512,7 @@ def run_docker_task(
     docker_bin: str = "docker",
     host_env: Mapping[str, str] | None = None,
     attempt_label: str | None = None,
+    attempt_meta: dict[str, Any] | None = None,
 ) -> int:
     """Execute a single SWE-bench task inside its official Docker container with strict cleanup."""
     src_env = os.environ if host_env is None else host_env
@@ -460,7 +520,8 @@ def run_docker_task(
     patch_file.parent.mkdir(parents=True, exist_ok=True)
 
     batch_id = src_env.get("COMMANDINFER_BATCH_ID")
-    container_name = build_container_name(instance_id)
+    container_suffix = secrets.token_hex(4)
+    container_name = build_container_name(instance_id, unique_suffix=container_suffix)
 
     effective_network = docker_network or src_env.get("COMMANDINFER_DOCKER_NETWORK") or None
     effective_proxy_url = proxy_url or src_env.get("COMMANDINFER_PROXY_URL") or None
@@ -483,6 +544,13 @@ def run_docker_task(
     prev_sigint = None
     prev_sigterm = None
     task_started = False
+    kev_session_id: str | None = None
+    kev_session_owned = not (src_env.get("KEV_SESSION_ID") or "").strip()
+    kev_delete_base_url = (
+        (src_env.get("KEV_UPSTREAM_URL") or src_env.get("KEV_BASE_URL") or "").strip()
+        if _is_truthy(src_env.get("KEV_ENABLED"))
+        else ""
+    )
 
     try:
         if isolation_active and not effective_network:
@@ -520,7 +588,11 @@ def run_docker_task(
             src_env,
             isolated_proxy_url=effective_proxy_url if isolation_active else None,
             instance_id=instance_id,
+            session_suffix=container_suffix,
         )
+        kev_session_id = container_env.get("KEV_SESSION_ID")
+        if attempt_meta is not None and kev_session_id:
+            attempt_meta["kev_session_id"] = kev_session_id
 
         docker_cmd = build_docker_run_cmd(
             docker_bin=docker_bin,
@@ -598,6 +670,8 @@ def run_docker_task(
         # Strict teardown ordering: remove task container FIRST, then owned sidecar & internal network.
         if task_started:
             cleaned = force_remove_container(container_name, docker_bin=docker_bin)
+        if task_started and kev_session_owned and kev_session_id and kev_delete_base_url:
+            delete_kev_session(kev_delete_base_url, kev_session_id)
         if proc is not None and proc.poll() is None:
             try:
                 proc.wait(timeout=3.0)
@@ -623,10 +697,11 @@ def run_docker_task(
     extra_flag = " timed_out=true" if timed_out else ""
     iso_flag = " isolated=true" if isolation_active else ""
     attempt_flag = f" attempt={attempt_label}" if attempt_label is not None else ""
+    kev_flag = f" kev_session={kev_session_id}" if kev_session_id else ""
     print(
         f"[swebench_runner] mode=docker instance={instance_id} rc={rc} "
         f"patch_bytes={patch_bytes} container={container_name} cleaned={str(cleaned).lower()}"
-        f"{iso_flag}{extra_flag}{attempt_flag}",
+        f"{iso_flag}{extra_flag}{attempt_flag}{kev_flag}",
         file=sys.stderr,
     )
     return rc
@@ -740,7 +815,12 @@ def run_docker_task_with_retries(*, retry_empty_patch: int, **task_kwargs: Any) 
     try:
         while True:
             attempt_no = len(attempts) + 1
-            rc = run_docker_task(**task_kwargs, attempt_label=str(attempt_no))
+            attempt_meta: dict[str, Any] = {}
+            rc = run_docker_task(
+                **task_kwargs,
+                attempt_label=str(attempt_no),
+                attempt_meta=attempt_meta,
+            )
             patch_bytes = patch_file.stat().st_size if patch_file.exists() else 0
             model_calls = count_model_calls(run_dir / "events.jsonl")
             record: dict[str, Any] = {
@@ -749,6 +829,8 @@ def run_docker_task_with_retries(*, retry_empty_patch: int, **task_kwargs: Any) 
                 "patch_bytes": patch_bytes,
                 "model_calls": model_calls,
             }
+            if attempt_meta.get("kev_session_id"):
+                record["kev_session_id"] = attempt_meta["kev_session_id"]
             attempts.append(record)
             if patch_bytes > 0:
                 break

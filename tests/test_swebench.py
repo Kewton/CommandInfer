@@ -1710,6 +1710,126 @@ def test_retry_empty_patch_retries_once_and_archives_first_attempt(
     err = capsys.readouterr().err
     assert "attempt=1" in err and "attempt=2" in err
     assert f"patch_bytes={len(PATCH_TEXT)} attempts=2" in err
+    assert "kev_session=" not in err
+    assert all("kev_session_id" not in x for x in a["per_attempt"])
+
+
+def test_kev_session_id_unique_per_retry_attempt_logged_and_deleted_best_effort(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #35 AC #2, #5, #6: retry attempts get distinct KEV_SESSION_ID values,
+    # both are logged in stderr & attempts.json, and best-effort DELETE runs in finally
+    # without failing the task even when DELETE returns HTTP 500.
+    import re
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen_deletes: list[str] = []
+
+    class _StubKevServer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_DELETE(self) -> None:
+            seen_deletes.append(self.path)
+            # 1st attempt DELETE succeeds (200), 2nd attempt DELETE fails (500) -> task rc stays 0
+            status = 200 if len(seen_deletes) == 1 else 500
+            body = b'{"ok":true}' if status == 200 else b'{"error":"simulated"}'
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _StubKevServer)
+    port = int(srv.server_address[1])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("KEV_ENABLED", "true")
+        monkeypatch.setenv("KEV_UPSTREAM_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.delenv("KEV_SESSION_ID", raising=False)
+
+        fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 3}, {"patch": PATCH_TEXT, "model_calls": 4}])
+        assert _run_runner_main(fx, "--retry-empty-patch", "1") == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    runs = _fake_docker_runs(fx)
+    assert len(runs) == 2
+
+    def _extract_env(argv: list[str], key: str) -> str:
+        prefix = f"{key}="
+        for idx, tok in enumerate(argv):
+            if tok == "-e" and idx + 1 < len(argv) and argv[idx + 1].startswith(prefix):
+                return argv[idx + 1][len(prefix) :]
+        raise AssertionError(f"missing {key} in {argv}")
+
+    sid1 = _extract_env(runs[0], "KEV_SESSION_ID")
+    sid2 = _extract_env(runs[1], "KEV_SESSION_ID")
+    name1 = runs[0][runs[0].index("--name") + 1]
+    name2 = runs[1][runs[1].index("--name") + 1]
+    assert sid1 != sid2
+    assert sid1.startswith("django__django-10097-")
+    assert sid2.startswith("django__django-10097-")
+    assert re.match(r"^[A-Za-z0-9._-]{1,128}$", sid1)
+    assert re.match(r"^[A-Za-z0-9._-]{1,128}$", sid2)
+    # Session ID shares the per-container 8-hex suffix
+    assert sid1.rsplit("-", 1)[1] == name1.rsplit("-", 1)[1]
+    assert sid2.rsplit("-", 1)[1] == name2.rsplit("-", 1)[1]
+
+    a = _attempts(fx)
+    assert [x["kev_session_id"] for x in a["per_attempt"]] == [sid1, sid2]
+
+    err = capsys.readouterr().err
+    assert f"kev_session={sid1}" in err
+    assert f"kev_session={sid2}" in err
+
+    assert seen_deletes == [f"/v1/kev/sessions/{sid1}", f"/v1/kev/sessions/{sid2}"]
+
+
+def test_kev_explicit_session_id_is_forwarded_and_not_deleted(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #35 AC #3: caller-supplied KEV_SESSION_ID is forwarded unchanged and owned by caller.
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen_deletes: list[str] = []
+
+    class _StubKevServer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_DELETE(self) -> None:
+            seen_deletes.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _StubKevServer)
+    port = int(srv.server_address[1])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("KEV_ENABLED", "true")
+        monkeypatch.setenv("KEV_UPSTREAM_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("KEV_SESSION_ID", "caller-owned-session-99")
+
+        fx = _fake_docker_env(tmp_path, [{"patch": PATCH_TEXT, "model_calls": 2}])
+        assert _run_runner_main(fx) == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    runs = _fake_docker_runs(fx)
+    assert len(runs) == 1
+    assert "KEV_SESSION_ID=caller-owned-session-99" in runs[0]
+    err = capsys.readouterr().err
+    assert "kev_session=caller-owned-session-99" in err
+    assert seen_deletes == []
 
 
 def test_retry_empty_patch_stops_at_limit_and_submits_empty_patch(tmp_path: Path) -> None:
