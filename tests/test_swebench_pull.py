@@ -18,10 +18,15 @@ from scripts import swebench_eval, swebench_pull
 ORIGINAL_PROBE = swebench_pull.probe_anonymous_rate_limit
 
 FAKE_DOCKER = r"""
-import json, sys
+import fcntl, json, sys
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
+# Parallel pull workers run several copies of this script at once. Hold an
+# exclusive lock for the whole call so one copy never reads state.json while
+# another is rewriting it, or overwrites another's update. Released on exit.
+_lock = (here / "state.lock").open("a")
+fcntl.flock(_lock, fcntl.LOCK_EX)
 state_path = here / "state.json"
 state = json.loads(state_path.read_text())
 args = sys.argv[1:]
