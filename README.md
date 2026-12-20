@@ -123,6 +123,16 @@ uv sync
 pip install -e .
 ```
 
+### PyPI からインストール
+
+公開パッケージは `uv tool` または `pipx` で隔離環境にインストールできます。
+
+```bash
+uv tool install commandinfer
+# または
+pipx install commandinfer
+```
+
 ### 環境変数
 
 RunPod を利用する場合は以下の環境変数を設定してください。

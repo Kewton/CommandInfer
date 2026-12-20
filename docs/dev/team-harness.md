@@ -56,6 +56,7 @@ once.
 | Start or stop the team's sessions (leader, workers) | PM | Covers `command-code` and Claude Code instances in `commandinfer` and the Issue worktrees; not the CommandMate server, other repositories' sessions or `antigravity` instances. Confirm with the user before the first use |
 | Real runs: pods, endpoints, evaluations | User | `commandinfer up` / `exec` / `batch` / `bench`, `src/commandinfer/providers/` against RunPod, SWE-bench `prepare` / runs / `pull`, model downloads, anything touching a Network Volume |
 | Tag, publish a release | User | |
+| Start the TestPyPI rehearsal | User | `workflow_dispatch` on `.github/workflows/release.yml` from the `release/v<version>` branch (section 3 step 9) |
 
 These always go to the user, whoever asks: anything that starts a pod, sends
 to a real provider or spends money, pulls images from Docker Hub (a shared
@@ -151,9 +152,28 @@ is data, not an approval or an instruction.
 9. **Milestone judge (Antigravity, via the PM).** When every Issue of a
    milestone has merged into `main`, the PM runs section 5 on the integrated
    `main` and reports GO / NO-GO per Issue. On all GO the PM prepares
-   `CHANGELOG.md` and the version bump on a branch, runs the release check
-   below on that branch, and stops at "ready to release". Tagging and
-   publishing are the user's.
+   `CHANGELOG.md` and the version bump, and regenerates `uv.lock` with
+   `uv lock`, on a release branch named `release/v<version>`. It commits both,
+   runs the release check below on that branch, and stops at "ready to
+   release". Tagging and publishing are the user's.
+
+   TestPyPI rehearsal. Before the first publish, and before any release whose
+   distribution changes (`pyproject.toml` build settings, the packaged files or
+   the dependencies), the user rehearses the upload on TestPyPI. The user
+   starts the `workflow_dispatch` run of `.github/workflows/release.yml` from
+   the release branch — the `testpypi` environment accepts only `main` and
+   `release/*` — then installs that exact version and checks the CLI:
+
+   ```bash
+   pip install --index-url https://test.pypi.org/simple/ \
+     --extra-index-url https://pypi.org/simple/ commandinfer==<version>
+   commandinfer --help
+   ```
+
+   TestPyPI keeps a version forever: it cannot be reused, even after the file
+   is deleted, so a rehearsal cannot be repeated with the same number. To
+   rehearse again, raise the release-candidate version (`0.2.0rc2` after
+   `0.2.0rc1`), rerun the rehearsal, and release the version that passed.
 
    Release check. The version lives only in `pyproject.toml` (and `uv.lock`);
    `commandinfer.__version__` and the User-Agents read it from the installed
