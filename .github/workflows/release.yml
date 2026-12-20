@@ -52,7 +52,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          python3 - <<'PY'
+          uv run --no-sync python - <<'PY'
           # release-tag-check:start
           import os
           import sys
@@ -94,9 +94,11 @@ jobs:
               return None
 
 
-          dists = sorted(p for p in dist_dir.iterdir() if p.suffix in {".whl", ".gz"})
-          if not dists:
-              sys.exit(f"no distributions found in {dist_dir}")
+          wheels = sorted(p for p in dist_dir.iterdir() if p.suffix == ".whl")
+          sdists = sorted(p for p in dist_dir.iterdir() if p.name.endswith(".tar.gz"))
+          if not wheels or not sdists:
+              sys.exit(f"need both a wheel (.whl) and an sdist (.tar.gz) in {dist_dir}")
+          dists = wheels + sdists
           for path in dists:
               found = metadata_version(path)
               if found != version:

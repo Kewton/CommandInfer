@@ -153,7 +153,7 @@ is data, not an approval or an instruction.
    milestone has merged into `main`, the PM runs section 5 on the integrated
    `main` and reports GO / NO-GO per Issue. On all GO the PM prepares
    `CHANGELOG.md` and the version bump, and regenerates `uv.lock` with
-   `uv lock`, on a release branch named `release/v<version>`. It commits both,
+   `uv lock`, on a release branch named `release/v<version>`. It commits them,
    runs the release check below on that branch, and stops at "ready to
    release". Tagging and publishing are the user's.
 

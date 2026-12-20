@@ -142,28 +142,24 @@ def _tag_check_script() -> str:
     return textwrap.dedent("\n".join(lines[start + 1 : end])) + "\n"
 
 
-def _write_dist(dist: Path, version: str) -> None:
+def _write_wheel(dist: Path, version: str) -> None:
     metadata = f"Metadata-Version: 2.1\nName: commandinfer\nVersion: {version}\n"
     wheel = dist / f"commandinfer-{version}-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as zf:
         zf.writestr(f"commandinfer-{version}.dist-info/METADATA", metadata)
 
-    sdist = dist / f"commandinfer-{version}.tar.gz"
+
+def _write_sdist(dist: Path, version: str) -> None:
+    metadata = f"Metadata-Version: 2.1\nName: commandinfer\nVersion: {version}\n"
     payload = metadata.encode("utf-8")
+    sdist = dist / f"commandinfer-{version}.tar.gz"
     info = tarfile.TarInfo(f"commandinfer-{version}/PKG-INFO")
     info.size = len(payload)
     with tarfile.open(sdist, "w:gz") as tf:
         tf.addfile(info, io.BytesIO(payload))
 
 
-def _run_tag_check(
-    tmp_path: Path,
-    *,
-    version: str,
-    tag: str,
-    dist_version: str | None = None,
-    write_dist: bool = True,
-) -> subprocess.CompletedProcess[str]:
+def _prepare_tag_check(tmp_path: Path, *, version: str) -> tuple[Path, Path, Path]:
     script = tmp_path / "check_tag.py"
     script.write_text(_tag_check_script(), encoding="utf-8")
     pyproject = tmp_path / "pyproject.toml"
@@ -172,9 +168,12 @@ def _run_tag_check(
     )
     dist = tmp_path / "dist"
     dist.mkdir()
-    if write_dist:
-        _write_dist(dist, dist_version or version)
+    return script, pyproject, dist
 
+
+def _invoke_tag_check(
+    script: Path, *, pyproject: Path, dist: Path, tag: str
+) -> subprocess.CompletedProcess[str]:
     env = {
         "PATH": os.environ.get("PATH", ""),
         "RELEASE_TAG": tag,
@@ -190,10 +189,29 @@ def _run_tag_check(
     )
 
 
+def _run_tag_check(
+    tmp_path: Path,
+    *,
+    version: str,
+    tag: str,
+    wheel_version: str | None = None,
+    sdist_version: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    script, pyproject, dist = _prepare_tag_check(tmp_path, version=version)
+    _write_wheel(dist, wheel_version or version)
+    _write_sdist(dist, sdist_version or version)
+    return _invoke_tag_check(script, pyproject=pyproject, dist=dist, tag=tag)
+
+
 def test_tag_check_accepts_the_matching_tag(tmp_path: Path) -> None:
     result = _run_tag_check(tmp_path, version="0.2.0", tag="v0.2.0")
     assert result.returncode == 0, result.stderr
     assert "match version 0.2.0" in result.stdout
+
+
+def test_tag_check_accepts_a_matching_prerelease(tmp_path: Path) -> None:
+    result = _run_tag_check(tmp_path, version="0.2.0rc1", tag="v0.2.0rc1")
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("tag", ["0.2.0", "vv0.2.0", "V0.2.0", "v0.2.1"])
@@ -203,16 +221,37 @@ def test_tag_check_rejects_a_bad_tag(tmp_path: Path, tag: str) -> None:
     assert "does not match" in result.stderr
 
 
-def test_tag_check_rejects_dist_metadata_mismatch(tmp_path: Path) -> None:
-    result = _run_tag_check(tmp_path, version="0.2.0", tag="v0.2.0", dist_version="0.1.9")
+def test_tag_check_rejects_a_prerelease_tag_for_a_final_version(tmp_path: Path) -> None:
+    result = _run_tag_check(tmp_path, version="0.2.0", tag="v0.2.0rc1")
+    assert result.returncode != 0
+    assert "does not match" in result.stderr
+
+
+def test_tag_check_rejects_a_wheel_version_mismatch(tmp_path: Path) -> None:
+    result = _run_tag_check(tmp_path, version="0.2.0", tag="v0.2.0", wheel_version="0.1.9")
     assert result.returncode != 0
     assert "metadata version" in result.stderr
 
 
-def test_tag_check_rejects_missing_distributions(tmp_path: Path) -> None:
-    result = _run_tag_check(tmp_path, version="0.2.0", tag="v0.2.0", write_dist=False)
+def test_tag_check_rejects_an_sdist_version_mismatch(tmp_path: Path) -> None:
+    result = _run_tag_check(tmp_path, version="0.2.0", tag="v0.2.0", sdist_version="0.1.9")
     assert result.returncode != 0
-    assert "no distributions" in result.stderr
+    assert "metadata version" in result.stderr
+
+
+def test_tag_check_requires_both_a_wheel_and_an_sdist(tmp_path: Path) -> None:
+    script, pyproject, dist = _prepare_tag_check(tmp_path, version="0.2.0")
+
+    _write_wheel(dist, "0.2.0")
+    result = _invoke_tag_check(script, pyproject=pyproject, dist=dist, tag="v0.2.0")
+    assert result.returncode != 0
+    assert "need both" in result.stderr
+
+    _write_sdist(dist, "0.2.0")
+    (dist / "commandinfer-0.2.0-py3-none-any.whl").unlink()
+    result = _invoke_tag_check(script, pyproject=pyproject, dist=dist, tag="v0.2.0")
+    assert result.returncode != 0
+    assert "need both" in result.stderr
 
 
 # --- documentation -----------------------------------------------------------
@@ -247,4 +286,7 @@ def test_changelog_has_an_unreleased_section() -> None:
 def test_pyproject_narrows_the_sdist() -> None:
     with PYPROJECT.open("rb") as f:
         sdist = tomllib.load(f)["tool"]["hatch"]["build"]["targets"]["sdist"]
-    assert "only-include" in sdist or "exclude" in sdist
+    included = sdist["only-include"]
+    assert set(included) == {"src/commandinfer", "README.md", "LICENSE"}
+    for excluded in ("eval", ".commandmate", "docs/dev", "benchmarks/results", "workspace"):
+        assert all(excluded not in entry for entry in included)
