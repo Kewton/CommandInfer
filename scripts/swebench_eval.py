@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -119,9 +118,7 @@ def build_issue_prompt(
     byte-identical to earlier runs.
     """
     if prompt_style not in PROMPT_STYLES:
-        raise ValueError(
-            f"Invalid prompt_style {prompt_style!r}; choose one of {PROMPT_STYLES}"
-        )
+        raise ValueError(f"Invalid prompt_style {prompt_style!r}; choose one of {PROMPT_STYLES}")
     env_hint = (
         "- You are running inside the repository's preconfigured test environment (`conda testbed` on PATH). "
         "Run targeted tests to verify your diagnosis and fix.\n"
@@ -241,9 +238,7 @@ def prepare_run(
             f"Invalid execution_mode {execution_mode!r}; choose one of {EXECUTION_MODES}"
         )
     if prompt_style not in PROMPT_STYLES:
-        raise ValueError(
-            f"Invalid prompt_style {prompt_style!r}; choose one of {PROMPT_STYLES}"
-        )
+        raise ValueError(f"Invalid prompt_style {prompt_style!r}; choose one of {PROMPT_STYLES}")
     if samples < 1:
         raise ValueError(f"--samples must be >= 1, got {samples}")
     if samples > 1 and mode != "docker":
@@ -297,11 +292,7 @@ def prepare_run(
     eval_root = eval_root.resolve()
 
     def _prompts_dir_for_style(style: str) -> Path:
-        name = (
-            f"prompts_{mode}"
-            if style == DEFAULT_PROMPT_STYLE
-            else f"prompts_{mode}_{style}"
-        )
+        name = f"prompts_{mode}" if style == DEFAULT_PROMPT_STYLE else f"prompts_{mode}_{style}"
         if network_notice:
             # Separate cache so baseline prompts are never reused or overwritten.
             name += "_netnotice"
@@ -633,11 +624,15 @@ def score_predictions(
             for it in items
             if str(it["instance_id"]) in non_empty_set
         ]
-        pulled = pull_images(images, platform=platform, max_workers=min(4, max_workers), docker_bin=docker_bin)
+        pulled = pull_images(
+            images, platform=platform, max_workers=min(4, max_workers), docker_bin=docker_bin
+        )
         if pulled.get("failed"):
             for line in swebench_pull.format_failures(pulled):
                 print(line, file=sys.stderr, flush=True)
-            raise RuntimeError(f"{len(pulled['failed'])} image(s) could not be pulled; scoring aborted")
+            raise RuntimeError(
+                f"{len(pulled['failed'])} image(s) could not be pulled; scoring aborted"
+            )
 
     report_dir.mkdir(parents=True, exist_ok=True)
     eval_cmd: list[str] = [
@@ -663,7 +658,9 @@ def score_predictions(
     print(f"[score] Running: {' '.join(eval_cmd)}", file=sys.stderr, flush=True)
     subprocess.run(eval_cmd, check=True)
 
-    managed_running = check_unstopped_containers(label_filter=MANAGED_BY_LABEL, docker_bin=docker_bin)
+    managed_running = check_unstopped_containers(
+        label_filter=MANAGED_BY_LABEL, docker_bin=docker_bin
+    )
     expected_report = report_dir / f"{model_name}.{run_id}.json"
     return {
         "predictions": pred_stats,
@@ -745,10 +742,7 @@ def summarize_run(
     batch_manifest_sum = sum(int(s.get("total_manifest_tasks") or 0) for s in summaries)
     eval_subset_instances = eval_data.get("submitted_instances") or eval_data.get("total_instances")
     total_samples = int(
-        sel_data.get("total_samples")
-        or batch_manifest_sum
-        or eval_subset_instances
-        or 0
+        sel_data.get("total_samples") or batch_manifest_sum or eval_subset_instances or 0
     )
     total_instances = int(
         sel_data.get("total_instances")
@@ -785,7 +779,9 @@ def summarize_run(
     wall_vals = [float(s["wall_s"]) for s in summaries if s.get("wall_s") is not None]
     wall_s = round(sum(wall_vals), 3) if wall_vals else None
 
-    cost_vals = [float(s["estimated_cost_usd"]) for s in summaries if s.get("estimated_cost_usd") is not None]
+    cost_vals = [
+        float(s["estimated_cost_usd"]) for s in summaries if s.get("estimated_cost_usd") is not None
+    ]
     if cost_vals:
         est_cost: float | None = round(sum(cost_vals), 6)
     elif sel_data.get("aggregated_cost_usd") is not None:
@@ -799,9 +795,7 @@ def summarize_run(
         else None
     )
     cost_per_resolved = (
-        round(est_cost / resolved, 6)
-        if (est_cost is not None and resolved > 0)
-        else None
+        round(est_cost / resolved, 6) if (est_cost is not None and resolved > 0) else None
     )
 
     vm = summary.get("vllm_metrics") or {}
@@ -826,7 +820,9 @@ def summarize_run(
         "patch_precision": round(precision, 4) if precision is not None else None,
         "batch_ok": sum(int(s.get("succeeded") or 0) for s in summaries) if summaries else None,
         "batch_failed": sum(int(s.get("failed") or 0) for s in summaries) if summaries else None,
-        "batch_timed_out": sum(int(s.get("timed_out") or 0) for s in summaries) if summaries else None,
+        "batch_timed_out": sum(int(s.get("timed_out") or 0) for s in summaries)
+        if summaries
+        else None,
         "concurrency": summary.get("concurrency"),
         "docker_concurrency": summary.get("docker_concurrency"),
         "wall_s": wall_s,
@@ -869,24 +865,40 @@ def format_comparison_markdown(rows: Sequence[Mapping[str, Any]]) -> str:
         res = r.get("resolved") or 0
         res_pct = f"{(res / total) * 100:.1f}%" if total else "n/a"
         non_empty = r.get("non_empty_patches") or 0
-        prec = f"{r['patch_precision'] * 100:.1f}%" if r.get("patch_precision") is not None else "n/a"
+        prec = (
+            f"{r['patch_precision'] * 100:.1f}%" if r.get("patch_precision") is not None else "n/a"
+        )
         s_val = r.get("samples", 1)
-        samples_str = f"Best-of-{s_val:g}" if isinstance(s_val, (int, float)) and s_val > 1 else "N=1"
+        samples_str = (
+            f"Best-of-{s_val:g}" if isinstance(s_val, (int, float)) and s_val > 1 else "N=1"
+        )
         wall = f"{r['wall_s'] / 60:.1f}" if r.get("wall_s") is not None else "n/a"
         conc = str(r.get("concurrency") or "n/a")
         if r.get("docker_concurrency") is not None:
             conc = f"{conc} ({r['docker_concurrency']})"
         apc = f"{r['apc_hit_rate'] * 100:.2f}%" if r.get("apc_hit_rate") is not None else "n/a"
-        mtp = f"{r['mtp_acceptance_rate'] * 100:.2f}%" if r.get("mtp_acceptance_rate") is not None else "n/a"
-        preempt = str(r["num_preemptions"]) if r.get("num_preemptions") is not None else "n/a"
-        tps = f"{r['effective_output_tps']:.1f}" if r.get("effective_output_tps") is not None else "n/a"
-        cost = f"${r['estimated_cost_usd']:.4f}" if r.get("estimated_cost_usd") is not None else "n/a"
-        cpt = f"${r['cost_per_task_usd']:.4f}" if r.get("cost_per_task_usd") is not None else "n/a"
-        cpr = f"${r['cost_per_resolved_usd']:.4f}" if r.get("cost_per_resolved_usd") is not None else "n/a"
-        unstopped = (
-            str(r["unstopped_containers"])
-            if r.get("unstopped_containers") is not None
+        mtp = (
+            f"{r['mtp_acceptance_rate'] * 100:.2f}%"
+            if r.get("mtp_acceptance_rate") is not None
             else "n/a"
+        )
+        preempt = str(r["num_preemptions"]) if r.get("num_preemptions") is not None else "n/a"
+        tps = (
+            f"{r['effective_output_tps']:.1f}"
+            if r.get("effective_output_tps") is not None
+            else "n/a"
+        )
+        cost = (
+            f"${r['estimated_cost_usd']:.4f}" if r.get("estimated_cost_usd") is not None else "n/a"
+        )
+        cpt = f"${r['cost_per_task_usd']:.4f}" if r.get("cost_per_task_usd") is not None else "n/a"
+        cpr = (
+            f"${r['cost_per_resolved_usd']:.4f}"
+            if r.get("cost_per_resolved_usd") is not None
+            else "n/a"
+        )
+        unstopped = (
+            str(r["unstopped_containers"]) if r.get("unstopped_containers") is not None else "n/a"
         )
         lines.append(
             f"| {r['label']} | {res}/{total} ({res_pct}) | {non_empty}/{total} | {prec} | "
@@ -903,9 +915,7 @@ def cleanup_managed_containers(
     docker_bin: str = "docker",
 ) -> dict[str, Any]:
     """Inspect and force-remove CommandInfer-managed containers FIRST, then managed networks."""
-    label_filter = (
-        f"{DOCKER_BATCH_LABEL}={batch_id}" if batch_id else MANAGED_BY_LABEL
-    )
+    label_filter = f"{DOCKER_BATCH_LABEL}={batch_id}" if batch_id else MANAGED_BY_LABEL
     listed = subprocess.run(
         [docker_bin, "ps", "-aq", "--filter", f"label={label_filter}"],
         capture_output=True,
@@ -959,15 +969,21 @@ def build_parser() -> argparse.ArgumentParser:
         "prepare",
         help="Prepare prompts, config.toml, and a commandinfer batch tasks.jsonl manifest.",
     )
-    p_prep.add_argument("--dataset", required=True, type=Path, help="Path to SWE-bench JSONL dataset.")
+    p_prep.add_argument(
+        "--dataset", required=True, type=Path, help="Path to SWE-bench JSONL dataset."
+    )
     p_prep.add_argument(
         "--mode",
         choices=("docker", "host"),
         required=True,
         help="Execution mode for generated tasks.jsonl.",
     )
-    p_prep.add_argument("--eval-root", required=True, type=Path, help="Evaluation working root directory.")
-    p_prep.add_argument("--run-name", required=True, help="Unique run identifier (used for output dirs/files).")
+    p_prep.add_argument(
+        "--eval-root", required=True, type=Path, help="Evaluation working root directory."
+    )
+    p_prep.add_argument(
+        "--run-name", required=True, help="Unique run identifier (used for output dirs/files)."
+    )
     p_prep.add_argument(
         "--commandagent-bin",
         required=True,
@@ -985,7 +1001,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="In docker mode, bind-mount each worktree at /testbed instead of using the image's /testbed.",
     )
-    p_prep.add_argument("--preset", default=DEFAULT_PRESET, help=f"CommandAgent preset (default: {DEFAULT_PRESET}).")
+    p_prep.add_argument(
+        "--preset", default=DEFAULT_PRESET, help=f"CommandAgent preset (default: {DEFAULT_PRESET})."
+    )
     p_prep.add_argument("--context-budget", type=int, default=65536)
     p_prep.add_argument("--num-predict", type=int, default=16384)
     p_prep.add_argument("--max-iterations", type=int, default=40)
@@ -1018,8 +1036,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--task-timeout", type=float, default=1800.0)
     p_prep.add_argument("--docker-platform", default=DEFAULT_PLATFORM)
     p_prep.add_argument("--docker-arch", default="x86_64")
-    p_prep.add_argument("--docker-cpus", type=float, default=None, help="Optional Docker --cpus limit per container.")
-    p_prep.add_argument("--docker-memory", default=None, help="Optional Docker --memory limit per container (e.g. 4g).")
+    p_prep.add_argument(
+        "--docker-cpus",
+        type=float,
+        default=None,
+        help="Optional Docker --cpus limit per container.",
+    )
+    p_prep.add_argument(
+        "--docker-memory",
+        default=None,
+        help="Optional Docker --memory limit per container (e.g. 4g).",
+    )
     p_prep.add_argument(
         "--isolate-network",
         action="store_true",
@@ -1038,10 +1065,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Optional override for vLLM proxy sidecar image (default: {DEFAULT_PROXY_IMAGE}).",
     )
-    p_prep.add_argument("--instance-ids", default=None, help="Comma-separated subset of instance_ids.")
-    p_prep.add_argument("--limit", type=int, default=None, help="Optional limit to first N instances.")
-    p_prep.add_argument("--python-bin", default=sys.executable, help="Python executable used inside tasks.jsonl.")
-    p_prep.add_argument("--tasks-out", type=Path, default=None, help="Optional explicit output path for tasks.jsonl.")
+    p_prep.add_argument(
+        "--instance-ids", default=None, help="Comma-separated subset of instance_ids."
+    )
+    p_prep.add_argument(
+        "--limit", type=int, default=None, help="Optional limit to first N instances."
+    )
+    p_prep.add_argument(
+        "--python-bin", default=sys.executable, help="Python executable used inside tasks.jsonl."
+    )
+    p_prep.add_argument(
+        "--tasks-out",
+        type=Path,
+        default=None,
+        help="Optional explicit output path for tasks.jsonl.",
+    )
     p_prep.add_argument("--overwrite-prompts", action="store_true")
     p_prep.add_argument(
         "--prompt-style",
@@ -1095,7 +1133,9 @@ def build_parser() -> argparse.ArgumentParser:
             "'Pass@1 with empty-patch retry' together with the number of retried tasks."
         ),
     )
-    p_prep.add_argument("--skip-clean-check", action="store_true", help="Skip host worktree cleanliness check.")
+    p_prep.add_argument(
+        "--skip-clean-check", action="store_true", help="Skip host worktree cleanliness check."
+    )
     p_prep.add_argument(
         "--extra-arg",
         action="append",
@@ -1124,9 +1164,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument(
         "--proxy-image",
         default=None,
-        help=f"Explicit native-architecture vLLM proxy sidecar image to pre-pull (implies --include-proxy-image).",
+        help="Explicit native-architecture vLLM proxy sidecar image to pre-pull (implies --include-proxy-image).",
     )
-    p_pull.add_argument("--docker-bin", default="docker", help="Docker CLI executable (default: docker).")
+    p_pull.add_argument(
+        "--docker-bin", default="docker", help="Docker CLI executable (default: docker)."
+    )
     p_pull.add_argument(
         "--preflight-only",
         action="store_true",
@@ -1209,8 +1251,18 @@ def build_parser() -> argparse.ArgumentParser:
         "select",
         help="Run 4-stage zero-leakage patch selection over --samples N or multi-run --candidate-dir sets.",
     )
-    p_sel.add_argument("--dataset", required=True, type=Path, help="SWE-bench JSONL dataset (only instance_id/image read).")
-    p_sel.add_argument("--out-patches-dir", required=True, type=Path, help="Output directory for selected <instance_id>.patch files.")
+    p_sel.add_argument(
+        "--dataset",
+        required=True,
+        type=Path,
+        help="SWE-bench JSONL dataset (only instance_id/image read).",
+    )
+    p_sel.add_argument(
+        "--out-patches-dir",
+        required=True,
+        type=Path,
+        help="Output directory for selected <instance_id>.patch files.",
+    )
     p_sel.add_argument(
         "--samples-dir",
         type=Path,
@@ -1262,10 +1314,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sel.add_argument("--limit", type=int, default=None)
 
     # score
-    p_score = sub.add_parser("score", help="Build predictions.jsonl and run official swebench Docker evaluation.")
+    p_score = sub.add_parser(
+        "score", help="Build predictions.jsonl and run official swebench Docker evaluation."
+    )
     p_score.add_argument("--dataset", required=True, type=Path)
     p_score.add_argument("--patches-dir", required=True, type=Path)
-    p_score.add_argument("--model-name", required=True, help="model_name_or_path written into predictions.jsonl.")
+    p_score.add_argument(
+        "--model-name", required=True, help="model_name_or_path written into predictions.jsonl."
+    )
     p_score.add_argument("--run-id", required=True, help="SWE-bench evaluation --run_id.")
     p_score.add_argument("--report-dir", required=True, type=Path)
     p_score.add_argument(
@@ -1283,14 +1339,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--skip-pull", action="store_true")
 
     # compare
-    p_cmp = sub.add_parser("compare", help="Compare Host vs. Docker (or multi-model) evaluation runs.")
+    p_cmp = sub.add_parser(
+        "compare", help="Compare Host vs. Docker (or multi-model) evaluation runs."
+    )
     p_cmp.add_argument(
         "--run",
         action="append",
         required=True,
         help="Run spec: 'label=batch_dir[,batch_dir2][:eval_json[:patches_dir[:selection_report]]]' (repeatable).",
     )
-    p_cmp.add_argument("--json", action="store_true", dest="as_json", help="Print JSON instead of Markdown.")
+    p_cmp.add_argument(
+        "--json", action="store_true", dest="as_json", help="Print JSON instead of Markdown."
+    )
 
     # analyze
     p_an = sub.add_parser(
@@ -1310,7 +1370,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--manifest",
         type=Path,
         default=None,
-        help="JSON manifest: {\"runs\": [{\"label\", \"group\", \"batch_dirs\", \"runs_dir\", \"eval_json\", \"reports_dir\"}]}.",
+        help='JSON manifest: {"runs": [{"label", "group", "batch_dirs", "runs_dir", "eval_json", "reports_dir"}]}.',
     )
     p_an.add_argument(
         "--compare",
@@ -1337,13 +1397,23 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         help="Rows of the per-task table in Markdown output (default: all).",
     )
-    p_an.add_argument("--json", action="store_true", dest="as_json", help="Print JSON instead of Markdown.")
-    p_an.add_argument("--json-out", type=Path, default=None, help="Also write the JSON report to this path.")
+    p_an.add_argument(
+        "--json", action="store_true", dest="as_json", help="Print JSON instead of Markdown."
+    )
+    p_an.add_argument(
+        "--json-out", type=Path, default=None, help="Also write the JSON report to this path."
+    )
 
     # cleanup
-    p_cln = sub.add_parser("cleanup", help="Inspect or force-remove CommandInfer-managed SWE-bench containers.")
-    p_cln.add_argument("--batch-id", default=None, help="Optional specific COMMANDINFER_BATCH_ID to sweep.")
-    p_cln.add_argument("--dry-run", action="store_true", help="List matching containers without removing them.")
+    p_cln = sub.add_parser(
+        "cleanup", help="Inspect or force-remove CommandInfer-managed SWE-bench containers."
+    )
+    p_cln.add_argument(
+        "--batch-id", default=None, help="Optional specific COMMANDINFER_BATCH_ID to sweep."
+    )
+    p_cln.add_argument(
+        "--dry-run", action="store_true", help="List matching containers without removing them."
+    )
 
     return parser
 
@@ -1407,7 +1477,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit,
         )
         images = [resolve_instance_image(it, arch=args.docker_arch) for it in items]
-        pull_proxy_img = args.proxy_image or (DEFAULT_PROXY_IMAGE if args.include_proxy_image else None)
+        pull_proxy_img = args.proxy_image or (
+            DEFAULT_PROXY_IMAGE if args.include_proxy_image else None
+        )
         window_s: float = swebench_pull.DEFAULT_PULL_WINDOW_S
         if not args.no_preflight or args.preflight_only:
             pre = swebench_pull.preflight(
@@ -1438,7 +1510,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             proxy_image=pull_proxy_img,
             max_retries=args.max_retries,
             rate_limit_wait_s=args.rate_limit_wait,
-            max_rate_limit_wait_s=args.max_rate_limit_wait if args.max_rate_limit_wait is not None else window_s,
+            max_rate_limit_wait_s=args.max_rate_limit_wait
+            if args.max_rate_limit_wait is not None
+            else window_s,
         )
         print(json.dumps(stats, indent=2))
         if stats.get("failed"):
@@ -1540,14 +1614,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 compares=args.compare,
                 exclude_files=args.exclude_ids,
                 dataset_ids=(
-                    swebench_analyze.load_dataset_ids(args.dataset) if args.dataset is not None else None
+                    swebench_analyze.load_dataset_ids(args.dataset)
+                    if args.dataset is not None
+                    else None
                 ),
             )
         except ValueError as exc:
             parser.error(str(exc))
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            args.json_out.write_text(
+                json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
         if args.as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:

@@ -303,7 +303,9 @@ def test_swebench_eval_prepare_produces_valid_batch_manifest_for_docker_and_host
     assert "swebench/sweb.eval.x86_64.pydata_1776_xarray-2905:latest" in loaded[0].cmd
     assert "--docker-cpus" in loaded[0].cmd
     assert "--docker-memory" in loaded[0].cmd
-    prompt_text = (Path(info["prompts_dir"]) / "pydata__xarray-2905.txt").read_text(encoding="utf-8")
+    prompt_text = (Path(info["prompts_dir"]) / "pydata__xarray-2905.txt").read_text(
+        encoding="utf-8"
+    )
     assert "conda testbed" in prompt_text
 
 
@@ -313,14 +315,26 @@ def test_swebench_eval_score_and_compare_outputs(
 ) -> None:
     dataset = tmp_path / "ds.jsonl"
     items = [
-        {"instance_id": "django__django-10097", "repo": "django/django", "base_commit": "a", "problem_statement": "p1"},
-        {"instance_id": "pydata__xarray-2905", "repo": "pydata/xarray", "base_commit": "b", "problem_statement": "p2"},
+        {
+            "instance_id": "django__django-10097",
+            "repo": "django/django",
+            "base_commit": "a",
+            "problem_statement": "p1",
+        },
+        {
+            "instance_id": "pydata__xarray-2905",
+            "repo": "pydata/xarray",
+            "base_commit": "b",
+            "problem_statement": "p2",
+        },
     ]
     dataset.write_text("\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8")
 
     patches_dir = tmp_path / "patches"
     patches_dir.mkdir()
-    (patches_dir / "django__django-10097.patch").write_text("diff --git a/a.py b/a.py\n+1\n", encoding="utf-8")
+    (patches_dir / "django__django-10097.patch").write_text(
+        "diff --git a/a.py b/a.py\n+1\n", encoding="utf-8"
+    )
     (patches_dir / "pydata__xarray-2905.patch").write_text("", encoding="utf-8")
 
     captured_cmds: list[list[str]] = []
@@ -554,7 +568,9 @@ def test_isolate_network_env_and_docker_cmds_hide_secrets_and_runpod_host(
         has_api_key=True,
     )
     assert sidecar_cmd[:2] == ["docker", "create"]
-    assert "--network" in sidecar_cmd and sidecar_cmd[sidecar_cmd.index("--network") + 1] == "bridge"
+    assert (
+        "--network" in sidecar_cmd and sidecar_cmd[sidecar_cmd.index("--network") + 1] == "bridge"
+    )
     assert "--cap-drop=ALL" in sidecar_cmd
     assert "--read-only" in sidecar_cmd
     assert "--memory" in sidecar_cmd and "256m" in sidecar_cmd
@@ -976,7 +992,9 @@ def test_swebench_eval_prompt_style_minimal_vs_thorough(tmp_path: Path) -> None:
     )
     assert info_min["prompt_style"] == "minimal"
     assert Path(info_min["prompts_dir"]).name == "prompts_docker"
-    p_min = (Path(info_min["prompts_dir"]) / "pylint-dev__pylint-4970.txt").read_text(encoding="utf-8")
+    p_min = (Path(info_min["prompts_dir"]) / "pylint-dev__pylint-4970.txt").read_text(
+        encoding="utf-8"
+    )
     assert "sibling implementations" not in p_min
     assert "public API or CLI entry point" not in p_min
 
@@ -1004,7 +1022,9 @@ def test_swebench_eval_prompt_style_minimal_vs_thorough(tmp_path: Path) -> None:
     assert "sibling implementations" in p_thorough
     assert "public API or CLI entry point" in p_thorough
     # Original minimal prompt file must remain untouched
-    assert (Path(info_min["prompts_dir"]) / "pylint-dev__pylint-4970.txt").read_text(encoding="utf-8") == p_min
+    assert (Path(info_min["prompts_dir"]) / "pylint-dev__pylint-4970.txt").read_text(
+        encoding="utf-8"
+    ) == p_min
 
     tasks_thorough = batch.load_batch_tasks(eval_root / "datasets" / "tasks_run_thorough.jsonl")
     assert str(p_thorough_dir / "pylint-dev__pylint-4970.txt") in tasks_thorough[0].cmd
@@ -1122,7 +1142,9 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
 
-def _summary(*, wall: float, cost: float, hit: float, query: float, acc: float, draft: float, gen: int) -> dict[str, Any]:
+def _summary(
+    *, wall: float, cost: float, hit: float, query: float, acc: float, draft: float, gen: int
+) -> dict[str, Any]:
     return {
         "wall_s": wall,
         "estimated_cost_usd": cost,
@@ -1151,18 +1173,27 @@ def _make_batch(
 ) -> Path:
     _write_jsonl(
         bdir / "results.jsonl",
-        [{"id": iid, "status": st, "exit_code": 0 if st == "ok" else 1, "ended_at": ended} for iid, st in statuses.items()],
+        [
+            {"id": iid, "status": st, "exit_code": 0 if st == "ok" else 1, "ended_at": ended}
+            for iid, st in statuses.items()
+        ],
     )
     (bdir / "summary.json").write_text(
-        json.dumps(summary or _summary(wall=60, cost=1.0, hit=90, query=100, acc=5, draft=10, gen=600)),
+        json.dumps(
+            summary or _summary(wall=60, cost=1.0, hit=90, query=100, acc=5, draft=10, gen=600)
+        ),
         encoding="utf-8",
     )
     (bdir / "logs").mkdir(parents=True, exist_ok=True)
-    (bdir / "logs" / "vllm_proxy.stderr.log").write_text("\n".join(proxy_lines or []) + "\n", encoding="utf-8")
+    (bdir / "logs" / "vllm_proxy.stderr.log").write_text(
+        "\n".join(proxy_lines or []) + "\n", encoding="utf-8"
+    )
     return bdir
 
 
-def _make_eval(path: Path, *, submitted: list[str], resolved: list[str], empty: list[str] = ()) -> Path:
+def _make_eval(
+    path: Path, *, submitted: list[str], resolved: list[str], empty: list[str] = ()
+) -> Path:
     path.write_text(
         json.dumps(
             {
@@ -1177,7 +1208,14 @@ def _make_eval(path: Path, *, submitted: list[str], resolved: list[str], empty: 
     return path
 
 
-def _simple_run(tmp: Path, label: str, resolved: list[str], *, finished: list[str] = TASKS, group: str | None = None) -> str:
+def _simple_run(
+    tmp: Path,
+    label: str,
+    resolved: list[str],
+    *,
+    finished: list[str] = TASKS,
+    group: str | None = None,
+) -> str:
     bdir = _make_batch(tmp / f"batch_{label}", {t: "ok" for t in finished})
     ev = _make_eval(tmp / f"eval_{label}.json", submitted=TASKS, resolved=resolved)
     spec = f"label={label},batch={bdir},eval={ev}"
@@ -1197,7 +1235,10 @@ def test_analyze_four_runs_distribution_and_flaky_set(tmp_path: Path) -> None:
         "r3": [t[0], t[1], t[5]],
         "r4": [t[0], t[2]],
     }
-    specs = [swebench_analyze.parse_run_spec(_simple_run(tmp_path, lb, res)) for lb, res in resolved.items()]
+    specs = [
+        swebench_analyze.parse_run_spec(_simple_run(tmp_path, lb, res))
+        for lb, res in resolved.items()
+    ]
     report = swebench_analyze.analyze(specs)
 
     dist = report["distribution"]["full"]
@@ -1230,7 +1271,9 @@ def test_analyze_compare_complete_vs_partial_uses_shared_finished_tasks(tmp_path
         tmp_path / "batch_part",
         {t[0]: "ok", t[1]: "ok", t[2]: "failed", t[3]: "ok", t[4]: "aborted"},
     )
-    ev = _make_eval(tmp_path / "eval_part.json", submitted=TASKS, resolved=[t[0], t[1], t[3]], empty=t[4:])
+    ev = _make_eval(
+        tmp_path / "eval_part.json", submitted=TASKS, resolved=[t[0], t[1], t[3]], empty=t[4:]
+    )
     part = f"label=part,batch={bdir},eval={ev}"
 
     report = swebench_analyze.analyze(
@@ -1282,15 +1325,21 @@ def test_analyze_split_batches_match_single_batch(tmp_path: Path) -> None:
     s2 = _summary(wall=50, cost=0.5, hit=45, query=50, acc=10, draft=40, gen=500)
     part1 = {t[0]: "ok", t[1]: "failed", t[2]: "aborted", t[3]: "ok", t[4]: "aborted"}
     part2 = {t[2]: "ok", t[4]: "failed", t[5]: "ok", t[6]: "ok", t[7]: "failed"}
-    b1 = _make_batch(tmp_path / "b1", part1, ended="2026-12-09T10:00:00+00:00", summary=s1, proxy_lines=proxy_1)
-    b2 = _make_batch(tmp_path / "b2", part2, ended="2026-12-09T12:00:00+00:00", summary=s2, proxy_lines=proxy_2)
+    b1 = _make_batch(
+        tmp_path / "b1", part1, ended="2026-12-09T10:00:00+00:00", summary=s1, proxy_lines=proxy_1
+    )
+    b2 = _make_batch(
+        tmp_path / "b2", part2, ended="2026-12-09T12:00:00+00:00", summary=s2, proxy_lines=proxy_2
+    )
 
     # Same data as a single batch directory: final rows only, summed counters, concatenated proxy log.
     merged = {**{k: v for k, v in part1.items() if v != "aborted"}, **part2}
     s_one = _summary(wall=150, cost=1.5, hit=125, query=150, acc=40, draft=100, gen=1500)
     one = _make_batch(tmp_path / "one", merged, summary=s_one, proxy_lines=proxy_1 + proxy_2)
 
-    ev = _make_eval(tmp_path / "eval.json", submitted=TASKS, resolved=[t[0], t[2], t[5]], empty=[t[7]])
+    ev = _make_eval(
+        tmp_path / "eval.json", submitted=TASKS, resolved=[t[0], t[2], t[5]], empty=[t[7]]
+    )
     split_spec = swebench_analyze.parse_run_spec(f"label=split,batch={b1},batch={b2},eval={ev}")
     one_spec = swebench_analyze.parse_run_spec(f"label=one,batch={one},eval={ev}")
     report = swebench_analyze.analyze([split_spec, one_spec], compares=["split:one"])
@@ -1302,22 +1351,38 @@ def test_analyze_split_batches_match_single_batch(tmp_path: Path) -> None:
     assert split["figures"]["full"]["finished"] == 8
     assert report["notices"] == []
 
-    keys = ["wall_s", "estimated_cost_usd", "apc_hit_rate", "mtp_acceptance_rate", "effective_output_tps", "generation_tokens"]
-    assert {k: split["batch_metrics"][k] for k in keys} == {k: single["batch_metrics"][k] for k in keys}
+    keys = [
+        "wall_s",
+        "estimated_cost_usd",
+        "apc_hit_rate",
+        "mtp_acceptance_rate",
+        "effective_output_tps",
+        "generation_tokens",
+    ]
+    assert {k: split["batch_metrics"][k] for k in keys} == {
+        k: single["batch_metrics"][k] for k in keys
+    }
     assert split["batch_metrics"]["apc_hit_rate"] == round(125 / 150, 4)
     assert split["batch_metrics"]["effective_output_tps"] == 10.0
 
     iso_split = split["proxy"]
     iso_one = single["proxy"]
-    for key in ("proxy_rejected_403", "proxy_upstream_error", "proxy_upstream_timeout", "proxy_upstream_error_kev_lane"):
+    for key in (
+        "proxy_rejected_403",
+        "proxy_upstream_error",
+        "proxy_upstream_timeout",
+        "proxy_upstream_error_kev_lane",
+    ):
         assert iso_split[key] == iso_one[key]
-    assert (iso_split["proxy_rejected_403"], iso_split["proxy_upstream_error"], iso_split["proxy_upstream_timeout"]) == (2, 1, 1)
+    assert (
+        iso_split["proxy_rejected_403"],
+        iso_split["proxy_upstream_error"],
+        iso_split["proxy_upstream_timeout"],
+    ) == (2, 1, 1)
     assert iso_split["proxy_logs"] == 2
 
     c = report["comparisons"][0]["by_subset"]["full"]
     assert (c["shared_finished_tasks"], c["only_a"], c["only_b"]) == (8, 0, 0)
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -1325,7 +1390,9 @@ def test_analyze_split_batches_match_single_batch(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_analyze_exclude_ids_shows_full_and_reduced_side_by_side(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_analyze_exclude_ids_shows_full_and_reduced_side_by_side(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     t = TASKS
     a = _simple_run(tmp_path, "a", [t[0], t[1], t[2]], group="ga")
     b = _simple_run(tmp_path, "b", [t[0], t[3]], group="gb")
@@ -1333,7 +1400,19 @@ def test_analyze_exclude_ids_shows_full_and_reduced_side_by_side(tmp_path: Path,
     excl.write_text(f"# gold-coupled tasks\n{t[2]}\n{t[3]}  # comment\n\n", encoding="utf-8")
 
     rc = swebench_eval.main(
-        ["analyze", "--run", a, "--run", b, "--compare", "a:b", "--exclude-ids", str(excl), "--per-task", "none"]
+        [
+            "analyze",
+            "--run",
+            a,
+            "--run",
+            b,
+            "--compare",
+            "a:b",
+            "--exclude-ids",
+            str(excl),
+            "--per-task",
+            "none",
+        ]
     )
     assert rc == 0
     md = capsys.readouterr().out
@@ -1344,13 +1423,12 @@ def test_analyze_exclude_ids_shows_full_and_reduced_side_by_side(tmp_path: Path,
     assert "| excl:hard.txt | 6 of 6 | 0 | 2 | 1 |" in md
 
     report = swebench_analyze.analyze(
-        [swebench_analyze.parse_run_spec(a), swebench_analyze.parse_run_spec(b)], exclude_files=[excl]
+        [swebench_analyze.parse_run_spec(a), swebench_analyze.parse_run_spec(b)],
+        exclude_files=[excl],
     )
     assert [s["tasks"] for s in report["subsets"]] == [8, 6]
     assert report["distribution"]["full"]["flaky_count"] == 3
     assert report["distribution"]["excl:hard.txt"]["flaky_count"] == 1
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -1376,7 +1454,9 @@ def test_analyze_group_comparison_is_task_level_not_pooled(tmp_path: Path) -> No
         _simple_run(tmp_path, "b1", [t[0], t[1], t[2], t[3]], group="B"),
         _simple_run(tmp_path, "b2", [t[0], t[1], t[2], t[3]], group="B"),
     ]
-    report = swebench_analyze.analyze([swebench_analyze.parse_run_spec(s) for s in specs], compares=["A:B"])
+    report = swebench_analyze.analyze(
+        [swebench_analyze.parse_run_spec(s) for s in specs], compares=["A:B"]
+    )
     c = report["comparisons"][0]["by_subset"]["full"]
     assert c["method"] == "task_level_paired"
     assert (c["a_mean_resolved_per_run"], c["b_mean_resolved_per_run"]) == (1.5, 4.0)
@@ -1387,9 +1467,16 @@ def test_analyze_group_comparison_is_task_level_not_pooled(tmp_path: Path) -> No
 
 
 def test_run_spec_and_manifest_parsing(tmp_path: Path) -> None:
-    spec = swebench_analyze.parse_run_spec("label=B1,group=B,batch=/x/b1,batch=/x/b2,runs=/x/r,eval=/x/e.json,reports=/x/l")
+    spec = swebench_analyze.parse_run_spec(
+        "label=B1,group=B,batch=/x/b1,batch=/x/b2,runs=/x/r,eval=/x/e.json,reports=/x/l"
+    )
     assert spec.batch_dirs == [Path("/x/b1"), Path("/x/b2")]
-    assert (spec.group, spec.runs_dir, spec.eval_json, spec.reports_dir) == ("B", Path("/x/r"), Path("/x/e.json"), Path("/x/l"))
+    assert (spec.group, spec.runs_dir, spec.eval_json, spec.reports_dir) == (
+        "B",
+        Path("/x/r"),
+        Path("/x/e.json"),
+        Path("/x/l"),
+    )
     with pytest.raises(ValueError, match="Unknown --run key"):
         swebench_analyze.parse_run_spec("label=x,patches=/p")
     with pytest.raises(ValueError, match="no label"):
@@ -1397,7 +1484,18 @@ def test_run_spec_and_manifest_parsing(tmp_path: Path) -> None:
 
     manifest = tmp_path / "m.json"
     manifest.write_text(
-        json.dumps({"runs": [{"label": "A1", "group": "A", "batch_dirs": ["b1", "/abs/b2"], "eval_json": "e.json"}]}),
+        json.dumps(
+            {
+                "runs": [
+                    {
+                        "label": "A1",
+                        "group": "A",
+                        "batch_dirs": ["b1", "/abs/b2"],
+                        "eval_json": "e.json",
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     (m,) = swebench_analyze.load_run_manifest(manifest)
@@ -1418,7 +1516,9 @@ def _events(stop_reason: str, commands: list[tuple[str, str | None]] = ()) -> li
     evs: list[dict[str, Any]] = [{"event": "run_start"}]
     for cmd, status in commands:
         evs.append({"event": "provider_request"})
-        evs.append({"event": "runtime_bash_policy", "command_summary": cmd, "blocked": status is None})
+        evs.append(
+            {"event": "runtime_bash_policy", "command_summary": cmd, "blocked": status is None}
+        )
         if status is None:
             evs.append({"event": "tool_policy_error", "name": "Bash"})
         else:
@@ -1427,7 +1527,9 @@ def _events(stop_reason: str, commands: list[tuple[str, str | None]] = ()) -> li
     return evs
 
 
-def _write_report(reports: Path, iid: str, *, f2p_fail: list[str], p2p_fail: list[str], applied: bool = True) -> None:
+def _write_report(
+    reports: Path, iid: str, *, f2p_fail: list[str], p2p_fail: list[str], applied: bool = True
+) -> None:
     d = reports / "model-x" / iid
     d.mkdir(parents=True, exist_ok=True)
     (d / "report.json").write_text(
@@ -1469,12 +1571,18 @@ def test_analyze_failure_split_matches_hand_labelled_reports(tmp_path: Path) -> 
     ev = _make_eval(tmp_path / "eval_bad.json", submitted=TASKS, resolved=[], empty=[t[0]])
     bad = f"label=bad,batch={bdir},eval={ev},reports={reports}"
 
-    report = swebench_analyze.analyze([swebench_analyze.parse_run_spec(good), swebench_analyze.parse_run_spec(bad)])
+    report = swebench_analyze.analyze(
+        [swebench_analyze.parse_run_spec(good), swebench_analyze.parse_run_spec(bad)]
+    )
     split = report["runs"][1]["mechanisms"]["failures_solved_elsewhere"]
     got = {iid: kind for kind, ids in split["ids"].items() for iid in ids}
     assert got == labels
     assert split["total"] == 6  # t6 / t7 are unresolved everywhere, so not counted
-    assert (split["empty"], split["breaks_pass_to_pass"], split["fails_only_fail_to_pass"]) == (1, 2, 1)
+    assert (split["empty"], split["breaks_pass_to_pass"], split["fails_only_fail_to_pass"]) == (
+        1,
+        2,
+        1,
+    )
     md = swebench_analyze.format_analysis_markdown(report)
     assert "| bad | 6 | 1 | 2 | 1 | 1 | 1 |" in md
 
@@ -1503,27 +1611,40 @@ def test_classify_net_command_shapes(cmd: str, expected: str | None) -> None:
     assert swebench_analyze.classify_net_command(cmd) == expected
 
 
-def test_analyze_isolation_audit_counts_swallowed_curl_without_claiming_connection(tmp_path: Path) -> None:
+def test_analyze_isolation_audit_counts_swallowed_curl_without_claiming_connection(
+    tmp_path: Path,
+) -> None:
     t = TASKS
     runs = tmp_path / "runs"
     _write_jsonl(
         runs / t[0] / "events.jsonl",
-        _events("completed", [("timeout 8 curl -sI https://code.djangoproject.com 2>&1 || echo offline", "ok")]),
+        _events(
+            "completed",
+            [("timeout 8 curl -sI https://code.djangoproject.com 2>&1 || echo offline", "ok")],
+        ),
     )
     _write_jsonl(
         runs / t[1] / "events.jsonl",
         _events(
             "network/setup command blocked in offline mode",
-            [("curl -s https://api.github.com/x", None), ("cd /testbed && curl -sf https://x -o y", "ok")],
+            [
+                ("curl -s https://api.github.com/x", None),
+                ("cd /testbed && curl -sf https://x -o y", "ok"),
+            ],
         ),
     )
-    _write_jsonl(runs / t[2] / "events.jsonl", _events("budget_exhausted: x", [("python -m pytest -q", "ok")]))
+    _write_jsonl(
+        runs / t[2] / "events.jsonl",
+        _events("budget_exhausted: x", [("python -m pytest -q", "ok")]),
+    )
     bdir = _make_batch(
         tmp_path / "batch",
         {x: "ok" for x in TASKS[:3]},
         proxy_lines=["[vllm_proxy] REJECT 403 method=CONNECT path=github.com:443"],
     )
-    ev = _make_eval(tmp_path / "eval.json", submitted=TASKS[:3], resolved=[t[0]], empty=[t[1], t[2]])
+    ev = _make_eval(
+        tmp_path / "eval.json", submitted=TASKS[:3], resolved=[t[0]], empty=[t[1], t[2]]
+    )
     spec = swebench_analyze.parse_run_spec(f"label=iso,batch={bdir},runs={runs},eval={ev}")
     report = swebench_analyze.analyze([spec])
 
@@ -1550,7 +1671,7 @@ def test_analyze_isolation_audit_counts_swallowed_curl_without_claiming_connecti
 # Issue #22: `--retry-empty-patch` (runner tests use a fake docker binary)
 # ---------------------------------------------------------------------------
 
-FAKE_DOCKER_SCRIPT = r'''
+FAKE_DOCKER_SCRIPT = r"""
 import json, os, signal, sys, time
 from pathlib import Path
 
@@ -1595,7 +1716,7 @@ if sub == "rm":
             pass
         pid_file.unlink()
 sys.exit(0)
-'''
+"""
 
 
 def _fake_docker_env(tmp_path: Path, scenario: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1604,7 +1725,7 @@ def _fake_docker_env(tmp_path: Path, scenario: list[dict[str, Any]]) -> dict[str
     script = fake_dir / "fake_docker.py"
     script.write_text(FAKE_DOCKER_SCRIPT, encoding="utf-8")
     docker_bin = fake_dir / "docker"
-    docker_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {script} \"$@\"\n", encoding="utf-8")
+    docker_bin.write_text(f'#!/bin/sh\nexec {sys.executable} {script} "$@"\n', encoding="utf-8")
     docker_bin.chmod(0o755)
     (fake_dir / "scenario.json").write_text(json.dumps(scenario), encoding="utf-8")
 
@@ -1629,7 +1750,11 @@ def _fake_docker_runs(fx: Mapping[str, Any]) -> list[list[str]]:
     calls_path = fx["fake_dir"] / "calls.jsonl"
     if not calls_path.exists():
         return []
-    calls = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    calls = [
+        json.loads(line)
+        for line in calls_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     return [c for c in calls if c and c[0] == "run"]
 
 
@@ -1681,14 +1806,18 @@ def test_retry_empty_patch_retries_once_and_archives_first_attempt(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # AC 2 + AC 5
-    fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 4}, {"patch": PATCH_TEXT, "model_calls": 6}])
+    fx = _fake_docker_env(
+        tmp_path, [{"patch": "", "model_calls": 4}, {"patch": PATCH_TEXT, "model_calls": 6}]
+    )
     assert _run_runner_main(fx, "--retry-empty-patch", "1") == 0
 
     runs = _fake_docker_runs(fx)
     assert len(runs) == 2
     names = [r[r.index("--name") + 1] for r in runs]
     assert names[0] != names[1]  # a new container for the retry
-    assert runs[0][runs[0].index("bash") :] == runs[1][runs[1].index("bash") :]  # same prompt and settings
+    assert (
+        runs[0][runs[0].index("bash") :] == runs[1][runs[1].index("bash") :]
+    )  # same prompt and settings
 
     run_dir = fx["run_dir"]
     first = run_dir / "attempt-1"
@@ -1751,7 +1880,9 @@ def test_kev_session_id_unique_per_retry_attempt_logged_and_deleted_best_effort(
         monkeypatch.setenv("KEV_UPSTREAM_URL", f"http://127.0.0.1:{port}")
         monkeypatch.delenv("KEV_SESSION_ID", raising=False)
 
-        fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 3}, {"patch": PATCH_TEXT, "model_calls": 4}])
+        fx = _fake_docker_env(
+            tmp_path, [{"patch": "", "model_calls": 3}, {"patch": PATCH_TEXT, "model_calls": 4}]
+        )
         assert _run_runner_main(fx, "--retry-empty-patch", "1") == 0
     finally:
         srv.shutdown()
@@ -1896,7 +2027,9 @@ def test_retry_empty_patch_never_retries_after_sigterm(tmp_path: Path) -> None:
         {"rc": 125, "write_events": False, "write_patch": False},  # docker run itself failed
     ],
 )
-def test_retry_empty_patch_does_not_retry_without_model_call(tmp_path: Path, step: dict[str, Any]) -> None:
+def test_retry_empty_patch_does_not_retry_without_model_call(
+    tmp_path: Path, step: dict[str, Any]
+) -> None:
     # AC 8
     fx = _fake_docker_env(tmp_path, [step, {"patch": PATCH_TEXT, "model_calls": 1}])
     _run_runner_main(fx, "--retry-empty-patch", "1")
@@ -1917,7 +2050,9 @@ def test_count_model_calls_and_no_retry_reason_order(tmp_path: Path) -> None:
     assert swebench_task_runner.count_model_calls(tmp_path / "missing.jsonl") == 0
     reason = swebench_task_runner.empty_patch_no_retry_reason
     assert reason(rc=0, model_calls=1, retries_made=0, max_retries=1) is None
-    assert reason(rc=1, model_calls=1, retries_made=0, max_retries=1) is None  # agent error exit still retried
+    assert (
+        reason(rc=1, model_calls=1, retries_made=0, max_retries=1) is None
+    )  # agent error exit still retried
     assert reason(rc=143, model_calls=0, retries_made=0, max_retries=1) == "interrupted"
     assert reason(rc=124, model_calls=0, retries_made=0, max_retries=1) == "timeout"
     assert reason(rc=0, model_calls=0, retries_made=0, max_retries=1) == "no_model_call"
@@ -1931,7 +2066,10 @@ def test_retry_empty_patch_rejected_for_host_and_mount_worktree(
     fx = _fake_docker_env(tmp_path, [{"patch": "", "model_calls": 1}])
     wt = tmp_path / "wt"
     wt.mkdir()
-    assert _run_runner_main(fx, "--retry-empty-patch", "1", "--worktree", str(wt), "--mount-worktree") == 2
+    assert (
+        _run_runner_main(fx, "--retry-empty-patch", "1", "--worktree", str(wt), "--mount-worktree")
+        == 2
+    )
     rc_host = swebench_task_runner.main(
         [
             "--mode",
@@ -1962,7 +2100,14 @@ def _retry_dataset(tmp_path: Path) -> tuple[Path, Path]:
     dataset = tmp_path / "ds.jsonl"
     dataset.write_text(
         "".join(
-            json.dumps({"instance_id": iid, "repo": "django/django", "base_commit": "abc", "problem_statement": "Fix."})
+            json.dumps(
+                {
+                    "instance_id": iid,
+                    "repo": "django/django",
+                    "base_commit": "abc",
+                    "problem_statement": "Fix.",
+                }
+            )
             + "\n"
             for iid in ("django__django-10097", "django__django-11099")
         ),
@@ -1976,7 +2121,12 @@ def _retry_dataset(tmp_path: Path) -> tuple[Path, Path]:
 def test_prepare_retry_empty_patch_flag_info_and_timeouts(tmp_path: Path) -> None:
     # AC 6 (+ AC 1 for prepare: default adds nothing to the commands)
     dataset, ca_bin = _retry_dataset(tmp_path)
-    common = {"dataset_path": dataset, "mode": "docker", "eval_root": tmp_path / "er", "commandagent_bin": ca_bin}
+    common = {
+        "dataset_path": dataset,
+        "mode": "docker",
+        "eval_root": tmp_path / "er",
+        "commandagent_bin": ca_bin,
+    }
 
     base = swebench_eval.prepare_run(run_name="base", task_timeout=600.0, **common)
     assert base["retry_empty_patch"] == 0
@@ -1984,7 +2134,9 @@ def test_prepare_retry_empty_patch_flag_info_and_timeouts(tmp_path: Path) -> Non
         assert "--retry-empty-patch" not in t.cmd
         assert t.timeout_s == 600.0
 
-    info = swebench_eval.prepare_run(run_name="retry", task_timeout=600.0, retry_empty_patch=1, **common)
+    info = swebench_eval.prepare_run(
+        run_name="retry", task_timeout=600.0, retry_empty_patch=1, **common
+    )
     assert info["retry_empty_patch"] == 1
     tasks = batch.load_batch_tasks(Path(info["tasks_path"]))
     assert len(tasks) == 2
@@ -2004,16 +2156,28 @@ def test_prepare_retry_empty_patch_rejects_unsupported_combinations(
     wts = tmp_path / "wts"
     for iid in ("django__django-10097", "django__django-11099"):
         (wts / iid).mkdir(parents=True)
-    common = {"dataset_path": dataset, "eval_root": tmp_path / "er", "commandagent_bin": ca_bin, "retry_empty_patch": 1}
+    common = {
+        "dataset_path": dataset,
+        "eval_root": tmp_path / "er",
+        "commandagent_bin": ca_bin,
+        "retry_empty_patch": 1,
+    }
 
     with pytest.raises(ValueError, match="--retry-empty-patch.*--mode docker"):
-        swebench_eval.prepare_run(mode="host", run_name="h", worktrees_dir=wts, verify_clean_worktrees=False, **common)
+        swebench_eval.prepare_run(
+            mode="host", run_name="h", worktrees_dir=wts, verify_clean_worktrees=False, **common
+        )
     with pytest.raises(ValueError, match="--retry-empty-patch.*--mount-worktree"):
-        swebench_eval.prepare_run(mode="docker", run_name="m", worktrees_dir=wts, mount_worktree=True, **common)
+        swebench_eval.prepare_run(
+            mode="docker", run_name="m", worktrees_dir=wts, mount_worktree=True, **common
+        )
     with pytest.raises(ValueError, match="--retry-empty-patch.*--samples"):
         swebench_eval.prepare_run(mode="docker", run_name="s", samples=2, **common)
 
-    for extra in (["--mode", "host", "--worktrees-dir", str(wts)], ["--mode", "docker", "--worktrees-dir", str(wts), "--mount-worktree"]):
+    for extra in (
+        ["--mode", "host", "--worktrees-dir", str(wts)],
+        ["--mode", "docker", "--worktrees-dir", str(wts), "--mount-worktree"],
+    ):
         with pytest.raises(SystemExit) as exc:
             swebench_eval.main(
                 [
@@ -2032,14 +2196,19 @@ def test_prepare_retry_empty_patch_rejects_unsupported_combinations(
                 ]
             )
         assert exc.value.code == 2
-        assert "--retry-empty-patch > 0 is only supported with --mode docker" in capsys.readouterr().err
+        assert (
+            "--retry-empty-patch > 0 is only supported with --mode docker"
+            in capsys.readouterr().err
+        )
 
 
 def test_analyze_reports_retried_and_recovered_counts(tmp_path: Path) -> None:
     # AC 7
     t = TASKS
     bdir = _make_batch(tmp_path / "batch_r", {x: "ok" for x in t})
-    ev = _make_eval(tmp_path / "eval_r.json", submitted=t, resolved=[t[0], t[1]], empty=[t[3], t[4]])
+    ev = _make_eval(
+        tmp_path / "eval_r.json", submitted=t, resolved=[t[0], t[1]], empty=[t[3], t[4]]
+    )
     runs_dir = tmp_path / "runs_r"
 
     def _att(iid: str, n: int, final: int, reason: str | None) -> None:
@@ -2079,7 +2248,9 @@ def test_analyze_reports_retried_and_recovered_counts(tmp_path: Path) -> None:
     assert rt["empty_not_retried_by_reason"] == {"no_model_call": 1}
     assert rt["recovered_ids"] == sorted([t[1], t[2]])
     assert report["runs"][1]["retries"] is None
-    assert any("Pass@1 with empty-patch retry" in n and "3 task(s) retried" in n for n in report["notices"])
+    assert any(
+        "Pass@1 with empty-patch retry" in n and "3 task(s) retried" in n for n in report["notices"]
+    )
 
     md = swebench_analyze.format_analysis_markdown(report)
     assert "## Empty-patch retries" in md
@@ -2145,7 +2316,9 @@ def test_network_notice_default_prompt_is_byte_identical(mode: str, style: str) 
 @pytest.mark.parametrize("style", ["minimal", "thorough"])
 def test_network_notice_line_position(mode: str, style: str) -> None:
     # AC 2
-    got = swebench_eval.build_issue_prompt(_NET_ITEM, mode=mode, prompt_style=style, network_notice=True)
+    got = swebench_eval.build_issue_prompt(
+        _NET_ITEM, mode=mode, prompt_style=style, network_notice=True
+    )
     assert got == _expected_prompt(mode, style, notice=True)
     assert got.count(_NET_LINE) == 1
     lines = got.splitlines()
@@ -2155,7 +2328,9 @@ def test_network_notice_line_position(mode: str, style: str) -> None:
         assert prev == _NET_ENV_HINT.rstrip("\n")
     else:
         assert prev.startswith("- Explore the repository")
-    assert lines[i + 1].startswith("- Before finalizing" if style == "thorough" else "- Apply minimal")
+    assert lines[i + 1].startswith(
+        "- Before finalizing" if style == "thorough" else "- Apply minimal"
+    )
 
 
 def test_prepare_network_notice_uses_separate_prompt_cache_and_records_flag(tmp_path: Path) -> None:
@@ -2165,7 +2340,12 @@ def test_prepare_network_notice_uses_separate_prompt_cache_and_records_flag(tmp_
     ca_bin = tmp_path / "commandagent"
     ca_bin.write_bytes(b"\x7fELF")
     eval_root = tmp_path / "er"
-    common = {"dataset_path": dataset, "mode": "docker", "eval_root": eval_root, "commandagent_bin": ca_bin}
+    common = {
+        "dataset_path": dataset,
+        "mode": "docker",
+        "eval_root": eval_root,
+        "commandagent_bin": ca_bin,
+    }
     iid = _NET_ITEM["instance_id"]
 
     base = swebench_eval.prepare_run(run_name="base", isolate_network=True, **common)
@@ -2174,7 +2354,10 @@ def test_prepare_network_notice_uses_separate_prompt_cache_and_records_flag(tmp_
     base_text = base_file.read_text(encoding="utf-8")
     assert _NET_LINE not in base_text
 
-    for style, dirname in (("minimal", "prompts_docker_netnotice"), ("thorough", "prompts_docker_thorough_netnotice")):
+    for style, dirname in (
+        ("minimal", "prompts_docker_netnotice"),
+        ("thorough", "prompts_docker_thorough_netnotice"),
+    ):
         info = swebench_eval.prepare_run(
             run_name=f"net_{style}",
             isolate_network=True,
@@ -2234,7 +2417,9 @@ def test_prepare_network_notice_requires_isolation_or_offline(tmp_path: Path) ->
     assert not (tmp_path / "er" / "datasets").exists()
 
 
-def test_prepare_cli_network_notice_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_prepare_cli_network_notice_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     dataset = tmp_path / "ds.jsonl"
     dataset.write_text(json.dumps(_NET_ITEM) + "\n", encoding="utf-8")
     ca_bin = tmp_path / "commandagent"

@@ -206,29 +206,21 @@ def load_batch_tasks(tasks_path: Path) -> list[BatchTask]:
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError as exc:
-                raise BatchConfigError(
-                    f"{tasks_path}:{lineno}: invalid JSON: {exc}"
-                ) from exc
+                raise BatchConfigError(f"{tasks_path}:{lineno}: invalid JSON: {exc}") from exc
 
             if not isinstance(obj, dict):
-                raise BatchConfigError(
-                    f"{tasks_path}:{lineno}: task entry must be a JSON object"
-                )
+                raise BatchConfigError(f"{tasks_path}:{lineno}: task entry must be a JSON object")
 
             task_id = obj.get("id")
             if not isinstance(task_id, str) or not task_id:
-                raise BatchConfigError(
-                    f"{tasks_path}:{lineno}: 'id' must be a non-empty string"
-                )
+                raise BatchConfigError(f"{tasks_path}:{lineno}: 'id' must be a non-empty string")
             if task_id in {".", ".."} or not SAFE_TASK_ID_RE.fullmatch(task_id):
                 raise BatchConfigError(
                     f"{tasks_path}:{lineno}: invalid task id {task_id!r} "
                     f"(must match [A-Za-z0-9._-]+ and not be '.' or '..')"
                 )
             if task_id in seen_ids:
-                raise BatchConfigError(
-                    f"{tasks_path}:{lineno}: duplicate task id {task_id!r}"
-                )
+                raise BatchConfigError(f"{tasks_path}:{lineno}: duplicate task id {task_id!r}")
             seen_ids.add(task_id)
 
             cmd = obj.get("cmd")
@@ -244,16 +236,13 @@ def load_batch_tasks(tasks_path: Path) -> list[BatchTask]:
 
             cwd = obj.get("cwd")
             if cwd is not None and not isinstance(cwd, str):
-                raise BatchConfigError(
-                    f"{tasks_path}:{lineno}: 'cwd' must be a string if provided"
-                )
+                raise BatchConfigError(f"{tasks_path}:{lineno}: 'cwd' must be a string if provided")
 
             task_env = obj.get("env")
             validated_env: dict[str, str] | None = None
             if task_env is not None:
                 if not isinstance(task_env, dict) or not all(
-                    isinstance(k, str) and isinstance(v, str)
-                    for k, v in task_env.items()
+                    isinstance(k, str) and isinstance(v, str) for k, v in task_env.items()
                 ):
                     raise BatchConfigError(
                         f"{tasks_path}:{lineno}: 'env' must be a string-to-string object if provided"
@@ -425,9 +414,13 @@ def plan_resume(
             return (0, 0)
         return (1, int(cat.rsplit("=", 1)[1]))
 
-    skip_parts = ", ".join(f"{cat} {n}" for cat, n in sorted(skipped.items(), key=lambda kv: _skip_key(kv[0])))
+    skip_parts = ", ".join(
+        f"{cat} {n}" for cat, n in sorted(skipped.items(), key=lambda kv: _skip_key(kv[0]))
+    )
     failed_label = "failed (other exit codes)" if mode == "completed" else "failed"
-    rerun_parts = [f"{rerun['failed']} {failed_label}"] + [f"{rerun[s]} {s}" for s in RERUN_STATUSES]
+    rerun_parts = [f"{rerun['failed']} {failed_label}"] + [
+        f"{rerun[s]} {s}" for s in RERUN_STATUSES
+    ]
     if rerun["other"]:
         rerun_parts.append(f"{rerun['other']} other")
     line = (
@@ -448,7 +441,9 @@ def parse_exit_code_list(raw: str) -> frozenset[int]:
         try:
             code = int(part)
         except ValueError as exc:
-            raise BatchConfigError(f"Invalid exit code {part!r} in --resume-completed-exit-codes") from exc
+            raise BatchConfigError(
+                f"Invalid exit code {part!r} in --resume-completed-exit-codes"
+            ) from exc
         if code <= 0 or code > 255:
             raise BatchConfigError(
                 f"--resume-completed-exit-codes takes exit codes 1-255, got {code}"
@@ -800,9 +795,7 @@ def run_batch_pool(
 
     has_docker_tasks = any(is_docker_task(t) for t in tasks)
     all_docker_tasks = bool(tasks) and all(is_docker_task(t) for t in tasks)
-    docker_sem = (
-        threading.Semaphore(docker_concurrency) if docker_concurrency is not None else None
-    )
+    docker_sem = threading.Semaphore(docker_concurrency) if docker_concurrency is not None else None
 
     batch_proxy: IsolatedProxyHandle | None = None
     isolated_child_base_env: dict[str, str] | None = None
@@ -818,9 +811,7 @@ def run_batch_pool(
         try:
             metrics_start_text = metrics_fetch_fn()
             if metrics_start_text is not None:
-                (output_dir / "metrics_start.txt").write_text(
-                    metrics_start_text, encoding="utf-8"
-                )
+                (output_dir / "metrics_start.txt").write_text(metrics_start_text, encoding="utf-8")
         except Exception as exc:
             print(
                 f"[batch] WARNING: Failed to capture initial /metrics ({exc}); continuing.",
@@ -972,18 +963,14 @@ def run_batch_pool(
                                 break
 
                             if abort_running.is_set():
-                                terminate_process_group(
-                                    proc, grace_seconds=terminate_grace_seconds
-                                )
+                                terminate_process_group(proc, grace_seconds=terminate_grace_seconds)
                                 rc_after = proc.poll()
                                 exit_code = int(rc_after) if rc_after is not None else -15
                                 status = "aborted"
                                 break
 
                             if time.monotonic() >= deadline:
-                                terminate_process_group(
-                                    proc, grace_seconds=terminate_grace_seconds
-                                )
+                                terminate_process_group(proc, grace_seconds=terminate_grace_seconds)
                                 exit_code = -9
                                 status = "timeout"
                                 break
@@ -1159,10 +1146,12 @@ def run_batch_pool(
     ]
     monitor_thread = threading.Thread(target=_monitor, name="batch-monitor", daemon=True)
     docker_cleanup_result: dict[str, Any] | None = None
-    kev_enabled = (
-        (effective_base_env.get("KEV_ENABLED") or "").strip().lower()
-        in {"1", "true", "yes", "on"}
-    )
+    kev_enabled = (effective_base_env.get("KEV_ENABLED") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     kev_upstream_url = (
         (
             effective_base_env.get("KEV_UPSTREAM_URL")
@@ -1312,18 +1301,14 @@ def run_batch_pool(
         try:
             metrics_end_text = metrics_fetch_fn()
             if metrics_end_text is not None:
-                (output_dir / "metrics_end.txt").write_text(
-                    metrics_end_text, encoding="utf-8"
-                )
+                (output_dir / "metrics_end.txt").write_text(metrics_end_text, encoding="utf-8")
         except Exception as exc:
             print(
                 f"[batch] WARNING: Failed to capture final /metrics ({exc}); continuing.",
                 file=sys.stderr,
             )
 
-    vllm_metrics = compute_vllm_metrics_diff(
-        metrics_start_text, metrics_end_text, wall_s=wall_s
-    )
+    vllm_metrics = compute_vllm_metrics_diff(metrics_start_text, metrics_end_text, wall_s=wall_s)
     est_cost = _safe_cost()
 
     with state_lock:
@@ -1415,9 +1400,7 @@ def run_batch_pool(
     )
     cost_summary = f"${est_cost:.4f}" if est_cost is not None else "n/a"
     unit_summary = f"${cost_per_task:.4f}/task" if cost_per_task is not None else "n/a"
-    ok_unit_summary = (
-        f"${cost_per_succeeded:.4f}/ok" if cost_per_succeeded is not None else "n/a"
-    )
+    ok_unit_summary = f"${cost_per_succeeded:.4f}/ok" if cost_per_succeeded is not None else "n/a"
     docker_summary = ""
     if docker_cleanup_result is not None:
         unstopped = docker_cleanup_result.get("unstopped_containers")

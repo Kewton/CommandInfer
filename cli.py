@@ -122,7 +122,9 @@ def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
         "volume_id": instance.volume_id,
         "api_key": instance.api_key,
     }
-    vllm_overrides = instance.metadata.get("vllm_overrides") if isinstance(instance.metadata, Mapping) else None
+    vllm_overrides = (
+        instance.metadata.get("vllm_overrides") if isinstance(instance.metadata, Mapping) else None
+    )
     if isinstance(vllm_overrides, Mapping) and vllm_overrides:
         record["vllm_overrides"] = dict(vllm_overrides)
     return record
@@ -584,7 +586,11 @@ def cmd_up(
     runtime_cfg = cfg.get("runtime", {})
 
     gpu_type = args.gpu or str(hardware_cfg.get("recommended_gpu", "NVIDIA L40S"))
-    timeout = args.timeout if args.timeout is not None else int(runtime_cfg.get("startup_timeout_seconds", 240))
+    timeout = (
+        args.timeout
+        if args.timeout is not None
+        else int(runtime_cfg.get("startup_timeout_seconds", 240))
+    )
 
     provider = provider_factory(
         max_runtime_seconds=args.max_runtime,

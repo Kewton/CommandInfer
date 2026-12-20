@@ -286,9 +286,7 @@ class RunPodProvider(ComputeProvider):
                     if delay > 0:
                         time.sleep(delay)
                     continue
-                raise ProviderError(
-                    f"RunPod API returned HTTP 429: {response.text}"
-                )
+                raise ProviderError(f"RunPod API returned HTTP 429: {response.text}")
 
             try:
                 response.raise_for_status()
@@ -299,9 +297,7 @@ class RunPodProvider(ComputeProvider):
 
             payload = response.json()
             if payload.get("errors"):
-                messages = "; ".join(
-                    str(err.get("message", err)) for err in payload["errors"]
-                )
+                messages = "; ".join(str(err.get("message", err)) for err in payload["errors"])
                 raise ProviderError(f"RunPod GraphQL error: {messages}")
 
             data = payload.get("data")
@@ -350,21 +346,15 @@ class RunPodProvider(ComputeProvider):
         vllm_args = build_vllm_args(config)
         docker_args = shlex.join(vllm_args)
 
-        env_map: dict[str, str] = {
-            str(k): str(v) for k, v in (config.get("env") or {}).items()
-        }
+        env_map: dict[str, str] = {str(k): str(v) for k, v in (config.get("env") or {}).items()}
         if self._max_runtime_seconds is not None and self._max_runtime_seconds > 0:
-            env_map.setdefault(
-                "MAX_RUNTIME_SECONDS", str(int(self._max_runtime_seconds))
-            )
+            env_map.setdefault("MAX_RUNTIME_SECONDS", str(int(self._max_runtime_seconds)))
         hf_token = os.environ.get("HF_TOKEN")
         if hf_token:
             env_map.setdefault("HF_TOKEN", hf_token)
 
         resolved_vllm_api_key = (
-            self._vllm_api_key
-            or env_map.get("VLLM_API_KEY")
-            or os.environ.get("VLLM_API_KEY")
+            self._vllm_api_key or env_map.get("VLLM_API_KEY") or os.environ.get("VLLM_API_KEY")
         )
         if not resolved_vllm_api_key and self._auto_generate_vllm_api_key:
             resolved_vllm_api_key = f"ci-{secrets.token_urlsafe(32)}"
@@ -422,8 +412,7 @@ class RunPodProvider(ComputeProvider):
 
         pod_id = str(pod["id"])
         cost_per_hr = float(
-            pod.get("costPerHr")
-            or get_default_hourly_rate(selected_gpu_type_id, self._cloud_type)
+            pod.get("costPerHr") or get_default_hourly_rate(selected_gpu_type_id, self._cloud_type)
         )
         endpoint_url = build_proxy_url(pod_id, port=port)
 
@@ -441,9 +430,7 @@ class RunPodProvider(ComputeProvider):
             metadata={
                 "pod_name": pod.get("name"),
                 "port": port,
-                "health_check_path": str(
-                    runtime_cfg.get("health_check_path", "/v1/models")
-                ),
+                "health_check_path": str(runtime_cfg.get("health_check_path", "/v1/models")),
                 "volume_mount_path": volume_mount_path,
                 "image": image_name,
                 **(
@@ -484,9 +471,7 @@ class RunPodProvider(ComputeProvider):
             else "/v1/models"
         )
         endpoint_url = (
-            instance.endpoint_url
-            if instance
-            else build_proxy_url(instance_id, port=port)
+            instance.endpoint_url if instance else build_proxy_url(instance_id, port=port)
         )
         health_url = f"{endpoint_url.rstrip('/')}/{health_path.lstrip('/')}"
         headers: dict[str, str] = {
@@ -519,8 +504,7 @@ class RunPodProvider(ComputeProvider):
                     )
                     last_error = f"HTTP {response.status_code} ({cause_hint})"
                     logger.warning(
-                        "Health check for RunPod instance %s at %s returned HTTP %d "
-                        "(%d/%d): %s",
+                        "Health check for RunPod instance %s at %s returned HTTP %d (%d/%d): %s",
                         instance_id,
                         health_url,
                         response.status_code,
@@ -834,6 +818,4 @@ class RunPodProvider(ComputeProvider):
         try:
             self.terminate(instance_id)
         except Exception:  # pragma: no cover - background safeguard
-            logger.exception(
-                "Automatic termination failed for RunPod instance %s", instance_id
-            )
+            logger.exception("Automatic termination failed for RunPod instance %s", instance_id)

@@ -97,7 +97,9 @@ def download_model(
     print(f"[download] model={model_id} (est. ~{est_label}GB disk) -> {cache_dir}")
 
     if dry_run:
-        print(f"[dry-run] Would call snapshot_download(repo_id={model_id!r}, cache_dir={str(cache_dir)!r})")
+        print(
+            f"[dry-run] Would call snapshot_download(repo_id={model_id!r}, cache_dir={str(cache_dir)!r})"
+        )
         return None
 
     cache_dir.mkdir(parents=True, exist_ok=True)

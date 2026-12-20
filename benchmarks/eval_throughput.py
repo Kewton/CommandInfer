@@ -122,6 +122,7 @@ def build_task_messages(
         {"role": "user", "content": "".join(user_parts)},
     ]
 
+
 _METRIC_LINE_RE = re.compile(
     r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(?P<value>[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)$"
 )
@@ -449,7 +450,11 @@ def format_sweep_table(reports: Sequence[BenchmarkReport]) -> str:
     for r in reports:
         avg_prompt = int(r.total_prompt_tokens / r.succeeded) if r.succeeded else 0
         apc = f"{r.apc_hit_rate * 100:.1f}%" if r.apc_hit_rate is not None else "n/a"
-        cpt = f"${r.cost_per_completed_task_usd:.6f}" if r.cost_per_completed_task_usd is not None else "n/a"
+        cpt = (
+            f"${r.cost_per_completed_task_usd:.6f}"
+            if r.cost_per_completed_task_usd is not None
+            else "n/a"
+        )
         lines.append(
             f"| {r.concurrency} | {r.succeeded}/{r.num_requests} | {r.wall_time_s:.2f} | "
             f"{avg_prompt} | {r.completion_tps:.1f} | {r.total_tps:.1f} | "
@@ -576,7 +581,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = load_model_config(args.config)
-    model_name = args.model or str(cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"])
+    model_name = args.model or str(
+        cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"]
+    )
 
     shared_prefix = build_shared_prefix(args.prefix_tokens)
     sweep_levels = parse_sweep_levels(args.sweep) if args.sweep else None

@@ -156,7 +156,10 @@ def test_batch_rejects_invalid_task_schemas_with_exit_2_without_provisioning(
     invalid_payloads = [
         [{"id": "../escape", "cmd": [sys.executable, "-c", "pass"]}],
         [{"id": "..", "cmd": [sys.executable, "-c", "pass"]}],
-        [{"id": "dup", "cmd": [sys.executable, "-c", "pass"]}, {"id": "dup", "cmd": [sys.executable, "-c", "pass"]}],
+        [
+            {"id": "dup", "cmd": [sys.executable, "-c", "pass"]},
+            {"id": "dup", "cmd": [sys.executable, "-c", "pass"]},
+        ],
         [{"id": "t1", "cmd": "echo shell-not-allowed"}],
         [{"id": "t1", "cmd": []}],
         [{"id": "t1", "cmd": [sys.executable], "timeout_s": -5}],
@@ -309,8 +312,12 @@ def test_batch_env_precedence_log_separation_and_secret_redaction(
     assert dumped["has_hf"] is False
 
     # Separated stdout / stderr logs
-    assert "hello stdout" in (out_dir / "logs" / "task_env_1.stdout.log").read_text(encoding="utf-8")
-    assert "hello stderr" in (out_dir / "logs" / "task_env_1.stderr.log").read_text(encoding="utf-8")
+    assert "hello stdout" in (out_dir / "logs" / "task_env_1.stdout.log").read_text(
+        encoding="utf-8"
+    )
+    assert "hello stderr" in (out_dir / "logs" / "task_env_1.stderr.log").read_text(
+        encoding="utf-8"
+    )
 
     # Secrets must NEVER appear in results.jsonl, summary.json, or stderr
     err_output = capsys.readouterr().err
@@ -333,8 +340,10 @@ def test_batch_resume_skips_completed_handles_corrupt_line_and_zero_cost_guard(
 
     # Pre-populate results.jsonl: t1 succeeded, t2 failed, plus a truncated trailing line
     (out_dir / "results.jsonl").write_text(
-        json.dumps({"id": "t1", "status": "ok", "exit_code": 0}) + "\n"
-        + json.dumps({"id": "t2", "status": "failed", "exit_code": 1}) + "\n"
+        json.dumps({"id": "t1", "status": "ok", "exit_code": 0})
+        + "\n"
+        + json.dumps({"id": "t2", "status": "failed", "exit_code": 1})
+        + "\n"
         + '{"id": "t3", "status": "trunc\n',
         encoding="utf-8",
     )
@@ -343,7 +352,10 @@ def test_batch_resume_skips_completed_handles_corrupt_line_and_zero_cost_guard(
     tasks_file = _write_tasks(
         tmp_path / "tasks.jsonl",
         [
-            {"id": tid, "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'a').write('{tid}\\n')"]}
+            {
+                "id": tid,
+                "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'a').write('{tid}\\n')"],
+            }
             for tid in ("t1", "t2", "t3")
         ],
     )
@@ -495,7 +507,10 @@ def test_batch_circuit_breaker_on_consecutive_task_failures(
     _patch_no_network(monkeypatch)
     tasks_file = _write_tasks(
         tmp_path / "tasks.jsonl",
-        [{"id": f"fail_{i}", "cmd": [sys.executable, "-c", "import sys; sys.exit(1)"]} for i in range(6)],
+        [
+            {"id": f"fail_{i}", "cmd": [sys.executable, "-c", "import sys; sys.exit(1)"]}
+            for i in range(6)
+        ],
     )
     out_dir = tmp_path / "out_cb"
     fake = FakeBatchProvider()
@@ -962,7 +977,11 @@ def test_batch_docker_concurrency_caps_concurrent_docker_tasks_and_injects_batch
     assert rc == 0
     assert fake.terminated_ids == ["pod_batch_001"]
 
-    peaks = [json.loads(line)["concurrent"] for line in peak_file.read_text().splitlines() if line.strip()]
+    peaks = [
+        json.loads(line)["concurrent"]
+        for line in peak_file.read_text().splitlines()
+        if line.strip()
+    ]
     assert len(peaks) == 6
     assert max(peaks) <= 2
 
@@ -1049,12 +1068,12 @@ def test_batch_isolate_network_injects_proxy_env_keeps_host_health_and_tears_dow
     monkeypatch.setattr(
         batch,
         "check_vllm_health",
-        lambda url, key=None, **_kw: (health_urls.append((url, key)) or True),
+        lambda url, key=None, **_kw: health_urls.append((url, key)) or True,
     )
     monkeypatch.setattr(
         batch,
         "fetch_vllm_metrics",
-        lambda url, key=None, **_kw: (metrics_urls.append((url, key)) or None),
+        lambda url, key=None, **_kw: metrics_urls.append((url, key)) or None,
     )
 
     def _fake_start_proxy(**kwargs: Any) -> vllm_proxy.IsolatedProxyHandle:
@@ -1140,7 +1159,10 @@ def test_batch_isolate_network_injects_proxy_env_keeps_host_health_and_tears_dow
 
     # Host-side /metrics kept using the REAL RunPod URL & key
     assert len(metrics_urls) >= 2
-    assert metrics_urls[0] == ("https://pod_batch_001-8000.proxy.runpod.net/v1", "ci-batch-secret-token")
+    assert metrics_urls[0] == (
+        "https://pod_batch_001-8000.proxy.runpod.net/v1",
+        "ci-batch-secret-token",
+    )
 
     # Child task got isolated network & proxy URL, placeholder key, and NEVER the real secret/host
     dumped = json.loads(dump_path.read_text(encoding="utf-8"))
@@ -1157,8 +1179,6 @@ def test_batch_isolate_network_injects_proxy_env_keeps_host_health_and_tears_dow
     assert summary["isolate_network"] is True
     assert summary["docker_cleanup"]["unstopped_containers"] == 0
     assert summary["docker_cleanup"]["leftover_networks"] == []
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -1184,7 +1204,9 @@ _RESUME_IDS = [r["id"] for r in _RESUME_RECORDS] + ["new1", "new2"]
 
 def _write_resume_results(path: Path, extra: str = "") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in _RESUME_RECORDS) + extra, encoding="utf-8")
+    path.write_text(
+        "".join(json.dumps(r) + "\n" for r in _RESUME_RECORDS) + extra, encoding="utf-8"
+    )
     return path
 
 
@@ -1200,7 +1222,11 @@ def test_resume_completed_mode_skips_failed_rc1_and_reruns_the_rest(tmp_path: Pa
     res = _write_resume_results(tmp_path / "results.jsonl")
     assert batch.load_completed_task_ids(res, mode="completed") == {"ok1", "f1"}
     # AC 2b: allow-list override
-    assert batch.load_completed_task_ids(res, mode="completed", completed_exit_codes={1, 3}) == {"ok1", "f1", "f3"}
+    assert batch.load_completed_task_ids(res, mode="completed", completed_exit_codes={1, 3}) == {
+        "ok1",
+        "f1",
+        "f3",
+    }
 
 
 @pytest.mark.parametrize("mode", ["success", "completed"])
@@ -1208,7 +1234,9 @@ def test_resume_skips_corrupted_trailing_line_with_warning(
     tmp_path: Path, mode: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # AC 4
-    res = _write_resume_results(tmp_path / "results.jsonl", extra='[1, 2]\n{"id": "f1", "status": "trunc\n')
+    res = _write_resume_results(
+        tmp_path / "results.jsonl", extra='[1, 2]\n{"id": "f1", "status": "trunc\n'
+    )
     expected = {"ok1"} if mode == "success" else {"ok1", "f1"}
     assert batch.load_completed_task_ids(res, mode=mode) == expected
     err = capsys.readouterr().err
@@ -1221,10 +1249,14 @@ def test_resume_last_record_decides(tmp_path: Path, mode: str) -> None:
     # AC 5
     res = tmp_path / "results.jsonl"
     res.write_text(
-        json.dumps({"id": "a", "status": "aborted", "exit_code": 143}) + "\n"
-        + json.dumps({"id": "b", "status": "ok", "exit_code": 0}) + "\n"
-        + json.dumps({"id": "a", "status": "ok", "exit_code": 0}) + "\n"
-        + json.dumps({"id": "b", "status": "failed", "exit_code": 125}) + "\n",
+        json.dumps({"id": "a", "status": "aborted", "exit_code": 143})
+        + "\n"
+        + json.dumps({"id": "b", "status": "ok", "exit_code": 0})
+        + "\n"
+        + json.dumps({"id": "a", "status": "ok", "exit_code": 0})
+        + "\n"
+        + json.dumps({"id": "b", "status": "failed", "exit_code": 125})
+        + "\n",
         encoding="utf-8",
     )
     assert batch.load_completed_task_ids(res, mode=mode) == {"a"}
@@ -1240,7 +1272,10 @@ def test_resume_plan_startup_line_reports_mode_and_counts(tmp_path: Path) -> Non
         "1 aborted, 1 timeout, 1 spawn_error; 2 not started"
     )
     skip, line = batch.plan_resume(_RESUME_IDS, res, mode="completed", completed_exit_codes={1, 3})
-    assert "skipping 3 (ok 1, failed rc=1 1, failed rc=3 1); re-running 6 failed (other exit codes)" in line
+    assert (
+        "skipping 3 (ok 1, failed rc=1 1, failed rc=3 1); re-running 6 failed (other exit codes)"
+        in line
+    )
     skip, line = batch.plan_resume(_RESUME_IDS, res)
     assert skip == {"ok1"}
     assert line == (
@@ -1249,7 +1284,9 @@ def test_resume_plan_startup_line_reports_mode_and_counts(tmp_path: Path) -> Non
     )
     # Records for tasks outside the manifest are not counted.
     _, line = batch.plan_resume(["ok1", "zzz"], res, mode="completed")
-    assert line.endswith("skipping 1 (ok 1); re-running 0 failed (other exit codes), 0 aborted, 0 timeout, 0 spawn_error; 1 not started")
+    assert line.endswith(
+        "skipping 1 (ok 1); re-running 0 failed (other exit codes), 0 aborted, 0 timeout, 0 spawn_error; 1 not started"
+    )
 
 
 def test_batch_cli_resume_mode_completed_runs_only_unfinished(
@@ -1265,7 +1302,10 @@ def test_batch_cli_resume_mode_completed_runs_only_unfinished(
     tasks_file = _write_tasks(
         tmp_path / "tasks.jsonl",
         [
-            {"id": tid, "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'a').write('{tid}\\n')"]}
+            {
+                "id": tid,
+                "cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'a').write('{tid}\\n')"],
+            }
             for tid in _RESUME_IDS
         ],
     )
@@ -1311,7 +1351,9 @@ def test_batch_cli_resume_option_errors_exit_2_before_provisioning(
     extra: list[str],
 ) -> None:
     _patch_no_network(monkeypatch)
-    tasks_file = _write_tasks(tmp_path / "tasks.jsonl", [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}])
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl", [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}]
+    )
     fake = FakeBatchProvider()
     rc = cli.main(
         ["batch", "--tasks", str(tasks_file), "--output-dir", str(tmp_path / "out"), *extra],

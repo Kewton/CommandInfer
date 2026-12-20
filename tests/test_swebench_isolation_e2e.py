@@ -100,9 +100,9 @@ class _LoopbackMockVLLMServer:
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
-                    body = json.dumps(
-                        {"object": "list", "data": [{"id": "mock-qwen3.8"}]}
-                    ).encode("utf-8")
+                    body = json.dumps({"object": "list", "data": [{"id": "mock-qwen3.8"}]}).encode(
+                        "utf-8"
+                    )
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -351,7 +351,9 @@ print(json.dumps(results))
             else:
                 run_cmd.extend([task_image, "python3", "/tmp/probe.py"])
 
-            run_res = subprocess.run(run_cmd, capture_output=True, text=True, timeout=60, check=False)
+            run_res = subprocess.run(
+                run_cmd, capture_output=True, text=True, timeout=60, check=False
+            )
             assert run_res.returncode == 0, f"Probe container failed: stderr={run_res.stderr}"
 
             # Inspect the stopped task container before removal: verify exclusive network & zero secret leak
@@ -463,7 +465,9 @@ def test_docker_isolation_timeout_and_sigterm_cleanup_e2e(tmp_path: Path) -> Non
 
         # 2. SIGTERM against batch.run_batch_pool(..., isolate_network=True)
         batch_id_sig = batch.generate_batch_id()
-        runner_script = Path(__file__).resolve().parent.parent / "scripts" / "swebench_task_runner.py"
+        runner_script = (
+            Path(__file__).resolve().parent.parent / "scripts" / "swebench_task_runner.py"
+        )
         tasks = [
             batch.BatchTask(
                 id="e2e_sigterm_1",

@@ -17,7 +17,7 @@ from scripts import swebench_eval, swebench_pull
 
 ORIGINAL_PROBE = swebench_pull.probe_anonymous_rate_limit
 
-FAKE_DOCKER = r'''
+FAKE_DOCKER = r"""
 import json, sys
 from pathlib import Path
 
@@ -59,16 +59,21 @@ if args[:1] == ["pull"]:
     sys.exit(1)
 print("unexpected " + " ".join(args), file=sys.stderr)
 sys.exit(3)
-'''
+"""
 
 
 class FakeDocker:
-    def __init__(self, tmp_path: Path, *, local: list[str], plan: dict[str, list[str]] | None = None) -> None:
+    def __init__(
+        self, tmp_path: Path, *, local: list[str], plan: dict[str, list[str]] | None = None
+    ) -> None:
         self.dir = tmp_path / "fake_docker"
         self.dir.mkdir()
         (self.dir / "fake_docker.py").write_text(FAKE_DOCKER, encoding="utf-8")
         self.bin = self.dir / "docker"
-        self.bin.write_text(f'#!/bin/sh\nexec {sys.executable} {self.dir / "fake_docker.py"} "$@"\n', encoding="utf-8")
+        self.bin.write_text(
+            f'#!/bin/sh\nexec {sys.executable} {self.dir / "fake_docker.py"} "$@"\n',
+            encoding="utf-8",
+        )
         self.bin.chmod(0o755)
         root = tmp_path / "docker_root"
         root.mkdir()
@@ -77,7 +82,12 @@ class FakeDocker:
             "plan": plan or {},
             "info": {"OperatingSystem": "Ubuntu 24.04", "DockerRootDir": str(root)},
             "df_images": [
-                {"Repository": f"swebench/sweb.eval.x86_64.local{i}", "UniqueSize": "2GB", "Size": "4GB"} for i in range(3)
+                {
+                    "Repository": f"swebench/sweb.eval.x86_64.local{i}",
+                    "UniqueSize": "2GB",
+                    "Size": "4GB",
+                }
+                for i in range(3)
             ],
         }
         self._save()
@@ -87,7 +97,11 @@ class FakeDocker:
 
     def calls(self) -> list[list[str]]:
         p = self.dir / "calls.jsonl"
-        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+        return (
+            [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
+            if p.exists()
+            else []
+        )
 
     def pulls(self) -> list[str]:
         return [c[-1] for c in self.calls() if c[:1] == ["pull"]]
@@ -95,7 +109,12 @@ class FakeDocker:
 
 def _dataset(tmp_path: Path, n: int) -> tuple[Path, list[str]]:
     items = [
-        {"instance_id": f"django__django-{10000 + i}", "repo": "django/django", "base_commit": "a", "problem_statement": "x"}
+        {
+            "instance_id": f"django__django-{10000 + i}",
+            "repo": "django/django",
+            "base_commit": "a",
+            "problem_statement": "x",
+        }
         for i in range(n)
     ]
     ds = tmp_path / "ds.jsonl"
@@ -115,7 +134,16 @@ def _no_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _pull(docker: FakeDocker, ds: Path, *extra: str) -> int:
     return swebench_eval.main(
-        ["pull", "--dataset", str(ds), "--docker-bin", str(docker.bin), "--rate-limit-wait", "0.05", *extra]
+        [
+            "pull",
+            "--dataset",
+            str(ds),
+            "--docker-bin",
+            str(docker.bin),
+            "--rate-limit-wait",
+            "0.05",
+            *extra,
+        ]
     )
 
 
@@ -158,7 +186,10 @@ def test_preflight_over_allowance_warns_two_windows_without_failing(
     assert rep["pull_limit"] == 200 and rep["pull_allowance_source"] == "--pull-limit"
     assert rep["fits_in_current_window"] == 200
     assert rep["windows_needed"] == 2
-    assert "200 of 250 Docker Hub pull(s) fit in the current window; the whole set needs 2 window(s)" in err
+    assert (
+        "200 of 250 Docker Hub pull(s) fit in the current window; the whole set needs 2 window(s)"
+        in err
+    )
     assert "WARNING: the pulls exceed the allowance" in err
     assert docker.pulls() == []
 
@@ -199,7 +230,9 @@ def test_rate_limited_image_is_retried_and_others_continue(
     assert "rate limited on" in err and "retry 1/8" in err
 
 
-def test_failed_images_are_listed_and_exit_nonzero(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_failed_images_are_listed_and_exit_nonzero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     # AC 4
     ds, images = _dataset(tmp_path, 4)
     docker = FakeDocker(tmp_path, local=[images[3]], plan={images[0]: ["err"], images[1]: ["429"]})
@@ -216,10 +249,23 @@ def test_failed_images_are_listed_and_exit_nonzero(tmp_path: Path, capsys: pytes
     assert "Run `pull` again" in err
 
 
-def test_rate_limit_wait_exhausted_reports_resume_time(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_rate_limit_wait_exhausted_reports_resume_time(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     ds, images = _dataset(tmp_path, 2)
     docker = FakeDocker(tmp_path, local=[], plan={img: ["429"] for img in images})
-    rc = _pull(docker, ds, "--free-gb", "1000", "--workers", "1", "--rate-limit-wait", "0.2", "--max-rate-limit-wait", "0.1")
+    rc = _pull(
+        docker,
+        ds,
+        "--free-gb",
+        "1000",
+        "--workers",
+        "1",
+        "--rate-limit-wait",
+        "0.2",
+        "--max-rate-limit-wait",
+        "0.1",
+    )
     out, err = capsys.readouterr()
     assert rc == 1
     stats = json.loads(out[out.index("{\n") :])
@@ -262,7 +308,9 @@ def test_windows_needed_and_helpers() -> None:
     assert swebench_pull.parse_size("261MB") == pytest.approx(261e6)
     assert swebench_pull.parse_size("0B") == 0
     assert swebench_pull.parse_size("N/A") is None
-    assert swebench_pull.is_rate_limit_error("toomanyrequests: You have reached your pull rate limit")
+    assert swebench_pull.is_rate_limit_error(
+        "toomanyrequests: You have reached your pull rate limit"
+    )
     assert not swebench_pull.is_rate_limit_error("manifest unknown")
     assert swebench_pull._parse_ratelimit_header("100;w=21600") == (100, 21600)
     assert swebench_pull._parse_ratelimit_header("76;w=3600") == (76, 3600)
@@ -272,7 +320,8 @@ def test_login_detection_uses_registry_names_only(tmp_path: Path) -> None:
     cfg = tmp_path / "cfg"
     cfg.mkdir()
     (cfg / "config.json").write_text(
-        json.dumps({"auths": {"https://index.docker.io/v1/": {}}, "credsStore": "osxkeychain"}), encoding="utf-8"
+        json.dumps({"auths": {"https://index.docker.io/v1/": {}}, "credsStore": "osxkeychain"}),
+        encoding="utf-8",
     )
     assert swebench_pull.docker_hub_logged_in({"DOCKER_CONFIG": str(cfg)}) is True
     (cfg / "config.json").write_text(json.dumps({"auths": {"ghcr.io": {}}}), encoding="utf-8")
@@ -289,7 +338,9 @@ def test_pull_allowance_sources() -> None:
     assert (got["limit"], got["remaining"]) == (200, None) and "Personal" in got["source"]
     got = swebench_pull.pull_allowance(logged_in=False, probe_fn=lambda: None)
     assert got["limit"] == 100 and "probe failed" in got["source"]
-    got = swebench_pull.pull_allowance(logged_in=False, pull_limit=500, pull_window_s=7200, probe_fn=probe)
+    got = swebench_pull.pull_allowance(
+        logged_in=False, pull_limit=500, pull_window_s=7200, probe_fn=probe
+    )
     assert (got["limit"], got["window_s"], got["source"]) == (500, 7200, "--pull-limit")
 
 
@@ -330,13 +381,20 @@ def test_eval_pull_images_delegates_and_returns_failures(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         swebench_eval.swebench_pull,
         "pull_images",
-        lambda *a, **k: {"total": 1, "cached": 0, "pulled": 0, "failed": [{"image": "x", "reason": "error", "error": "e"}]},
+        lambda *a, **k: {
+            "total": 1,
+            "cached": 0,
+            "pulled": 0,
+            "failed": [{"image": "x", "reason": "error", "error": "e"}],
+        },
     )
     stats = swebench_eval.pull_images(["x"])
     assert stats["failed"]
 
 
-def test_probe_never_prints_token(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_probe_never_prints_token(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     class _Resp:
         def __init__(self, body: bytes = b"", headers: dict[str, str] | None = None) -> None:
             self._body = body

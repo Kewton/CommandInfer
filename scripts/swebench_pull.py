@@ -53,11 +53,11 @@ ANON_PULL_LIMIT = 100
 AUTH_PULL_LIMIT = 200
 DEFAULT_PULL_WINDOW_S = 6 * 3600
 
-RATE_LIMIT_PROBE_TOKEN_URL = (
-    "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull"
-)
+RATE_LIMIT_PROBE_TOKEN_URL = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull"
 # A HEAD request on this manifest returns the rate-limit headers and does not count as a pull.
-RATE_LIMIT_PROBE_MANIFEST_URL = "https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest"
+RATE_LIMIT_PROBE_MANIFEST_URL = (
+    "https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest"
+)
 
 RATE_LIMIT_PATTERNS = re.compile(
     r"toomanyrequests|too many requests|\b429\b|rate limit|pull rate limit", re.IGNORECASE
@@ -67,7 +67,9 @@ DEFAULT_RATE_LIMIT_WAIT_S = 60.0
 DEFAULT_RATE_LIMIT_MAX_STEP_S = 1800.0
 DEFAULT_MAX_RETRIES = 8
 
-DOCKER_DESKTOP_RAW_DEFAULT = Path("~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw")
+DOCKER_DESKTOP_RAW_DEFAULT = Path(
+    "~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"
+)
 DOCKER_DESKTOP_SETTINGS = (
     Path("~/Library/Group Containers/group.com.docker/settings-store.json"),
     Path("~/Library/Group Containers/group.com.docker/settings.json"),
@@ -136,7 +138,9 @@ def list_local_images(images: Sequence[str], *, docker_bin: str = "docker") -> s
     """
     wanted = list(dict.fromkeys(images))
     try:
-        res = _run([docker_bin, "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"], timeout=120.0)
+        res = _run(
+            [docker_bin, "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"], timeout=120.0
+        )
     except (OSError, subprocess.SubprocessError):
         res = None
     if res is not None and res.returncode == 0:
@@ -248,20 +252,27 @@ def docker_free_space(
 def average_image_bytes(*, docker_bin: str = "docker") -> tuple[float, str]:
     """Average unique size of local SWE-bench images, or the measured default."""
     try:
-        res = _run([docker_bin, "system", "df", "-v", "--format", "{{json .Images}}"], timeout=300.0)
+        res = _run(
+            [docker_bin, "system", "df", "-v", "--format", "{{json .Images}}"], timeout=300.0
+        )
         rows = json.loads(res.stdout.strip() or "[]") if res.returncode == 0 else []
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
         rows = []
     sizes: list[float] = []
     for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, Mapping) or SWEBENCH_IMAGE_MARKER not in str(row.get("Repository", "")):
+        if not isinstance(row, Mapping) or SWEBENCH_IMAGE_MARKER not in str(
+            row.get("Repository", "")
+        ):
             continue
         b = parse_size(str(row.get("UniqueSize", "")))
         if b is not None:
             sizes.append(b)
     if len(sizes) >= MIN_LOCAL_SAMPLE:
         return sum(sizes) / len(sizes), f"mean unique size of {len(sizes)} local SWE-bench images"
-    return DEFAULT_AVG_IMAGE_GB * GB, f"default {DEFAULT_AVG_IMAGE_GB:g} GB (fewer than {MIN_LOCAL_SAMPLE} local SWE-bench images)"
+    return (
+        DEFAULT_AVG_IMAGE_GB * GB,
+        f"default {DEFAULT_AVG_IMAGE_GB:g} GB (fewer than {MIN_LOCAL_SAMPLE} local SWE-bench images)",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -310,7 +321,9 @@ def probe_anonymous_rate_limit(timeout: float = 10.0) -> dict[str, Any] | None:
         if not token:
             return None
         req = urllib.request.Request(
-            RATE_LIMIT_PROBE_MANIFEST_URL, method="HEAD", headers={"Authorization": f"Bearer {token}"}
+            RATE_LIMIT_PROBE_MANIFEST_URL,
+            method="HEAD",
+            headers={"Authorization": f"Bearer {token}"},
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             headers = resp.headers
@@ -418,9 +431,17 @@ def preflight(
 
     logged_in = docker_hub_logged_in(env)
     allowance = pull_allowance(
-        logged_in=logged_in, pull_limit=pull_limit, pull_window_s=pull_window_s, probe=probe, probe_fn=probe_fn
+        logged_in=logged_in,
+        pull_limit=pull_limit,
+        pull_window_s=pull_window_s,
+        probe=probe,
+        probe_fn=probe_fn,
     )
-    fits_now = allowance["limit"] if allowance["remaining"] is None else max(0, int(allowance["remaining"]))
+    fits_now = (
+        allowance["limit"]
+        if allowance["remaining"] is None
+        else max(0, int(allowance["remaining"]))
+    )
     report.update(
         {
             "avg_image_gb": round(avg_bytes / GB, 3),
@@ -459,8 +480,12 @@ def format_preflight(report: Mapping[str, Any]) -> list[str]:
         f"({report['missing']} x {report['avg_image_gb']} GB x {report['overhead_factor']}; "
         f"average from {report['avg_image_source']}), free {free}"
     )
-    lines.append(f"[preflight] free space from {report['free_space_source']} ({report['free_space_reliability']})")
-    remaining = "" if report["pull_remaining"] is None else f", {report['pull_remaining']} remaining now"
+    lines.append(
+        f"[preflight] free space from {report['free_space_source']} ({report['free_space_reliability']})"
+    )
+    remaining = (
+        "" if report["pull_remaining"] is None else f", {report['pull_remaining']} remaining now"
+    )
     lines.append(
         f"[preflight] Docker Hub: logged in: {'yes' if report['docker_hub_logged_in'] else 'no'}; "
         f"allowance {report['pull_limit']} pulls per {report['pull_window_hours']:g} h{remaining} "
@@ -476,7 +501,9 @@ def format_preflight(report: Mapping[str, Any]) -> list[str]:
             "(see --max-rate-limit-wait) or stop with a time to resume"
         )
     if not report["docker_hub_logged_in"] and report["missing_docker_hub"]:
-        lines.append("[preflight] Recommend `docker login` (raises the allowance for a Personal account)")
+        lines.append(
+            "[preflight] Recommend `docker login` (raises the allowance for a Personal account)"
+        )
     if report["space_short"]:
         lines.append(
             f"[preflight] ERROR: not enough space: need ~{report['estimated_need_gb']} GB, free {free}. "
@@ -577,14 +604,18 @@ def pull_images(
     stats: dict[str, Any] = {"total": len(unique_images), "cached": 0, "pulled": 0}
     gate = gate or RateLimitGate(
         initial_s=rate_limit_wait_s,
-        max_step_s=max(rate_limit_wait_s, min(DEFAULT_RATE_LIMIT_MAX_STEP_S, max_rate_limit_wait_s)),
+        max_step_s=max(
+            rate_limit_wait_s, min(DEFAULT_RATE_LIMIT_MAX_STEP_S, max_rate_limit_wait_s)
+        ),
         max_total_s=max_rate_limit_wait_s,
     )
     failures: list[dict[str, str]] = []
     fail_lock = threading.Lock()
 
     def _pull(img: str, cmd: list[str], label: str) -> str:
-        chk = subprocess.run([docker_bin, "image", "inspect", img], capture_output=True, check=False)
+        chk = subprocess.run(
+            [docker_bin, "image", "inspect", img], capture_output=True, check=False
+        )
         if chk.returncode == 0:
             return "cached"
         attempts = 0
@@ -592,7 +623,13 @@ def pull_images(
             gate.wait_turn()
             if gate.gave_up:
                 with fail_lock:
-                    failures.append({"image": img, "reason": "rate_limited", "error": "not attempted: rate-limit wait exhausted"})
+                    failures.append(
+                        {
+                            "image": img,
+                            "reason": "rate_limited",
+                            "error": "not attempted: rate-limit wait exhausted",
+                        }
+                    )
                 return "failed"
             print(f"[pull] Pulling {label}...", file=sys.stderr, flush=True)
             res = subprocess.run(cmd, stdout=None, stderr=subprocess.PIPE, text=True, check=False)
@@ -606,12 +643,22 @@ def pull_images(
                 attempts += 1
                 if attempts > max_retries or not gate.hit():
                     with fail_lock:
-                        failures.append({"image": img, "reason": "rate_limited", "error": _last_line(err)})
+                        failures.append(
+                            {"image": img, "reason": "rate_limited", "error": _last_line(err)}
+                        )
                     return "failed"
-                _log(f"[pull] rate limited on {img}; retry {attempts}/{max_retries} after the shared backoff")
+                _log(
+                    f"[pull] rate limited on {img}; retry {attempts}/{max_retries} after the shared backoff"
+                )
                 continue
             with fail_lock:
-                failures.append({"image": img, "reason": "error", "error": _last_line(err) or f"exit {res.returncode}"})
+                failures.append(
+                    {
+                        "image": img,
+                        "reason": "error",
+                        "error": _last_line(err) or f"exit {res.returncode}",
+                    }
+                )
             return "failed"
 
     def _ensure(img: str) -> str:
@@ -623,7 +670,9 @@ def pull_images(
                 stats[result] += 1
 
     if proxy_image:
-        result = _pull(proxy_image, [docker_bin, "pull", proxy_image], f"native proxy image {proxy_image}")
+        result = _pull(
+            proxy_image, [docker_bin, "pull", proxy_image], f"native proxy image {proxy_image}"
+        )
         if result != "failed":
             stats["proxy_image"] = {"image": proxy_image, "status": result}
         else:

@@ -407,10 +407,13 @@ def test_wait_until_ready_sends_explicit_user_agent() -> None:
     assert DEFAULT_USER_AGENT.startswith("CommandInfer/")
 
 
-@pytest.mark.parametrize("status_code,expected_hint", [
-    (401, "Bearer authentication"),
-    (403, "Cloudflare proxy"),
-])
+@pytest.mark.parametrize(
+    "status_code,expected_hint",
+    [
+        (401, "Bearer authentication"),
+        (403, "Cloudflare proxy"),
+    ],
+)
 def test_wait_until_ready_warns_and_fails_fast_on_401_403(
     status_code: int,
     expected_hint: str,

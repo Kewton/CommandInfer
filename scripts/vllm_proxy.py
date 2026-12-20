@@ -102,6 +102,7 @@ def is_kev_route(method: str, raw_path: str) -> bool:
         return True
     return False
 
+
 LOCAL_UPSTREAM_HOSTS: frozenset[str] = frozenset(
     {
         "host.docker.internal",
@@ -970,9 +971,7 @@ def _wait_for_proxy_ready(
                 check=False,
             )
             detail = (logs.stderr or logs.stdout or "").strip()
-            raise RuntimeError(
-                f"vLLM proxy sidecar {container_name} exited prematurely: {detail}"
-            )
+            raise RuntimeError(f"vLLM proxy sidecar {container_name} exited prematurely: {detail}")
 
         probe = subprocess.run(
             [docker_bin, "exec", container_name, "python3", "-B", "-c", probe_code],
@@ -1300,7 +1299,9 @@ def cleanup_managed_docker_networks(
                 if rm_res.returncode == 0:
                     swept.append(nid)
                 elif rm_error is None:
-                    rm_error = rm_res.stderr.strip() or f"docker network rm exited {rm_res.returncode}"
+                    rm_error = (
+                        rm_res.stderr.strip() or f"docker network rm exited {rm_res.returncode}"
+                    )
             except (OSError, subprocess.SubprocessError) as exc:
                 if rm_error is None:
                     rm_error = str(exc)
@@ -1370,9 +1371,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--upstream-timeout",
         type=float,
-        default=float(
-            os.environ.get("VLLM_PROXY_UPSTREAM_TIMEOUT", str(DEFAULT_UPSTREAM_TIMEOUT))
-        ),
+        default=float(os.environ.get("VLLM_PROXY_UPSTREAM_TIMEOUT", str(DEFAULT_UPSTREAM_TIMEOUT))),
         help="Upstream socket timeout in seconds.",
     )
     parser.add_argument(
@@ -1390,9 +1389,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--kev-timeout",
         type=float,
-        default=float(
-            os.environ.get("VLLM_PROXY_KEV_TIMEOUT", str(DEFAULT_KEV_UPSTREAM_TIMEOUT))
-        ),
+        default=float(os.environ.get("VLLM_PROXY_KEV_TIMEOUT", str(DEFAULT_KEV_UPSTREAM_TIMEOUT))),
         help="Upstream socket timeout in seconds for /v1/kev/* routes.",
     )
     args = parser.parse_args(argv)

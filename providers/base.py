@@ -110,7 +110,9 @@ def apply_vllm_overrides(
         if int_key in filtered:
             val = filtered[int_key]
             if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-                raise ValueError(f"vllm override '{int_key}' must be a positive integer, got {val!r}")
+                raise ValueError(
+                    f"vllm override '{int_key}' must be a positive integer, got {val!r}"
+                )
 
     updated = dict(config)
     vllm_cfg = dict(config.get("vllm") or {})
