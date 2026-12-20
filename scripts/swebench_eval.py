@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -1124,7 +1123,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument(
         "--proxy-image",
         default=None,
-        help=f"Explicit native-architecture vLLM proxy sidecar image to pre-pull (implies --include-proxy-image).",
+        help="Explicit native-architecture vLLM proxy sidecar image to pre-pull (implies --include-proxy-image).",
     )
     p_pull.add_argument("--docker-bin", default="docker", help="Docker CLI executable (default: docker).")
     p_pull.add_argument(

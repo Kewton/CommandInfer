@@ -15,7 +15,6 @@ from benchmarks.eval_throughput import (
     build_task_messages,
     compute_apc_metrics,
     format_report,
-    format_sweep_table,
     parse_prometheus_metrics,
     parse_sweep_levels,
     run_benchmark,

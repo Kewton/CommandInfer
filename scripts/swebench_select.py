@@ -25,7 +25,6 @@ import concurrent.futures
 import difflib
 import hashlib
 import json
-import os
 import re
 import secrets
 import shlex
@@ -2488,7 +2487,7 @@ def select_patches(
                 check=False,
             )
             if chk.returncode == 0:
-                unstopped_containers = len([l for l in chk.stdout.splitlines() if l.strip()])
+                unstopped_containers = len([line for line in chk.stdout.splitlines() if line.strip()])
         except (OSError, subprocess.SubprocessError):
             unstopped_containers = 0
 

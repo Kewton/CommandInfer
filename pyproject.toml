@@ -16,8 +16,20 @@ commandinfer = "cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
+    "ruff>=0.17,<0.18",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["workspace", "logs"]
+
+[tool.ruff.lint]
+# Start from the classic minimal set (pyflakes and the error-level pycodestyle
+# rules) and widen it in later, separate changes. Listed explicitly so a newer
+# ruff with a larger default set does not change the gate.
+select = ["E4", "E7", "E9", "F"]
