@@ -26,6 +26,10 @@ def test_discover_config_names_finds_both_models() -> None:
     assert "qwen4-35b-a3b-fp8" in names
 
 
+def test_discover_config_names_missing_dir_returns_empty(tmp_path: Path) -> None:
+    assert discover_config_names(tmp_path / "does-not-exist") == []
+
+
 def test_resolve_targets_single_and_all() -> None:
     single = resolve_targets(["qwen3.8-27b"], download_all=False)
     assert len(single) == 1

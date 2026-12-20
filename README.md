@@ -280,7 +280,7 @@ CommandAgent 側の `.commandagent/config.toml` 設定テンプレート（v0.1.
 ### Python からのオンデマンド起動・自動 Terminate
 
 ```python
-from providers.runpod import RunPodProvider
+from commandinfer.providers.runpod import RunPodProvider
 
 provider = RunPodProvider(
     max_runtime_seconds=3600,   # 最大稼働時間（デッドマンズスイッチ）

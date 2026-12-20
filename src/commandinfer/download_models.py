@@ -38,6 +38,9 @@ def bundled_configs_dir() -> Traversable:
 def discover_config_names(configs_dir: Path | Traversable | None = None) -> list[str]:
     """Return sorted model config names (bundled configs unless ``configs_dir`` is given)."""
     root = bundled_configs_dir() if configs_dir is None else configs_dir
+    if not root.is_dir():
+        # Same as the earlier ``glob("*.yaml")``: a missing directory has no configs.
+        return []
     return sorted(
         entry.name[: -len(".yaml")]
         for entry in root.iterdir()

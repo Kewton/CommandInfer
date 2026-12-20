@@ -171,7 +171,7 @@ def dist_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         return Path(preset)
     out = tmp_path_factory.mktemp("dist")
     result = subprocess.run(
-        [_uv(), "build", "--offline", "--out-dir", str(out)],
+        [_uv(), "build", "--offline", "--python", sys.executable, "--out-dir", str(out)],
         cwd=REPO_ROOT,
         env=_clean_env(),
         capture_output=True,
