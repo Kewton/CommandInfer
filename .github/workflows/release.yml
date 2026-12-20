@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (build and inspect)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies (locked)
+        run: uv sync --locked --python 3.12
+
+      - name: Lint (ruff check)
+        run: uv run --no-sync ruff check .
+
+      - name: Format check (ruff format)
+        run: uv run --no-sync ruff format --check .
+
+      - name: Run tests
+        run: uv run --no-sync pytest -q tests
+
+      - name: Build distributions
+        run: uv build --python 3.12
+
+      - name: Inspect distribution contents
+        env:
+          COMMANDINFER_DIST_DIR: dist
+        run: uv run --no-sync pytest -q tests/test_packaging.py
+
+      - name: Check tag and distribution versions
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          uv run --no-sync python - <<'PY'
+          # release-tag-check:start
+          import os
+          import sys
+          import tarfile
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          tag = os.environ.get("RELEASE_TAG", "")
+          pyproject = Path(os.environ.get("RELEASE_PYPROJECT", "pyproject.toml"))
+          dist_dir = Path(os.environ.get("DIST_DIR", "dist"))
+
+          with pyproject.open("rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+
+          expected = f"v{version}"
+          if tag != expected:
+              sys.exit(f"release tag {tag!r} does not match v<version> {expected!r}")
+
+
+          def metadata_version(path: Path) -> str | None:
+              if path.suffix == ".whl":
+                  with zipfile.ZipFile(path) as zf:
+                      name = next(
+                          n for n in zf.namelist() if n.endswith(".dist-info/METADATA")
+                      )
+                      text = zf.read(name).decode("utf-8")
+              elif path.suffix == ".gz":
+                  with tarfile.open(path) as tf:
+                      member = next(
+                          m for m in tf.getmembers() if m.name.endswith("/PKG-INFO")
+                      )
+                      text = tf.extractfile(member).read().decode("utf-8")
+              else:
+                  return None
+              for line in text.splitlines():
+                  if line.startswith("Version:"):
+                      return line.split(":", 1)[1].strip()
+              return None
+
+
+          wheels = sorted(p for p in dist_dir.iterdir() if p.suffix == ".whl")
+          sdists = sorted(p for p in dist_dir.iterdir() if p.name.endswith(".tar.gz"))
+          if not wheels or not sdists:
+              sys.exit(f"need both a wheel (.whl) and an sdist (.tar.gz) in {dist_dir}")
+          dists = wheels + sdists
+          for path in dists:
+              found = metadata_version(path)
+              if found != version:
+                  sys.exit(
+                      f"{path.name}: metadata version {found!r} != pyproject version {version!r}"
+                  )
+
+          print(f"tag {tag} and {len(dists)} distribution(s) match version {version}")
+          # release-tag-check:end
+          PY
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-pypi:
+    name: Publish to PyPI
+    if: "github.event_name == 'release' && github.event.action == 'published'"
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    if: "github.event_name == 'workflow_dispatch'"
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/

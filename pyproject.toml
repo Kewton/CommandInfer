@@ -20,6 +20,13 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/commandinfer"]
 
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/commandinfer",
+    "README.md",
+    "LICENSE",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
