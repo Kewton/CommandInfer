@@ -65,7 +65,13 @@ STOP_CLASSES = (
     "no_events",
 )
 NORMAL_STOP_CLASSES = frozenset({"completed", "budget"})
-FAILURE_SPLIT_KEYS = ("empty", "breaks_pass_to_pass", "fails_only_fail_to_pass", "other", "no_report")
+FAILURE_SPLIT_KEYS = (
+    "empty",
+    "breaks_pass_to_pass",
+    "fails_only_fail_to_pass",
+    "other",
+    "no_report",
+)
 
 NET_ATTEMPT_RE = re.compile(
     r"\b(?:curl|wget)\b"
@@ -128,7 +134,9 @@ def parse_run_spec(spec: str) -> RunSpec:
         key, value = part.split("=", 1)
         canon = _SPEC_KEYS.get(key.strip())
         if canon is None:
-            raise ValueError(f"Unknown --run key {key!r} in {spec!r}; known: {sorted(set(_SPEC_KEYS.values()))}")
+            raise ValueError(
+                f"Unknown --run key {key!r} in {spec!r}; known: {sorted(set(_SPEC_KEYS.values()))}"
+            )
         value = value.strip()
         if canon == "batch":
             fields["batch"].append(value)
@@ -348,7 +356,9 @@ def _command_word(segment: str) -> str | None:
             continue
         if base in _WRAPPER_COMMANDS:
             idx += 1
-            while idx < len(words) and (words[idx].startswith("-") or _ENV_ASSIGN_RE.match(words[idx])):
+            while idx < len(words) and (
+                words[idx].startswith("-") or _ENV_ASSIGN_RE.match(words[idx])
+            ):
                 idx += 1
             continue
         return base
@@ -419,7 +429,9 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _merge_results(batch_dirs: Sequence[Path]) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+def _merge_results(
+    batch_dirs: Sequence[Path],
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
     """Merge ``results.jsonl`` over batches; a finished row beats an unfinished one, then latest end."""
     rows_by_id: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     order = 0
@@ -483,7 +495,9 @@ def _merge_batch_metrics(batch_dirs: Sequence[Path]) -> dict[str, Any]:
     ]
     leftover: list[str] = []
     for s in summaries:
-        leftover.extend(str(x) for x in ((s.get("docker_cleanup") or {}).get("leftover_networks") or []))
+        leftover.extend(
+            str(x) for x in ((s.get("docker_cleanup") or {}).get("leftover_networks") or [])
+        )
     return {
         "batch_summaries": len(summaries),
         "stop_reasons": [s.get("stop_reason") for s in summaries],
@@ -491,10 +505,16 @@ def _merge_batch_metrics(batch_dirs: Sequence[Path]) -> dict[str, Any]:
         "estimated_cost_usd": round(cost, 6) if cost is not None else None,
         "prompt_tokens": int(prompt_tok) if prompt_tok is not None else None,
         "generation_tokens": int(gen_tok) if gen_tok is not None else None,
-        "apc_hit_rate": round(apc_hit / apc_query, 4) if (apc_hit is not None and apc_query) else None,
-        "mtp_acceptance_rate": round(spec_acc / spec_draft, 4) if (spec_acc is not None and spec_draft) else None,
+        "apc_hit_rate": round(apc_hit / apc_query, 4)
+        if (apc_hit is not None and apc_query)
+        else None,
+        "mtp_acceptance_rate": round(spec_acc / spec_draft, 4)
+        if (spec_acc is not None and spec_draft)
+        else None,
         "num_preemptions": int(preempt) if preempt is not None else None,
-        "effective_output_tps": round(gen_tok / wall, 2) if (gen_tok is not None and wall) else None,
+        "effective_output_tps": round(gen_tok / wall, 2)
+        if (gen_tok is not None and wall)
+        else None,
         "unstopped_containers": sum(unstopped) if unstopped else None,
         "leftover_networks": leftover,
     }
@@ -519,7 +539,9 @@ def count_proxy_log(lines: Iterable[str]) -> dict[str, int]:
         elif "REJECT_REDIRECT" in line:
             c["proxy_rejected_redirect"] += 1
         elif "UPSTREAM_TIMEOUT" in line or "UPSTREAM_ERROR" in line:
-            c["proxy_upstream_timeout" if "UPSTREAM_TIMEOUT" in line else "proxy_upstream_error"] += 1
+            c[
+                "proxy_upstream_timeout" if "UPSTREAM_TIMEOUT" in line else "proxy_upstream_error"
+            ] += 1
             if "path=/v1/kev/" in line:
                 c["proxy_upstream_error_kev_lane"] += 1
         elif "CLIENT_DISCONNECT" in line:
@@ -573,7 +595,12 @@ def scan_events(path: Path) -> dict[str, Any]:
             pending_cmd = cmd
         elif kind == "tool_execute" and ev.get("name") == "Bash":
             settle(str(ev.get("status") or ""))
-        elif kind in ("tool_policy_error", "tool_validation_error", "provider_request", "bash_path_confinement_rejected"):
+        elif kind in (
+            "tool_policy_error",
+            "tool_validation_error",
+            "provider_request",
+            "bash_path_confinement_rejected",
+        ):
             settle(None)
         elif kind == "run_stop":
             stop_reason = str(ev.get("stop_reason") or "")
@@ -643,7 +670,9 @@ def load_run(spec: RunSpec) -> RunData:
         if spec.eval_json.is_file():
             eval_data = json.loads(spec.eval_json.read_text(encoding="utf-8"))
         else:
-            notices.append(f"{spec.label}: eval JSON {spec.eval_json} not found (run treated as unscored)")
+            notices.append(
+                f"{spec.label}: eval JSON {spec.eval_json} not found (run treated as unscored)"
+            )
     scored = bool(eval_data)
     submitted = {str(x) for x in eval_data.get("submitted_ids") or []}
 
@@ -670,7 +699,9 @@ def load_run(spec: RunSpec) -> RunData:
                 "submitted_ids (counted as unresolved)"
             )
     if eval_errors:
-        notices.append(f"{spec.label}: {len(eval_errors)} finished task(s) had evaluation errors (counted as unresolved)")
+        notices.append(
+            f"{spec.label}: {len(eval_errors)} finished task(s) had evaluation errors (counted as unresolved)"
+        )
 
     events: dict[str, dict[str, Any]] = {}
     attempts: dict[str, dict[str, Any]] = {}
@@ -680,7 +711,11 @@ def load_run(spec: RunSpec) -> RunData:
         else:
             for iid in sorted(finished):
                 ep = spec.runs_dir / iid / "events.jsonl"
-                events[iid] = scan_events(ep) if ep.is_file() else {"stop_class": "no_events", "stop_reason": None}
+                events[iid] = (
+                    scan_events(ep)
+                    if ep.is_file()
+                    else {"stop_class": "no_events", "stop_reason": None}
+                )
                 ap = spec.runs_dir / iid / ATTEMPTS_FILENAME
                 if ap.is_file():
                     try:
@@ -767,7 +802,9 @@ def _run_line(run: RunData, tasks: set[str]) -> dict[str, Any]:
         "finished": len(fin),
         "unfinished": len(tasks - run.finished),
         "resolved": len(run.resolved & tasks) if run.scored else None,
-        "resolved_rate_of_finished": (round(len(run.resolved & tasks) / len(fin), 4) if (run.scored and fin) else None),
+        "resolved_rate_of_finished": (
+            round(len(run.resolved & tasks) / len(fin), 4) if (run.scored and fin) else None
+        ),
         "empty_patches": len(run.empty & tasks) if run.scored else None,
     }
 
@@ -787,11 +824,15 @@ def _distribution(runs: Sequence[RunData], tasks: set[str]) -> dict[str, Any]:
         "flaky_count": len(flaky),
         "flaky_ids": flaky,
         "union_resolved": len({t for r in scored for t in (r.resolved & tasks)}),
-        "mean_resolved_per_run": (round(sum(len(r.resolved & tasks) for r in scored) / n, 2) if n else None),
+        "mean_resolved_per_run": (
+            round(sum(len(r.resolved & tasks) for r in scored) / n, 2) if n else None
+        ),
     }
 
 
-def _compare(side_a: Sequence[RunData], side_b: Sequence[RunData], tasks: set[str], universe: set[str]) -> dict[str, Any]:
+def _compare(
+    side_a: Sequence[RunData], side_b: Sequence[RunData], tasks: set[str], universe: set[str]
+) -> dict[str, Any]:
     shared = sorted(t for t in tasks if all(t in r.finished for r in (*side_a, *side_b)))
     shared_set = set(shared)
     incomplete = sorted({r.label for r in (*side_a, *side_b) if not (universe <= r.finished)})
@@ -841,7 +882,9 @@ def _compare(side_a: Sequence[RunData], side_b: Sequence[RunData], tasks: set[st
             "method": "task_level_paired",
             "a_mean_resolved_per_run": round(sum_a / na, 2),
             "b_mean_resolved_per_run": round(sum_b / nb, 2),
-            "mean_rate_diff_b_minus_a": (round((sum_b / nb - sum_a / na) / len(shared), 4) if shared else None),
+            "mean_rate_diff_b_minus_a": (
+                round((sum_b / nb - sum_a / na) / len(shared), 4) if shared else None
+            ),
             "tasks_b_higher": pos,
             "tasks_a_higher": neg,
             "tasks_equal": len(shared) - pos - neg,
@@ -893,7 +936,12 @@ def _mechanisms(run: RunData, runs: Sequence[RunData]) -> dict[str, Any]:
             )
         if ev.get("net_attempt_commands"):
             net_traj += 1
-        for key in ("net_cmd_status_ok_swallowed", "net_cmd_status_ok_plain", "net_cmd_status_error", "net_cmd_not_executed"):
+        for key in (
+            "net_cmd_status_ok_swallowed",
+            "net_cmd_status_ok_plain",
+            "net_cmd_status_error",
+            "net_cmd_not_executed",
+        ):
             iso[key] += int(ev.get(key) or 0)
         if ev.get("net_cmd_status_ok_plain"):
             plain_tasks.append(iid)
@@ -919,12 +967,15 @@ def _mechanisms(run: RunData, runs: Sequence[RunData]) -> dict[str, Any]:
         "failures_solved_elsewhere": split,
         "net_attempt_trajectories": net_traj if have_events else None,
         "isolation": {
-            **{k: (iso[k] if have_events else None) for k in (
-                "net_cmd_status_ok_plain",
-                "net_cmd_status_ok_swallowed",
-                "net_cmd_status_error",
-                "net_cmd_not_executed",
-            )},
+            **{
+                k: (iso[k] if have_events else None)
+                for k in (
+                    "net_cmd_status_ok_plain",
+                    "net_cmd_status_ok_swallowed",
+                    "net_cmd_status_error",
+                    "net_cmd_not_executed",
+                )
+            },
             "net_cmd_status_ok_plain_ids": plain_tasks,
             **{k: v for k, v in run.proxy.items()},
         },
@@ -940,7 +991,9 @@ def _retries(run: RunData) -> dict[str, Any] | None:
     if not run.attempts:
         return None
     retried = sorted(iid for iid, a in run.attempts.items() if int(a.get("attempts") or 1) > 1)
-    recovered = sorted(iid for iid in retried if int(run.attempts[iid].get("final_patch_bytes") or 0) > 0)
+    recovered = sorted(
+        iid for iid in retried if int(run.attempts[iid].get("final_patch_bytes") or 0) > 0
+    )
     not_retried = Counter(
         str(a.get("no_retry_reason"))
         for iid, a in run.attempts.items()
@@ -1024,7 +1077,9 @@ def analyze(
             )
     for name, _tasks, unknown in subsets[1:]:
         if unknown:
-            notices.append(f"{name}: {len(unknown)} listed id(s) are not in the task set: {unknown[:5]}")
+            notices.append(
+                f"{name}: {len(unknown)} listed id(s) are not in the task set: {unknown[:5]}"
+            )
 
     compare_specs: list[tuple[str, str]] = []
     for c in compares:
@@ -1065,7 +1120,9 @@ def analyze(
         report["distribution"][name] = _distribution(runs, tasks)
     scored_runs = [r for r in runs if r.scored]
     for t in sorted(universe):
-        marks = {r.label: (None if t not in r.finished else int(t in r.resolved)) for r in scored_runs}
+        marks = {
+            r.label: (None if t not in r.finished else int(t in r.resolved)) for r in scored_runs
+        }
         vals = [v for v in marks.values() if v is not None]
         report["per_task"].append(
             {
@@ -1081,7 +1138,9 @@ def analyze(
             {
                 "a": a,
                 "b": b,
-                "by_subset": {name: _compare(side_a, side_b, tasks, universe) for name, tasks, _ in subsets},
+                "by_subset": {
+                    name: _compare(side_a, side_b, tasks, universe) for name, tasks, _ in subsets
+                },
             }
         )
     return report
@@ -1107,7 +1166,9 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
 
     incomplete = [n for n in report["notices"] if n.startswith("INCOMPLETE")]
     if incomplete:
-        out.append("> **Incomplete runs.** Figures use finished tasks only; comparisons use tasks finished on both sides.")
+        out.append(
+            "> **Incomplete runs.** Figures use finished tasks only; comparisons use tasks finished on both sides."
+        )
         out.extend(f"> - {n}" for n in incomplete)
         out.append("")
     other_notices = [n for n in report["notices"] if not n.startswith("INCOMPLETE")]
@@ -1116,7 +1177,11 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
         out.append("")
     out.append(
         f"Task set: {report['universe_tasks']} tasks ({report['universe_source']}). "
-        + ("Sub-denominators: " + ", ".join(f"`{n}` = {sub_tasks[n]}" for n in subsets[1:]) + "." if len(subsets) > 1 else "")
+        + (
+            "Sub-denominators: " + ", ".join(f"`{n}` = {sub_tasks[n]}" for n in subsets[1:]) + "."
+            if len(subsets) > 1
+            else ""
+        )
     )
     out.append("")
 
@@ -1126,7 +1191,16 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
     hdr = ["Run", "Group", "Batches"]
     for n in subsets:
         hdr.append(f"Resolved / finished ({n}, {sub_tasks[n]})")
-    hdr += ["Status (ok/failed/timeout/aborted)", "Re-run", "Wall (m)", "Cost", "APC", "MTP", "TPS", "Proxy 403 / upstream err"]
+    hdr += [
+        "Status (ok/failed/timeout/aborted)",
+        "Re-run",
+        "Wall (m)",
+        "Cost",
+        "APC",
+        "MTP",
+        "TPS",
+        "Proxy 403 / upstream err",
+    ]
     out.append("| " + " | ".join(hdr) + " |")
     out.append("|" + "---|" * len(hdr))
     for r in report["runs"]:
@@ -1141,7 +1215,9 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
             "/".join(str(sc.get(k, 0)) for k in ("ok", "failed", "timeout", "aborted")),
             str(len(r["reran_ids"])),
             f"{bm['wall_s'] / 60:.1f}" if bm.get("wall_s") is not None else "n/a",
-            f"${bm['estimated_cost_usd']:.2f}" if bm.get("estimated_cost_usd") is not None else "n/a",
+            f"${bm['estimated_cost_usd']:.2f}"
+            if bm.get("estimated_cost_usd") is not None
+            else "n/a",
             _fmt(bm.get("apc_hit_rate"), pct=True),
             _fmt(bm.get("mtp_acceptance_rate"), pct=True),
             _fmt(bm.get("effective_output_tps")),
@@ -1164,7 +1240,11 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
     out.append("| " + " | ".join(hdr) + " |")
     out.append("|" + "---|" + "---:|" * len(subsets))
     for k in first["k_counts"]:
-        out.append(f"| {k} of {first['runs']} | " + " | ".join(str(dist[n]["k_counts"][k]) for n in subsets) + " |")
+        out.append(
+            f"| {k} of {first['runs']} | "
+            + " | ".join(str(dist[n]["k_counts"][k]) for n in subsets)
+            + " |"
+        )
     for key, title in (
         ("flaky_count", "flaky (0 < k < N)"),
         ("tasks_finished_in_all_runs", "finished in all runs"),
@@ -1188,7 +1268,10 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
         out.append("| " + " | ".join(hdr) + " |")
         out.append("|" + "---|" * len(hdr))
         for row in rows:
-            marks = ["-" if row["runs"][lb] is None else ("Y" if row["runs"][lb] else ".") for lb in labels]
+            marks = [
+                "-" if row["runs"][lb] is None else ("Y" if row["runs"][lb] else ".")
+                for lb in labels
+            ]
             cells = [row["instance_id"], f"{row['k']} / {row['n']}"] + marks
             if len(subsets) > 1:
                 cells.append(", ".join(row["excluded_in"]))
@@ -1216,7 +1299,18 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
             out.append(f"A = {', '.join(any_c['a_runs'])}; B = {', '.join(any_c['b_runs'])}.")
             out.append("")
             if any_c["method"] == "mcnemar_exact":
-                hdr = ["Subset", "Compared tasks", "Dropped", "A resolved", "B resolved", "Both", "Neither", "Only A", "Only B", "McNemar exact p"]
+                hdr = [
+                    "Subset",
+                    "Compared tasks",
+                    "Dropped",
+                    "A resolved",
+                    "B resolved",
+                    "Both",
+                    "Neither",
+                    "Only A",
+                    "Only B",
+                    "McNemar exact p",
+                ]
                 out.append("| " + " | ".join(hdr) + " |")
                 out.append("|---|" + "---:|" * (len(hdr) - 1))
                 for n, c in comp["by_subset"].items():
@@ -1273,9 +1367,15 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
     out.append("## Mechanism counts")
     out.append("")
     classes_present = [
-        c for c in STOP_CLASSES if any(r["mechanisms"]["empty_by_stop"].get(c) for r in report["runs"])
+        c
+        for c in STOP_CLASSES
+        if any(r["mechanisms"]["empty_by_stop"].get(c) for r in report["runs"])
     ]
-    hdr = ["Run", "Empty patches"] + [f"empty: {c}" for c in classes_present] + ["Abnormal stops (patch left)", "Network-attempt trajectories"]
+    hdr = (
+        ["Run", "Empty patches"]
+        + [f"empty: {c}" for c in classes_present]
+        + ["Abnormal stops (patch left)", "Network-attempt trajectories"]
+    )
     out.append("| " + " | ".join(hdr) + " |")
     out.append("|---|" + "---:|" * (len(hdr) - 1))
     for r in report["runs"]:
@@ -1310,7 +1410,9 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
 
     out.append("### Failures on tasks resolved in another run")
     out.append("")
-    out.append("| Run | Total | Empty patch | Breaks PASS_TO_PASS | Fails only FAIL_TO_PASS | Other | No report |")
+    out.append(
+        "| Run | Total | Empty patch | Breaks PASS_TO_PASS | Fails only FAIL_TO_PASS | Other | No report |"
+    )
     out.append("|---|---:|---:|---:|---:|---:|---:|")
     totals = Counter()
     for r in report["runs"]:
@@ -1401,7 +1503,10 @@ def format_analysis_markdown(report: Mapping[str, Any], *, per_task: str = "all"
         "verdict. The proxy counts (sidecar `403` refusals and upstream errors, summed over all batch proxy logs) "
         "are the isolation evidence."
     )
-    plain = [(r["label"], r["mechanisms"]["isolation"]["net_cmd_status_ok_plain_ids"]) for r in report["runs"]]
+    plain = [
+        (r["label"], r["mechanisms"]["isolation"]["net_cmd_status_ok_plain_ids"])
+        for r in report["runs"]
+    ]
     plain = [(lb, ids) for lb, ids in plain if ids]
     if plain:
         out.append("")

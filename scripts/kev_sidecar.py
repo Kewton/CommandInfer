@@ -34,7 +34,9 @@ def wait_for_kev_ready(base_url: str, *, timeout_s: float = 90.0) -> dict[str, A
         except Exception as exc:
             last_err = str(exc)
         time.sleep(0.3)
-    raise TimeoutError(f"CommandKev sidecar at {url} did not become ready within {timeout_s}s: {last_err}")
+    raise TimeoutError(
+        f"CommandKev sidecar at {url} did not become ready within {timeout_s}s: {last_err}"
+    )
 
 
 def fetch_kev_metrics(base_url: str, *, timeout_s: float = 3.0) -> dict[str, Any]:

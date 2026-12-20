@@ -90,9 +90,7 @@ class FakeRunPodProvider:
             self.terminate(inst.instance_id)
 
 
-def test_cli_up_status_down_lifecycle(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_up_status_down_lifecycle(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     state_file = tmp_path / "instances.json"
     fake = FakeRunPodProvider(cost_usd=0.3633)
 
@@ -406,7 +404,9 @@ def test_cli_exec_reuse_errors_when_zero_or_multiple_tracked(
 def test_commandagent_preset_template_matches_exec_env_contract() -> None:
     import tomllib
 
-    template_path = Path(__file__).resolve().parent.parent / "examples" / "commandagent" / "config.toml"
+    template_path = (
+        Path(__file__).resolve().parent.parent / "examples" / "commandagent" / "config.toml"
+    )
     data = tomllib.loads(template_path.read_text(encoding="utf-8"))
     presets = data["preset"]
 
@@ -577,19 +577,23 @@ def test_cli_up_and_exec_vllm_overrides_docker_args_and_context_budget(
 
 def test_cli_accepts_max_runtime_seconds_alias_on_up_and_exec() -> None:
     parser = cli.build_parser()
-    up_args = parser.parse_args(["up", "--config", "qwen3.8-27b-nvfp4-131k", "--max-runtime-seconds", "5400"])
+    up_args = parser.parse_args(
+        ["up", "--config", "qwen3.8-27b-nvfp4-131k", "--max-runtime-seconds", "5400"]
+    )
     assert up_args.max_runtime == 5400
 
-    exec_args = parser.parse_args([
-        "exec",
-        "--config",
-        "qwen3.8-27b-nvfp4-131k",
-        "--max-runtime-seconds",
-        "7200",
-        "--",
-        "echo",
-        "ok",
-    ])
+    exec_args = parser.parse_args(
+        [
+            "exec",
+            "--config",
+            "qwen3.8-27b-nvfp4-131k",
+            "--max-runtime-seconds",
+            "7200",
+            "--",
+            "echo",
+            "ok",
+        ]
+    )
     assert exec_args.max_runtime == 7200
 
 
@@ -611,7 +615,14 @@ def test_cli_batch_resume_mode_options_need_resume_and_completed(
         raise AssertionError("provider must not be created")
 
     rc = cli.main(
-        ["batch", "--tasks", str(tmp_path / "missing.jsonl"), "--output-dir", str(tmp_path / "out"), *extra],
+        [
+            "batch",
+            "--tasks",
+            str(tmp_path / "missing.jsonl"),
+            "--output-dir",
+            str(tmp_path / "out"),
+            *extra,
+        ],
         provider_factory=_no_provider,
     )
     assert rc == 2

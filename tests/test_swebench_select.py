@@ -73,7 +73,10 @@ def test_prepare_samples_backward_compat_apc_grouping_and_guards(tmp_path: Path)
     assert "samples_dir" not in info1
     tasks1 = batch.load_batch_tasks(Path(info1["tasks_path"]))
     assert [t.id for t in tasks1] == ["django__django-11138", "sympy__sympy-11618"]
-    assert str(eval_root.resolve() / "patches_single_run" / "django__django-11138.patch") in tasks1[0].cmd
+    assert (
+        str(eval_root.resolve() / "patches_single_run" / "django__django-11138.patch")
+        in tasks1[0].cmd
+    )
     assert str(eval_root.resolve() / "runs_single_run" / "django__django-11138") in tasks1[0].cmd
 
     # --samples 3 produces APC-grouped tasks (<iid>__s1..s3) with isolated dirs and cycled styles/efforts
@@ -106,14 +109,19 @@ def test_prepare_samples_backward_compat_apc_grouping_and_guards(tmp_path: Path)
     # Task runner still receives original instance_id, isolated patch & run dirs
     t0 = tasks3[0]
     assert t0.cmd[t0.cmd.index("--instance-id") + 1] == "django__django-11138"
-    assert t0.cmd[t0.cmd.index("--patch-file") + 1].endswith("patches_bon3_run/samples/django__django-11138/s1.patch")
+    assert t0.cmd[t0.cmd.index("--patch-file") + 1].endswith(
+        "patches_bon3_run/samples/django__django-11138/s1.patch"
+    )
     assert t0.cmd[t0.cmd.index("--run-dir") + 1].endswith("runs_bon3_run/django__django-11138__s1")
     assert t0.env == {"COMMANDAGENT_COMPATIBLE_REASONING_EFFORT": "medium"}
     assert "prompts_docker/django__django-11138.txt" in t0.cmd[t0.cmd.index("--prompt-file") + 1]
 
     t1 = tasks3[1]
     assert t1.env == {"COMMANDAGENT_COMPATIBLE_REASONING_EFFORT": "high"}
-    assert "prompts_docker_thorough/django__django-11138.txt" in t1.cmd[t1.cmd.index("--prompt-file") + 1]
+    assert (
+        "prompts_docker_thorough/django__django-11138.txt"
+        in t1.cmd[t1.cmd.index("--prompt-file") + 1]
+    )
 
     # Reject --samples > 1 with --mode host
     wt_dir = tmp_path / "wts"
@@ -224,22 +232,31 @@ def test_stage1_filters_empty_and_doc_only_and_emits_code_patch_only_fast_path()
 def test_sanitize_test_command_accepts_allowlisted_and_rejects_unsafe_or_truncated() -> None:
     # Accepted allowlisted prefixes
     assert swebench_select.sanitize_test_command("pytest -q tests/test_foo.py") == [
-        "pytest", "-q", "tests/test_foo.py"
+        "pytest",
+        "-q",
+        "tests/test_foo.py",
     ]
-    assert swebench_select.sanitize_test_command("python -m pytest testing/test_logging.py -k 'clear'") == [
-        "python", "-m", "pytest", "testing/test_logging.py", "-k", "clear"
-    ]
+    assert swebench_select.sanitize_test_command(
+        "python -m pytest testing/test_logging.py -k 'clear'"
+    ) == ["python", "-m", "pytest", "testing/test_logging.py", "-k", "clear"]
     assert swebench_select.sanitize_test_command("./tests/runtests.py timezones") == [
-        "python", "tests/runtests.py", "timezones"
+        "python",
+        "tests/runtests.py",
+        "timezones",
     ]
-    assert swebench_select.sanitize_test_command("python tests/runtests.py --parallel=1 timezones") == [
-        "python", "tests/runtests.py", "--parallel=1", "timezones"
-    ]
+    assert swebench_select.sanitize_test_command(
+        "python tests/runtests.py --parallel=1 timezones"
+    ) == ["python", "tests/runtests.py", "--parallel=1", "timezones"]
     assert swebench_select.sanitize_test_command("bin/test sympy/geometry/tests/test_point.py") == [
-        "python", "bin/test", "sympy/geometry/tests/test_point.py"
+        "python",
+        "bin/test",
+        "sympy/geometry/tests/test_point.py",
     ]
     assert swebench_select.sanitize_test_command("python -m unittest tests.test_mod") == [
-        "python", "-m", "unittest", "tests.test_mod"
+        "python",
+        "-m",
+        "unittest",
+        "tests.test_mod",
     ]
 
     # Rejected: truncation, unclosed quotes, metacharacters, non-allowlisted, bare pytest, traversal
@@ -354,23 +371,35 @@ def test_stage2_ranks_by_failure_error_count_under_baseline_failures_and_shared_
     )
     ev1 = tmp_path / "ev1.jsonl"
     ev1.write_text(
-        json.dumps({"tool": "run_shell", "args": {"command": "./tests/runtests.py timezones"}, "exit_code": 1})
+        json.dumps(
+            {
+                "tool": "run_shell",
+                "args": {"command": "./tests/runtests.py timezones"},
+                "exit_code": 1,
+            }
+        )
         + "\n",
         encoding="utf-8",
     )
 
     cands = [
         swebench_select.CandidatePatch(
-            "bad_errors", "bad_errors", item.instance_id,
+            "bad_errors",
+            "bad_errors",
+            item.instance_id,
             _make_diff("django/db/backends/mysql/operations.py", "    return a", "    return b"),
             events_path=ev1,
         ),
         swebench_select.CandidatePatch(
-            "winner_no_errors", "winner_no_errors", item.instance_id,
+            "winner_no_errors",
+            "winner_no_errors",
+            item.instance_id,
             _make_diff("django/db/backends/mysql/operations.py", "    return a", "    return c"),
         ),
         swebench_select.CandidatePatch(
-            "zero_tests_cand", "zero_tests_cand", item.instance_id,
+            "zero_tests_cand",
+            "zero_tests_cand",
+            item.instance_id,
             _make_diff("django/db/backends/mysql/operations.py", "    return a", "    return d"),
         ),
     ]
@@ -383,18 +412,47 @@ def test_stage2_ranks_by_failure_error_count_under_baseline_failures_and_shared_
         seen_cmds.append([list(c) for c in cmds])
         cmd0 = list(cmds[0])
         if "return b" in code_patch:
-            return True, True, [swebench_select.TestRunResult(cmd0, 1, passed=50, failed=3, errors=4, runner="unittest")]
+            return (
+                True,
+                True,
+                [
+                    swebench_select.TestRunResult(
+                        cmd0, 1, passed=50, failed=3, errors=4, runner="unittest"
+                    )
+                ],
+            )
         if "return c" in code_patch:
-            return True, True, [swebench_select.TestRunResult(cmd0, 1, passed=54, failed=3, errors=0, runner="unittest")]
+            return (
+                True,
+                True,
+                [
+                    swebench_select.TestRunResult(
+                        cmd0, 1, passed=54, failed=3, errors=0, runner="unittest"
+                    )
+                ],
+            )
         # Zero-test candidate exits 0 with 0 tests -> MUST NOT beat real test runs!
-        return True, True, [swebench_select.TestRunResult(cmd0, 0, passed=0, failed=0, errors=0, runner="unittest")]
+        return (
+            True,
+            True,
+            [
+                swebench_select.TestRunResult(
+                    cmd0, 0, passed=0, failed=0, errors=0, runner="unittest"
+                )
+            ],
+        )
 
     _, report = swebench_select.select_patch_for_instance(
         item, cands, verify_docker=True, verify_fn=_fake_verify
     )
     # Identical shared command set executed on all 3 candidates
     assert len(seen_cmds) == 3
-    assert seen_cmds[0] == seen_cmds[1] == seen_cmds[2] == [["python", "tests/runtests.py", "timezones"]]
+    assert (
+        seen_cmds[0]
+        == seen_cmds[1]
+        == seen_cmds[2]
+        == [["python", "tests/runtests.py", "timezones"]]
+    )
     assert report["selected_candidate_id"] == "winner_no_errors"
     assert report["selection_reason"] == "stage2_regression_winner"
 
@@ -410,9 +468,19 @@ def test_stage3_rejects_self_only_buggy_test_bias_sklearn_12682_pattern() -> Non
         image="swebench/sweb.eval.x86_64.scikit-learn_1776_scikit-learn-12682:latest",
         repo="scikit-learn/scikit-learn",
     )
-    good_code = _make_diff("sklearn/decomposition/dict_learning.py", "    max_iter = 1000", "    max_iter = self.transform_max_iter")
-    buggy_code = _make_diff("sklearn/decomposition/dict_learning.py", "    max_iter = 1000", "    max_iter = 999")
-    buggy_test = _make_diff("sklearn/decomposition/tests/test_dict_learning.py", "    assert 1", "    assert max_iter == 999")
+    good_code = _make_diff(
+        "sklearn/decomposition/dict_learning.py",
+        "    max_iter = 1000",
+        "    max_iter = self.transform_max_iter",
+    )
+    buggy_code = _make_diff(
+        "sklearn/decomposition/dict_learning.py", "    max_iter = 1000", "    max_iter = 999"
+    )
+    buggy_test = _make_diff(
+        "sklearn/decomposition/tests/test_dict_learning.py",
+        "    assert 1",
+        "    assert max_iter == 999",
+    )
 
     cands = [
         swebench_select.CandidatePatch("q38_40", "q38_40", item.instance_id, good_code),
@@ -427,11 +495,31 @@ def test_stage3_rejects_self_only_buggy_test_bias_sklearn_12682_pattern() -> Non
         cmd0 = list(cmds[0]) if cmds else ["pytest"]
         if test_patch is None:
             # Stage 2: all 3 tie on existing regression tests
-            return True, True, [swebench_select.TestRunResult(cmd0, 0, passed=10, failed=0, errors=0, runner="pytest")]
+            return (
+                True,
+                True,
+                [
+                    swebench_select.TestRunResult(
+                        cmd0, 0, passed=10, failed=0, errors=0, runner="pytest"
+                    )
+                ],
+            )
         # Stage 3: q4_60's buggy test passes ONLY on q4_60's buggy_code, fails on q38_40 & q4_40
         if "max_iter = 999" in code_patch:
-            return True, True, [swebench_select.TestRunResult(cmd0, 0, passed=1, failed=0, errors=0, runner="pytest")]
-        return True, True, [swebench_select.TestRunResult(cmd0, 1, passed=0, failed=1, errors=0, runner="pytest")]
+            return (
+                True,
+                True,
+                [
+                    swebench_select.TestRunResult(
+                        cmd0, 0, passed=1, failed=0, errors=0, runner="pytest"
+                    )
+                ],
+            )
+        return (
+            True,
+            True,
+            [swebench_select.TestRunResult(cmd0, 1, passed=0, failed=1, errors=0, runner="pytest")],
+        )
 
     patch_out, report = swebench_select.select_patch_for_instance(
         item, cands, verify_docker=True, verify_fn=_fake_verify
@@ -448,16 +536,24 @@ def test_stage3_validates_cross_test_and_fairly_scores_author_sympy_n3_pattern()
         image="swebench/sweb.eval.x86_64.sympy_1776_sympy-11618:latest",
         repo="sympy/sympy",
     )
-    good_code_short = _make_diff("sympy/geometry/point.py", "    return a", "    return zip_longest(a, b)")
-    good_code_longer = (
-        _make_diff("sympy/geometry/point.py", "    return a", "    x = zip_longest(a, b)\n+    return x")
+    good_code_short = _make_diff(
+        "sympy/geometry/point.py", "    return a", "    return zip_longest(a, b)"
+    )
+    good_code_longer = _make_diff(
+        "sympy/geometry/point.py", "    return a", "    x = zip_longest(a, b)\n+    return x"
     )
     wrong_code = _make_diff("sympy/geometry/point.py", "    return a", "    return a[:2]")
-    valid_test = _make_diff("sympy/geometry/tests/test_point.py", "    assert 1", "    assert Point(2,0).distance(Point(1,0,2)) == sqrt(5)")
+    valid_test = _make_diff(
+        "sympy/geometry/tests/test_point.py",
+        "    assert 1",
+        "    assert Point(2,0).distance(Point(1,0,2)) == sqrt(5)",
+    )
 
     cands = [
         # Author of legitimate test (also shorter valid code)
-        swebench_select.CandidatePatch("s1_author", "s1_author", item.instance_id, good_code_short + valid_test),
+        swebench_select.CandidatePatch(
+            "s1_author", "s1_author", item.instance_id, good_code_short + valid_test
+        ),
         # Second correct candidate (no test)
         swebench_select.CandidatePatch("s2_good", "s2_good", item.instance_id, good_code_longer),
         # Incorrect candidate (no test; even shorter than s1/s2 to verify Stage 3 eliminates it first!)
@@ -469,11 +565,31 @@ def test_stage3_validates_cross_test_and_fairly_scores_author_sympy_n3_pattern()
     ) -> tuple[bool, bool, list[swebench_select.TestRunResult]]:
         cmd0 = list(cmds[0]) if cmds else ["python", "bin/test"]
         if test_patch is None:
-            return True, True, [swebench_select.TestRunResult(cmd0, 0, passed=20, failed=0, errors=0, runner="sympy")]
+            return (
+                True,
+                True,
+                [
+                    swebench_select.TestRunResult(
+                        cmd0, 0, passed=20, failed=0, errors=0, runner="sympy"
+                    )
+                ],
+            )
         # Validated test passes on BOTH s1_author (i == j) and s2_good (i != j), fails on s3_wrong
         if "zip_longest" in code_patch:
-            return True, True, [swebench_select.TestRunResult(cmd0, 0, passed=5, failed=0, errors=0, runner="sympy")]
-        return True, True, [swebench_select.TestRunResult(cmd0, 1, passed=4, failed=1, errors=0, runner="sympy")]
+            return (
+                True,
+                True,
+                [
+                    swebench_select.TestRunResult(
+                        cmd0, 0, passed=5, failed=0, errors=0, runner="sympy"
+                    )
+                ],
+            )
+        return (
+            True,
+            True,
+            [swebench_select.TestRunResult(cmd0, 1, passed=4, failed=1, errors=0, runner="sympy")],
+        )
 
     _, report = swebench_select.select_patch_for_instance(
         item, cands, verify_docker=True, verify_fn=_fake_verify
@@ -499,7 +615,9 @@ def test_stage4_preserves_python_indentation_and_uses_minimal_diff_tie_breaker()
     norm_inner = swebench_select.normalize_code_patch(patch_inner_indent)
     norm_outer = swebench_select.normalize_code_patch(patch_outer_indent)
     assert norm_inner != norm_outer
-    assert swebench_select.hash_normalized_code(norm_inner) != swebench_select.hash_normalized_code(norm_outer)
+    assert swebench_select.hash_normalized_code(norm_inner) != swebench_select.hash_normalized_code(
+        norm_outer
+    )
 
     # Comments, blank lines, and trailing spaces DO normalize to identical hash
     patch_with_comment = (
@@ -579,7 +697,11 @@ def test_select_zero_leakage_and_multi_run_offline_replay(tmp_path: Path) -> Non
     # Build 3 multi-run candidate dirs (2 agree on same normalized fix, 1 differs)
     for name, diff_txt, cost in (
         ("run_a", _make_diff("django/core/validators.py", "    x = 1", "    x = 2"), 1.25),
-        ("run_b", _make_diff("django/core/validators.py", "    x = 1", "    x = 2  # comment"), 1.30),
+        (
+            "run_b",
+            _make_diff("django/core/validators.py", "    x = 1", "    x = 2  # comment"),
+            1.30,
+        ),
         ("run_c", _make_diff("django/core/validators.py", "    x = 1", "    x = 999"), 1.10),
     ):
         pdir = tmp_path / f"patches_{name}"
@@ -771,7 +893,9 @@ def test_compare_separates_total_instances_from_total_samples_and_aggregates_cos
     )
 
     row_n1 = swebench_eval.summarize_run(label="Q3.8 Pass@1", batch_dir=b1, eval_json=ev1)
-    row_bon3 = swebench_eval.summarize_run(label="Q3.8 Best-of-3", batch_dir=b3, eval_json=ev3, patches_dir=p3)
+    row_bon3 = swebench_eval.summarize_run(
+        label="Q3.8 Best-of-3", batch_dir=b3, eval_json=ev3, patches_dir=p3
+    )
     row_ens = swebench_eval.summarize_run(
         label="Q3.8+Q4 Ensemble",
         batch_dir=ens_batches[0],
@@ -780,13 +904,23 @@ def test_compare_separates_total_instances_from_total_samples_and_aggregates_cos
     )
 
     # Denominator MUST be 24 (NOT 72!) for Best-of-3 and multi-batch ensemble
-    assert row_n1["total_instances"] == 24 and row_n1["total_samples"] == 24 and row_n1["samples"] == 1
-    assert row_bon3["total_instances"] == 24 and row_bon3["total_samples"] == 72 and row_bon3["samples"] == 3
+    assert (
+        row_n1["total_instances"] == 24 and row_n1["total_samples"] == 24 and row_n1["samples"] == 1
+    )
+    assert (
+        row_bon3["total_instances"] == 24
+        and row_bon3["total_samples"] == 72
+        and row_bon3["samples"] == 3
+    )
     assert row_bon3["resolved_rate"] == pytest.approx(15 / 24, abs=1e-4)
     assert row_bon3["cost_per_task_usd"] == pytest.approx(3.60 / 24, abs=1e-4)
     assert row_bon3["cost_per_resolved_usd"] == pytest.approx(3.60 / 15, abs=1e-4)
 
-    assert row_ens["total_instances"] == 24 and row_ens["total_samples"] == 72 and row_ens["samples"] == 3
+    assert (
+        row_ens["total_instances"] == 24
+        and row_ens["total_samples"] == 72
+        and row_ens["samples"] == 3
+    )
     assert row_ens["estimated_cost_usd"] == pytest.approx(3.94)
     assert row_ens["cost_per_task_usd"] == pytest.approx(3.94 / 24, abs=1e-4)
     assert row_ens["cost_per_resolved_usd"] == pytest.approx(3.94 / 14, abs=1e-4)
@@ -901,8 +1035,16 @@ def test_bug1_stage4_prioritizes_post_edit_test_ok_and_completed_over_similarity
     )
 
     # s1 and s2 are lexically closer to each other, while s3 is the ONLY one with post_edit_test_ok=True
-    p_s1 = _make_diff("sympy/geometry/point.py", "    return a", "    return sqrt(sum((x - y)**2 for x, y in zip(a, b)))")
-    p_s2 = _make_diff("sympy/geometry/point.py", "    return a", "    return sqrt(sum((x - y)**2 for x, y in zip(a, b)) + 0)")
+    p_s1 = _make_diff(
+        "sympy/geometry/point.py",
+        "    return a",
+        "    return sqrt(sum((x - y)**2 for x, y in zip(a, b)))",
+    )
+    p_s2 = _make_diff(
+        "sympy/geometry/point.py",
+        "    return a",
+        "    return sqrt(sum((x - y)**2 for x, y in zip(a, b)) + 0)",
+    )
     p_s3 = _make_diff(
         "sympy/geometry/point.py",
         "    return a",
@@ -910,9 +1052,21 @@ def test_bug1_stage4_prioritizes_post_edit_test_ok_and_completed_over_similarity
     )
 
     cands = [
-        swebench_select.CandidatePatch("s1", "s1", item.instance_id, p_s1, batch_status="ok", batch_exit_code=0),
-        swebench_select.CandidatePatch("s2", "s2", item.instance_id, p_s2, batch_status="ok", batch_exit_code=0),
-        swebench_select.CandidatePatch("s3", "s3", item.instance_id, p_s3, events_path=ev_pass, batch_status="ok", batch_exit_code=0),
+        swebench_select.CandidatePatch(
+            "s1", "s1", item.instance_id, p_s1, batch_status="ok", batch_exit_code=0
+        ),
+        swebench_select.CandidatePatch(
+            "s2", "s2", item.instance_id, p_s2, batch_status="ok", batch_exit_code=0
+        ),
+        swebench_select.CandidatePatch(
+            "s3",
+            "s3",
+            item.instance_id,
+            p_s3,
+            events_path=ev_pass,
+            batch_status="ok",
+            batch_exit_code=0,
+        ),
     ]
     _, report = swebench_select.select_patch_for_instance(item, cands, verify_docker=False)
     by_id = {c["candidate_id"]: c for c in report["candidates"]}
@@ -923,11 +1077,25 @@ def test_bug1_stage4_prioritizes_post_edit_test_ok_and_completed_over_similarity
 
     # Now verify exact consensus cluster (votes >= 2) STILL beats a solo post_edit_test_ok candidate
     cands_consensus = [
-        swebench_select.CandidatePatch("c1", "c1", item.instance_id, p_s1, batch_status="ok", batch_exit_code=0),
-        swebench_select.CandidatePatch("c2", "c2", item.instance_id, p_s1, batch_status="ok", batch_exit_code=0),
-        swebench_select.CandidatePatch("c3", "c3", item.instance_id, p_s3, events_path=ev_pass, batch_status="ok", batch_exit_code=0),
+        swebench_select.CandidatePatch(
+            "c1", "c1", item.instance_id, p_s1, batch_status="ok", batch_exit_code=0
+        ),
+        swebench_select.CandidatePatch(
+            "c2", "c2", item.instance_id, p_s1, batch_status="ok", batch_exit_code=0
+        ),
+        swebench_select.CandidatePatch(
+            "c3",
+            "c3",
+            item.instance_id,
+            p_s3,
+            events_path=ev_pass,
+            batch_status="ok",
+            batch_exit_code=0,
+        ),
     ]
-    _, rep_cons = swebench_select.select_patch_for_instance(item, cands_consensus, verify_docker=False)
+    _, rep_cons = swebench_select.select_patch_for_instance(
+        item, cands_consensus, verify_docker=False
+    )
     assert rep_cons["selected_candidate_id"] in ("c1", "c2")
     assert rep_cons["selection_reason"] == "stage4_consensus_cluster"
 
@@ -942,7 +1110,13 @@ def test_bug1_extract_events_telemetry_resets_post_edit_test_ok_on_later_edit_or
         "\n".join(
             [
                 json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
-                json.dumps({"event": "runtime_bash_policy", "command_summary": "cd /testbed && pytest tests/test_a.py", "tool_name": "Bash"}),
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && pytest tests/test_a.py",
+                        "tool_name": "Bash",
+                    }
+                ),
                 json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
                 json.dumps({"event": "tool_execute", "name": "Write", "status": "ok"}),
             ]
@@ -958,9 +1132,21 @@ def test_bug1_extract_events_telemetry_resets_post_edit_test_ok_on_later_edit_or
         "\n".join(
             [
                 json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
-                json.dumps({"event": "runtime_bash_policy", "command_summary": "cd /testbed && pytest tests/test_a.py", "tool_name": "Bash"}),
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && pytest tests/test_a.py",
+                        "tool_name": "Bash",
+                    }
+                ),
                 json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
-                json.dumps({"event": "runtime_bash_policy", "command_summary": "cd /testbed && pytest tests/test_b.py", "tool_name": "Bash"}),
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && pytest tests/test_b.py",
+                        "tool_name": "Bash",
+                    }
+                ),
                 json.dumps({"event": "tool_execute", "name": "Bash", "status": "error"}),
             ]
         )
@@ -975,7 +1161,13 @@ def test_bug1_extract_events_telemetry_resets_post_edit_test_ok_on_later_edit_or
         "\n".join(
             [
                 json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
-                json.dumps({"event": "runtime_bash_policy", "command_summary": "cd /testbed && pytest tests/test_a.py", "tool_name": "Bash"}),
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "cd /testbed && pytest tests/test_a.py",
+                        "tool_name": "Bash",
+                    }
+                ),
                 json.dumps({"event": "tool_execute", "name": "Read", "status": "ok"}),
                 json.dumps({"event": "tool_execute", "name": "Bash", "status": "error"}),
             ]
@@ -995,11 +1187,19 @@ def test_bug1_extract_events_telemetry_resets_post_edit_test_ok_on_later_edit_or
                     {
                         "event": "tool_call_raw",
                         "name": "Edit",
-                        "arguments": {"argument_summaries": {"path": {"preview": "sympy/geometry/point.py"}}},
+                        "arguments": {
+                            "argument_summaries": {"path": {"preview": "sympy/geometry/point.py"}}
+                        },
                     }
                 ),
                 json.dumps({"event": "tool_execute", "name": "Edit", "status": "ok"}),
-                json.dumps({"event": "runtime_bash_policy", "command_summary": "python -m pytest sympy/geometry/tests/test_point.py -q", "tool_name": "Bash"}),
+                json.dumps(
+                    {
+                        "event": "runtime_bash_policy",
+                        "command_summary": "python -m pytest sympy/geometry/tests/test_point.py -q",
+                        "tool_name": "Bash",
+                    }
+                ),
                 json.dumps({"event": "tool_execute", "name": "Bash", "status": "ok"}),
                 json.dumps(
                     {
@@ -1074,10 +1274,38 @@ def test_bug2_compound_and_chain_extraction_and_strict_rejections(tmp_path: Path
     )
     tel = swebench_select.extract_events_telemetry(ef)
     assert tel.post_edit_test_ok is True
-    assert ["python", "-m", "pytest", "sklearn/decomposition/tests/test_dict_learning.py", "-q"] in tel.commands
-    assert ["python", "-m", "pytest", "sklearn/decomposition/tests/test_dict_learning.py", "-q"] not in tel.succeeded_commands
-    assert ["python", "-m", "pytest", "xarray/tests/test_variable.py", "-k", "copy or index", "-q"] in tel.commands
-    assert ["python", "-m", "pytest", "xarray/tests/test_variable.py", "-k", "copy or index", "-q"] not in tel.succeeded_commands
+    assert [
+        "python",
+        "-m",
+        "pytest",
+        "sklearn/decomposition/tests/test_dict_learning.py",
+        "-q",
+    ] in tel.commands
+    assert [
+        "python",
+        "-m",
+        "pytest",
+        "sklearn/decomposition/tests/test_dict_learning.py",
+        "-q",
+    ] not in tel.succeeded_commands
+    assert [
+        "python",
+        "-m",
+        "pytest",
+        "xarray/tests/test_variable.py",
+        "-k",
+        "copy or index",
+        "-q",
+    ] in tel.commands
+    assert [
+        "python",
+        "-m",
+        "pytest",
+        "xarray/tests/test_variable.py",
+        "-k",
+        "copy or index",
+        "-q",
+    ] not in tel.succeeded_commands
     assert ["python", "tests/runtests.py", "validators"] in tel.commands
     assert ["python", "tests/runtests.py", "validators"] not in tel.succeeded_commands
     assert ["python", "-m", "pytest", "testing/test_conftest.py", "-q"] in tel.succeeded_commands
@@ -1101,7 +1329,9 @@ def test_bug2_compound_and_chain_extraction_and_strict_rejections(tmp_path: Path
         assert swebench_select._unwrap_readonly_test_segments(bad) == [], f"Should reject: {bad!r}"
 
 
-def test_bug3_fallback_test_commands_and_base_testbed_resolution_and_skipping(tmp_path: Path) -> None:
+def test_bug3_fallback_test_commands_and_base_testbed_resolution_and_skipping(
+    tmp_path: Path,
+) -> None:
     """Bug 3: Top-level tests/ repos map to tests/test_<stem>.py; harness resolves on base /testbed & skips missing."""
     # Sphinx / pylint / seaborn map to top-level tests/test_<stem>.py (deduplicating stems)
     sphinx_cmds = swebench_select.build_fallback_test_commands(
@@ -1121,8 +1351,12 @@ def test_bug3_fallback_test_commands_and_base_testbed_resolution_and_skipping(tm
     # Exercise the actual CONTAINER_VERIFY_HARNESS fallback resolver against a mock base /testbed
     base_testbed = tmp_path / "testbed"
     (base_testbed / "tests").mkdir(parents=True)
-    (base_testbed / "tests" / "test_environment_toctree.py").write_text("def test_ok(): pass\n", encoding="utf-8")
-    (base_testbed / "tests" / "test_directive_other.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    (base_testbed / "tests" / "test_environment_toctree.py").write_text(
+        "def test_ok(): pass\n", encoding="utf-8"
+    )
+    (base_testbed / "tests" / "test_directive_other.py").write_text(
+        "def test_ok(): pass\n", encoding="utf-8"
+    )
 
     # Extract _resolve_fallback_command directly from CONTAINER_VERIFY_HARNESS source
     ns: dict[str, Any] = {}
@@ -1131,16 +1365,22 @@ def test_bug3_fallback_test_commands_and_base_testbed_resolution_and_skipping(tm
     resolver = ns["_resolve_fallback_command"]
 
     # Resolves missing tests/test_toctree.py -> tests/test_environment_toctree.py deterministically
-    resolved_toc, skipped_toc = resolver(["pytest", "-q", "tests/test_toctree.py"], str(base_testbed))
+    resolved_toc, skipped_toc = resolver(
+        ["pytest", "-q", "tests/test_toctree.py"], str(base_testbed)
+    )
     assert skipped_toc is False
     assert resolved_toc == ["pytest", "-q", "tests/test_environment_toctree.py"]
 
-    resolved_other, skipped_other = resolver(["pytest", "-q", "tests/test_other.py"], str(base_testbed))
+    resolved_other, skipped_other = resolver(
+        ["pytest", "-q", "tests/test_other.py"], str(base_testbed)
+    )
     assert skipped_other is False
     assert resolved_other == ["pytest", "-q", "tests/test_directive_other.py"]
 
     # Nonexistent fallback target is cleanly marked skipped_missing=True (never rc=4 -> errors=1)
-    resolved_miss, skipped_miss = resolver(["pytest", "-q", "tests/test_nonexistent_xyz.py"], str(base_testbed))
+    resolved_miss, skipped_miss = resolver(
+        ["pytest", "-q", "tests/test_nonexistent_xyz.py"], str(base_testbed)
+    )
     assert skipped_miss is True
     assert resolved_miss == ["pytest", "-q", "tests/test_nonexistent_xyz.py"]
 
@@ -1275,7 +1515,3 @@ def test_bug4_compare_uses_submitted_instances_24_instead_of_full_dataset_total_
     assert "| Bon3 Subset | 12/24 (50.0%) | 22/24 | 54.5% | Best-of-3 |" in md
     assert "| Eval Only | 12/24 (50.0%) | 22/24 | 54.5% | N=1 |" in md
     assert "/500" not in md
-
-
-
-

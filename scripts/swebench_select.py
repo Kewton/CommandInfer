@@ -692,7 +692,19 @@ def normalize_code_patch(code_patch: str) -> str:
     for path, blk in sorted(blocks, key=lambda pair: pair[0]):
         kept: list[str] = [f"FILE:{path}"]
         for raw_line in blk.splitlines():
-            if raw_line.startswith(("+++", "---", "diff --git ", "@@", "index ", "new file", "deleted file", "old mode", "new mode")):
+            if raw_line.startswith(
+                (
+                    "+++",
+                    "---",
+                    "diff --git ",
+                    "@@",
+                    "index ",
+                    "new file",
+                    "deleted file",
+                    "old mode",
+                    "new mode",
+                )
+            ):
                 continue
             if not raw_line or raw_line[0] not in ("+", "-"):
                 continue
@@ -765,7 +777,12 @@ def sanitize_test_command(raw_cmd: str) -> list[str] | None:
     if argv[0] == "pytest":
         normalized = ["pytest"]
         rest_start = 1
-    elif len(argv) >= 3 and argv[0] in ("python", "python3") and argv[1] == "-m" and argv[2] == "pytest":
+    elif (
+        len(argv) >= 3
+        and argv[0] in ("python", "python3")
+        and argv[1] == "-m"
+        and argv[2] == "pytest"
+    ):
         normalized = ["python", "-m", "pytest"]
         rest_start = 3
     elif argv[0] in ("./tests/runtests.py", "tests/runtests.py"):
@@ -788,7 +805,12 @@ def sanitize_test_command(raw_cmd: str) -> list[str] | None:
     ):
         normalized = ["python", "bin/test"]
         rest_start = 2
-    elif len(argv) >= 3 and argv[0] in ("python", "python3") and argv[1] == "-m" and argv[2] == "unittest":
+    elif (
+        len(argv) >= 3
+        and argv[0] in ("python", "python3")
+        and argv[1] == "-m"
+        and argv[2] == "unittest"
+    ):
         normalized = ["python", "-m", "unittest"]
         rest_start = 3
     else:
@@ -834,9 +856,7 @@ def sanitize_test_command(raw_cmd: str) -> list[str] | None:
     return [*normalized, *rest]
 
 
-_SAFE_OUTPUT_FILTER_BINS: frozenset[str] = frozenset(
-    {"tail", "head", "grep", "egrep", "fgrep"}
-)
+_SAFE_OUTPUT_FILTER_BINS: frozenset[str] = frozenset({"tail", "head", "grep", "egrep", "fgrep"})
 _SAFE_GIT_STATUS_FLAGS: frozenset[str] = frozenset(
     {"-s", "--short", "--porcelain", "-b", "--branch", "-u", "-uno", "--untracked-files=no"}
 )
@@ -1238,9 +1258,7 @@ def extract_events_telemetry(
         return telemetry
 
     norm_code_files = (
-        [_norm_repo_rel_path(cf) for cf in code_files if cf and cf.strip()]
-        if code_files
-        else []
+        [_norm_repo_rel_path(cf) for cf in code_files if cf and cf.strip()] if code_files else []
     )
     seen_all: set[tuple[str, ...]] = set()
     seen_ok: set[tuple[str, ...]] = set()
@@ -1261,12 +1279,11 @@ def extract_events_telemetry(
                 if not isinstance(ev, Mapping):
                     continue
 
-                tool_name = str(
-                    ev.get("tool")
-                    or ev.get("tool_name")
-                    or ev.get("name")
-                    or ""
-                ).strip().lower()
+                tool_name = (
+                    str(ev.get("tool") or ev.get("tool_name") or ev.get("name") or "")
+                    .strip()
+                    .lower()
+                )
                 event_kind = str(ev.get("event") or ev.get("type") or "").strip().lower()
 
                 if tool_name in _EDIT_TOOL_NAMES:
@@ -1283,8 +1300,7 @@ def extract_events_telemetry(
                     if norm_code_files and target_path:
                         norm_tp = _norm_repo_rel_path(target_path)
                         affects_code = any(
-                            cf == norm_tp or cf.startswith(norm_tp)
-                            for cf in norm_code_files
+                            cf == norm_tp or cf.startswith(norm_tp) for cf in norm_code_files
                         )
                     if affects_code:
                         saw_edit = True
@@ -2091,7 +2107,12 @@ def select_patch_for_instance(
     for c in non_empty:
         cand_reports[c.candidate_id]["stage1_valid"] = True
 
-    def _emit(chosen: CandidatePatch | None, reason: str, stage2_cmds: list[list[str]], stage3_meta: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    def _emit(
+        chosen: CandidatePatch | None,
+        reason: str,
+        stage2_cmds: list[list[str]],
+        stage3_meta: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
         if chosen is None:
             patch_out = ""
             chosen_id = None
@@ -2117,7 +2138,11 @@ def select_patch_for_instance(
 
     surviving = list(non_empty)
     shared_cmds: list[list[str]] = []
-    stage3_meta: dict[str, Any] = {"authored_test_candidates": [], "validated_test_candidates": [], "matrix": {}}
+    stage3_meta: dict[str, Any] = {
+        "authored_test_candidates": [],
+        "validated_test_candidates": [],
+        "matrix": {},
+    }
 
     # --- Stage 2: Existing Repository Regression Check (includes Stage 1 git apply --check) ---
     if verify_docker and verify_fn is not None:
@@ -2174,11 +2199,16 @@ def select_patch_for_instance(
         if len(applicable) == 0:
             return _emit(None, "stage1_all_git_apply_failed", shared_cmds, stage3_meta)
         if len(applicable) == 1:
-            return _emit(applicable[0], "stage1_single_applicable_candidate", shared_cmds, stage3_meta)
+            return _emit(
+                applicable[0], "stage1_single_applicable_candidate", shared_cmds, stage3_meta
+            )
 
         surviving = applicable
         # Rank only when shared commands produced real test signal on at least one candidate.
-        if shared_cmds and any(not stage2_stats[c.candidate_id]["zero_test_only"] for c in surviving):
+        if shared_cmds and any(
+            not stage2_stats[c.candidate_id]["zero_test_only"] for c in surviving
+        ):
+
             def _s2_key(c: CandidatePatch) -> tuple[int, int, int]:
                 st = stage2_stats[c.candidate_id]
                 # Penalize zero-test runs relative to candidates that executed real tests;
@@ -2196,9 +2226,7 @@ def select_patch_for_instance(
 
     # --- Stage 3: Bias-Free Cross-Test Verification (Two-Step Self-Bias Guard) ---
     if verify_docker and verify_fn is not None and len(surviving) >= 2:
-        test_authors = [
-            c for c in surviving if diff_parts_by_id[c.candidate_id].test_patch.strip()
-        ]
+        test_authors = [c for c in surviving if diff_parts_by_id[c.candidate_id].test_patch.strip()]
         stage3_meta["authored_test_candidates"] = [c.candidate_id for c in test_authors]
 
         if test_authors:
@@ -2287,11 +2315,7 @@ def select_patch_for_instance(
 
     def _stage4_rank_key(c: CandidatePatch) -> tuple[Any, ...]:
         rep = cand_reports[c.candidate_id]
-        completed_ok = (
-            1
-            if (c.batch_status in ("ok", "completed") or c.batch_exit_code == 0)
-            else 0
-        )
+        completed_ok = 1 if (c.batch_status in ("ok", "completed") or c.batch_exit_code == 0) else 0
         post_edit_ok = 1 if rep["post_edit_test_ok"] else 0
         return (
             -int(rep["stage4_cluster_votes"]),
@@ -2402,6 +2426,7 @@ def select_patches(
 
     effective_verify_fn: VerifyFn | None = verify_fn
     if verify_docker and effective_verify_fn is None:
+
         def _docker_verify(
             iid: str,
             img: str,
@@ -2487,14 +2512,14 @@ def select_patches(
                 check=False,
             )
             if chk.returncode == 0:
-                unstopped_containers = len([line for line in chk.stdout.splitlines() if line.strip()])
+                unstopped_containers = len(
+                    [line for line in chk.stdout.splitlines() if line.strip()]
+                )
         except (OSError, subprocess.SubprocessError):
             unstopped_containers = 0
 
     total_instances = len(items)
-    samples_per_instance = (
-        round(total_samples / total_instances, 2) if total_instances > 0 else 0
-    )
+    samples_per_instance = round(total_samples / total_instances, 2) if total_instances > 0 else 0
     if float(samples_per_instance).is_integer():
         samples_per_instance = int(samples_per_instance)
 
@@ -2515,5 +2540,7 @@ def select_patches(
         "unstopped_containers": unstopped_containers,
         "instances": [instance_reports_by_id[it.instance_id] for it in items],
     }
-    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    report_path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     return report

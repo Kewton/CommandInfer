@@ -234,7 +234,10 @@ def test_delete_kev_session_best_effort_handles_success_and_errors() -> None:
     port = int(srv.server_address[1])
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        assert delete_kev_session(f"http://127.0.0.1:{port}/v1/kev", "django__django-10097-a1b2c3d4") is True
+        assert (
+            delete_kev_session(f"http://127.0.0.1:{port}/v1/kev", "django__django-10097-a1b2c3d4")
+            is True
+        )
         assert delete_kev_session(f"http://127.0.0.1:{port}", "django__django-10097-fail") is False
         assert seen_deletes == [
             "/v1/kev/sessions/django__django-10097-a1b2c3d4",
@@ -288,7 +291,11 @@ def test_batch_isolated_proxy_forwards_kev_upstream_only_when_enabled(tmp_path) 
         isolate_network=True,
         docker_proxy_factory=_fake_proxy_starter,
         docker_proxy_teardown_fn=lambda _h: None,
-        docker_cleanup_fn=lambda bid: {"batch_id": bid, "swept_container_ids": [], "unstopped_containers": 0},
+        docker_cleanup_fn=lambda bid: {
+            "batch_id": bid,
+            "swept_container_ids": [],
+            "unstopped_containers": 0,
+        },
     )
     assert rc_off == 0
     assert summary_off["kev_enabled"] is False
@@ -311,7 +318,11 @@ def test_batch_isolated_proxy_forwards_kev_upstream_only_when_enabled(tmp_path) 
         isolate_network=True,
         docker_proxy_factory=_fake_proxy_starter,
         docker_proxy_teardown_fn=lambda _h: None,
-        docker_cleanup_fn=lambda bid: {"batch_id": bid, "swept_container_ids": [], "unstopped_containers": 0},
+        docker_cleanup_fn=lambda bid: {
+            "batch_id": bid,
+            "swept_container_ids": [],
+            "unstopped_containers": 0,
+        },
     )
     assert rc_on == 0
     assert summary_on["kev_enabled"] is True

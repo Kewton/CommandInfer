@@ -26,7 +26,8 @@ pythonpath = ["."]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["workspace", "logs"]
+# Markdown code blocks keep their hand-aligned comments.
+extend-exclude = ["workspace", "logs", "*.md"]
 
 [tool.ruff.lint]
 # Start from the classic minimal set (pyflakes and the error-level pycodestyle

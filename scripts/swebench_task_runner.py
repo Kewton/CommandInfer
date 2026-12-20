@@ -79,6 +79,7 @@ KEV_FORWARD_KEYS = (
 def _is_truthy(val: str | None) -> bool:
     return (val or "").strip().lower() in {"1", "true", "yes", "on"}
 
+
 # Executed via `bash -c <script> -- <preset> <max_iterations> <chat_timeout_secs> <patch_filename> <execution_mode> [extra_args...]`
 CONTAINER_ENTRYPOINT_SCRIPT = r"""
 set -u
@@ -740,7 +741,9 @@ def count_model_calls(events_path: Path) -> int:
     return n
 
 
-def empty_patch_no_retry_reason(*, rc: int, model_calls: int, retries_made: int, max_retries: int) -> str | None:
+def empty_patch_no_retry_reason(
+    *, rc: int, model_calls: int, retries_made: int, max_retries: int
+) -> str | None:
     """Return why an empty-patch attempt must not be retried, or ``None`` if it may be.
 
     Only the attempt's own exit code and event log are consulted; nothing is read from
@@ -867,7 +870,9 @@ def run_docker_task_with_retries(*, retry_empty_patch: int, **task_kwargs: Any) 
             json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
-    reason_flag = f" no_retry_reason={summary['no_retry_reason']}" if summary["no_retry_reason"] else ""
+    reason_flag = (
+        f" no_retry_reason={summary['no_retry_reason']}" if summary["no_retry_reason"] else ""
+    )
     print(
         f"[swebench_runner] mode=docker instance={instance_id} rc={rc} "
         f"patch_bytes={summary['final_patch_bytes']} attempts={len(attempts)}{reason_flag}",
