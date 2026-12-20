@@ -320,9 +320,18 @@ runtime:
 
 ## テスト
 
+CI（`.github/workflows/ci.yml`）と同じ手順です。
+
 ```bash
-python3 -m pytest -v
+uv sync --locked
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync pytest -q tests
 ```
+
+Docker を使う隔離 E2E テストは `COMMANDINFER_RUN_DOCKER_E2E=1` を設定したときだけ実行されます。
+
+開発の進め方（AI エージェントによるチーム開発）は [`AGENTS.md`](AGENTS.md) と [`docs/dev/team-harness.md`](docs/dev/team-harness.md) を参照してください。
 
 ## ライセンス
 

@@ -1,0 +1,14 @@
+{
+  "id": "python-commandinfer",
+  "repository": "Kewton/CommandInfer",
+  "base": "origin/main",
+  "branch_template": "feature/{number}-{slug}",
+  "worktree_template": "../{repo}-issue-{number}-{slug}",
+  "baseline": [
+    "uv sync --locked",
+    "uv run --no-sync ruff check .",
+    "uv run --no-sync ruff format --check .",
+    "uv run --no-sync pytest -q tests"
+  ],
+  "verified": false
+}
