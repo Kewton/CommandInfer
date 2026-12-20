@@ -234,8 +234,11 @@ only in a worktree. The judge's evidence comes from a dedicated worktree:
    `git -C ../CommandInfer-judge checkout --detach <sha>` where `<sha>` is the
    integrated `main` being judged. The worktree is reused; it never holds
    local commits.
-3. `commandmate verify <judge-worktree-id>`; save the full output and exit
-   code under the run's `results/`.
+3. `commandmate verify <judge-worktree-id> --gates uv-sync,ruff-check,ruff-format,pytest`;
+   save the full output and exit code under the run's `results/`. Name the
+   gates: the default run starts with the `work-evidence` gate, which finds no
+   commits on an integrated `main` (it is `baseRef` itself) and skips every
+   other gate (`RESULT not_started`).
 4. Run Antigravity with `--rev <sha>` (the same commit), the verify log in the
    brief, and each Issue's acceptance criteria. It answers GO or NO-GO per
    Issue, with the evidence for each criterion: a test or code location it
