@@ -13,7 +13,7 @@ from scripts.swebench_task_runner import (
     collect_container_env,
     delete_kev_session,
 )
-from scripts.vllm_proxy import (
+from commandinfer.vllm_proxy import (
     DEFAULT_KEV_UPSTREAM_TIMEOUT,
     create_proxy_server,
     parse_upstream_url,
@@ -255,8 +255,8 @@ def test_delete_kev_session_best_effort_handles_success_and_errors() -> None:
 def test_batch_isolated_proxy_forwards_kev_upstream_only_when_enabled(tmp_path) -> None:
     import sys
 
-    import batch
-    from scripts.vllm_proxy import IsolatedProxyHandle
+    from commandinfer import batch
+    from commandinfer.vllm_proxy import IsolatedProxyHandle
 
     captured_calls: list[dict[str, object]] = []
 

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-import batch
+from commandinfer import batch
 from scripts import swebench_eval, swebench_select
 
 

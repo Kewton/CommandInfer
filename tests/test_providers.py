@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
-from providers.base import (
+from commandinfer.providers.base import (
     AuthenticationError,
     HealthCheckTimeoutError,
     InstanceStatus,
@@ -18,7 +18,7 @@ from providers.base import (
     build_vllm_args,
     load_model_config,
 )
-from providers.runpod import (
+from commandinfer.providers.runpod import (
     DEFAULT_USER_AGENT,
     RunPodProvider,
     build_proxy_url,
@@ -434,7 +434,7 @@ def test_wait_until_ready_warns_and_fails_fast_on_401_403(
         http_client=client,
     )
 
-    with caplog.at_level("WARNING", logger="providers.runpod"):
+    with caplog.at_level("WARNING", logger="commandinfer.providers.runpod"):
         with pytest.raises(AuthenticationError, match=f"HTTP {status_code}") as exc_info:
             provider.wait_until_ready("pod_blocked", timeout=30, max_auth_errors=3)
 
@@ -462,7 +462,7 @@ def test_wait_until_ready_recovers_after_transient_403(
         http_client=client,
     )
 
-    with caplog.at_level("WARNING", logger="providers.runpod"):
+    with caplog.at_level("WARNING", logger="commandinfer.providers.runpod"):
         url = provider.wait_until_ready("pod_transient", timeout=5, max_auth_errors=3)
 
     assert url == "https://pod_transient-8000.proxy.runpod.net"
@@ -568,12 +568,12 @@ def test_terminate_raises_with_actionable_guidance_when_both_graphql_and_rest_fa
 
     msg = str(exc_info.value)
     assert "pod_orphan_999" in msg
-    assert "cli.py down pod_orphan_999" in msg
+    assert "commandinfer down pod_orphan_999" in msg
     assert "/pods/pod_orphan_999" in msg
 
     err = capsys.readouterr().err
     assert "pod_orphan_999" in err
-    assert "cli.py down pod_orphan_999" in err
+    assert "commandinfer down pod_orphan_999" in err
 
 
 def test_get_cost_estimate_caches_graphql_calls_within_ttl() -> None:

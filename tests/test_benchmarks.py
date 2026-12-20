@@ -1,4 +1,4 @@
-"""Unit tests for benchmarks/eval_throughput.py and cli.py bench dispatch."""
+"""Unit tests for commandinfer.benchmarks.eval_throughput and the CLI bench dispatch."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-import cli
-from benchmarks.eval_throughput import (
+from commandinfer import cli
+from commandinfer.benchmarks.eval_throughput import (
     build_shared_prefix,
     build_task_messages,
     compute_apc_metrics,

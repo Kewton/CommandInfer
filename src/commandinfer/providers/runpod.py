@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import atexit
-import importlib.metadata
 import logging
 import os
 import secrets
@@ -17,7 +16,8 @@ from typing import Any
 
 import httpx
 
-from providers.base import (
+from commandinfer import __version__
+from commandinfer.providers.base import (
     AuthenticationError,
     ComputeProvider,
     HealthCheckTimeoutError,
@@ -37,12 +37,7 @@ RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
 RUNPOD_REST_API_URL = "https://rest.runpod.io/v1"
 RUNPOD_PROXY_URL_TEMPLATE = "https://{pod_id}-{port}.proxy.runpod.net"
 
-try:
-    _PACKAGE_VERSION = importlib.metadata.version("commandinfer")
-except importlib.metadata.PackageNotFoundError:
-    _PACKAGE_VERSION = "0.1.0"
-
-DEFAULT_USER_AGENT = f"CommandInfer/{_PACKAGE_VERSION}"
+DEFAULT_USER_AGENT = f"CommandInfer/{__version__}"
 DEFAULT_MAX_HEALTH_AUTH_ERRORS = 3
 DEFAULT_COST_CACHE_TTL_SECONDS = 60.0
 DEFAULT_GRAPHQL_MAX_RETRIES = 2
@@ -726,7 +721,7 @@ class RunPodProvider(ComputeProvider):
                         instance.status = InstanceStatus.ERROR
                 guidance = (
                     f"Manual cleanup required for pod {instance_id}: run "
-                    f"`python cli.py down {instance_id}` or "
+                    f"`commandinfer down {instance_id}` or "
                     f"`curl -X DELETE {self._rest_api_url}/pods/{instance_id} "
                     f'-H "Authorization: Bearer $RUNPOD_API_KEY"`.'
                 )

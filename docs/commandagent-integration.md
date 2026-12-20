@@ -154,7 +154,7 @@ commandinfer down
 
 ## 4. 環境変数契約（`commandinfer exec` / `batch`）
 
-`commandinfer exec` は `configs/<model>.yaml`（および `--max-model-len` / `--max-num-seqs` 上書き値）とプロビジョニング結果から以下の 4 変数を子プロセスへ自動注入します。
+`commandinfer exec` は `src/commandinfer/configs/<model>.yaml`（および `--max-model-len` / `--max-num-seqs` 上書き値）とプロビジョニング結果から以下の 4 変数を子プロセスへ自動注入します。
 
 | 環境変数 | 値 | 例 |
 | :--- | :--- | :--- |
@@ -170,16 +170,16 @@ commandinfer down
 E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md) / [eval/evaluation_report_v2.md](../eval/evaluation_report_v2.md) / [eval/evaluation_report_musubi.md](../eval/evaluation_report_musubi.md)）で確認された制約と対策を含め、実運用時に必ず押さえるべき項目です。
 
 ### 1. `--model` には `served_model_name` を指定する
-- vLLM は `configs/*.yaml` の `model.served_model_name` でモデルを公開します。
+- vLLM は `src/commandinfer/configs/*.yaml` の `model.served_model_name` でモデルを公開します。
 - Hugging Face のリポジトリ ID ではなく、以下の `served_model_name` を指定してください（`[preset.commandinfer]` を使えば `COMMANDINFER_MODEL` が自動で注入されます）。
 
 | 設定ファイル | Hugging Face モデル ID | `served_model_name` | 対応 preset 例 |
 | :--- | :--- | :--- | :--- |
-| `configs/qwen4-35b-a3b-fp8.yaml` | `Qwen/Qwen4-35B-A3B-FP8` | **`qwen4-35b-a3b-fp8`** | `commandinfer`（`COMMANDINFER_MODEL` 自動参照） |
-| `configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4` | **`qwen3.8-27b-nvfp4`** | `commandinfer-nvfp4` |
-| `configs/qwen3.8-27b-nvfp4-131k.yaml` | `nvidia/Qwen3.8-27B-NVFP4` | **`qwen3.8-27b-nvfp4`** | `commandinfer-nvfp4-131k` |
-| `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8` | **`qwen3.8-27b`** | `commandinfer-qwen38` / `commandinfer-qwen38-batch` |
-| `configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic` | **`llm-jp-4.1-33b-thinking`** | `commandinfer-llmjp` |
+| `src/commandinfer/configs/qwen4-35b-a3b-fp8.yaml` | `Qwen/Qwen4-35B-A3B-FP8` | **`qwen4-35b-a3b-fp8`** | `commandinfer`（`COMMANDINFER_MODEL` 自動参照） |
+| `src/commandinfer/configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4` | **`qwen3.8-27b-nvfp4`** | `commandinfer-nvfp4` |
+| `src/commandinfer/configs/qwen3.8-27b-nvfp4-131k.yaml` | `nvidia/Qwen3.8-27B-NVFP4` | **`qwen3.8-27b-nvfp4`** | `commandinfer-nvfp4-131k` |
+| `src/commandinfer/configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8` | **`qwen3.8-27b`** | `commandinfer-qwen38` / `commandinfer-qwen38-batch` |
+| `src/commandinfer/configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic` | **`llm-jp-4.1-33b-thinking`** | `commandinfer-llmjp` |
 
 ### 2. `context_budget` を vLLM の `max_model_len` 以下に収める
 - CommandAgent の `context_budget`＋出力トークン（`--num-predict`）が vLLM の `max_model_len` を超過すると **HTTP 400** が発生します。
@@ -237,7 +237,7 @@ E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md) / [
   - Musubi Pack v2 / v3 実機評価の全 114 run（`submit_*` ツール呼び出し 1,281 ターン）の `events.jsonl` および `trace/provider-*.json` を横断分析した結果、空引数 `{}` 呼び出し（計 9 件）は **トークン上限（`finish_reason: length`）による途切れでも、vLLM `qwen3_coder` パーサの書式崩れドロップでもなく、モデル自身が引数タグ 0 個（`<tool_call><function=submit_...></function></tool_call>`）を生成している** ことが、次ターンとのトークン収支検算（全 8 件で `next_ptok - ptok - ctok = +99〜+101`＝エラー応答単体のトークン数）により確定しています。
   - **主要トリガー（相対リスク 181.8 倍）**: 直前ターンが `schema_violation` で拒否された際、クライアント（CommandAgent）が会話履歴上の直前 `assistant.tool_calls[].arguments` を `{}` に置換して次ターンへ送信すると、モデルが空呼び出しを自己模倣する確率が **`0.08%`（1/1,227）→ `14.81%`（8/54）** へ跳ね上がります。
 - **CommandInfer 側の設定・既知挙動**:
-  - `configs/qwen3.8-27b-nvfp4-131k.yaml`（`max_model_len = 131072`）に対する推奨配分 **`context_budget = 65536` + `num_predict = 32768`**（計 `98,304 <= 131,072`）は十分な余裕があり、本事象の回避のために `num_predict` や `tool_call_parser` を変更する必要はありません。
+  - `src/commandinfer/configs/qwen3.8-27b-nvfp4-131k.yaml`（`max_model_len = 131072`）に対する推奨配分 **`context_budget = 65536` + `num_predict = 32768`**（計 `98,304 <= 131,072`）は十分な余裕があり、本事象の回避のために `num_predict` や `tool_call_parser` を変更する必要はありません。
   - vLLM の `--tool-call-parser qwen3_coder`（`Qwen3CoderToolParser`）は、モデルが `<parameter=...>` タグなしで `<function=name></function>` を出力した場合、仕様通り `arguments: "{}"` として返却します（`required` スキーマ検証・リトライ制御はクライアント側の責務です）。
 - **クライアント（CommandAgent）側での推奨対策**:
   1. `schema_violation` で拒否されたツール呼び出しを次ターンの履歴へ積む際、`arguments` を空オブジェクト `{}` に置換してリプレイしないこと（In-Context 自己模倣の遮断）。
@@ -253,4 +253,4 @@ E2E 結合評価（[eval/evaluation_report.md](../eval/evaluation_report.md) / [
   - **Blackwell 専用（`kv_cache_dtype: nvfp4`）**: `NVIDIA RTX PRO 6000 Blackwell` / `NVIDIA B200` のみ対応（Hopper H100 等は非対応）。
   - **Upstream イメージの Watchdog 制約**: `vllm/vllm-openai:qwen4` にはコンテナ側 `MAX_RUNTIME_SECONDS` watchdog（`runtime/entrypoint.sh`）が含まれないため、CommandInfer 派生イメージ公開まではクライアント側タイマー／`atexit` Terminate で保護します。
 - **60GB チェックポイントの Network Volume キャッシュ（`SECURE` Cloud 必須）**:
-  - `--no-volume` では毎回のバッチで ~10 分（~$0.28–$0.35）の 60GB 再ダウンロードが発生します。100GB 以上の Network Volume を Blackwell データセンターへ作成し、`scripts/download_models.py --config qwen4-35b-a3b-fp8` で事前キャッシュした上で、`commandinfer batch --config qwen4-35b-a3b-fp8 --cloud-type SECURE --volume-id <vol_id> ...` を使用してください。
+  - `--no-volume` では毎回のバッチで ~10 分（~$0.28–$0.35）の 60GB 再ダウンロードが発生します。100GB 以上の Network Volume を Blackwell データセンターへ作成し、`python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8` で事前キャッシュした上で、`commandinfer batch --config qwen4-35b-a3b-fp8 --cloud-type SECURE --volume-id <vol_id> ...` を使用してください。

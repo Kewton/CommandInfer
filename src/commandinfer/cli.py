@@ -7,7 +7,7 @@ Subcommands:
     batch   Run a fixed-concurrency worker pool of JSONL tasks with budget/circuit-breaker guards.
     status  Show tracked instance details, readiness, and estimated cumulative cost.
     down    Permanently terminate a pod (never stop) and remove it from local state.
-    bench   Run the multi-concurrency throughput benchmark (benchmarks/eval_throughput.py).
+    bench   Run the multi-concurrency throughput benchmark (commandinfer.benchmarks.eval_throughput).
 """
 
 from __future__ import annotations
@@ -25,10 +25,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import batch
-from providers.base import InstanceInfo, apply_vllm_overrides, load_model_config
-from providers.runpod import RunPodProvider
-from scripts.vllm_proxy import DEFAULT_PROXY_IMAGE
+from commandinfer import batch
+from commandinfer.providers.base import InstanceInfo, apply_vllm_overrides, load_model_config
+from commandinfer.providers.runpod import RunPodProvider
+from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
 
 DEFAULT_STATE_FILE = Path(".commandinfer") / "instances.json"
 DEFAULT_CONTEXT_RESERVE = 4096
@@ -643,7 +643,7 @@ def cmd_up(
     if instance.api_key:
         print(f"[ready] api_key        : {instance.api_key}")
     print(f"[ready] gpu_type       : {instance.gpu_type} (${instance.hourly_cost_usd:.2f}/hr)")
-    print(f"[ready] terminate cmd  : python cli.py down {instance.instance_id}")
+    print(f"[ready] terminate cmd  : commandinfer down {instance.instance_id}")
     return 0
 
 
@@ -725,10 +725,10 @@ def cmd_down(
 
 def cmd_bench(args: argparse.Namespace) -> int:
     try:
-        bench_mod = importlib.import_module("benchmarks.eval_throughput")
+        bench_mod = importlib.import_module("commandinfer.benchmarks.eval_throughput")
     except ModuleNotFoundError:
         print(
-            "Benchmark module 'benchmarks/eval_throughput.py' could not be imported.",
+            "Benchmark module 'commandinfer.benchmarks.eval_throughput' could not be imported.",
             file=sys.stderr,
         )
         return 1
@@ -736,7 +736,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     runner = getattr(bench_mod, "main", None)
     if not callable(runner):
         print(
-            "benchmarks/eval_throughput.py does not expose a callable main(argv).",
+            "commandinfer.benchmarks.eval_throughput does not expose a callable main(argv).",
             file=sys.stderr,
         )
         return 1
@@ -1119,12 +1119,12 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser = subparsers.add_parser(
         "bench",
         add_help=False,
-        help="Run the multi-concurrency throughput benchmark (benchmarks/eval_throughput.py).",
+        help="Run the multi-concurrency throughput benchmark (commandinfer.benchmarks.eval_throughput).",
     )
     bench_parser.add_argument(
         "bench_args",
         nargs=argparse.REMAINDER,
-        help="Arguments forwarded to benchmarks/eval_throughput.py.",
+        help="Arguments forwarded to commandinfer.benchmarks.eval_throughput.",
     )
 
     return parser

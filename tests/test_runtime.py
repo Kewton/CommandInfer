@@ -6,7 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from providers.base import build_vllm_args, load_model_config
+from commandinfer.providers.base import build_vllm_args, load_model_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENTRYPOINT = REPO_ROOT / "runtime" / "entrypoint.sh"

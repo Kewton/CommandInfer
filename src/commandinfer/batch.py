@@ -30,8 +30,8 @@ from typing import Any
 
 import httpx
 
-from providers.runpod import DEFAULT_USER_AGENT, get_default_hourly_rate
-from scripts.vllm_proxy import (
+from commandinfer.providers.runpod import DEFAULT_USER_AGENT, get_default_hourly_rate
+from commandinfer.vllm_proxy import (
     DEFAULT_PROXY_IMAGE,
     PROXY_PLACEHOLDER_API_KEY,
     IsolatedProxyHandle,

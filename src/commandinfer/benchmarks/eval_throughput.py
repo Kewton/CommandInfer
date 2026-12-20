@@ -10,11 +10,11 @@ Measures CommandInfer's primary KPIs against an OpenAI-compatible vLLM server:
 
 Supports two modes:
   1. Existing endpoint:
-     python benchmarks/eval_throughput.py \\
+     python -m commandinfer.benchmarks.eval_throughput \\
        --base-url https://<pod>-8000.proxy.runpod.net/v1 \\
        --api-key <VLLM_API_KEY> --model qwen3.8-27b --concurrency 20
   2. Managed on-demand RunPod (provisions, benchmarks, and guarantees Terminate):
-     python benchmarks/eval_throughput.py \\
+     python -m commandinfer.benchmarks.eval_throughput \\
        --provision --config qwen3.8-27b --volume-id tg8ssv0gya --concurrency 20
 """
 
@@ -35,12 +35,8 @@ from typing import Any
 
 import httpx
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from providers.base import load_model_config  # noqa: E402
-from providers.runpod import RunPodProvider  # noqa: E402
+from commandinfer.providers.base import load_model_config
+from commandinfer.providers.runpod import RunPodProvider
 
 # Repeating reference paragraph (~50 tokens per repetition for Qwen/BPE tokenizers)
 _PREFIX_UNIT = (

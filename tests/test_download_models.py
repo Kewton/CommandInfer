@@ -1,4 +1,4 @@
-"""Unit tests for scripts/download_models.py."""
+"""Unit tests for commandinfer.download_models."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ import sys
 
 import pytest
 
-from providers.base import load_model_config
-from scripts import download_models
-from scripts.download_models import (
+from commandinfer.providers.base import load_model_config
+from commandinfer import download_models
+from commandinfer.download_models import (
     discover_config_names,
     download_model,
     get_estimated_disk_gb,
@@ -24,6 +24,10 @@ def test_discover_config_names_finds_both_models() -> None:
     assert "qwen3.8-27b" in names
     assert "llm-jp-4.1-33b" in names
     assert "qwen4-35b-a3b-fp8" in names
+
+
+def test_discover_config_names_missing_dir_returns_empty(tmp_path: Path) -> None:
+    assert discover_config_names(tmp_path / "does-not-exist") == []
 
 
 def test_resolve_targets_single_and_all() -> None:
