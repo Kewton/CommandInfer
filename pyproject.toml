@@ -13,6 +13,18 @@ dependencies = [
 [project.scripts]
 commandinfer = "cli:main"
 
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+# Editable installs keep the repository root importable until #40 moves the
+# code into src/commandinfer.
+dev-mode-dirs = [".", "src"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/commandinfer"]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
