@@ -4,10 +4,13 @@
 > maintainers' internal multi-agent workflow. External contributors follow the
 > engineering rules and the verification commands below and can skip it.
 
-All paths are relative to the repository root. The code lives at the root
-(`cli.py`, `batch.py`) and in `providers/`, `runtime/`, `benchmarks/` and
-`scripts/`; the CLI entry point is `commandinfer` (`cli:main`); tests are in
-`tests/`. The project is managed with `uv` and needs Python 3.12 or later.
+All paths are relative to the repository root. The package lives in
+`src/commandinfer/` (`cli.py`, `batch.py`, `vllm_proxy.py`,
+`download_models.py`, `providers/`, `benchmarks/` and the bundled model
+`configs/`); `runtime/` holds the vLLM image and `scripts/` the evaluation and
+development scripts, which are not shipped. The CLI entry point is
+`commandinfer` (`commandinfer.cli:main`); tests are in `tests/`. The project
+is managed with `uv` and needs Python 3.12 or later.
 
 ## Engineering rules
 
@@ -26,8 +29,8 @@ All paths are relative to the repository root. The code lives at the root
   child process and container environment, and never printed or logged. Do not
   read, print or edit `.env` or any key file.
 - **SWE-bench evaluation integrity.** Changes under `scripts/swebench_*` and
-  `scripts/vllm_proxy.py` keep network isolation, credential redaction and the
-  zero-leakage selection: no gold patch, gold test or upstream fix reaches a
+  `src/commandinfer/vllm_proxy.py` keep network isolation, credential
+  redaction and the zero-leakage selection: no gold patch, gold test or upstream fix reaches a
   task prompt or a model. Nobody working on an Issue looks up the upstream fix,
   SWE-bench gold data or git history of an evaluated repository to make a
   result better.

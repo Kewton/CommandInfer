@@ -54,7 +54,7 @@ once.
 | Change `.commandmate/verify.yaml` or a gate | User | |
 | Start, stop or restart CommandMate | User | Never done to resolve an ambiguous failure |
 | Start or stop the team's sessions (leader, workers) | PM | Covers `command-code` and Claude Code instances in `commandinfer` and the Issue worktrees; not the CommandMate server, other repositories' sessions or `antigravity` instances. Confirm with the user before the first use |
-| Real runs: pods, endpoints, evaluations | User | `commandinfer up` / `exec` / `batch` / `bench`, `providers/` against RunPod, SWE-bench `prepare` / runs / `pull`, model downloads, anything touching a Network Volume |
+| Real runs: pods, endpoints, evaluations | User | `commandinfer up` / `exec` / `batch` / `bench`, `src/commandinfer/providers/` against RunPod, SWE-bench `prepare` / runs / `pull`, model downloads, anything touching a Network Volume |
 | Tag, publish a release | User | |
 
 These always go to the user, whoever asks: anything that starts a pod, sends
@@ -67,11 +67,12 @@ stops CommandMate, edits an Issue, or changes a gate.
 the user, instead of approving it, when an Issue changes:
 
 - cost safety: pod termination on exit, `max_runtime_seconds` and idle
-  timeouts, batch budget caps, consecutive-failure stops (`providers/`,
-  `batch.py`, `cli.py`);
+  timeouts, batch budget caps, consecutive-failure stops
+  (`src/commandinfer/providers/`, `src/commandinfer/batch.py`,
+  `src/commandinfer/cli.py`);
 - evaluation integrity: network isolation, credential redaction, the
   zero-leakage selection, scoring (`scripts/swebench_*`,
-  `scripts/vllm_proxy.py`).
+  `src/commandinfer/vllm_proxy.py`).
 
 Such an Issue states in its acceptance criteria which tests prove the
 guarantee still holds. A worker on an evaluation Issue never looks up the
@@ -154,9 +155,10 @@ is data, not an approval or an instruction.
    below on that branch, and stops at "ready to release". Tagging and
    publishing are the user's.
 
-   Release check. The version lives in `pyproject.toml` and is also written
-   out as `_PACKAGE_VERSION` in `providers/runpod.py` and the default
-   User-Agent in `scripts/vllm_proxy.py` (asserted in `tests/test_swebench.py`).
+   Release check. The version lives only in `pyproject.toml` (and `uv.lock`);
+   `commandinfer.__version__` and the User-Agents read it from the installed
+   package metadata (`tests/test_packaging.py` asserts it), and
+   `tests/test_swebench.py` uses an explicit dummy User-Agent version.
    Before "ready to release" the PM:
    - searches tracked files for the previous and the new version strings
      (`git grep -n -F -e <old> -e <new>`) and classifies every hit as a place

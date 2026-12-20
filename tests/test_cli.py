@@ -1,4 +1,4 @@
-"""Unit tests for cli.py (up / status / down / bench)."""
+"""Unit tests for commandinfer.cli (up / status / down / bench)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-import cli
-from providers.base import HealthCheckTimeoutError, InstanceInfo, InstanceStatus
+from commandinfer import cli
+from commandinfer.providers.base import HealthCheckTimeoutError, InstanceInfo, InstanceStatus
 
 
 class FakeRunPodProvider:
@@ -188,7 +188,7 @@ def test_cli_bench_reports_missing_benchmark_module(
     rc = cli.main(["bench"])
     assert rc == 1
     err = capsys.readouterr().err
-    assert "eval_throughput.py" in err
+    assert "commandinfer.benchmarks.eval_throughput" in err
 
 
 def test_cli_exec_injects_env_redacts_secrets_and_terminates(
@@ -450,7 +450,7 @@ def test_cli_up_and_exec_vllm_overrides_docker_args_and_context_budget(
 
     import httpx
 
-    from providers.runpod import RunPodProvider
+    from commandinfer.providers.runpod import RunPodProvider
 
     captured_docker_args: list[str] = []
 

@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from importlib.resources import files
+from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any
 
@@ -70,19 +72,21 @@ class InstanceInfo:
 def load_model_config(model_config: str | Path) -> dict[str, Any]:
     """Load a model configuration YAML by path or config name.
 
-    Accepts either a direct file path (e.g. ``configs/qwen3.8-27b.yaml``) or a
-    short config name (e.g. ``qwen3.8-27b``), resolving relative to the
-    repository's ``configs/`` directory if needed.
+    Accepts either a direct file path (e.g. ``./my-model.yaml``) or a short
+    config name (e.g. ``qwen3.8-27b``). A path that does not exist falls back,
+    by file name, to the model configs bundled in ``commandinfer.configs``, so
+    ``configs/qwen3.8-27b.yaml`` and ``qwen3.8-27b.yaml`` keep working.
     """
-    candidate = Path(model_config)
+    candidate: Path | Traversable = Path(model_config)
     if not candidate.exists():
-        repo_configs = Path(__file__).resolve().parent.parent / "configs"
-        if candidate.suffix in {".yaml", ".yml"}:
-            candidate = repo_configs / candidate.name
+        bundled = files("commandinfer.configs")
+        name = Path(model_config).name
+        if Path(model_config).suffix in {".yaml", ".yml"}:
+            candidate = bundled / name
         else:
-            candidate = repo_configs / f"{candidate.name}.yaml"
+            candidate = bundled / f"{name}.yaml"
 
-    if not candidate.exists():
+    if not candidate.is_file():
         raise FileNotFoundError(f"Model config file not found: {model_config}")
 
     with candidate.open("r", encoding="utf-8") as f:

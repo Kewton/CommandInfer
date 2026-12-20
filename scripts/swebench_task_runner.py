@@ -34,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.vllm_proxy import (  # noqa: E402
+from commandinfer.vllm_proxy import (  # noqa: E402
     DEFAULT_PROXY_IMAGE,
     PROXY_PLACEHOLDER_API_KEY,
     IsolatedProxyHandle,

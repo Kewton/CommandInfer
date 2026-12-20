@@ -1,4 +1,4 @@
-"""Unit tests for scripts/download_models.py."""
+"""Unit tests for commandinfer.download_models."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ import sys
 
 import pytest
 
-from providers.base import load_model_config
-from scripts import download_models
-from scripts.download_models import (
+from commandinfer.providers.base import load_model_config
+from commandinfer import download_models
+from commandinfer.download_models import (
     discover_config_names,
     download_model,
     get_estimated_disk_gb,

@@ -60,7 +60,10 @@ DEFAULT_PROXY_MEMORY = "256m"
 DEFAULT_UPSTREAM_TIMEOUT = 660.0
 DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB
 PROXY_PLACEHOLDER_API_KEY = "commandinfer-proxy-local"
-DEFAULT_USER_AGENT = "CommandInfer/0.1.0"
+# The container runs this file on its own, so the default carries no version. The
+# host-side helpers resolve ``CommandInfer/<version>`` (see ``resolve_host_user_agent``)
+# and pass it in through ``VLLM_PROXY_USER_AGENT``.
+DEFAULT_USER_AGENT = "CommandInfer"
 
 MANAGED_BY_LABEL = "managed_by=commandinfer"
 DOCKER_MODE_LABEL = "commandinfer.mode=swebench"
@@ -843,6 +846,20 @@ def build_proxy_container_name(tag: str, *, unique_suffix: str | None = None) ->
     return f"ci-proxy-{body}-{suffix}"
 
 
+def resolve_host_user_agent() -> str:
+    """Return ``CommandInfer/<version>`` from the installed distribution, else ``CommandInfer``.
+
+    Standard library only: this module must stay runnable as a single file in the
+    proxy container, where the ``commandinfer`` distribution is not installed.
+    """
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return f"{DEFAULT_USER_AGENT}/{version('commandinfer')}"
+    except PackageNotFoundError:
+        return DEFAULT_USER_AGENT
+
+
 def build_proxy_docker_create_cmd(
     *,
     docker_bin: str = "docker",
@@ -854,7 +871,7 @@ def build_proxy_docker_create_cmd(
     listen_port: int = DEFAULT_PROXY_PORT,
     batch_id: str | None = None,
     has_api_key: bool = True,
-    user_agent: str = DEFAULT_USER_AGENT,
+    user_agent: str | None = None,
     allow_local_upstream: bool = False,
     add_host_gateway: bool = False,
     memory_limit: str = DEFAULT_PROXY_MEMORY,
@@ -864,8 +881,11 @@ def build_proxy_docker_create_cmd(
 
     The real ``COMMANDINFER_API_KEY`` is NEVER placed in argv: it is passed via
     value-less ``-e COMMANDINFER_API_KEY`` so Docker inherits it from the
-    subprocess environment.
+    subprocess environment. Without ``user_agent`` the host's
+    ``resolve_host_user_agent()`` is passed to the container.
     """
+    if not user_agent:
+        user_agent = resolve_host_user_agent()
     script_path = (proxy_script_path or Path(__file__)).resolve()
     allowed_hosts = f"{proxy_alias},localhost,127.0.0.1"
 
@@ -1000,7 +1020,7 @@ def start_isolated_proxy(
     proxy_image: str = DEFAULT_PROXY_IMAGE,
     proxy_alias: str = DEFAULT_PROXY_ALIAS,
     listen_port: int = DEFAULT_PROXY_PORT,
-    user_agent: str = DEFAULT_USER_AGENT,
+    user_agent: str | None = None,
     allow_local_upstream: bool = False,
     log_path: Path | None = None,
     ready_timeout: float = 30.0,
@@ -1013,8 +1033,11 @@ def start_isolated_proxy(
     Uses ``docker create --network bridge`` -> ``docker network connect --alias``
     -> ``docker start`` -> readiness probe so the sidecar bridges external vLLM
     egress and the internal-only task network. Cleans up deterministically on
-    any startup error.
+    any startup error. Without ``user_agent`` the host's ``resolve_host_user_agent()``
+    is used.
     """
+    if not user_agent:
+        user_agent = resolve_host_user_agent()
     container_upstream, uses_host_gateway = rewrite_upstream_for_container(
         upstream_url, allow_local_upstream=allow_local_upstream
     )

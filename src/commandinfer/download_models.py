@@ -7,10 +7,10 @@ Subsequent GPU pods mounting the same Network Volume can boot without
 re-downloading model weights.
 
 Examples:
-    python scripts/download_models.py --config qwen3.8-27b-nvfp4
-    python scripts/download_models.py --config qwen3.8-27b
-    python scripts/download_models.py --all
-    python scripts/download_models.py --config qwen3.8-27b-nvfp4 --dry-run
+    python -m commandinfer.download_models --config qwen3.8-27b-nvfp4
+    python -m commandinfer.download_models --config qwen3.8-27b
+    python -m commandinfer.download_models --all
+    python -m commandinfer.download_models --config qwen3.8-27b-nvfp4 --dry-run
 """
 
 from __future__ import annotations
@@ -21,28 +21,34 @@ import shutil
 import sys
 import time
 from collections.abc import Sequence
+from importlib.resources.abc import Traversable
+from importlib.resources import files
 from pathlib import Path
 
-# Allow running directly via `python scripts/download_models.py`
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+from commandinfer.providers.base import load_model_config
 
-from providers.base import load_model_config  # noqa: E402
-
-DEFAULT_CONFIGS_DIR = REPO_ROOT / "configs"
 DEFAULT_HF_HOME = "/workspace/huggingface"
 
 
-def discover_config_names(configs_dir: Path = DEFAULT_CONFIGS_DIR) -> list[str]:
-    """Return sorted model config names under ``configs/``."""
-    return sorted(p.stem for p in configs_dir.glob("*.yaml"))
+def bundled_configs_dir() -> Traversable:
+    """Return the model configs shipped inside the ``commandinfer.configs`` package."""
+    return files("commandinfer.configs")
+
+
+def discover_config_names(configs_dir: Path | Traversable | None = None) -> list[str]:
+    """Return sorted model config names (bundled configs unless ``configs_dir`` is given)."""
+    root = bundled_configs_dir() if configs_dir is None else configs_dir
+    return sorted(
+        entry.name[: -len(".yaml")]
+        for entry in root.iterdir()
+        if entry.name.endswith(".yaml") and entry.is_file()
+    )
 
 
 def resolve_targets(
     config_names: Sequence[str] | None,
     download_all: bool,
-    configs_dir: Path = DEFAULT_CONFIGS_DIR,
+    configs_dir: Path | Traversable | None = None,
 ) -> list[dict]:
     """Load target model config dicts from CLI arguments."""
     if download_all:
@@ -53,7 +59,8 @@ def resolve_targets(
         raise ValueError("Specify at least one --config <name> or pass --all.")
 
     if not names:
-        raise ValueError(f"No YAML model configs found in {configs_dir}")
+        where = configs_dir if configs_dir is not None else "the bundled configs"
+        raise ValueError(f"No YAML model configs found in {where}")
 
     return [load_model_config(name) for name in names]
 
@@ -138,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--all",
         action="store_true",
         dest="download_all",
-        help="Download all models defined in configs/*.yaml.",
+        help="Download all bundled model configs (commandinfer/configs/*.yaml).",
     )
     parser.add_argument(
         "--hf-home",

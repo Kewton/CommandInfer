@@ -37,7 +37,7 @@ classifier_disable_thinking = true
 chat_timeout_secs = 600
 
 # Long-context preset for Musubi Pack / large agent sessions:
-# Pair with `configs/qwen3.8-27b-nvfp4-131k.yaml` (max_model_len = 131072, max_num_seqs = 32)
+# Pair with `src/commandinfer/configs/qwen3.8-27b-nvfp4-131k.yaml` (max_model_len = 131072, max_num_seqs = 32)
 # or `commandinfer exec --config qwen3.8-27b-nvfp4 --max-model-len 131072 --max-num-seqs 32`.
 # Leaves headroom for 65,536 input context + up to 32,768 output/thinking tokens (= 98,304 <= 131,072).
 [preset.commandinfer-nvfp4-131k]

@@ -16,10 +16,10 @@ from typing import Any
 import httpx
 import pytest
 
-import batch
-import cli
-from providers.base import InstanceInfo, InstanceStatus
-from providers.runpod import RunPodProvider, get_default_hourly_rate
+from commandinfer import batch
+from commandinfer import cli
+from commandinfer.providers.base import InstanceInfo, InstanceStatus
+from commandinfer.providers.runpod import RunPodProvider, get_default_hourly_rate
 
 
 class FakeBatchProvider:
@@ -999,7 +999,7 @@ def test_batch_docker_concurrency_caps_concurrent_docker_tasks_and_injects_batch
 def test_cleanup_batch_docker_containers_sweeps_leaked_and_handles_missing_docker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from scripts import vllm_proxy
+    from commandinfer import vllm_proxy
 
     calls: list[list[str]] = []
     network_removed = {"done": False}
@@ -1058,7 +1058,7 @@ def test_batch_isolate_network_injects_proxy_env_keeps_host_health_and_tears_dow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from scripts import vllm_proxy
+    from commandinfer import vllm_proxy
 
     health_urls: list[tuple[str, str | None]] = []
     metrics_urls: list[tuple[str, str | None]] = []

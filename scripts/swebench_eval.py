@@ -33,7 +33,7 @@ from scripts.swebench_task_runner import (  # noqa: E402
     MANAGED_BY_LABEL,
     derive_swebench_image,
 )
-from scripts.vllm_proxy import (  # noqa: E402
+from commandinfer.vllm_proxy import (  # noqa: E402
     DEFAULT_PROXY_IMAGE,
     cleanup_managed_docker_networks,
 )

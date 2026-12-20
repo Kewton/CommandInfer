@@ -1,6 +1,6 @@
 """Compute provider package for CommandInfer."""
 
-from providers.base import (
+from commandinfer.providers.base import (
     AuthenticationError,
     ComputeProvider,
     HealthCheckTimeoutError,
@@ -12,7 +12,7 @@ from providers.base import (
     build_vllm_args,
     load_model_config,
 )
-from providers.runpod import RunPodProvider
+from commandinfer.providers.runpod import RunPodProvider
 
 __all__ = [
     "AuthenticationError",

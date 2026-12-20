@@ -22,11 +22,11 @@
 
 | 設定ファイル | モデル（事前量子化） | VRAM / Disk 目安 | 推奨 GPU（フォールバック） | vLLM 主要設定 | 用途・特記事項 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `configs/qwen4-35b-a3b-fp8.yaml` | `Qwen/Qwen4-35B-A3B-FP8`（FP8 MoE 35B/3B active + 20B N-gram / `qwen4-35b-a3b-fp8`） | VRAM ~40GB / Disk ~60GB（+Host RAM ~20.5GB） | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200` のみ） | `max_model_len: 262144`, `kv_cache_dtype: nvfp4`, **MTP ON**（`num_speculative_tokens=3`）, `qwen4` パーサー | **SWE-bench・汎用コーディング・超長コンテキスト推奨**（24問 50.0% 解決・単体 194.8 tok/s・16並列 1,009.6 tok/s）。Host RAM >= 48–64GB・Blackwell 専用 |
-| `configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 40960`, `max_num_seqs: 128`, **MTP ON**（`num_speculative_tokens=2`） | Blackwell 向けの軽量・高並列構成（40〜120多重バッチ対応、`qwen3_coder` / `qwen3` パーサー指定済み） |
-| `configs/qwen3.8-27b-nvfp4-131k.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 131072`, `max_num_seqs: 32`, **MTP ON**（`num_speculative_tokens=2`） | **Musubi Pack・厳密スキーマワークフロー推奨**（65k budget + 32k 出力対応） |
-| `configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8`（FP8 / `qwen3.8-27b`） | 約 28GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`L40S` / `RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 40960`, `max_num_seqs: 128` | 実装・コード生成・CLI 自律操作の FP8 基準構成（Ada / Ampere 世代へのフォールバック可、`qwen3_coder` / `qwen3` パーサー指定済み） |
-| `configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic`（FP8-Dynamic / `llm-jp-4.1-33b-thinking`） | 約 34GB | `NVIDIA L40S` 48GB（`RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 32768`, `max_num_seqs: 24`, `trust_remote_code: true` | 日本語要件定義・仕様構造化（`llm-jp-vllm` による `llmjp4` 推論・ツール呼び出しパーサー指定済み） |
+| `src/commandinfer/configs/qwen4-35b-a3b-fp8.yaml` | `Qwen/Qwen4-35B-A3B-FP8`（FP8 MoE 35B/3B active + 20B N-gram / `qwen4-35b-a3b-fp8`） | VRAM ~40GB / Disk ~60GB（+Host RAM ~20.5GB） | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200` のみ） | `max_model_len: 262144`, `kv_cache_dtype: nvfp4`, **MTP ON**（`num_speculative_tokens=3`）, `qwen4` パーサー | **SWE-bench・汎用コーディング・超長コンテキスト推奨**（24問 50.0% 解決・単体 194.8 tok/s・16並列 1,009.6 tok/s）。Host RAM >= 48–64GB・Blackwell 専用 |
+| `src/commandinfer/configs/qwen3.8-27b-nvfp4.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 40960`, `max_num_seqs: 128`, **MTP ON**（`num_speculative_tokens=2`） | Blackwell 向けの軽量・高並列構成（40〜120多重バッチ対応、`qwen3_coder` / `qwen3` パーサー指定済み） |
+| `src/commandinfer/configs/qwen3.8-27b-nvfp4-131k.yaml` | `nvidia/Qwen3.8-27B-NVFP4`（NVFP4 / `qwen3.8-27b-nvfp4`） | 約 22GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`NVIDIA B200`） | `max_model_len: 131072`, `max_num_seqs: 32`, **MTP ON**（`num_speculative_tokens=2`） | **Musubi Pack・厳密スキーマワークフロー推奨**（65k budget + 32k 出力対応） |
+| `src/commandinfer/configs/qwen3.8-27b.yaml` | `Qwen/Qwen3.8-27B-FP8`（FP8 / `qwen3.8-27b`） | 約 28GB | `NVIDIA RTX PRO 6000 Blackwell Server Edition` 96GB（`L40S` / `RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 40960`, `max_num_seqs: 128` | 実装・コード生成・CLI 自律操作の FP8 基準構成（Ada / Ampere 世代へのフォールバック可、`qwen3_coder` / `qwen3` パーサー指定済み） |
+| `src/commandinfer/configs/llm-jp-4.1-33b.yaml` | `InfiniCloud/llm-jp-4.1-33b-thinking-FP8-Dynamic`（FP8-Dynamic / `llm-jp-4.1-33b-thinking`） | 約 34GB | `NVIDIA L40S` 48GB（`RTX 6000 Ada` / `RTX A6000`） | `max_model_len: 32768`, `max_num_seqs: 24`, `trust_remote_code: true` | 日本語要件定義・仕様構造化（`llm-jp-vllm` による `llmjp4` 推論・ツール呼び出しパーサー指定済み） |
 
 ### モデル選定と `reasoning_effort` / 運用上の注意点
 
@@ -50,7 +50,7 @@
 - **CommandAgent v0.1.4 × NVFP4 + MTP ON E2E 評価（v2）**: [eval/evaluation_report_v2.md](eval/evaluation_report_v2.md)（計画: [eval/evaluation_plan_v2.md](eval/evaluation_plan_v2.md) / 初回 v1: [eval/evaluation_report.md](eval/evaluation_report.md)）
   - `stream = "on"`（SSE）＋ `classifier_disable_thinking = true` ＋ MTP ON 構成で `--model-probe` **12/12（100%）**・`malformed_tool_call_rate: 0%`・自己修復 **3/3 PASS（16.09s、v1 比 2.34 倍高速）**・>100 秒単一 SSE ターン（`125.6s / 138.2s`）の HTTP 524 突破・6 並列 **6/6 PASS（237 テスト全通過）** を実証（実消費額 `$1.29`・残存 Pod 0 台）。
 - **Musubi Pack（131k 長コンテキスト 9 段パイプライン）E2E 評価**: [eval/evaluation_report_musubi.md](eval/evaluation_report_musubi.md)（計画: [eval/evaluation_plan_musubi.md](eval/evaluation_plan_musubi.md)）
-  - `configs/qwen3.8-27b-nvfp4-131k.yaml` 相当（`--max-model-len 131072`, `--max-num-seqs 32`, MTP ON）にて全 9 本・計 210 リクエスト（入力 1,200 万 / 出力 42.8 万トークン）を **OOM・通信エラーゼロ**（最大 `240.5s` SSE ターン突破）で完走。
+  - `src/commandinfer/configs/qwen3.8-27b-nvfp4-131k.yaml` 相当（`--max-model-len 131072`, `--max-num-seqs 32`, MTP ON）にて全 9 本・計 210 リクエスト（入力 1,200 万 / 出力 42.8 万トークン）を **OOM・通信エラーゼロ**（最大 `240.5s` SSE ターン突破）で完走。
   - **APC ヒット率 `91.37%`**・**MTP 採択率 `76.52%`**、外部採点 PASS 率 **`66.7%`**（OpenRouter ベースライン `37.5%` 比 +29.2pt）、実消費額 `$1.66`。
 
 ## リポジトリ構成
@@ -60,19 +60,26 @@ CommandInfer/
 ├── .github/
 │   └── workflows/
 │       └── build-runtime.yml           # GHCR 向け linux/amd64 ランタイムイメージ自動ビルド・公開
-├── providers/                          # クラウド別ライフサイクル制御（ComputeProvider 実装）
-│   ├── base.py                         # ComputeProvider 共通インターフェース・YAML 設定ローダ・vLLM 引数ビルダー
-│   └── runpod.py                       # RunPod GraphQL API 実装（デッドマンズスイッチ付き）
+├── src/commandinfer/                   # 配布パッケージ本体（`uv build` で wheel / sdist を作成）
+│   ├── cli.py                          # CLI エントリポイント（up / exec / batch / status / down / bench）
+│   ├── batch.py                        # ワーカープール並列バッチランナー（Docker 並列制御・自動掃除付き）
+│   ├── vllm_proxy.py                   # 隔離用リバースプロキシ（標準ライブラリのみ・コンテナへ単体でマウント）
+│   ├── download_models.py              # Network Volume へのモデル事前ダウンロード（python -m commandinfer.download_models）
+│   ├── providers/                      # クラウド別ライフサイクル制御（ComputeProvider 実装）
+│   │   ├── base.py                     # ComputeProvider 共通インターフェース・YAML 設定ローダ・vLLM 引数ビルダー
+│   │   └── runpod.py                   # RunPod GraphQL API 実装（デッドマンズスイッチ付き）
+│   ├── benchmarks/
+│   │   └── eval_throughput.py          # 高並列スループット・APC ヒット率・コスト計測（commandinfer bench）
+│   └── configs/                        # モデル別パラメータ定義（YAML・パッケージに同梱）
+│       ├── qwen4-35b-a3b-fp8.yaml      # Qwen4-35B-A3B FP8 + MTP ON（Blackwell 専用 / 262k）
+│       ├── qwen3.8-27b-nvfp4.yaml      # Qwen3.8-27B NVFP4 + MTP ON（Blackwell 96GB / 40k・128 並列）
+│       ├── qwen3.8-27b-nvfp4-131k.yaml # Qwen3.8-27B NVFP4 + MTP ON（Blackwell 96GB / 131k・32 並列・Musubi Pack 向け）
+│       ├── qwen3.8-27b.yaml            # Qwen3.8-27B FP8（Blackwell 96GB 推奨 / L40S 等へフォールバック）
+│       └── llm-jp-4.1-33b.yaml         # llm-jp-4.1-33b-thinking FP8-Dynamic（L40S 48GB 推奨）
 ├── runtime/                            # クラウド非依存の推論エンジン起動定義
 │   ├── Dockerfile                      # vLLM + hf_transfer + llm-jp-vllm プラグイン入り共通イメージ
 │   └── entrypoint.sh                   # CLI 引数 / 環境変数から vllm serve を起動
-├── configs/                            # モデル別パラメータ定義（YAML）
-│   ├── qwen3.8-27b-nvfp4.yaml          # Qwen3.8-27B NVFP4 + MTP ON（Blackwell 96GB / 40k・128 並列）
-│   ├── qwen3.8-27b-nvfp4-131k.yaml     # Qwen3.8-27B NVFP4 + MTP ON（Blackwell 96GB / 131k・32 並列・Musubi Pack 向け）
-│   ├── qwen3.8-27b.yaml                # Qwen3.8-27B FP8（Blackwell 96GB 推奨 / L40S 等へフォールバック）
-│   └── llm-jp-4.1-33b.yaml             # llm-jp-4.1-33b-thinking FP8-Dynamic（L40S 48GB 推奨）
-├── benchmarks/                         # 高並列スループット・APC ヒット率・コスト計測
-│   ├── eval_throughput.py
+├── benchmarks/                         # ベンチマークの実測記録（コードは src/commandinfer/benchmarks/）
 │   ├── RESULTS.md                      # 実機 GPU（RTX PRO 6000 Blackwell / L40S）実測レポート
 │   └── results/                        # 実測 JSON ログ
 ├── eval/                               # CommandAgent × CommandInfer E2E 結合・性能評価
@@ -82,15 +89,12 @@ CommandInfer/
 │   ├── evaluation_report_v2.md         # v2 実機 E2E 評価レポート（12/12 PASS・>100s SSE 実証）
 │   ├── evaluation_plan_musubi.md       # Musubi Pack 131k 評価計画
 │   └── evaluation_report_musubi.md     # Musubi Pack 131k 実機 E2E 評価レポート
-├── batch.py                            # ワーカープール並列バッチランナー（Docker 並列制御・自動掃除付き）
-├── cli.py                              # CLI エントリポイント（up / exec / batch / status / down / bench）
 ├── docs/
 │   ├── commandagent-integration.md     # CommandAgent 連携ガイド
 │   └── swebench-evaluation.md          # SWE-bench 評価ガイド（Host vs Docker コンテナ実行モード）
 ├── examples/
 │   └── commandagent/config.toml        # CommandAgent 用 preset テンプレート
-├── scripts/
-│   ├── download_models.py              # Network Volume へのモデル事前ダウンロードスクリプト
+├── scripts/                            # 評価・開発用スクリプト（配布物には含めない）
 │   ├── swebench_eval.py                # SWE-bench 評価パイプライン CLI（prepare / pull / score / compare / analyze / cleanup）
 │   ├── swebench_analyze.py             # 反復 Run の分析（analyze: タスク別 k/N・対応比較・停止要因・隔離監査）
 │   └── swebench_task_runner.py         # SWE-bench タスクランナー（Docker conda testbed / Host 両モード）
@@ -101,6 +105,7 @@ CommandInfer/
 │   ├── test_cli.py
 │   ├── test_benchmarks.py
 │   ├── test_download_models.py
+│   ├── test_packaging.py               # wheel / sdist の中身とインストール後の動作確認
 │   └── test_swebench.py
 ├── pyproject.toml
 └── LICENSE
@@ -130,13 +135,13 @@ export HF_TOKEN="your-huggingface-token"          # 任意: gated モデル利�
 
 ### Network Volume へのモデル事前ダウンロード（60GB+ コールドスタート短縮）
 
-コールドスタート時のモデルダウンロード時間を省くため、あらかじめ RunPod Network Volume を `/workspace` にマウントした Pod 内で `scripts/download_models.py` を 1 度実行し、`/workspace/huggingface` へ重みを永続化しておくことを推奨します（内部で `hf_transfer` を有効化して高速ダウンロードします）。
+コールドスタート時のモデルダウンロード時間を省くため、あらかじめ RunPod Network Volume を `/workspace` にマウントした Pod 内で、CommandInfer をインストールした環境から `python3 -m commandinfer.download_models`（パッケージ同梱の設定を使用）を 1 度実行し、`/workspace/huggingface` へ重みを永続化しておくことを推奨します（内部で `hf_transfer` を有効化して高速ダウンロードします）。
 
 特に **`qwen4-35b-a3b-fp8`（ディスク約 60GB、`estimated_disk_gb: 65`）** は、Network Volume なし（`--no-volume`）だと毎回のバッチ起動で ~10 分（約 `$0.28–$0.35`）の再ダウンロードが発生します。反復バッチ運用では **100GB 以上** の RunPod Network Volume を RTX PRO 6000 Blackwell のデータセンターに作成し、**`--cloud-type SECURE`**（Community Cloud は Network Volume 非対応）＋ `--volume-id <vol_id>` で再利用することで、SWE-bench 24 問の総コストを `$0.86 → ~$0.60` 水準まで圧縮できます。
 
 ```bash
 # Qwen4-35B-A3B-FP8（~60GB）を 100GB+ の SECURE Network Volume へ事前キャッシュ
-python3 scripts/download_models.py --config qwen4-35b-a3b-fp8
+python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8
 
 # キャッシュ済み Volume をマウントして反復バッチ実行（SECURE Cloud 必須）
 commandinfer batch \
@@ -149,12 +154,12 @@ commandinfer batch \
   --resume
 
 # その他モデルの事前ダウンロード・一括ダウンロード・ドライラン
-python3 scripts/download_models.py --config qwen3.8-27b-nvfp4
-python3 scripts/download_models.py --all
-python3 scripts/download_models.py --config qwen4-35b-a3b-fp8 --dry-run
+python3 -m commandinfer.download_models --config qwen3.8-27b-nvfp4
+python3 -m commandinfer.download_models --all
+python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8 --dry-run
 ```
 
-保存先ディレクトリを変更したい場合は `--hf-home <dir>`（または環境変数 `HF_HOME`、既定値 `/workspace/huggingface`）を指定してください。`scripts/download_models.py` は設定の `model.estimated_disk_gb`（未設定時は `estimated_vram_gb`）に対して空き容量を事前検証し、不足時に警告を出力します。
+保存先ディレクトリを変更したい場合は `--hf-home <dir>`（または環境変数 `HF_HOME`、既定値 `/workspace/huggingface`）を指定してください。`commandinfer.download_models` は設定の `model.estimated_disk_gb`（未設定時は `estimated_vram_gb`）に対して空き容量を事前検証し、不足時に警告を出力します。
 
 ## 使い方
 
@@ -167,7 +172,7 @@ python3 scripts/download_models.py --config qwen4-35b-a3b-fp8 --dry-run
 | `commandinfer up` | GPU Pod を起動し `/v1/models` の準備完了まで待機、ローカル状態ファイル（`.commandinfer/instances.json`）に記録（`--max-model-len` / `--max-num-seqs` 上書き対応） |
 | `commandinfer status` | 追跡中 Pod の GPU 種別・推定累積コスト・OpenAI 互換 URL を表示 |
 | `commandinfer down` | 指定した Pod（1 台のみ追跡中なら ID 省略可、または `--all` で全件）を永久 Terminate（Stop しない）して状態から削除 |
-| `commandinfer bench` | `benchmarks/eval_throughput.py` による高並列スループット・APC ヒット率・コストベンチマークを実行 |
+| `commandinfer bench` | `commandinfer.benchmarks.eval_throughput`（`src/commandinfer/benchmarks/eval_throughput.py`）による高並列スループット・APC ヒット率・コストベンチマークを実行 |
 
 ### CLI ワンショット実行（`commandinfer exec`・推奨）
 
@@ -253,6 +258,8 @@ commandinfer bench --base-url https://<pod-id>-8000.proxy.runpod.net/v1 \
   --api-key <vllm-api-key> --model qwen3.8-27b-nvfp4 --concurrency 40
 
 # あるいはオンデマンド起動〜ベンチマーク〜自動 Terminate を一括実行
+# （bench はパッケージ内の commandinfer.benchmarks.eval_throughput を呼ぶ。
+#   python -m commandinfer.benchmarks.eval_throughput でも同じ引数で起動できる）
 commandinfer bench --provision --config qwen3.8-27b-nvfp4 \
   --volume-id <your-volume-id> --concurrency 40
 
@@ -295,7 +302,7 @@ with provider.managed_instance(
 
 ### 推論ランタイムイメージの利用・自前ビルド
 
-通常は GitHub Actions（[.github/workflows/build-runtime.yml](.github/workflows/build-runtime.yml)）でビルド・公開されている公式イメージをそのまま利用できます（`configs/*.yaml` の既定値に設定済みです）。
+通常は GitHub Actions（[.github/workflows/build-runtime.yml](.github/workflows/build-runtime.yml)）でビルド・公開されている公式イメージをそのまま利用できます（`src/commandinfer/configs/*.yaml` の既定値に設定済みです）。
 
 - **公開イメージ**: `ghcr.io/kewton/commandinfer-vllm:latest`（`linux/amd64`、vLLM + `hf_transfer` + `llm-jp-vllm` プラグイン入り）
 
@@ -310,7 +317,7 @@ docker build --platform linux/amd64 \
 docker push ghcr.io/<your-org-or-user>/commandinfer-vllm:latest
 ```
 
-自前イメージを使用する場合は、対象となる `configs/*.yaml` の `runtime.image` をプッシュ先のイメージ名に差し替えてください。
+自前イメージを使用する場合は、対象となる `src/commandinfer/configs/*.yaml` の `runtime.image` をプッシュ先のイメージ名に差し替えてください。
 
 ```yaml
 runtime:

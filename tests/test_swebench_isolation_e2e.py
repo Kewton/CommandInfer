@@ -39,8 +39,9 @@ from typing import Any
 
 import pytest
 
-import batch
-from scripts import swebench_eval, swebench_task_runner, vllm_proxy
+from commandinfer import batch
+from commandinfer import vllm_proxy
+from scripts import swebench_eval, swebench_task_runner
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("COMMANDINFER_RUN_DOCKER_E2E") != "1",

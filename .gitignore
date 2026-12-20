@@ -6,6 +6,7 @@ __pycache__/
 .env
 .commandinfer/
 logs/
+dist/
 
 # CommandMate / agent tool state (docs/dev/team-harness.md section 9)
 /.commandcode/

@@ -2,6 +2,8 @@
 
 CommandInfer の `commandinfer batch` と専用評価パイプライン（`scripts/swebench_eval.py` / `scripts/swebench_task_runner.py`）を使い、**Host 実行モード** と **Docker コンテナ実行モード（公式 `SWE-bench_Verified` `conda testbed` 環境）** の両方で `CommandAgent` を再現可能にベンチマークする手順書です。
 
+評価用スクリプト（`scripts/swebench_*.py`）は配布パッケージには含まれず、リポジトリのチェックアウトから実行します。隔離プロキシ `commandinfer.vllm_proxy`（`src/commandinfer/vllm_proxy.py`）を import するため、`uv sync` 済みのプロジェクト環境（`.venv` を有効化した `python3`、または `uv run python3 ...`）で実行してください。
+
 ---
 
 ## 1. Host モード vs Docker モードの比較
@@ -29,7 +31,7 @@ Docker モードで外部パッケージレジストリ（PyPI / GitHub 等）�
 - **外部経路ゼロの `--internal` Docker ネットワーク**:
   - タスクコンテナは `docker network create --internal` で作成した内部専用ネットワークのみに接続され、外部インターネットへのデフォルトゲートウェイも外部 DNS 解決も持ちません。
   - コンテナ内からの `pip download`、`git clone` / `git ls-remote`、`curl`、Python の `socket.create_connection` / `socket.getaddrinfo` はすべてカーネルネットワーク層で即座に失敗します。
-- **単一エンドポイント HTTP/1.1 + SSE リバースプロキシサイドカー (`scripts/vllm_proxy.py`)**:
+- **単一エンドポイント HTTP/1.1 + SSE リバースプロキシサイドカー (`src/commandinfer/vllm_proxy.py`)**:
   - ネイティブアーキテクチャの軽量イメージ（既定: `python:3.12-slim`、`--proxy-image` で変更可）上に標準ライブラリのみで実装されたプロキシを起動し、`--cap-drop=ALL --read-only --memory 256m` と `:ro` マウントでハードニングします。
   - サイドカーのみが `bridge`（外部 RunPod vLLM 向け）と `--internal` ネットワークの双方に接続し、タスクコンテナには `http://ci-vllm-proxy:8080/v1` のみを公開します。
   - **厳格な許可リスト & SSRF 防御**: 許可ルートは `GET /v1/models`・`POST /v1/chat/completions`・`POST /v1/responses` のみ。`CONNECT`、異種 `Host` ヘッダ、絶対 URL プロキシ要求、`/metrics` や `/v1/../metrics` などの許可外パスはすべて HTTP `403` で拒否し、上流からの `3xx` リダイレクトも決して追従しません。
@@ -42,8 +44,8 @@ Docker モードでは、タスクの非ゼロ終了・タイムアウト・`SIG
 
 1. **ランナー内部タイムアウト & シグナルハンドリング (`scripts/swebench_task_runner.py`)**:
    - 各コンテナには一意な名前（`ci-sweb-<instance>-<rand>`）およびラベル（`managed_by=commandinfer`, `commandinfer.mode=swebench`, `commandinfer.instance_id=...`, `commandinfer.batch_id=<COMMANDINFER_BATCH_ID>`）を付与します。
-   - `prepare` 時に `--container-timeout` を `task_timeout - 15s` に設定するため、外側の `batch.py` タイムアウトより前にランナー自身が `git -C /testbed diff` を救出し、`finally` で `docker rm -f <container_name>` を実行します（単独 `--isolate-network` 時は続けてプロキシサイドカー削除 → `--internal` ネットワーク削除を実行）。
-2. **バッチプール終了時のラベル一掃スイーパー (`batch.py`)**:
+   - `prepare` 時に `--container-timeout` を `task_timeout - 15s` に設定するため、外側の `commandinfer batch` タイムアウトより前にランナー自身が `git -C /testbed diff` を救出し、`finally` で `docker rm -f <container_name>` を実行します（単独 `--isolate-network` 時は続けてプロキシサイドカー削除 → `--internal` ネットワーク削除を実行）。
+2. **バッチプール終了時のラベル一掃スイーパー (`src/commandinfer/batch.py`)**:
    - `commandinfer batch` はバッチごとに予約環境変数 `COMMANDINFER_BATCH_ID` を自動注入し、プール終了時（`finally`）にサイドカーおよび残存タスクコンテナを `docker rm -f` で強制削除したあと、`label=commandinfer.batch_id=<id>` の `--internal` ネットワークを `docker network rm` で削除します。
    - 掃除結果（`swept_container_ids`, `unstopped_containers`, `swept_network_ids`, `leftover_networks`）は `{output_dir}/summary.json` の `docker_cleanup` フィールドおよび stderr サマリーへ自動記録されます。
 3. **手動検査・緊急掃除ユーティリティ (`scripts/swebench_eval.py cleanup`)**:
@@ -163,7 +165,7 @@ python3 scripts/swebench_eval.py prepare \
 set -a && source .env && set +a
 
 # Docker モード実行（--docker-concurrency でローカル Docker 同時実行数を制御、--isolate-network で共有内部ネットワーク+プロキシを有効化）
-python3 cli.py batch \
+commandinfer batch \
   --config qwen3.8-27b-nvfp4-131k \
   --tasks "$EVAL_ROOT/datasets/tasks_v018_docker_smoke.jsonl" \
   --concurrency 16 \

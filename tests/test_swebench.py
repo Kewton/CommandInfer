@@ -11,8 +11,9 @@ from typing import Any
 
 import pytest
 
-import batch
-from scripts import swebench_analyze, swebench_eval, swebench_task_runner, vllm_proxy
+from commandinfer import batch
+from commandinfer import vllm_proxy
+from scripts import swebench_analyze, swebench_eval, swebench_task_runner
 
 
 def test_derive_swebench_image_and_container_name() -> None:
