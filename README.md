@@ -280,6 +280,49 @@ commandinfer bench --provision --config qwen3.8-27b-nvfp4 \
 commandinfer down
 ```
 
+## ローカル実行環境（Mac の oMLX・Ollama 向け `endpoint`）
+
+起動済みの OpenAI 互換エンドポイントに「接続だけ」する `endpoint` 実行環境を利用できます。CommandInfer はサーバーの起動・停止・再起動を一切行いません（`up` / `down` / `status --provider endpoint` は管理外のため終了コード 2 で拒否されます）。
+
+```bash
+# 例: oMLX を起動（モデルディレクトリとポートは任意）
+omlx serve --model-dir <models-dir> --port 8000
+
+# 例: Ollama を起動（別途 ollama pull <model> 済み）
+ollama serve
+
+# 起動済みエンドポイントへ接続して exec / batch / bench を実行
+commandinfer exec --provider endpoint \
+  --endpoint-url http://127.0.0.1:8000/v1 \
+  --served-model-name <served-model-name> \
+  --context-length 32768 \
+  -- commandagent --preset commandinfer --doctor
+
+commandinfer batch --provider endpoint \
+  --endpoint-url http://127.0.0.1:8000 \
+  --served-model-name <served-model-name> \
+  --context-length 32768 \
+  --tasks tasks.jsonl --output-dir ./batch_out
+
+commandinfer bench --provider endpoint \
+  --endpoint-url http://127.0.0.1:8000/v1 \
+  --served-model-name <served-model-name> --concurrency 4 --num-requests 4
+```
+
+- `--endpoint-url` は末尾が `/v1`・`/v1/`・なしのいずれでも `/v1/models` と `COMMANDINFER_BASE_URL` を正しく構成します。userinfo・クエリ・フラグメント・不正ポートは拒否し、平文 `http` は `127.0.0.1` / `localhost` / `::1` / `host.docker.internal` の完全一致に限定します。
+- `--served-model-name` は `--config` 未明示時に必須です。接続時に `GET /v1/models` で存在を確認し、サーバー停止・認証失敗・モデル不在は分かりやすいメッセージと終了コード 1 で失敗します。
+- 認証が要る場合は `--endpoint-api-key-env <VAR_NAME>` で環境変数名を指定します。鍵はその環境変数だけから読み、未設定・空文字なら終了コード 2、子プロセス環境からはその環境変数を除去します（親環境の `VLLM_API_KEY` は使いません）。
+- `--concurrency` 未指定時の既定並列数は `endpoint` が 4、`runpod` が 16 です（実行環境の既定を超える指定には警告が出ます）。`--endpoint-api-key-env` と `--context-length` 以外のサーバー起動専用引数（`--vllm-api-key`・`--max-model-len`・`--max-num-seqs`・`--gpu`・`--idle-timeout`）は `endpoint` では終了コード 2 で拒否します。`--max-runtime` は既定値のため明示を見分けられず、`endpoint` では効きません。
+- `batch` の `summary.json` と `exec` の標準エラー出力には `provider`・エンドポイント URL（鍵・userinfo なし）・`served_model_name` が残ります。`--max-budget-usd` を指定すると、接続先の外部請求は制御せず費用を `$0` として記録する旨の警告が出ます。連続失敗での停止（`--max-consecutive-errors`）は通常どおり効きます。
+- `--isolate-network` では、接続先ホストが上記ローカル許可先に完全一致するときだけ上流ローカル HTTP 許可（`--allow-local-upstream` 相当）を自動で有効にし、上流は `--endpoint-url` のホストとポートに限定します。`169.254.169.254`・`192.168.1.10` などのプライベート IP や `127.0.0.1.evil.com` では自動有効化しません。
+
+### ローカル運用上の注意点
+
+- **メモリの取り合い**: Apple Silicon の Unified Memory は推論サーバー（oMLX / Ollama）と Docker・エージェント・ブラウザ等で共有されます。Docker タスクやエージェントを併走させると競合しやすく、OOM や極端な速度低下を招きます。`--concurrency`（既定 4）を下げる、大きいモデルや長いコンテキストを避ける、`--docker-concurrency` で Docker 並列数を絞る、必要なら他のメモリ消費アプリを閉じてください。
+- **モデル追加・差し替え後の oMLX 再起動**: oMLX のモデルディレクトリにモデルを追加・削除・差し替えたら、oMLX を再起動して `/v1/models` に反映させてから `--served-model-name` を更新してください。再起動しないと旧モデル一覧のまま接続確認に失敗します。
+- **文脈長 (`--context-length`)**: エンドポイント側の実際の上限に合わせて `--context-length` を指定してください。`--context-length` を省略して `--config` も明示しない場合は、RunPod 用の `qwen3.8-27b` 設定を黙って使わず、警告を出して安全側の既定 `32768`（`--context-reserve` 4096 を引いて `COMMANDINFER_CONTEXT_BUDGET=28672`）を使います。`--config` を明示した場合は YAML の `vllm.max_model_len` を警告付きで使います。指定した `--context-length` と `--context-reserve`（`endpoint` では負の値を拒否）から `max(0, context_length - context_reserve)` を計算します。
+- `--max-budget-usd` は接続先の外部請求（ローカルなら実質 0）を制御しません。費用 0 は CommandInfer が管理する起動費のみを表します。
+
 ## CommandAgent 連携
 
 CommandAgent 側の `.commandagent/config.toml` 設定テンプレート（v0.1.4 の `stream = "on"`・`classifier_disable_thinking = true` および 131k 長コンテキスト preset 対応）と、`served_model_name` / `context_budget` / `chat_timeout_secs` / `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` / `--doctor` 疎通確認手順、および実機 E2E 評価結果は以下を参照してください。

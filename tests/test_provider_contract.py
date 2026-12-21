@@ -39,6 +39,7 @@ from commandinfer.providers.registry import (
     unregister_provider,
 )
 from commandinfer.providers.runpod import RunPodProvider
+from commandinfer.providers.endpoint import EndpointProvider
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -611,7 +612,39 @@ class _RunPodScenarioRunner:
         )
 
 
-BUILTIN_CONTRACT_RUNNERS: dict[str, type] = {"runpod": _RunPodScenarioRunner}
+class _EndpointScenarioRunner:
+    def __call__(self, scenario: str) -> contract.ScenarioHarness:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path != "/v1/models":
+                raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+            if scenario == contract.SCENARIO_WAIT_INTERRUPT:
+                raise KeyboardInterrupt()
+            if scenario == contract.SCENARIO_WAIT_TIMEOUT:
+                return httpx.Response(503, text="starting")
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "contract-model"}]},
+            )
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        provider = EndpointProvider(
+            endpoint_url="https://contract.invalid/v1",
+            api_key_env="CONTRACT_ENDPOINT_API_KEY",
+            served_model_name="contract-model",
+            http_client=client,
+        )
+        return contract.ScenarioHarness(
+            provider=provider,
+            mock_terminate_calls=lambda: 0,
+            destructive_operations=lambda: 0,
+            cleanup=client.close,
+        )
+
+
+BUILTIN_CONTRACT_RUNNERS: dict[str, type] = {
+    "endpoint": _EndpointScenarioRunner,
+    "runpod": _RunPodScenarioRunner,
+}
 
 
 @pytest.mark.parametrize("provider_name", sorted(BUILTIN_CONTRACT_RUNNERS))

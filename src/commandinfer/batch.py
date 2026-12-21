@@ -646,6 +646,9 @@ def fetch_vllm_metrics(
     *,
     timeout: float = 10.0,
     user_agent: str = DEFAULT_USER_AGENT,
+    trust_env: bool = True,
+    follow_redirects: bool = False,
+    include_exception_detail: bool = True,
 ) -> str | None:
     """Fetch raw Prometheus /metrics text from vLLM. Returns None on any error."""
     metrics_url = f"{_derive_base_endpoint(endpoint_url)}/metrics"
@@ -653,8 +656,16 @@ def fetch_vllm_metrics(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.get(metrics_url, headers=headers)
+        with httpx.Client(
+            timeout=timeout,
+            trust_env=trust_env,
+            follow_redirects=follow_redirects,
+        ) as client:
+            resp = client.get(
+                metrics_url,
+                headers=headers,
+                follow_redirects=follow_redirects,
+            )
             if resp.status_code == 200:
                 return resp.text
             print(
@@ -662,8 +673,9 @@ def fetch_vllm_metrics(
                 file=sys.stderr,
             )
     except Exception as exc:
+        detail = str(exc) if include_exception_detail else type(exc).__name__
         print(
-            f"[batch] WARNING: Failed to fetch /metrics ({exc}); continuing safely.",
+            f"[batch] WARNING: Failed to fetch /metrics ({detail}); continuing safely.",
             file=sys.stderr,
         )
     return None
@@ -675,6 +687,8 @@ def check_vllm_health(
     *,
     timeout: float = 10.0,
     user_agent: str = DEFAULT_USER_AGENT,
+    trust_env: bool = True,
+    follow_redirects: bool = False,
 ) -> bool:
     """Check /v1/models readiness with explicit User-Agent and Bearer auth."""
     models_url = f"{_derive_base_endpoint(endpoint_url)}/v1/models"
@@ -682,8 +696,16 @@ def check_vllm_health(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.get(models_url, headers=headers)
+        with httpx.Client(
+            timeout=timeout,
+            trust_env=trust_env,
+            follow_redirects=follow_redirects,
+        ) as client:
+            resp = client.get(
+                models_url,
+                headers=headers,
+                follow_redirects=follow_redirects,
+            )
             return resp.status_code == 200
     except Exception:
         return False
@@ -793,6 +815,9 @@ def run_batch_pool(
     instance_id: str | None = None,
     gpu_type: str | None = None,
     cloud_type: str | None = None,
+    provider: str | None = None,
+    endpoint_url: str | None = None,
+    served_model_name: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Execute tasks in a fixed-concurrency worker pool and write artifacts.
 
@@ -1196,11 +1221,14 @@ def run_batch_pool(
                 or effective_base_env.get("OPENAI_BASE_URL")
                 or ""
             )
-            upstream_api_key = (
-                effective_base_env.get("COMMANDINFER_API_KEY")
-                or effective_base_env.get("OPENAI_API_KEY")
-                or ""
-            )
+            if provider and provider.strip().lower() == "endpoint":
+                upstream_api_key = effective_base_env.get("COMMANDINFER_API_KEY") or ""
+            else:
+                upstream_api_key = (
+                    effective_base_env.get("COMMANDINFER_API_KEY")
+                    or effective_base_env.get("OPENAI_API_KEY")
+                    or ""
+                )
             if kev_enabled and not kev_upstream_url:
                 print(
                     "[batch] WARNING: KEV_ENABLED=true with --isolate-network, but neither "
@@ -1378,6 +1406,9 @@ def run_batch_pool(
         "instance_id": instance_id,
         "gpu_type": gpu_type,
         "cloud_type": cloud_type,
+        "provider": provider,
+        "endpoint_url": endpoint_url,
+        "served_model_name": served_model_name,
         "concurrency": concurrency,
         "docker_concurrency": docker_concurrency,
         "isolate_network": isolate_network,

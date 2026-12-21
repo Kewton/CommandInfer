@@ -35,7 +35,7 @@ from typing import Any
 
 import httpx
 
-from commandinfer.providers.base import load_model_config
+from commandinfer.providers.base import ProviderError, load_model_config
 from commandinfer.providers.registry import (
     DEFAULT_PROVIDER_NAME,
     UnknownProviderError,
@@ -315,6 +315,8 @@ async def run_benchmark(
     ignore_eos: bool = False,
     request_timeout_s: float = 300.0,
     http_client: httpx.AsyncClient | None = None,
+    trust_env: bool = True,
+    follow_redirects: bool = False,
 ) -> BenchmarkReport:
     """Run a concurrent OpenAI-compatible chat benchmark and compute KPIs."""
     resolved_prefix = (
@@ -327,7 +329,11 @@ async def run_benchmark(
         headers["Authorization"] = f"Bearer {api_key}"
 
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=request_timeout_s)
+    client = http_client or httpx.AsyncClient(
+        timeout=request_timeout_s,
+        trust_env=trust_env,
+        follow_redirects=follow_redirects,
+    )
 
     try:
         if warmup:
@@ -540,8 +546,8 @@ def build_parser(
     )
     parser.add_argument(
         "--config",
-        default="qwen3.8-27b",
-        help="Model config name or YAML path (default: qwen3.8-27b).",
+        default=None,
+        help="Model config name or YAML path (default: provider default; runpod: qwen3.8-27b).",
     )
     parser.add_argument(
         "--gpu",
@@ -660,10 +666,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[bench] ERROR: {exc}", file=sys.stderr)
             return 2
 
-    cfg = load_model_config(args.config)
-    model_name = args.model or str(
-        cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"]
-    )
+    is_endpoint = provider_key == "endpoint"
+    config_ref: str | None = None
+    endpoint_settings = None
+    if is_endpoint:
+        from commandinfer.providers.endpoint import resolve_endpoint_settings
+
+        try:
+            endpoint_settings = resolve_endpoint_settings(args)
+        except ValueError as exc:
+            print(f"[bench] ERROR: {exc}", file=sys.stderr)
+            return 2
+        model_name = endpoint_settings.served_model_name
+        cfg: dict[str, Any] = endpoint_settings.config
+    else:
+        if args.config is None:
+            config_ref = str(getattr(provider_cls, "default_model_config", None) or "qwen3.8-27b")
+        else:
+            config_ref = args.config
+        cfg = load_model_config(config_ref)
+        model_name = args.model or str(
+            cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"]
+        )
 
     shared_prefix = build_shared_prefix(args.prefix_tokens)
     sweep_levels = parse_sweep_levels(args.sweep) if args.sweep else None
@@ -673,7 +697,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         api_key: str | None,
         hourly_rate: float,
         cold_start_s: float | None,
+        *,
+        http_options: dict[str, Any] | None = None,
     ) -> list[BenchmarkReport]:
+        run_kwargs = dict(http_options or {})
         if sweep_levels:
             reports: list[BenchmarkReport] = []
             for idx, level in enumerate(sweep_levels):
@@ -691,6 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     suffix_tokens=args.suffix_tokens,
                     ignore_eos=args.ignore_eos,
                     request_timeout_s=args.request_timeout,
+                    **run_kwargs,
                 )
                 reports.append(rep)
                 print(
@@ -716,10 +744,51 @@ def main(argv: Sequence[str] | None = None) -> int:
                 suffix_tokens=args.suffix_tokens,
                 ignore_eos=args.ignore_eos,
                 request_timeout_s=args.request_timeout,
+                **run_kwargs,
             )
         ]
 
-    if args.provision:
+    if is_endpoint:
+        assert endpoint_settings is not None
+        from_cli_args = getattr(provider_cls, "from_cli_args", None)
+        endpoint_http_options = {
+            "trust_env": not endpoint_settings.endpoint.is_local,
+            "follow_redirects": False,
+        }
+        entered = False
+        try:
+            if callable(from_cli_args):
+                provider = from_cli_args(args, max_runtime_seconds=1800)
+            elif callable(provider_cls):
+                provider = provider_cls(max_runtime_seconds=1800)
+            else:
+                print("[bench] ERROR: Provider cannot be instantiated.", file=sys.stderr)
+                return 2
+            wait_timeout = min(10.0, float(getattr(args, "request_timeout", 10.0)))
+            model_config_ref = endpoint_settings.model_config or endpoint_settings.served_model_name
+            with provider.managed_instance(
+                gpu_type="endpoint",
+                model_config=model_config_ref,
+                volume_id=None,
+                timeout=wait_timeout,
+            ) as instance:
+                entered = True
+                reports = asyncio.run(
+                    _execute(
+                        base_url=instance.openai_base_url,
+                        api_key=instance.api_key,
+                        hourly_rate=0.0,
+                        cold_start_s=None,
+                        http_options=endpoint_http_options,
+                    )
+                )
+        except ProviderError as exc:
+            if not entered:
+                print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                return 1
+            raise
+    elif args.provision:
+        assert config_ref is not None
         gpu_type = args.gpu or str(cfg.get("hardware", {}).get("recommended_gpu", "NVIDIA L40S"))
         timeout = int(cfg.get("runtime", {}).get("startup_timeout_seconds", 240))
         from_cli_args = getattr(provider_cls, "from_cli_args", None)
@@ -733,7 +802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         t_boot = time.monotonic()
         with provider.managed_instance(
             gpu_type=gpu_type,
-            model_config=args.config,
+            model_config=config_ref,
             volume_id=getattr(args, "volume_id", None),
             timeout=timeout,
         ) as instance:

@@ -285,6 +285,7 @@ class ComputeProvider(ABC):
 
     name: ClassVar[str] = ""
     capabilities: ClassVar[ProviderCapabilities] = ProviderCapabilities()
+    default_model_config: ClassVar[str | None] = "qwen3.8-27b"
 
     @classmethod
     def add_cli_arguments(cls, parser: argparse.ArgumentParser, subcommand: str) -> None:

@@ -167,6 +167,18 @@ class UpstreamConfig:
     max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
 
 
+def _reject_control_characters(raw_url: str) -> None:
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw_url):
+        raise ValueError("Upstream URL contains control characters")
+
+
+def _parsed_port(parsed: Any) -> int | None:
+    try:
+        return parsed.port
+    except ValueError:
+        raise ValueError("Invalid upstream port") from None
+
+
 def parse_upstream_url(
     raw_url: str,
     *,
@@ -177,6 +189,7 @@ def parse_upstream_url(
     max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
 ) -> UpstreamConfig:
     """Parse and strictly validate a single-origin upstream OpenAI/vLLM URL."""
+    _reject_control_characters(raw_url)
     url = raw_url.strip()
     if not url:
         raise ValueError("Upstream URL must not be empty")
@@ -185,7 +198,7 @@ def parse_upstream_url(
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").strip().lower()
     if not host:
-        raise ValueError(f"Upstream URL is missing a valid hostname: {raw_url!r}")
+        raise ValueError("Upstream URL is missing a valid hostname")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Upstream URL must not embed credentials")
     if parsed.query or parsed.fragment:
@@ -203,9 +216,10 @@ def parse_upstream_url(
     else:
         raise ValueError(f"Unsupported upstream scheme {scheme!r}; only 'https' is allowed")
 
-    port = parsed.port if parsed.port is not None else default_port
+    parsed_port = _parsed_port(parsed)
+    port = parsed_port if parsed_port is not None else default_port
     if port <= 0 or port > 65535:
-        raise ValueError(f"Invalid upstream port: {port}")
+        raise ValueError("Invalid upstream port")
 
     # Normalize path prefix so allowlisted `/v1/...` paths map cleanly without `/v1/v1/...`.
     raw_path = parsed.path.rstrip("/")
@@ -244,15 +258,25 @@ def rewrite_upstream_for_container(
     loopback E2E tests, rewrite loopback hosts to ``host.docker.internal`` and
     indicate whether ``--add-host=host.docker.internal:host-gateway`` is needed.
     """
-    parsed = urlsplit(raw_url.strip())
+    _reject_control_characters(raw_url)
+    stripped = raw_url.strip()
+    parsed = urlsplit(stripped)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Upstream URL must not embed credentials")
+    if parsed.query or parsed.fragment or "?" in stripped or "#" in stripped:
+        raise ValueError("Upstream URL must not include query parameters or fragments")
+    parsed_port = _parsed_port(parsed)
+    if parsed_port is not None and (parsed_port <= 0 or parsed_port > 65535):
+        raise ValueError("Invalid upstream port")
     host = (parsed.hostname or "").strip().lower()
     if host == "host.docker.internal":
-        return raw_url.strip(), True
+        return stripped, True
     if allow_local_upstream and host in {"127.0.0.1", "localhost", "::1"}:
-        port_part = f":{parsed.port}" if parsed.port is not None else ""
-        rewritten = f"{parsed.scheme}://host.docker.internal{port_part}{parsed.path}"
+        port_part = f":{parsed_port}" if parsed_port is not None else ""
+        path_part = parsed.path or ""
+        rewritten = f"{parsed.scheme}://host.docker.internal{port_part}{path_part}"
         return rewritten, True
-    return raw_url.strip(), False
+    return stripped, False
 
 
 def _extract_host_header_hostname(raw_host: str) -> str | None:
@@ -1038,10 +1062,18 @@ def start_isolated_proxy(
     """
     if not user_agent:
         user_agent = resolve_host_user_agent()
+    # Validate the raw upstream URL before any container rewrite can drop
+    # credentials, query strings, or fragments.
+    parse_upstream_url(
+        upstream_url,
+        api_key=api_key,
+        user_agent=user_agent,
+        allow_local_http=allow_local_upstream,
+    )
     container_upstream, uses_host_gateway = rewrite_upstream_for_container(
         upstream_url, allow_local_upstream=allow_local_upstream
     )
-    # Validate upstream URL strictly before touching Docker resources.
+    # Re-validate the container-facing URL (e.g. host.docker.internal rewrite).
     parse_upstream_url(
         container_upstream,
         api_key=api_key,

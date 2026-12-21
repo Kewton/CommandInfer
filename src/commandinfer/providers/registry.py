@@ -21,9 +21,11 @@ RESERVED_CHILD_ENV_PREFIX = "COMMANDINFER_"
 ProviderEntry = type[ComputeProvider] | Callable[..., ComputeProvider]
 
 _BUILTIN_PROVIDERS: dict[str, tuple[str, str]] = {
+    "endpoint": ("commandinfer.providers.endpoint", "EndpointProvider"),
     "runpod": ("commandinfer.providers.runpod", "RunPodProvider"),
 }
 _BUILTIN_PROVIDER_SECRET_ENVS: dict[str, tuple[str, ...]] = {
+    "endpoint": (),
     "runpod": ("RUNPOD_API_KEY", "HF_TOKEN"),
 }
 _REGISTERED_PROVIDERS: dict[str, ProviderEntry] = {}
