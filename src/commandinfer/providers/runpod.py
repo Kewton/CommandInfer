@@ -180,6 +180,7 @@ class RunPodProvider(ComputeProvider):
         volumes=True,
         managed_lifecycle=True,
         default_concurrency=16,
+        secret_env=("RUNPOD_API_KEY", "HF_TOKEN"),
     )
 
     @classmethod

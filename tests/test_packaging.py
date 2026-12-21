@@ -220,6 +220,8 @@ def test_wheel_contents(wheel_path: Path) -> None:
         "commandinfer/batch.py",
         "commandinfer/vllm_proxy.py",
         "commandinfer/download_models.py",
+        "commandinfer/providers/base.py",
+        "commandinfer/providers/contract.py",
         "commandinfer/providers/registry.py",
         "commandinfer/providers/runpod.py",
         "commandinfer/benchmarks/eval_throughput.py",
@@ -303,6 +305,64 @@ def installed_venv(wheel_path: Path, tmp_path_factory: pytest.TempPathFactory) -
         "\n".join(sorted(dep_dirs)) + "\n", encoding="utf-8"
     )
     return venv
+
+
+def test_installed_wheel_provider_contract_imports_without_pytest(
+    installed_venv: Path, tmp_path: Path
+) -> None:
+    import httpx
+    import yaml
+
+    source_site = Path(httpx.__file__).resolve().parent.parent
+    assert Path(yaml.__file__).resolve().parent.parent == source_site
+    wheel_site = next((installed_venv / "lib").glob("python*/site-packages"))
+    deps_dir = tmp_path / "runtime-deps"
+    deps_dir.mkdir()
+    excluded = (
+        "pytest",
+        "_pytest",
+        "pluggy",
+        "iniconfig",
+        "packaging",
+        "pygments",
+        "ruff",
+        "_virtualenv",
+        "commandinfer",
+        "_editable_impl_commandinfer",
+        "__pycache__",
+    )
+    for entry in source_site.iterdir():
+        if entry.name.startswith(excluded):
+            continue
+        (deps_dir / entry.name).symlink_to(entry)
+
+    probe = (
+        "import importlib.util, json, sys\n"
+        f"sys.path.insert(0, {str(wheel_site)!r})\n"
+        f"sys.path.insert(0, {str(deps_dir)!r})\n"
+        "assert importlib.util.find_spec('pytest') is None\n"
+        "from commandinfer.providers import contract\n"
+        "from commandinfer.providers.base import ProviderCapabilities\n"
+        "print(json.dumps({\n"
+        "  'violation_is_assertion': issubclass(contract.ProviderContractViolation, AssertionError),\n"
+        "  'scenarios': list(contract.DEFAULT_SCENARIOS),\n"
+        "  'secret_env': list(ProviderCapabilities().secret_env),\n"
+        "}))\n"
+    )
+    result = subprocess.run(
+        [str(installed_venv / "bin" / "python"), "-S", "-c", probe],
+        cwd=tmp_path,
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert data["violation_is_assertion"] is True
+    assert data["scenarios"]
+    assert data["secret_env"] == []
 
 
 def test_installed_wheel_cli_help(installed_venv: Path, tmp_path: Path) -> None:
