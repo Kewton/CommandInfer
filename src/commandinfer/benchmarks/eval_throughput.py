@@ -910,6 +910,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"[bench] ERROR: {exc}", file=sys.stderr)
                 return 1
             raise
+        except KeyboardInterrupt:
+            if is_command_provider:
+                return 130
+            raise
     else:
         if not args.base_url:
             parser.error("Provide --base-url or pass --provision.")

@@ -27,7 +27,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -71,8 +71,10 @@ class _ReuseSelectionError(RuntimeError):
         message: str,
         *,
         excluded: Iterable[str] = (),
+        unusable: Mapping[str, str] | None = None,
     ) -> None:
         self.excluded = list(excluded)
+        self.unusable = dict(unusable or {})
         super().__init__(message)
 
 
@@ -83,12 +85,14 @@ class _ReuseClaim:
         record: dict[str, Any],
         *,
         excluded: list[str],
+        unusable: Mapping[str, str] | None = None,
         claimed: bool,
         warning: str | None,
     ) -> None:
         self.instance_id = instance_id
         self.record = record
         self.excluded = excluded
+        self.unusable = dict(unusable or {})
         self.claimed = claimed
         self.warning = warning
 
@@ -499,14 +503,56 @@ def _clear_record_in_use(state_file: Path, instance_id: str, command: str) -> No
         pass
 
 
+def _command_record_connection_error(record: Mapping[str, Any]) -> str | None:
+    try:
+        raw_provider = _record_provider_name(record)
+        provider_key, provider_cls = _resolve_provider(raw_provider)
+    except Exception:
+        return None
+    if not (_provider_is_command(provider_cls) or _provider_is_command(provider_key)):
+        return None
+    raw_url = record.get("openai_base_url")
+    reason: str | None = None
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        reason = "has no usable endpoint URL (provisioning may be incomplete)"
+    else:
+        try:
+            from commandinfer.providers.endpoint import validate_endpoint_url
+
+            validate_endpoint_url(raw_url)
+        except Exception:
+            reason = "has an invalid endpoint URL"
+    if reason is None:
+        return None
+    instance_id = str(record.get("instance_id") or "")
+    return (
+        f"Tracked command instance '{instance_id}' {reason}; refusing to reuse it. "
+        f"Run `commandinfer down {instance_id} --provider {provider_key}` to remove it."
+    )
+
+
+def _print_skipped_unusable(command: str, unusable: Mapping[str, str]) -> None:
+    if not unusable:
+        return
+    ids = sorted(unusable)
+    print(
+        f"[{command}] WARNING: Skipping unusable instance(s): {', '.join(ids)}",
+        file=sys.stderr,
+    )
+    for instance_id in ids:
+        print(f"[{command}] WARNING: {unusable[instance_id]}", file=sys.stderr)
+
+
 def _claim_reuse_record(
     state_file: Path,
     *,
     instance_id: str | None,
     command: str,
     validate: Callable[[Mapping[str, Any]], str | None] | None = None,
+    connection_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
 ) -> _ReuseClaim:
     excluded: list[str] = []
+    unusable: dict[str, str] = {}
     with _state_lock(state_file, create_parent=True):
         state = load_state(state_file)
         warning: str | None = None
@@ -515,6 +561,10 @@ def _claim_reuse_record(
             if existing is None:
                 raise _ReuseSelectionError(f"Instance '{instance_id}' not found in {state_file}.")
             selected_id = instance_id
+            if connection_validator is not None:
+                connection_error = connection_validator(existing)
+                if connection_error:
+                    raise _ReuseSelectionError(connection_error)
             if validate is not None:
                 error = validate(existing)
                 if error:
@@ -530,6 +580,7 @@ def _claim_reuse_record(
                     selected_id,
                     selected_record,
                     excluded=excluded,
+                    unusable=unusable,
                     claimed=False,
                     warning=warning,
                 )
@@ -541,22 +592,30 @@ def _claim_reuse_record(
                 selected_id,
                 selected_record,
                 excluded=excluded,
+                unusable=unusable,
                 claimed=True,
                 warning=None,
             )
 
         usable, excluded = _partition_in_use(state)
+        if connection_validator is not None:
+            for candidate_id in sorted(list(usable)):
+                connection_error = connection_validator(usable[candidate_id])
+                if connection_error:
+                    unusable[candidate_id] = connection_error
+                    del usable[candidate_id]
         if len(usable) != 1:
             raise _ReuseSelectionError(
                 f"--reuse requires exactly 1 tracked instance in {state_file} "
                 f"(found {len(usable)}). Pass --instance-id <pod_id> explicitly.",
                 excluded=excluded,
+                unusable=unusable,
             )
         selected_id, selected_record = next(iter(usable.items()))
         if validate is not None:
             error = validate(selected_record)
             if error:
-                raise _ReuseSelectionError(error, excluded=excluded)
+                raise _ReuseSelectionError(error, excluded=excluded, unusable=unusable)
         selected_record["in_use_by"] = command
         selected_record["in_use_pid"] = os.getpid()
         state[selected_id] = selected_record
@@ -565,6 +624,7 @@ def _claim_reuse_record(
             selected_id,
             selected_record,
             excluded=excluded,
+            unusable=unusable,
             claimed=True,
             warning=None,
         )
@@ -596,6 +656,13 @@ def _build_provisional_record(
         record["in_use_by"] = in_use_by
         record["in_use_pid"] = os.getpid()
     return record
+
+
+def _startup_guard_context(provider: Any) -> Any:
+    factory = getattr(provider, "command_startup_guard", None)
+    if callable(factory):
+        return factory()
+    return nullcontext()
 
 
 def _configure_command_provision_hooks(
@@ -1321,10 +1388,13 @@ def cmd_exec(
                 state_file,
                 instance_id=args.instance_id,
                 command="exec",
+                connection_validator=_command_record_connection_error,
             )
         except _ReuseSelectionError as exc:
             if exc.excluded:
                 _print_skipped_in_use("exec", exc.excluded)
+            if exc.unusable:
+                _print_skipped_unusable("exec", exc.unusable)
             print(f"[exec] ERROR: {exc}", file=sys.stderr)
             return 2
         except (StateFileError, TimeoutError, OSError) as exc:
@@ -1332,6 +1402,8 @@ def cmd_exec(
             return 2
         if claim.excluded:
             _print_skipped_in_use("exec", claim.excluded)
+        if claim.unusable:
+            _print_skipped_unusable("exec", claim.unusable)
         if claim.warning:
             print(f"[exec] WARNING: {claim.warning}", file=sys.stderr)
         selected_id = claim.instance_id
@@ -1739,10 +1811,13 @@ def cmd_batch(
                 instance_id=args.instance_id,
                 command="batch",
                 validate=_validate_batch_reuse,
+                connection_validator=_command_record_connection_error,
             )
         except _ReuseSelectionError as exc:
             if exc.excluded:
                 _print_skipped_in_use("batch", exc.excluded)
+            if exc.unusable:
+                _print_skipped_unusable("batch", exc.unusable)
             print(f"[batch] ERROR: {exc}", file=sys.stderr)
             return 2
         except (StateFileError, TimeoutError, OSError) as exc:
@@ -1750,6 +1825,8 @@ def cmd_batch(
             return 2
         if claim.excluded:
             _print_skipped_in_use("batch", claim.excluded)
+        if claim.unusable:
+            _print_skipped_unusable("batch", claim.unusable)
         if claim.warning:
             print(f"[batch] WARNING: {claim.warning}", file=sys.stderr)
         selected_id = claim.instance_id
@@ -2230,123 +2307,129 @@ def cmd_up(
         provision_kwargs["vllm_overrides"] = vllm_overrides
 
     _configure_command_provision_hooks(provider, state_file, provider_key, in_use_by=None)
-    try:
-        instance = provider.provision(**provision_kwargs)
-    except _InstanceCollisionError as exc:
-        if is_command:
-            discard = getattr(provider, "discard_provisioned_instance", None)
-            if callable(discard):
-                try:
-                    discard(exc.instance_id)
-                except Exception:
-                    pass
-            print(
-                f"[up] ERROR: Instance '{exc.instance_id}' is already tracked for provider "
-                f"{exc.existing_provider!r}; refusing to overwrite or terminate it. Check the "
-                "tracked instance manually before removing its record.",
-                file=sys.stderr,
-            )
-            return 2
-        raise
-    except ProviderError as exc:
-        if is_command:
-            print(f"[up] ERROR: {exc}", file=sys.stderr)
-            return 1
-        raise
-    rate_known = (
-        bool(instance.metadata.get("hourly_rate_known", True))
-        if isinstance(instance.metadata, Mapping)
-        else True
-    )
-    rate_label = f"${instance.hourly_cost_usd:.2f}/hr" if rate_known else "unknown/hr"
-    print(
-        f"[up] Provisioned pod {instance.instance_id} "
-        f"(gpu={instance.gpu_type}, rate={rate_label}). "
-        f"Waiting up to {timeout}s for /v1/models..."
-    )
-
-    try:
-        record = _build_instance_record(
-            instance,
-            provider_key,
-            provider=provider,
-            vllm_overrides=vllm_overrides,
+    with _startup_guard_context(provider) as startup_guard:
+        try:
+            instance = provider.provision(**provision_kwargs)
+        except _InstanceCollisionError as exc:
+            if is_command:
+                discard = getattr(provider, "discard_provisioned_instance", None)
+                if callable(discard):
+                    try:
+                        discard(exc.instance_id)
+                    except Exception:
+                        pass
+                print(
+                    f"[up] ERROR: Instance '{exc.instance_id}' is already tracked for provider "
+                    f"{exc.existing_provider!r}; refusing to overwrite or terminate it. Check the "
+                    "tracked instance manually before removing its record.",
+                    file=sys.stderr,
+                )
+                return 2
+            raise
+        except ProviderError as exc:
+            if is_command:
+                print(f"[up] ERROR: {exc}", file=sys.stderr)
+                return 1
+            raise
+        rate_known = (
+            bool(instance.metadata.get("hourly_rate_known", True))
+            if isinstance(instance.metadata, Mapping)
+            else True
         )
-        _save_provisioned_record(state_file, instance.instance_id, record, provider_key)
-    except _InstanceCollisionError as exc:
-        if is_command:
-            discard = getattr(provider, "discard_provisioned_instance", None)
-            if callable(discard):
-                try:
-                    discard(instance.instance_id)
-                except Exception:
-                    pass
+        rate_label = f"${instance.hourly_cost_usd:.2f}/hr" if rate_known else "unknown/hr"
+        print(
+            f"[up] Provisioned pod {instance.instance_id} "
+            f"(gpu={instance.gpu_type}, rate={rate_label}). "
+            f"Waiting up to {timeout}s for /v1/models..."
+        )
+
+        try:
+            record = _build_instance_record(
+                instance,
+                provider_key,
+                provider=provider,
+                vllm_overrides=vllm_overrides,
+            )
+            _save_provisioned_record(state_file, instance.instance_id, record, provider_key)
+        except _InstanceCollisionError as exc:
+            if is_command:
+                discard = getattr(provider, "discard_provisioned_instance", None)
+                if callable(discard):
+                    try:
+                        discard(instance.instance_id)
+                    except Exception:
+                        pass
+                print(
+                    f"[up] ERROR: Instance '{instance.instance_id}' is already tracked for provider "
+                    f"{exc.existing_provider!r}; refusing to overwrite or terminate it. Check the "
+                    "tracked instance manually before removing its record.",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                provider.terminate(instance.instance_id)
+            except Exception as term_exc:
+                print(
+                    f"[up] WARNING: Failed to terminate {instance.instance_id}: "
+                    f"{_safe_exc_reason(term_exc)}",
+                    file=sys.stderr,
+                )
             print(
                 f"[up] ERROR: Instance '{instance.instance_id}' is already tracked for provider "
-                f"{exc.existing_provider!r}; refusing to overwrite or terminate it. Check the "
-                "tracked instance manually before removing its record.",
+                f"{exc.existing_provider!r}; refusing to overwrite with {provider_name!r}.",
                 file=sys.stderr,
             )
             return 2
-        try:
-            provider.terminate(instance.instance_id)
-        except Exception as term_exc:
-            print(
-                f"[up] WARNING: Failed to terminate {instance.instance_id}: "
-                f"{_safe_exc_reason(term_exc)}",
-                file=sys.stderr,
-            )
-        print(
-            f"[up] ERROR: Instance '{instance.instance_id}' is already tracked for provider "
-            f"{exc.existing_provider!r}; refusing to overwrite with {provider_name!r}.",
-            file=sys.stderr,
-        )
-        return 2
-    except BaseException as record_exc:
-        if is_command:
-            print(
-                f"[up] Failed to record instance {instance.instance_id}; terminating and "
-                "confirming cleanup...",
-                file=sys.stderr,
-            )
-        else:
-            print(
-                f"[up] Failed to record pod {instance.instance_id}; terminating pod to prevent "
-                "idle billing...",
-                file=sys.stderr,
-            )
-        cleanup_failed = False
-        try:
-            provider.terminate(instance.instance_id)
-        except TerminationError as term_exc:
+        except BaseException as record_exc:
             if is_command:
-                _report_command_termination_failure("up", term_exc)
-                return 1
-            cleanup_failed = True
-            print(
-                f"[up] WARNING: Failed to terminate {instance.instance_id}: "
-                f"{_safe_exc_reason(term_exc)}",
-                file=sys.stderr,
-            )
-        except Exception as term_exc:
+                print(
+                    f"[up] Failed to record instance {instance.instance_id}; terminating and "
+                    "confirming cleanup...",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[up] Failed to record pod {instance.instance_id}; terminating pod to prevent "
+                    "idle billing...",
+                    file=sys.stderr,
+                )
+            cleanup_failed = False
+            try:
+                provider.terminate(instance.instance_id)
+            except TerminationError as term_exc:
+                if is_command:
+                    _report_command_termination_failure("up", term_exc)
+                    return 1
+                cleanup_failed = True
+                print(
+                    f"[up] WARNING: Failed to terminate {instance.instance_id}: "
+                    f"{_safe_exc_reason(term_exc)}",
+                    file=sys.stderr,
+                )
+            except Exception as term_exc:
+                if is_command:
+                    _report_command_termination_failure("up", term_exc)
+                    return 1
+                cleanup_failed = True
+                print(
+                    f"[up] WARNING: Failed to terminate {instance.instance_id}: "
+                    f"{_safe_exc_reason(term_exc)}",
+                    file=sys.stderr,
+                )
             if is_command:
-                _report_command_termination_failure("up", term_exc)
+                if not cleanup_failed:
+                    try:
+                        _remove_state_record(state_file, instance.instance_id)
+                    except Exception:
+                        pass
+                print(f"[up] ERROR: {_safe_exc_reason(record_exc)}", file=sys.stderr)
                 return 1
-            cleanup_failed = True
-            print(
-                f"[up] WARNING: Failed to terminate {instance.instance_id}: "
-                f"{_safe_exc_reason(term_exc)}",
-                file=sys.stderr,
-            )
-        if is_command:
-            if not cleanup_failed:
-                try:
-                    _remove_state_record(state_file, instance.instance_id)
-                except Exception:
-                    pass
-            print(f"[up] ERROR: {_safe_exc_reason(record_exc)}", file=sys.stderr)
-            return 1
-        raise
+            raise
+
+        if startup_guard is not None:
+            finish_guard = getattr(provider, "finish_startup_interrupt_guard", None)
+            if callable(finish_guard):
+                finish_guard(instance.instance_id, startup_guard)
 
     try:
         ready_url = provider.wait_until_ready(instance.instance_id, timeout=timeout)
@@ -2503,7 +2586,13 @@ def cmd_status(
             in_use_suffix = (
                 f" | in_use=yes (by {rec.get('in_use_by')}, pid {rec.get('in_use_pid')})"
             )
-        print(f"- {pod_id} | gpu={gpu} | est_cost={cost_str} | url={url}{in_use_suffix}")
+        incomplete_suffix = ""
+        if command_record and _command_record_connection_error(rec) is not None:
+            incomplete_suffix = " | provisioning=incomplete"
+        print(
+            f"- {pod_id} | gpu={gpu} | est_cost={cost_str} | url={url}"
+            f"{in_use_suffix}{incomplete_suffix}"
+        )
 
     return 0
 
@@ -2561,7 +2650,9 @@ def cmd_down(
         )
         return 2
     providers: dict[str, Any] = {}
+    terminated_ids: list[str] = []
     failed_ids: list[str] = []
+    record_cleanup_failed_ids: list[str] = []
     for pod_id, _rec, provider_name, provider_cls in plans:
         provider = providers.get(provider_name)
         if provider is None:
@@ -2586,9 +2677,17 @@ def cmd_down(
             providers[provider_name] = provider
         try:
             provider.terminate(pod_id)
+        except KeyboardInterrupt:
+            if _provider_is_command(provider_cls) or _provider_is_command(provider_name):
+                return 130
+            raise
         except ProviderConfigError as exc:
-            print(f"[down] ERROR: {exc}", file=sys.stderr)
-            return 2
+            print(
+                f"[down] ERROR: Failed to terminate pod {pod_id}: {_safe_exc_reason(exc)}",
+                file=sys.stderr,
+            )
+            failed_ids.append(pod_id)
+            continue
         except ProviderError as exc:
             print(f"[down] ERROR: Failed to terminate pod {pod_id}: {exc}", file=sys.stderr)
             failed_ids.append(pod_id)
@@ -2603,19 +2702,40 @@ def cmd_down(
         try:
             _remove_state_record(state_file, pod_id)
         except (StateFileError, TimeoutError, OSError) as remove_exc:
-            print(f"[down] ERROR: {_state_error_message(remove_exc)}", file=sys.stderr)
-            return 2
+            print(
+                f"[down] ERROR: Terminated pod {pod_id} but failed to remove its state record: "
+                f"{_state_error_message(remove_exc)}",
+                file=sys.stderr,
+            )
+            record_cleanup_failed_ids.append(pod_id)
+            continue
         except Exception as remove_exc:
             print(
                 f"[down] ERROR: Terminated pod {pod_id} but failed to remove its state record: "
                 f"{_safe_exc_reason(remove_exc)}",
                 file=sys.stderr,
             )
-            failed_ids.append(pod_id)
+            record_cleanup_failed_ids.append(pod_id)
             continue
+        terminated_ids.append(pod_id)
         print(f"[down] Terminated pod {pod_id}")
 
-    return 1 if failed_ids else 0
+    if failed_ids or record_cleanup_failed_ids:
+        print(
+            f"[down] Terminated instance(s): {', '.join(terminated_ids) or '(none)'}",
+            file=sys.stderr,
+        )
+        print(
+            f"[down] Failed to terminate instance(s): {', '.join(failed_ids) or '(none)'}",
+            file=sys.stderr,
+        )
+        print(
+            "[down] Terminated but could not remove state record for instance(s): "
+            f"{', '.join(record_cleanup_failed_ids) or '(none)'}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 def _cmd_config_list() -> int:
@@ -3333,6 +3453,12 @@ def main(
     except UnknownProviderError as exc:
         print(f"[{command or 'command'}] ERROR: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        if command in ("up", "exec", "batch") and (
+            _provider_is_command(provider_cls) or _provider_is_command(args.provider)
+        ):
+            return 130
+        raise
 
     parser.error(f"Unknown command: {command}")
     return 2

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import textwrap
@@ -148,6 +149,23 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
         server.serve_forever()
 
 
+    def touch_marker(env_name):
+        raw = os.environ.get(env_name)
+        if raw:
+            Path(raw).write_text("ready", encoding="utf-8")
+
+
+    def wait_marker_file(env_name, timeout=30.0):
+        raw = os.environ.get(env_name)
+        if not raw:
+            return
+        deadline = time.monotonic() + timeout
+        while not Path(raw).exists():
+            if time.monotonic() >= deadline:
+                raise SystemExit(f"timed out waiting for {env_name}")
+            time.sleep(0.01)
+
+
     def parse_option(argv, name, default=None):
         if name in argv:
             index = argv.index(name)
@@ -164,6 +182,8 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
         mode = os.environ.get("FAKE_CLOUD_PROVISION_MODE", "normal")
         served = parse_option(argv, "--served-model-name", "qwen3.8-27b")
         log({"kind": "provision", "instance_id": instance_id, "argv": argv, "env": env_check()})
+        touch_marker("FAKE_CLOUD_START_READY_FILE")
+        wait_marker_file("FAKE_CLOUD_START_RELEASE_FILE")
         if mode == "no_id_silent":
             write_state(instance_id, {"instance_id": instance_id, "status": "running"})
             return 1
@@ -287,6 +307,9 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
                 parts.append(f'"api_key_env": {json.dumps(key_env)}')
             line = "{" + ", ".join(parts) + "}"
         print(line, flush=True)
+        touch_marker("FAKE_CLOUD_ID_READY_FILE")
+        wait_marker_file("FAKE_CLOUD_ID_RELEASE_FILE")
+        touch_marker("FAKE_CLOUD_ID_EXIT_READY_FILE")
         blanks = int(os.environ.get("FAKE_CLOUD_TRAILING_BLANK_LINES", "0"))
         for _ in range(blanks):
             print("", flush=True)
@@ -301,6 +324,8 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
     def status(argv):
         instance_id = argv[-1] if argv else ""
         log({"kind": "status", "instance_id": instance_id, "argv": argv, "env": env_check()})
+        touch_marker("FAKE_CLOUD_STATUS_READY_FILE")
+        wait_marker_file("FAKE_CLOUD_STATUS_RELEASE_FILE")
         mode = os.environ.get("FAKE_CLOUD_STATUS_MODE", "normal")
         marker = state_dir() / f"{instance_id}.status_mode"
         if marker.exists():
@@ -337,6 +362,8 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
                 "env": env_check(),
             }
         )
+        touch_marker("FAKE_CLOUD_TERMINATE_READY_FILE")
+        wait_marker_file("FAKE_CLOUD_TERMINATE_RELEASE_FILE")
         mode = os.environ.get("FAKE_CLOUD_TERMINATE_MODE", "normal")
         marker = state_dir() / f"{instance_id}.terminate_mode"
         if marker.exists():
@@ -376,7 +403,9 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
         if command == "provision":
             return provision(argv)
         if command == "status":
-            return status(argv)
+            code = status(argv)
+            touch_marker("FAKE_CLOUD_STATUS_DONE_FILE")
+            return code
         if command == "terminate":
             return terminate(argv)
         if command == "serve":
@@ -884,6 +913,7 @@ def test_state_save_failure_still_confirms_termination(
 def test_wait_failure_removes_record_when_cleanup_confirmed(
     harness: Harness,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     harness.write_definition(
         "fake-cloud",
@@ -895,8 +925,10 @@ def test_wait_failure_removes_record_when_cleanup_confirmed(
         raise KeyboardInterrupt()
 
     monkeypatch.setattr(command_module.CommandProvider, "wait_until_ready", _interrupt_wait)
-    with pytest.raises(KeyboardInterrupt):
-        harness.run(["up", "--provider", "fake-cloud", "--timeout", "1"])
+    rc = harness.run(["up", "--provider", "fake-cloud", "--timeout", "1"])
+    assert rc == 130
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
     assert harness.calls("terminate")
     assert harness.calls("status")
     assert harness.state() == {}
@@ -926,90 +958,6 @@ def test_wait_failure_keeps_record_and_exits_1_when_cleanup_unconfirmed(
     assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
     assert len(harness.calls("status")) == command_module.MAX_TERMINATE_ATTEMPTS
     assert len(harness.state()) == 1
-
-
-def test_provision_interrupt_waits_for_id_then_confirms_cleanup(
-    harness: Harness,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ready = tmp_path / "provision.ready"
-    fifo = _make_fifo(tmp_path)
-    harness.write_definition(
-        "fake-cloud",
-        hourly_cost_usd=1.0,
-        env={
-            "FAKE_CLOUD_PROVISION_MODE": "wait_fifo_id",
-            "FAKE_CLOUD_READY_FILE": str(ready),
-            "FAKE_CLOUD_FIFO": str(fifo),
-        },
-    )
-    real_sleep = time.sleep
-    phase = {"value": 0}
-
-    def _controlled_sleep(seconds: float) -> None:
-        if phase["value"] == 0:
-            if not ready.exists():
-                real_sleep(0.01)
-                return
-            phase["value"] = 1
-            raise KeyboardInterrupt()
-        if phase["value"] == 1:
-            phase["value"] = 2
-            _release_fifo(fifo)
-            real_sleep(seconds)
-            return
-        real_sleep(seconds)
-
-    monkeypatch.setattr(command_module.time, "sleep", _controlled_sleep)
-    with pytest.raises(KeyboardInterrupt):
-        harness.run(["up", "--provider", "fake-cloud"])
-    assert harness.calls("provision")
-    assert harness.calls("terminate")
-    assert harness.calls("status")
-    assert harness.state() == {}
-
-
-def test_provision_second_interrupt_stops_without_retry_or_cleanup(
-    harness: Harness,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    ready = tmp_path / "provision.ready"
-    fifo = _make_fifo(tmp_path)
-    harness.write_definition(
-        "fake-cloud",
-        hourly_cost_usd=1.0,
-        env={
-            "FAKE_CLOUD_PROVISION_MODE": "block_no_id",
-            "FAKE_CLOUD_READY_FILE": str(ready),
-            "FAKE_CLOUD_FIFO": str(fifo),
-        },
-    )
-    real_sleep = time.sleep
-    phase = {"value": 0}
-
-    def _double_interrupt(seconds: float) -> None:
-        if phase["value"] == 0:
-            if not ready.exists():
-                real_sleep(0.01)
-                return
-            phase["value"] = 1
-            raise KeyboardInterrupt()
-        if phase["value"] == 1:
-            phase["value"] = 2
-            raise KeyboardInterrupt()
-        real_sleep(seconds)
-
-    monkeypatch.setattr(command_module.time, "sleep", _double_interrupt)
-    rc = harness.run(["up", "--provider", "fake-cloud"])
-    assert rc == 1
-    err = capsys.readouterr().err
-    assert "manual" in err.lower() or "manually" in err.lower()
-    assert len(harness.calls("provision")) == 1
-    assert harness.calls("terminate") == []
-    assert harness.calls("status") == []
 
 
 def test_corrupt_state_file_blocks_command_provider_and_is_not_overwritten(
@@ -2297,6 +2245,79 @@ def _run_cli_process(
     )
 
 
+def _spawn_cli_process(
+    argv: list[str],
+    tmp_path: Path,
+    *,
+    name: str = "cli",
+) -> tuple[subprocess.Popen[str], Path, Path, list[Any]]:
+    repo_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH")
+    src_path = str(repo_root / "src")
+    env["PYTHONPATH"] = (
+        src_path if not existing_pythonpath else f"{src_path}{os.pathsep}{existing_pythonpath}"
+    )
+    runner = "import sys\nfrom commandinfer import cli\nraise SystemExit(cli.main(sys.argv[1:]))\n"
+    out_path = tmp_path / f"{name}.stdout"
+    err_path = tmp_path / f"{name}.stderr"
+    out_handle = out_path.open("w", encoding="utf-8")
+    err_handle = err_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", runner, *argv],
+        cwd=repo_root,
+        env=env,
+        stdout=out_handle,
+        stderr=err_handle,
+        text=True,
+    )
+    return proc, out_path, err_path, [out_handle, err_handle]
+
+
+def _wait_for_file_text(path: Path, needle: str, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if needle in path.read_text(encoding="utf-8"):
+                return
+        except OSError:
+            pass
+        time.sleep(0.01)
+    text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+    raise AssertionError(f"timed out waiting for {needle!r}; got: {text}")
+
+
+def _finish_cli_process(
+    proc: subprocess.Popen[str],
+    handles: list[Any],
+    out_path: Path,
+    err_path: Path,
+    *,
+    timeout: float = 30.0,
+) -> tuple[int, str, str]:
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        for handle in handles:
+            try:
+                handle.close()
+            except Exception:
+                pass
+    return (
+        rc,
+        out_path.read_text(encoding="utf-8", errors="replace"),
+        err_path.read_text(encoding="utf-8", errors="replace"),
+    )
+
+
+def _send_sigint(proc: subprocess.Popen[str]) -> None:
+    proc.send_signal(signal.SIGINT)
+
+
 def test_post_id_failure_records_remain_when_cleanup_unconfirmed(
     harness: Harness,
     tmp_path: Path,
@@ -2321,6 +2342,9 @@ def test_post_id_failure_records_remain_when_cleanup_unconfirmed(
     out = capsys.readouterr()
     assert "fail-up-id" in out.err
     assert "--provider command:fail-up" in out.err
+    assert out.err.count("Manually delete") == 1
+    assert out.err.count("Instance fail-up-id created by provider definition") == 1
+    assert "host.docker.internal.." not in out.err
     assert "fail-up-id" in harness.state()
     assert harness.state()["fail-up-id"]["provider"] == "command:fail-up"
     assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
@@ -2342,6 +2366,9 @@ def test_post_id_failure_records_remain_when_cleanup_unconfirmed(
     assert rc_exec == 1
     out = capsys.readouterr()
     assert "fail-exec-id" in out.err
+    assert out.err.count("Manually delete") == 1
+    assert out.err.count("Instance fail-exec-id created by provider definition") == 1
+    assert "host.docker.internal.." not in out.err
     assert not exec_marker.exists()
     assert "fail-exec-id" in harness.state()
     assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
@@ -2376,33 +2403,13 @@ def test_post_id_failure_records_remain_when_cleanup_unconfirmed(
     assert rc_batch == 1
     out = capsys.readouterr()
     assert "fail-batch-id" in out.err
+    assert out.err.count("Manually delete") == 1
+    assert out.err.count("Instance fail-batch-id created by provider definition") == 1
+    assert "host.docker.internal.." not in out.err
     assert not batch_marker.exists()
     assert "fail-batch-id" in harness.state()
     assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
     assert len(harness.calls("status")) == command_module.MAX_TERMINATE_ATTEMPTS
-
-
-def test_interrupt_during_stop_confirmation_keeps_record(
-    harness: Harness,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    instance_id = "interrupt-cleanup-id"
-    harness.write_definition(
-        "fail-cleanup",
-        hourly_cost_usd=1.0,
-        env={"FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response(instance_id)},
-    )
-
-    def _interrupt(self: Any, requested_id: str) -> None:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(command_module.CommandProvider, "terminate", _interrupt)
-    with pytest.raises(KeyboardInterrupt):
-        harness.run(["up", "--provider", "fail-cleanup"])
-    capsys.readouterr()
-    assert instance_id in harness.state()
-    assert harness.state()[instance_id]["provider"] == "command:fail-cleanup"
 
 
 def test_bench_provision_failure_is_short_error_with_id_and_manual_cleanup(
@@ -2435,6 +2442,7 @@ def test_bench_provision_failure_is_short_error_with_id_and_manual_cleanup(
     assert "[bench] ERROR:" in err
     assert instance_id in err
     assert "manually" in err.lower()
+    assert err.count("Manually delete") == 1
     assert "Traceback" not in err
     assert not harness.state_file.exists()
 
@@ -2484,10 +2492,7 @@ def test_collision_in_subprocess_does_not_overwrite_or_terminate(
     harness.write_definition(
         "fake-cloud",
         hourly_cost_usd=1.0,
-        env={
-            "FAKE_CLOUD_INSTANCE_ID": "fixed-collision",
-            "FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response("fixed-collision"),
-        },
+        env={"FAKE_CLOUD_INSTANCE_ID": "fixed-collision"},
     )
     marker2 = tmp_path / "collision-exec-probe2"
     result2 = _run_cli_process(
@@ -2705,99 +2710,6 @@ def test_definition_unknown_rate_rejects_free_response_after_id(
     assert rc == 1
     err = capsys.readouterr().err
     assert "billing" in err.lower()
-    assert harness.calls("terminate")
-    assert harness.calls("status")
-    assert harness.state() == {}
-
-
-def test_second_interrupt_with_valid_id_keeps_record_and_shows_id(
-    harness: Harness,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    ready = tmp_path / "forced.ready"
-    fifo = _make_fifo(tmp_path, "forced.fifo")
-    harness.write_definition(
-        "fake-cloud",
-        hourly_cost_usd=1.0,
-        env={
-            "FAKE_CLOUD_PROVISION_MODE": "print_id_then_block",
-            "FAKE_CLOUD_INSTANCE_ID": "forced-valid-id",
-            "FAKE_CLOUD_READY_FILE": str(ready),
-            "FAKE_CLOUD_FIFO": str(fifo),
-        },
-    )
-    real_sleep = time.sleep
-    phase = {"value": 0}
-
-    def _double_interrupt(seconds: float) -> None:
-        if phase["value"] == 0:
-            if not ready.exists():
-                real_sleep(0.01)
-                return
-            phase["value"] = 1
-            raise KeyboardInterrupt()
-        if phase["value"] == 1:
-            phase["value"] = 2
-            raise KeyboardInterrupt()
-        real_sleep(seconds)
-
-    monkeypatch.setattr(command_module.time, "sleep", _double_interrupt)
-    rc = harness.run(["up", "--provider", "fake-cloud"])
-    assert rc == 1
-    err = capsys.readouterr().err
-    assert "forced-valid-id" in err
-    assert "--provider command:fake-cloud" in err
-    assert "manually" in err.lower()
-    state = harness.state()
-    assert "forced-valid-id" in state
-    assert state["forced-valid-id"]["provider"] == "command:fake-cloud"
-    assert harness.calls("terminate") == []
-    assert harness.calls("status") == []
-
-
-def test_first_interrupt_during_validation_confirms_cleanup(
-    harness: Harness,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
-    original = command_module.CommandProvider._validate_provision_endpoint
-    interrupted = {"done": False}
-
-    def _interrupt_once(self: Any, raw: Any) -> Any:
-        if not interrupted["done"]:
-            interrupted["done"] = True
-            raise KeyboardInterrupt()
-        return original(self, raw)
-
-    monkeypatch.setattr(
-        command_module.CommandProvider, "_validate_provision_endpoint", _interrupt_once
-    )
-    with pytest.raises(KeyboardInterrupt):
-        harness.run(["up", "--provider", "fake-cloud"])
-    assert harness.calls("terminate")
-    assert harness.calls("status")
-    assert harness.state() == {}
-
-
-def test_first_interrupt_during_response_parsing_confirms_cleanup(
-    harness: Harness,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
-    original = command_module._last_nonempty_line
-    interrupted = {"done": False}
-
-    def _interrupt_once(text: str) -> str:
-        if not interrupted["done"]:
-            interrupted["done"] = True
-            raise KeyboardInterrupt()
-        return original(text)
-
-    monkeypatch.setattr(command_module, "_last_nonempty_line", _interrupt_once)
-    with pytest.raises(KeyboardInterrupt):
-        harness.run(["up", "--provider", "fake-cloud"])
     assert harness.calls("terminate")
     assert harness.calls("status")
     assert harness.state() == {}
@@ -3518,30 +3430,6 @@ def test_state_lock_contention_across_processes_preserves_records(
     assert set(cli.load_state(state_file)) == {"pre", "added"}
 
 
-def test_first_interrupt_during_record_hook_confirms_cleanup(
-    harness: Harness,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
-    original = command_module.CommandProvider._record_provision_instance
-    interrupted = {"done": False}
-
-    def _interrupt_once(self: Any, *args: Any, **kwargs: Any) -> bool:
-        if not interrupted["done"]:
-            interrupted["done"] = True
-            raise KeyboardInterrupt()
-        return bool(original(self, *args, **kwargs))
-
-    monkeypatch.setattr(
-        command_module.CommandProvider, "_record_provision_instance", _interrupt_once
-    )
-    with pytest.raises(KeyboardInterrupt):
-        harness.run(["up", "--provider", "fake-cloud"])
-    assert harness.calls("terminate")
-    assert harness.calls("status")
-    assert harness.state() == {}
-
-
 def test_down_rejects_invalid_tracked_id_without_running_terminate(
     harness: Harness,
 ) -> None:
@@ -3550,6 +3438,753 @@ def test_down_rejects_invalid_tracked_id_without_running_terminate(
     record = _command_record(bad_id)
     cli.save_state(harness.state_file, {bad_id: record})
     rc = harness.run(["down", "--all"])
-    assert rc == 2
+    assert rc == 1
     assert harness.calls("terminate") == []
     assert harness.state() == {bad_id: record}
+
+
+def _release_marker(path: Path) -> None:
+    path.write_text("go", encoding="utf-8")
+
+
+def _stop_scenario_argv(
+    command: str,
+    harness: Harness,
+    provider_name: str,
+    child_marker: Path,
+) -> list[str]:
+    base = ["--state-file", str(harness.state_file)]
+    if command == "down":
+        return [*base, "down", "--all"]
+    if command == "exec":
+        return [
+            *base,
+            "exec",
+            "--provider",
+            provider_name,
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(child_marker)!r}, 'w').write('ran')",
+        ]
+    if command == "up":
+        return [*base, "up", "--provider", provider_name]
+    return [
+        *base,
+        "bench",
+        "--provision",
+        "--provider",
+        provider_name,
+        "--config",
+        "qwen3.8-27b",
+        "--concurrency",
+        "1",
+        "--num-requests",
+        "1",
+    ]
+
+
+@pytest.mark.parametrize("command", ["down", "exec", "up", "bench"])
+@pytest.mark.parametrize("phase", ["terminate", "status", "retry"])
+@pytest.mark.parametrize("signal_count", [1, 2])
+def test_real_sigint_stop_phases(
+    harness: Harness,
+    tmp_path: Path,
+    command: str,
+    phase: str,
+    signal_count: int,
+) -> None:
+    suffix = f"stop-{command}-{phase}-{signal_count}"
+    provider_name = f"sig-{suffix}"
+    instance_id = f"{suffix}-id"
+    term_ready = tmp_path / f"{suffix}.terminate.ready"
+    term_release = tmp_path / f"{suffix}.terminate.release"
+    status_ready = tmp_path / f"{suffix}.status.ready"
+    status_release = tmp_path / f"{suffix}.status.release"
+    status_done = tmp_path / f"{suffix}.status.done"
+    child_marker = tmp_path / f"{suffix}.child"
+    env: dict[str, str] = {"FAKE_CLOUD_INSTANCE_ID": instance_id}
+    if phase == "terminate":
+        env["FAKE_CLOUD_TERMINATE_READY_FILE"] = str(term_ready)
+        env["FAKE_CLOUD_TERMINATE_RELEASE_FILE"] = str(term_release)
+    if phase == "status":
+        env["FAKE_CLOUD_STATUS_READY_FILE"] = str(status_ready)
+        env["FAKE_CLOUD_STATUS_RELEASE_FILE"] = str(status_release)
+    if phase == "retry":
+        env["FAKE_CLOUD_STATUS_MODE"] = "always_running"
+        env["FAKE_CLOUD_STATUS_DONE_FILE"] = str(status_done)
+    if command in ("up", "bench"):
+        env["FAKE_CLOUD_RESPONSE_JSON"] = _invalid_endpoint_response(instance_id)
+    harness.write_definition(provider_name, hourly_cost_usd=1.0, env=env)
+    if command == "down":
+        record = _command_record(instance_id, provider=f"command:{provider_name}")
+        cli.save_state(harness.state_file, {instance_id: record})
+        (harness.state_dir / f"{instance_id}.json").write_text(
+            json.dumps({"instance_id": instance_id, "status": "running"}),
+            encoding="utf-8",
+        )
+
+    proc, out_path, err_path, handles = _spawn_cli_process(
+        _stop_scenario_argv(command, harness, provider_name, child_marker),
+        tmp_path,
+        name=suffix,
+    )
+    try:
+        if phase == "retry":
+            _wait_for_path(status_done)
+            _send_sigint(proc)
+            _wait_for_file_text(err_path, "confirming termination")
+            if signal_count == 2:
+                _send_sigint(proc)
+        else:
+            ready_path = term_ready if phase == "terminate" else status_ready
+            _wait_for_path(ready_path)
+            _send_sigint(proc)
+            _wait_for_file_text(err_path, "confirming termination")
+            if signal_count == 2:
+                _send_sigint(proc)
+            else:
+                release_path = term_release if phase == "terminate" else status_release
+                _release_marker(release_path)
+        rc, out, err = _finish_cli_process(proc, handles, out_path, err_path, timeout=30.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for handle in handles:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
+    assert "Traceback" not in err
+    assert instance_id in err or instance_id in out
+    assert "停止を確認しています。もう一度押すと中断します" in err
+    terminate_calls = len(harness.calls("terminate"))
+    status_calls = len(harness.calls("status"))
+    state = harness.state()
+    if phase == "retry":
+        if signal_count == 1:
+            assert rc == 1
+            assert terminate_calls == command_module.MAX_TERMINATE_ATTEMPTS
+            assert status_calls == command_module.MAX_TERMINATE_ATTEMPTS
+        else:
+            assert rc == 130
+            assert terminate_calls == 1
+            assert status_calls == 1
+    else:
+        if signal_count == 1:
+            expected_rc = 1 if command in ("up", "bench") else 0
+            assert rc == expected_rc
+            assert terminate_calls == 1
+            assert status_calls == 1
+        else:
+            assert rc == 130
+            assert terminate_calls == 1
+            assert status_calls == (0 if phase == "terminate" else 1)
+    if command == "bench":
+        assert state == {}
+    elif phase in ("terminate", "status") and signal_count == 1:
+        assert state == {}
+    else:
+        assert instance_id in state
+        if phase == "terminate" and signal_count == 2:
+            # The terminate process group was interrupted before status ran.
+            assert status_calls == 0
+    if signal_count == 2:
+        assert err.count("Manually delete") == 1
+    elif phase == "retry":
+        assert err.count("Manually delete") == 1
+
+
+@pytest.mark.parametrize("command", ["exec", "up", "bench"])
+@pytest.mark.parametrize("phase", ["start", "id", "record"])
+@pytest.mark.parametrize("signal_count", [1, 2])
+def test_real_sigint_startup_phases(
+    harness: Harness,
+    tmp_path: Path,
+    command: str,
+    phase: str,
+    signal_count: int,
+) -> None:
+    import fcntl
+
+    suffix = f"start-{command}-{phase}-{signal_count}"
+    provider_name = f"sig-{suffix}"
+    instance_id = f"{suffix}-id"
+    child_marker = tmp_path / f"{suffix}.child"
+    start_ready = tmp_path / f"{suffix}.start.ready"
+    start_release = tmp_path / f"{suffix}.start.release"
+    id_ready = tmp_path / f"{suffix}.id.ready"
+    id_release = tmp_path / f"{suffix}.id.release"
+    id_exit = tmp_path / f"{suffix}.id.exit"
+    env: dict[str, str] = {"FAKE_CLOUD_INSTANCE_ID": instance_id}
+    if phase == "start":
+        env["FAKE_CLOUD_START_READY_FILE"] = str(start_ready)
+        env["FAKE_CLOUD_START_RELEASE_FILE"] = str(start_release)
+    else:
+        env["FAKE_CLOUD_ID_READY_FILE"] = str(id_ready)
+        env["FAKE_CLOUD_ID_RELEASE_FILE"] = str(id_release)
+        if phase == "record":
+            env["FAKE_CLOUD_ID_EXIT_READY_FILE"] = str(id_exit)
+    harness.write_definition(provider_name, hourly_cost_usd=1.0, env=env)
+
+    proc, out_path, err_path, handles = _spawn_cli_process(
+        _stop_scenario_argv(command, harness, provider_name, child_marker),
+        tmp_path,
+        name=suffix,
+    )
+    lock_fd: int | None = None
+    try:
+        if phase == "start":
+            _wait_for_path(start_ready)
+            _send_sigint(proc)
+            _wait_for_file_text(
+                err_path,
+                "Interrupt received; waiting for the provisioning result.",
+            )
+            if signal_count == 2:
+                _send_sigint(proc)
+            else:
+                _release_marker(start_release)
+        elif phase == "id":
+            _wait_for_path(id_ready)
+            _send_sigint(proc)
+            _wait_for_file_text(
+                err_path,
+                "Interrupt received; waiting for the provisioning result.",
+            )
+            if signal_count == 2:
+                _send_sigint(proc)
+            else:
+                _release_marker(id_release)
+        else:
+            _wait_for_path(id_ready)
+            if command in ("up", "exec"):
+                harness.state_file.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = harness.state_file.with_name(harness.state_file.name + ".lock")
+                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if signal_count == 2:
+                _send_sigint(proc)
+                _wait_for_file_text(
+                    err_path,
+                    "Interrupt received; waiting for the provisioning result.",
+                )
+                _release_marker(id_release)
+                _wait_for_path(id_exit)
+                _send_sigint(proc)
+            else:
+                _release_marker(id_release)
+                _wait_for_path(id_exit)
+                _send_sigint(proc)
+            if lock_fd is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+                lock_fd = None
+        rc, out, err = _finish_cli_process(proc, handles, out_path, err_path, timeout=30.0)
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for handle in handles:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
+    assert rc == 130
+    assert "Traceback" not in err
+    if command == "exec":
+        assert not child_marker.exists()
+    terminate_calls = len(harness.calls("terminate"))
+    status_calls = len(harness.calls("status"))
+    state = harness.state()
+    if signal_count == 1:
+        assert terminate_calls == 1
+        assert status_calls == 1
+        assert instance_id in err or instance_id in out
+        if command != "bench":
+            assert state == {}
+    else:
+        assert terminate_calls == 0
+        assert status_calls == 0
+        if phase == "start":
+            assert "manual" in err.lower() or "manually" in err.lower()
+        else:
+            assert instance_id in err or instance_id in out
+        if command != "bench" and phase in ("id", "record"):
+            assert instance_id in state
+            assert state[instance_id]["provider"] == f"command:{provider_name}"
+            assert state[instance_id]["openai_base_url"] == ""
+        else:
+            assert state == {}
+    if command == "bench":
+        assert state == {}
+
+
+def _reuse_command_args(
+    command: str,
+    provider_name: str,
+    *,
+    instance_id: str | None,
+    reuse: bool,
+    child_marker: Path,
+    tasks_file: Path | None,
+    output_dir: Path,
+) -> list[str]:
+    if command == "exec":
+        selector = ["--instance-id", instance_id] if instance_id else ["--reuse"]
+        return [
+            "exec",
+            "--provider",
+            provider_name,
+            *selector,
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(child_marker)!r}, 'w').write('ran')",
+        ]
+    selector = ["--instance-id", instance_id] if instance_id else ["--reuse"]
+    assert tasks_file is not None
+    return [
+        "batch",
+        "--provider",
+        provider_name,
+        *selector,
+        "--tasks",
+        str(tasks_file),
+        "--output-dir",
+        str(output_dir),
+    ]
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+@pytest.mark.parametrize("selector", ["reuse", "instance-id"])
+@pytest.mark.parametrize("endpoint_value", ["", "http://example.com/v1"])
+def test_reuse_rejects_incomplete_or_invalid_command_record_before_mark(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    selector: str,
+    endpoint_value: str,
+) -> None:
+    provider_name = f"reuse-check-{command}-{selector}"
+    harness.write_definition(provider_name, hourly_cost_usd=1.0)
+    instance_id = "incomplete-record-id"
+    record = _command_record(instance_id, provider=f"command:{provider_name}")
+    record["openai_base_url"] = endpoint_value
+    record["endpoint_url"] = endpoint_value
+    original = {instance_id: record}
+    cli.save_state(harness.state_file, original)
+    child_marker = tmp_path / "reuse-child-marker"
+    tasks_file = _write_tasks(
+        tmp_path,
+        [
+            {
+                "id": "t1",
+                "cmd": [
+                    sys.executable,
+                    "-c",
+                    f"open({str(child_marker)!r}, 'w').write('ran')",
+                ],
+            }
+        ],
+    )
+    args = _reuse_command_args(
+        command,
+        provider_name,
+        instance_id=instance_id if selector == "instance-id" else None,
+        reuse=selector == "reuse",
+        child_marker=child_marker,
+        tasks_file=tasks_file,
+        output_dir=tmp_path / "reuse-reject-out",
+    )
+    rc = harness.run(["--state-file", str(harness.state_file), *args])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert instance_id in err
+    assert "down" in err
+    assert f"--provider command:{provider_name}" in err
+    assert not child_marker.exists()
+    assert harness.state() == original
+    assert harness.calls() == []
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_reuse_excludes_incomplete_record_when_counting(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    provider_name = f"reuse-count-{command}"
+    harness.write_definition(provider_name, hourly_cost_usd=1.0)
+    invalid_id = "incomplete-skip-id"
+    valid_id = "valid-reuse-id"
+    invalid_record = _command_record(invalid_id, provider=f"command:{provider_name}")
+    invalid_record["openai_base_url"] = ""
+    invalid_record["endpoint_url"] = ""
+    valid_record = _command_record(valid_id, provider=f"command:{provider_name}")
+    original = {invalid_id: invalid_record, valid_id: valid_record}
+    cli.save_state(harness.state_file, original)
+    child_marker = tmp_path / "reuse-count-child"
+    tasks_file = _write_tasks(
+        tmp_path,
+        [
+            {
+                "id": "t1",
+                "cmd": [
+                    sys.executable,
+                    "-c",
+                    f"open({str(child_marker)!r}, 'w').write('ran')",
+                ],
+            }
+        ],
+    )
+    args = _reuse_command_args(
+        command,
+        provider_name,
+        instance_id=None,
+        reuse=True,
+        child_marker=child_marker,
+        tasks_file=tasks_file,
+        output_dir=tmp_path / "reuse-count-out",
+    )
+    rc = harness.run(["--state-file", str(harness.state_file), *args])
+    err = capsys.readouterr().err
+    assert rc == 0
+    assert invalid_id in err
+    assert "Skipping unusable" in err
+    assert f"commandinfer down {invalid_id} --provider command:{provider_name}" in err
+    assert child_marker.exists()
+    assert harness.state() == original
+
+    two_invalid = {
+        invalid_id: invalid_record,
+        "incomplete-skip-id-2": {
+            **invalid_record,
+            "instance_id": "incomplete-skip-id-2",
+        },
+    }
+    cli.save_state(harness.state_file, two_invalid)
+    child_marker.unlink(missing_ok=True)
+    rc2 = harness.run(
+        [
+            "--state-file",
+            str(harness.state_file),
+            *_reuse_command_args(
+                command,
+                provider_name,
+                instance_id=None,
+                reuse=True,
+                child_marker=child_marker,
+                tasks_file=tasks_file,
+                output_dir=tmp_path / "reuse-count-out-2",
+            ),
+        ]
+    )
+    err2 = capsys.readouterr().err
+    assert rc2 == 2
+    assert invalid_id in err2
+    assert "incomplete-skip-id-2" in err2
+    assert "down" in err2
+    assert not child_marker.exists()
+    assert harness.state() == two_invalid
+
+
+def test_status_marks_incomplete_command_record(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider_name = "status-incomplete"
+    harness.write_definition(provider_name, hourly_cost_usd=1.0)
+    invalid = _command_record("prov-incomplete", provider=f"command:{provider_name}")
+    invalid["openai_base_url"] = ""
+    invalid["endpoint_url"] = ""
+    valid = _command_record("prov-ready", provider=f"command:{provider_name}")
+    cli.save_state(harness.state_file, {"prov-incomplete": invalid, "prov-ready": valid})
+    rc = harness.run(["status"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    lines = [line for line in out.splitlines() if line.startswith("- ")]
+    incomplete_line = next(line for line in lines if "prov-incomplete" in line)
+    ready_line = next(line for line in lines if "prov-ready" in line)
+    assert "provisioning=incomplete" in incomplete_line
+    assert "provisioning=incomplete" not in ready_line
+
+
+@pytest.mark.parametrize(
+    "remove_error",
+    [
+        cli.StateLockTimeoutError("Timed out waiting for the state file lock (instances.json)."),
+        cli.StateFileError("Cannot write state file: disk full"),
+    ],
+)
+def test_down_all_continues_after_removal_failure_and_invalid_id(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    remove_error: BaseException,
+) -> None:
+    provider_name = "down-matrix"
+    harness.write_definition(provider_name, hourly_cost_usd=1.0)
+    good_id = "down-good"
+    cleanup_fail_id = "down-cleanup-fail"
+    invalid_id = "down\x01bad"
+    state = {
+        good_id: _command_record(good_id, provider=f"command:{provider_name}"),
+        cleanup_fail_id: _command_record(cleanup_fail_id, provider=f"command:{provider_name}"),
+        invalid_id: _command_record(invalid_id, provider=f"command:{provider_name}"),
+    }
+    for record_id in (good_id, cleanup_fail_id):
+        (harness.state_dir / f"{record_id}.json").write_text(
+            json.dumps({"instance_id": record_id, "status": "running"}),
+            encoding="utf-8",
+        )
+    cli.save_state(harness.state_file, state)
+    original_remove = cli._remove_state_record
+
+    def _remove(state_file: Path, instance_id: str) -> None:
+        if instance_id == cleanup_fail_id:
+            raise remove_error
+        original_remove(state_file, instance_id)
+
+    monkeypatch.setattr(cli, "_remove_state_record", _remove)
+    rc = harness.run(["down", "--all"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "Traceback" not in err
+    assert f"Terminated instance(s): {good_id}" in err
+    assert "Failed to terminate instance(s):" in err
+    assert invalid_id in err
+    assert "Terminated but could not remove state record for instance(s):" in err
+    assert cleanup_fail_id in err
+    remaining = harness.state()
+    assert good_id not in remaining
+    assert cleanup_fail_id in remaining
+    assert invalid_id in remaining
+    terminate_ids = [entry["instance_id"] for entry in harness.calls("terminate")]
+    assert terminate_ids.count(good_id) == 1
+    assert terminate_ids.count(cleanup_fail_id) == 1
+    assert invalid_id not in terminate_ids
+
+
+@pytest.mark.parametrize("selector", ["reuse", "instance-id"])
+def test_batch_reuse_budget_accepts_known_record_rate_when_definition_rate_missing(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    selector: str,
+) -> None:
+    provider_name = f"no-def-rate-{selector}"
+    harness.write_definition(provider_name)
+    instance_id = f"record-rate-id-{selector}"
+    record = _command_record(
+        instance_id,
+        provider=f"command:{provider_name}",
+        hourly_cost_usd=1.0,
+    )
+    cli.save_state(harness.state_file, {instance_id: record})
+    marker = tmp_path / f"budget-child-{selector}"
+    tasks_file = _write_tasks(
+        tmp_path,
+        [
+            {
+                "id": "t1",
+                "cmd": [
+                    sys.executable,
+                    "-c",
+                    f"open({str(marker)!r}, 'w').write('ran')",
+                ],
+            }
+        ],
+    )
+    flags = ["--instance-id", instance_id] if selector == "instance-id" else ["--reuse"]
+    rc = harness.run(
+        [
+            "--state-file",
+            str(harness.state_file),
+            "batch",
+            "--provider",
+            provider_name,
+            *flags,
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / f"budget-out-{selector}"),
+            "--max-budget-usd",
+            "1",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "cannot enforce --max-budget-usd" not in captured.err
+    assert marker.exists()
+    assert harness.state()[instance_id]["hourly_cost_usd"] == 1.0
+
+
+def test_bench_provision_cleanup_failure_manual_guidance_once(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.benchmarks import eval_throughput
+
+    instance_id = "bench-cleanup-fail-id"
+    harness.write_definition(
+        "bench-cleanup-fail",
+        hourly_cost_usd=1.0,
+        env={
+            "FAKE_CLOUD_STATUS_MODE": "always_running",
+            "FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response(instance_id),
+        },
+    )
+    rc = eval_throughput.main(
+        [
+            "--provision",
+            "--provider",
+            "bench-cleanup-fail",
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+        ]
+    )
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert instance_id in err
+    assert err.count("Manually delete") == 1
+    assert err.count(f"Instance {instance_id} created by provider definition") == 1
+    assert "host.docker.internal.." not in err
+    assert "Traceback" not in err
+
+
+def test_sigint_counter_restores_handler_and_skips_non_main_thread() -> None:
+    original = signal.getsignal(signal.SIGINT)
+    sentinel = lambda _signum, _frame: None  # noqa: E731
+    signal.signal(signal.SIGINT, sentinel)
+    try:
+        with command_module._SigintCounter() as counter:
+            assert signal.getsignal(signal.SIGINT) is not sentinel
+            os.kill(os.getpid(), signal.SIGINT)
+            deadline = time.monotonic() + 5.0
+            while counter.presses() == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert counter.presses() == 1
+        assert signal.getsignal(signal.SIGINT) is sentinel
+        seen: list[tuple[bool, int]] = []
+
+        def _worker() -> None:
+            with command_module._SigintCounter() as inner:
+                seen.append((signal.getsignal(signal.SIGINT) is sentinel, inner.presses()))
+
+        thread = threading.Thread(target=_worker)
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert seen == [(True, 0)]
+        assert signal.getsignal(signal.SIGINT) is sentinel
+    finally:
+        signal.signal(signal.SIGINT, original)
+
+
+@pytest.mark.parametrize("signal_count", [1, 2])
+def test_up_sigint_during_final_record_save_goes_to_stop_confirmation(
+    harness: Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    signal_count: int,
+) -> None:
+    import contextlib
+
+    provider_name = f"up-record-gap-{signal_count}"
+    instance_id = f"up-record-gap-id-{signal_count}"
+    harness.write_definition(
+        provider_name,
+        hourly_cost_usd=1.0,
+        env={"FAKE_CLOUD_INSTANCE_ID": instance_id},
+    )
+    guards: list[Any] = []
+    original_guard = command_module.CommandProvider.command_startup_guard
+
+    @contextlib.contextmanager
+    def _capture_guard(self: Any) -> Any:
+        with original_guard(self) as guard:
+            guards.append(guard)
+            yield guard
+
+    monkeypatch.setattr(
+        command_module.CommandProvider,
+        "command_startup_guard",
+        _capture_guard,
+    )
+    ready = tmp_path / f"final-save-{signal_count}.ready"
+    release = tmp_path / f"final-save-{signal_count}.release"
+    original_save = cli._save_provisioned_record
+    save_calls = {"count": 0}
+
+    def _save(state_file: Path, iid: str, record: dict[str, Any], key: str) -> None:
+        save_calls["count"] += 1
+        if save_calls["count"] == 2:
+            ready.write_text("ready", encoding="utf-8")
+            _wait_for_path(release)
+        original_save(state_file, iid, record, key)
+
+    monkeypatch.setattr(cli, "_save_provisioned_record", _save)
+    errors: list[BaseException] = []
+
+    def _send_signals() -> None:
+        try:
+            _wait_for_path(ready)
+            while not guards:
+                time.sleep(0.01)
+            guard = guards[0]
+            os.kill(os.getpid(), signal.SIGINT)
+            deadline = time.monotonic() + 5.0
+            while guard.presses() < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if signal_count == 2:
+                os.kill(os.getpid(), signal.SIGINT)
+                deadline = time.monotonic() + 5.0
+                while guard.presses() < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            release.write_text("go", encoding="utf-8")
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+            release.write_text("go", encoding="utf-8")
+
+    sender = threading.Thread(target=_send_signals)
+    sender.start()
+    rc = harness.run(["--state-file", str(harness.state_file), "up", "--provider", provider_name])
+    sender.join(timeout=10)
+    assert not sender.is_alive()
+    assert errors == []
+    assert save_calls["count"] == 2
+    assert rc == 130
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "Traceback" not in combined
+    assert instance_id in combined
+    if signal_count == 2:
+        assert captured.err.count("Manually delete") == 1
+    assert len(harness.calls("terminate")) == (1 if signal_count == 1 else 0)
+    assert len(harness.calls("status")) == (1 if signal_count == 1 else 0)
+    state = harness.state()
+    if signal_count == 1:
+        assert state == {}
+    else:
+        assert instance_id in state
+        assert state[instance_id]["openai_base_url"].startswith("http://127.0.0.1:")

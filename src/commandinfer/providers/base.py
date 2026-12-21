@@ -6,7 +6,7 @@ import argparse
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -370,49 +370,66 @@ class ComputeProvider(ABC):
         }
         if vllm_overrides:
             provision_kwargs["vllm_overrides"] = vllm_overrides
-        instance = self.provision(**provision_kwargs)
+        startup_guard_factory = getattr(self, "command_startup_guard", None)
+        startup_guard_cm = (
+            startup_guard_factory() if callable(startup_guard_factory) else nullcontext()
+        )
+        instance: InstanceInfo | None = None
         skip_termination_override = False
         try:
-            if on_provisioned is not None:
-                try:
-                    on_provisioned(instance)
-                except BaseException as exc:
-                    if getattr(exc, "skip_termination", False):
-                        skip_termination_override = True
-                        discard = getattr(self, "discard_provisioned_instance", None)
-                        if callable(discard):
-                            try:
-                                discard(instance.instance_id)
-                            except Exception:
-                                pass
-                    raise
+            with startup_guard_cm as startup_guard:
+                instance = self.provision(**provision_kwargs)
+                if on_provisioned is not None:
+                    try:
+                        on_provisioned(instance)
+                    except BaseException as exc:
+                        if getattr(exc, "skip_termination", False):
+                            skip_termination_override = True
+                            discard = getattr(self, "discard_provisioned_instance", None)
+                            if callable(discard):
+                                try:
+                                    discard(instance.instance_id)
+                                except Exception:
+                                    pass
+                        raise
+                if startup_guard is not None:
+                    finish_guard = getattr(self, "finish_startup_interrupt_guard", None)
+                    if callable(finish_guard):
+                        try:
+                            finish_guard(instance.instance_id, startup_guard)
+                        except BaseException as exc:
+                            if getattr(exc, "skip_termination", False):
+                                skip_termination_override = True
+                            raise
+            assert instance is not None
             ready_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
             instance.endpoint_url = ready_url
             instance.status = InstanceStatus.READY
             yield instance
         finally:
-            final_managed_lifecycle: bool | None = None
-            final_billing: bool | None = None
-            try:
-                final_capabilities = self.capabilities
-            except Exception:
-                final_capabilities = None
-            if isinstance(final_capabilities, ProviderCapabilities):
-                managed_flag = final_capabilities.managed_lifecycle
-                billing_flag = final_capabilities.billing
-                if isinstance(managed_flag, bool):
-                    final_managed_lifecycle = managed_flag
-                if isinstance(billing_flag, bool):
-                    final_billing = billing_flag
-            skip_termination = skip_termination_override or (
-                entry_managed_lifecycle is False
-                and final_managed_lifecycle is False
-                and final_billing is False
-            )
-            if not skip_termination:
-                self.terminate(instance.instance_id)
-                if on_terminated is not None:
-                    on_terminated(instance)
+            if instance is not None:
+                final_managed_lifecycle: bool | None = None
+                final_billing: bool | None = None
+                try:
+                    final_capabilities = self.capabilities
+                except Exception:
+                    final_capabilities = None
+                if isinstance(final_capabilities, ProviderCapabilities):
+                    managed_flag = final_capabilities.managed_lifecycle
+                    billing_flag = final_capabilities.billing
+                    if isinstance(managed_flag, bool):
+                        final_managed_lifecycle = managed_flag
+                    if isinstance(billing_flag, bool):
+                        final_billing = billing_flag
+                skip_termination = skip_termination_override or (
+                    entry_managed_lifecycle is False
+                    and final_managed_lifecycle is False
+                    and final_billing is False
+                )
+                if not skip_termination:
+                    self.terminate(instance.instance_id)
+                    if on_terminated is not None:
+                        on_terminated(instance)
 
 
 def has_custom_hourly_rate(provider_target: Any) -> bool:

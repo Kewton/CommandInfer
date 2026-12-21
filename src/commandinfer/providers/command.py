@@ -13,7 +13,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -91,27 +92,120 @@ MAX_TERMINATE_ATTEMPTS = 3
 MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024
 STREAM_DRAIN_GRACE_SECONDS = 0.25
 STREAM_KILL_JOIN_SECONDS = 0.25
+INTERRUPT_POLL_SECONDS = 0.05
 _MISSING = object()
 _ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-@dataclass
-class _ProvisionInterruptState:
-    stage: str = "none"
+class _SigintCounter:
+    """Count SIGINT during a guarded interval without raising from the handler."""
 
-    def first_seen(self) -> bool:
-        return self.stage != "none"
+    def __init__(self) -> None:
+        self._count = 0
+        self._previous_handler: Any = None
+        self._installed = False
 
-    def handle_first(self) -> bool:
-        if self.stage == "none":
-            self.stage = "first"
-            return True
-        self.stage = "second"
+    def _handler(self, signum: int, frame: Any) -> None:
+        self._count += 1
+
+    def presses(self) -> int:
+        return self._count
+
+    def check_abort(self) -> bool:
+        return self.presses() >= 2
+
+    def __enter__(self) -> "_SigintCounter":
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGINT"):
+            previous = signal.getsignal(signal.SIGINT)
+            if previous is None:
+                previous = signal.default_int_handler
+            signal.signal(signal.SIGINT, self._handler)
+            self._previous_handler = previous
+            self._installed = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if self._installed:
+            previous = self._previous_handler
+            try:
+                signal.signal(
+                    signal.SIGINT,
+                    previous if previous is not None else signal.default_int_handler,
+                )
+            finally:
+                self._installed = False
+                self._previous_handler = None
         return False
 
 
-class _ProvisionForcedStop(Exception):
-    """Internal marker raised after a second provision interrupt."""
+class _StartupInterruptGuard(_SigintCounter):
+    """Startup/record guard that acknowledges the first press while polling."""
+
+    def __init__(self, provider: "CommandProvider") -> None:
+        super().__init__()
+        self.provider = provider
+        self.notified = False
+
+    def check_abort(self) -> bool:
+        count = self.presses()
+        if count >= 1 and not self.notified:
+            self.notified = True
+            self.provider._print_startup_interrupt_notice()
+        return count >= 2
+
+
+class _StopInterruptGuard:
+    """Count SIGINT for one termination interval and track stop notices/aborts."""
+
+    def __init__(self, provider: "CommandProvider", instance_id: str) -> None:
+        self.provider = provider
+        self.instance_id = instance_id
+        self.counter = _SigintCounter()
+        self.notice_printed = False
+        self.aborted = False
+
+    def presses(self) -> int:
+        return self.counter.presses()
+
+    def __enter__(self) -> "_StopInterruptGuard":
+        self.counter.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return self.counter.__exit__(exc_type, exc, tb)
+
+    def check_abort(self) -> bool:
+        count = self.counter.presses()
+        if count >= 1 and not self.notice_printed:
+            self.notice_printed = True
+            self.provider._print_stop_confirmation_notice(self.instance_id)
+        if count >= 2:
+            self.aborted = True
+            return True
+        return False
+
+
+def _join_sentences(*parts: str) -> str:
+    result = ""
+    for raw in parts:
+        sentence = str(raw).strip()
+        if not sentence:
+            continue
+        if not result:
+            result = sentence
+        elif result.endswith((".", "!", "?")):
+            result = f"{result} {sentence}"
+        else:
+            result = f"{result}. {sentence}"
+    return result
+
+
+def _mark_skip_termination(exc: BaseException) -> BaseException:
+    try:
+        setattr(exc, "skip_termination", True)
+    except Exception:
+        pass
+    return exc
 
 
 @dataclass(frozen=True)
@@ -642,7 +736,15 @@ class CommandProvider(ComputeProvider):
             )
         if subcommand == "batch":
             budget = getattr(args, "max_budget_usd", None)
-            if budget is not None and budget > 0 and definition.hourly_cost_usd is None:
+            reuse_requested = bool(
+                getattr(args, "reuse", False) or getattr(args, "instance_id", None)
+            )
+            if (
+                not reuse_requested
+                and budget is not None
+                and budget > 0
+                and definition.hourly_cost_usd is None
+            ):
                 raise ProviderConfigError(
                     f"Command provider '{definition.name}' does not set hourly_cost_usd; "
                     "cannot enforce --max-budget-usd. Set hourly_cost_usd in the definition "
@@ -729,6 +831,8 @@ class CommandProvider(ComputeProvider):
         self._terminate_locks: dict[str, threading.Lock] = {}
         self._terminated_ids: set[str] = set()
         self._termination_failures: dict[str, str] = {}
+        self._interrupted_ids: set[str] = set()
+        self._active_startup_guard: _StartupInterruptGuard | None = None
         self._discarded_ids: set[str] = set()
         self._provision_record_hook: (
             Any  # Callable[[str, Mapping[str, Any]], None] | None
@@ -755,6 +859,33 @@ class CommandProvider(ComputeProvider):
 
     def release_handed_off_instance(self, instance_id: str) -> None:
         self.discard_provisioned_instance(instance_id)
+
+    @contextmanager
+    def command_startup_guard(self) -> Iterator[_StartupInterruptGuard]:
+        active = self._active_startup_guard
+        if active is not None:
+            yield active
+            return
+        counter = _StartupInterruptGuard(self)
+        self._active_startup_guard = counter
+        try:
+            with counter:
+                yield counter
+        finally:
+            self._active_startup_guard = None
+
+    def finish_startup_interrupt_guard(
+        self,
+        instance_id: str,
+        guard: _SigintCounter,
+    ) -> None:
+        presses = guard.presses()
+        if presses <= 0:
+            return
+        if presses >= 2:
+            self.discard_provisioned_instance(instance_id)
+            self._raise_startup_forced_interrupt(instance_id, None)
+        self._cleanup_after_first_interrupt(instance_id)
 
     def secret_env_names(self) -> tuple[str, ...]:
         names = [
@@ -790,8 +921,7 @@ class CommandProvider(ComputeProvider):
         argv: tuple[str, ...] | list[str],
         *,
         timeout: float,
-        interactive_provision: bool = False,
-        interrupt_state: _ProvisionInterruptState | None = None,
+        interrupt_guard: Any = None,
     ) -> _CommandResult:
         env = self._build_control_env()
         try:
@@ -809,12 +939,6 @@ class CommandProvider(ComputeProvider):
                 f"Provider definition '{self._definition.name}': {command} command could not "
                 f"be started ({type(exc).__name__})."
             ) from None
-        except KeyboardInterrupt:
-            if interactive_provision and interrupt_state is not None:
-                if interrupt_state.handle_first():
-                    return _CommandResult(None, "", "", interrupted=True)
-                return _CommandResult(None, "", "", forced_stop=True)
-            raise
 
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
@@ -858,42 +982,34 @@ class CommandProvider(ComputeProvider):
 
         deadline = time.monotonic() + max(0.0, float(timeout))
         timed_out = False
-        forced_stop = False
-        interrupted = False
+        aborted = False
 
-        def _handle_interrupt() -> bool:
-            nonlocal interrupted, forced_stop
-            interrupted = True
-            if interactive_provision and interrupt_state is not None:
-                if interrupt_state.handle_first():
-                    return True
-                forced_stop = True
-                _kill_process_group(proc)
-                return False
-            _kill_process_group(proc)
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                pass
-            raise KeyboardInterrupt
+        def _abort_requested() -> bool:
+            nonlocal aborted
+            if interrupt_guard is not None and interrupt_guard.check_abort():
+                aborted = True
+                return True
+            return False
 
         def _wait_for_process(wait_seconds: float) -> None:
             end_time = time.monotonic() + wait_seconds
             while proc.poll() is None:
+                if _abort_requested():
+                    _kill_process_group(proc)
+                    break
                 remaining_wait = end_time - time.monotonic()
                 if remaining_wait <= 0:
                     _kill_process_group(proc)
                     break
                 try:
-                    proc.wait(timeout=min(0.05, remaining_wait))
+                    proc.wait(timeout=min(INTERRUPT_POLL_SECONDS, remaining_wait))
                 except subprocess.TimeoutExpired:
-                    continue
-                except KeyboardInterrupt:
-                    if not _handle_interrupt():
-                        break
                     continue
 
         while True:
+            if _abort_requested():
+                _kill_process_group(proc)
+                break
             if overflow.is_set():
                 _kill_process_group(proc)
                 break
@@ -904,12 +1020,7 @@ class CommandProvider(ComputeProvider):
                 timed_out = True
                 _kill_process_group(proc)
                 break
-            try:
-                time.sleep(min(0.05, remaining))
-            except KeyboardInterrupt:
-                if not _handle_interrupt():
-                    break
-                continue
+            time.sleep(min(INTERRUPT_POLL_SECONDS, remaining))
 
         if proc.poll() is None:
             _wait_for_process(2.0)
@@ -917,20 +1028,18 @@ class CommandProvider(ComputeProvider):
                 _wait_for_process(1.0)
 
         def _join_readers(grace: float) -> bool:
-            nonlocal interrupted, forced_stop
             end_time = time.monotonic() + grace
             threads = (out_thread, err_thread)
             while any(thread.is_alive() for thread in threads):
+                if _abort_requested():
+                    _kill_process_group(proc)
+                    return False
                 remaining_join = end_time - time.monotonic()
                 if remaining_join <= 0:
                     return False
-                try:
-                    for thread in threads:
-                        if thread.is_alive():
-                            thread.join(timeout=min(0.02, max(0.0, remaining_join)))
-                except KeyboardInterrupt:
-                    if not _handle_interrupt():
-                        return False
+                for thread in threads:
+                    if thread.is_alive():
+                        thread.join(timeout=min(0.02, max(0.0, remaining_join)))
             return True
 
         if not _join_readers(STREAM_DRAIN_GRACE_SECONDS):
@@ -954,8 +1063,8 @@ class CommandProvider(ComputeProvider):
             stderr=stderr_text,
             timed_out=timed_out,
             output_limit_exceeded=output_limit,
-            forced_stop=forced_stop,
-            interrupted=interrupted,
+            forced_stop=aborted,
+            interrupted=aborted,
         )
 
     def _manual_id_guidance(self) -> str:
@@ -983,16 +1092,25 @@ class CommandProvider(ComputeProvider):
             "cloud provider's CLI or console and verify that it is gone."
         )
 
-    def _status_confirmation(self, instance_id: str) -> tuple[bool, str]:
+    def _status_confirmation(
+        self,
+        instance_id: str,
+        *,
+        interrupt_guard: Any = None,
+    ) -> tuple[bool, str]:
         argv = render_instance_argv(self._definition, "status", instance_id=instance_id)
         try:
             result = self._run_control_command(
-                "status", argv, timeout=self._definition.timeout_seconds["status"]
+                "status",
+                argv,
+                timeout=self._definition.timeout_seconds["status"],
+                interrupt_guard=interrupt_guard,
             )
-        except KeyboardInterrupt:
-            raise
         except Exception as exc:
             return False, f"status command failed ({type(exc).__name__})"
+        if interrupt_guard is not None:
+            if getattr(interrupt_guard, "aborted", False) or interrupt_guard.check_abort():
+                return False, "status check was interrupted"
         if result.timed_out or result.output_limit_exceeded:
             return False, "status command timed out or exceeded the output limit"
         if result.returncode != 0:
@@ -1057,6 +1175,7 @@ class CommandProvider(ComputeProvider):
             if (
                 instance_id in self._terminated_ids
                 or instance_id in self._termination_failures
+                or instance_id in self._interrupted_ids
                 or instance_id in self._discarded_ids
             ):
                 return
@@ -1066,12 +1185,16 @@ class CommandProvider(ComputeProvider):
         )
         try:
             self.terminate(instance_id)
+        except KeyboardInterrupt:
+            return
         except Exception as exc:
             detail = str(exc).strip() or type(exc).__name__
-            if instance_id in detail and "manually" in detail.lower():
+            if instance_id in detail and (
+                "manually" in detail.lower() or "commandinfer down" in detail
+            ):
                 message = detail
             else:
-                message = f"{detail}. {self._manual_termination_guidance(instance_id)}"
+                message = _join_sentences(detail, self._manual_termination_guidance(instance_id))
             print(
                 f"[{self._definition.name}] ERROR: automatic termination failed for instance "
                 f"{instance_id}: {message}",
@@ -1085,11 +1208,14 @@ class CommandProvider(ComputeProvider):
                 for instance_id in self._instances
                 if instance_id not in self._terminated_ids
                 and instance_id not in self._termination_failures
+                and instance_id not in self._interrupted_ids
                 and instance_id not in self._discarded_ids
             ]
         for instance_id in active_ids:
             try:
                 self.terminate(instance_id)
+            except KeyboardInterrupt:
+                pass
             except Exception:
                 pass
 
@@ -1193,6 +1319,21 @@ class CommandProvider(ComputeProvider):
             pass
         return exc
 
+    def _print_startup_interrupt_notice(self) -> None:
+        print(
+            f"[{self._definition.name}] Interrupt received; waiting for the provisioning result.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _print_stop_confirmation_notice(self, instance_id: str) -> None:
+        print(
+            f"[{self._definition.name}] Instance {instance_id}: confirming termination; "
+            "press Ctrl+C again to interrupt. 停止を確認しています。もう一度押すと中断します。",
+            file=sys.stderr,
+            flush=True,
+        )
+
     def _provision_info_payload(
         self,
         payload: Mapping[str, Any] | None,
@@ -1265,79 +1406,149 @@ class CommandProvider(ComputeProvider):
         cause: BaseException,
     ) -> BaseException:
         summary = self._post_id_failure_detail(instance_id, cause)
-        unrecorded_note = (
-            f" {self._manual_unrecorded_instance_guidance(instance_id)}"
-            if self._provision_record_hook is None
-            else ""
-        )
         try:
             self.terminate(instance_id)
         except KeyboardInterrupt:
             raise
+        except TerminationError as term_exc:
+            detail = str(term_exc).strip()
+            message = _join_sentences(
+                summary,
+                f"Termination could not be confirmed: {detail}",
+            )
+            return self._annotate_provision_failure(
+                TerminationError(message), instance_id, cleanup_done=False
+            )
         except BaseException as term_exc:
-            message = (
-                f"{summary}. Termination could not be confirmed: {term_exc} "
-                f"{self._manual_termination_guidance(instance_id)}{unrecorded_note}"
+            detail = str(term_exc).strip() or type(term_exc).__name__
+            if "commandinfer down" not in detail and "manually" not in detail.lower():
+                detail = _join_sentences(detail, self._manual_termination_guidance(instance_id))
+            message = _join_sentences(
+                summary,
+                f"Termination could not be confirmed: {detail}",
             )
             return self._annotate_provision_failure(
                 TerminationError(message), instance_id, cleanup_done=False
             )
         self._remove_provision_record(instance_id)
         if self._provision_record_hook is None:
-            summary = f"{summary}. {self._manual_unrecorded_instance_guidance(instance_id)}"
+            summary = _join_sentences(
+                summary,
+                self._manual_unrecorded_instance_guidance(instance_id),
+            )
         return self._annotate_provision_failure(
             ProvisionError(summary), instance_id, cleanup_done=True
         )
 
-    def _cleanup_after_first_interrupt(self, instance_id: str) -> None:
+    def _cleanup_after_first_interrupt(
+        self,
+        instance_id: str,
+        *,
+        record_error: BaseException | None = None,
+    ) -> None:
+        print(
+            f"[{self._definition.name}] Interrupt received; confirming termination of "
+            f"instance {instance_id}.",
+            file=sys.stderr,
+            flush=True,
+        )
+        if record_error is not None:
+            reason = str(record_error).strip() or type(record_error).__name__
+            print(
+                f"[{self._definition.name}] WARNING: failed to record instance "
+                f"{instance_id}: {reason}",
+                file=sys.stderr,
+            )
         try:
             self.terminate(instance_id)
-        except KeyboardInterrupt:
+        except KeyboardInterrupt as exc:
+            _mark_skip_termination(exc)
             raise
-        except BaseException as term_exc:
-            message = (
-                f"Provider definition '{self._definition.name}': provision was interrupted "
-                f"and termination could not be confirmed for instance {instance_id}: "
-                f"{term_exc} {self._manual_termination_guidance(instance_id)}"
-            )
-            raise self._annotate_provision_failure(
-                TerminationError(message), instance_id, cleanup_done=False
-            ) from None
+        except TerminationError as term_exc:
+            print(f"[{self._definition.name}] ERROR: {term_exc}", file=sys.stderr)
+            exc = KeyboardInterrupt()
+            _mark_skip_termination(exc)
+            raise exc from None
+        except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            if "commandinfer down" not in detail and "manually" not in detail.lower():
+                detail = _join_sentences(detail, self._manual_termination_guidance(instance_id))
+            print(f"[{self._definition.name}] ERROR: {detail}", file=sys.stderr)
+            exc = KeyboardInterrupt()
+            _mark_skip_termination(exc)
+            raise exc from None
         self._remove_provision_record(instance_id)
-        raise KeyboardInterrupt
+        exc = KeyboardInterrupt()
+        _mark_skip_termination(exc)
+        raise exc
 
-    def _forced_stop_failure(
+    def _raise_startup_no_id_interrupt(self, *, forced: bool) -> None:
+        reason = "interrupted twice and stopped" if forced else "interrupted"
+        message = _join_sentences(
+            f"Provider definition '{self._definition.name}': provision was {reason} before a "
+            "valid instance_id was returned.",
+            self._manual_id_guidance(),
+        )
+        print(f"[{self._definition.name}] ERROR: {message}", file=sys.stderr, flush=True)
+        exc = KeyboardInterrupt()
+        _mark_skip_termination(exc)
+        raise exc
+
+    def _raise_startup_forced_interrupt(
         self,
-        instance_id: str | None,
+        instance_id: str,
         record_error: BaseException | None,
-    ) -> BaseException:
-        if instance_id is None:
-            return ProvisionError(
-                f"Provider definition '{self._definition.name}': provision was interrupted "
-                "twice and stopped. The instance ID is unknown. "
-                f"{self._manual_id_guidance()}"
-            )
-        if self._provision_record_hook is None:
+    ) -> None:
+        self.discard_provisioned_instance(instance_id)
+        if self._provision_record_hook is None or record_error is not None:
             guidance = self._manual_unrecorded_instance_guidance(instance_id)
         else:
             guidance = self._manual_termination_guidance(instance_id)
-        note = ""
+        fragments = [
+            f"Provider definition '{self._definition.name}': provision was interrupted twice "
+            f"and stopped after creating instance {instance_id}"
+        ]
         if record_error is not None:
-            detail = str(record_error).strip() or type(record_error).__name__
-            note = f" Recording the instance also failed: {detail}."
-        return self._annotate_provision_failure(
-            ProvisionError(
-                f"Provider definition '{self._definition.name}': provision was interrupted "
-                f"twice and stopped after creating instance {instance_id}.{note} {guidance}"
-            ),
-            instance_id,
-            cleanup_done=False,
-        )
+            reason = str(record_error).strip() or type(record_error).__name__
+            fragments.append(f"Recording the instance also failed: {reason}")
+        fragments.append(guidance)
+        message = _join_sentences(*fragments)
+        print(f"[{self._definition.name}] ERROR: {message}", file=sys.stderr, flush=True)
+        exc = KeyboardInterrupt()
+        _mark_skip_termination(exc)
+        raise exc
 
     def provision(
         self,
         gpu_type: str,
         model_config: str,
+        volume_id: str | None = None,
+        vllm_overrides: Mapping[str, Any] | None = None,
+    ) -> InstanceInfo:
+        active_guard = self._active_startup_guard
+        if active_guard is not None:
+            return self._provision_with_guard(
+                active_guard,
+                gpu_type,
+                model_config,
+                volume_id=volume_id,
+                vllm_overrides=vllm_overrides,
+            )
+        with self.command_startup_guard() as guard:
+            return self._provision_with_guard(
+                guard,
+                gpu_type,
+                model_config,
+                volume_id=volume_id,
+                vllm_overrides=vllm_overrides,
+            )
+
+    def _provision_with_guard(
+        self,
+        guard: _SigintCounter,
+        gpu_type: str,
+        model_config: str,
+        *,
         volume_id: str | None = None,
         vllm_overrides: Mapping[str, Any] | None = None,
     ) -> InstanceInfo:
@@ -1366,61 +1577,35 @@ class CommandProvider(ComputeProvider):
             max_runtime_seconds=max_runtime_text,
             vllm_args_json=vllm_args_json,
         )
-        interrupt_state = _ProvisionInterruptState()
         try:
             result = self._run_control_command(
                 "provision",
                 argv,
                 timeout=self._definition.timeout_seconds["provision"],
-                interactive_provision=True,
-                interrupt_state=interrupt_state,
+                interrupt_guard=guard,
             )
         except ProviderError:
             raise
 
-        def _parse_output() -> tuple[Mapping[str, Any] | None, str | None]:
-            line = _last_nonempty_line(result.stdout)
-            payload_value: Mapping[str, Any] | None = None
-            if line:
-                try:
-                    parsed = json.loads(line)
-                    if isinstance(parsed, Mapping):
-                        payload_value = parsed
-                except Exception:
-                    payload_value = None
-            found_id: str | None = None
-            if payload_value is not None:
-                raw_id = payload_value.get("instance_id")
-                if _is_valid_instance_id(raw_id):
-                    found_id = str(raw_id)
-            return payload_value, found_id
-
-        forced_during_parse = False
-        while True:
+        line = _last_nonempty_line(result.stdout)
+        payload: Mapping[str, Any] | None = None
+        if line:
             try:
-                payload, instance_id = _parse_output()
-                break
-            except KeyboardInterrupt:
-                if interrupt_state.handle_first():
-                    continue
-                forced_during_parse = True
-                try:
-                    payload, instance_id = _parse_output()
-                except Exception:
-                    payload, instance_id = None, None
-                break
+                parsed = json.loads(line)
+                if isinstance(parsed, Mapping):
+                    payload = parsed
+            except Exception:
+                payload = None
+        instance_id: str | None = None
+        if payload is not None:
+            raw_id = payload.get("instance_id")
+            if _is_valid_instance_id(raw_id):
+                instance_id = str(raw_id)
 
-        forced = result.forced_stop or forced_during_parse or interrupt_state.stage == "second"
-        interrupted = result.interrupted or interrupt_state.first_seen()
-
+        presses = guard.presses()
         if instance_id is None:
-            if forced:
-                raise self._forced_stop_failure(None, None)
-            if interrupted:
-                raise ProvisionError(
-                    f"Provider definition '{self._definition.name}': provision command was "
-                    f"interrupted and returned no valid instance_id. {self._manual_id_guidance()}"
-                )
+            if presses >= 1:
+                self._raise_startup_no_id_interrupt(forced=presses >= 2)
             failure_kind = "timed out" if result.timed_out else "failed"
             if result.output_limit_exceeded:
                 failure_kind = "exceeded the output limit"
@@ -1432,52 +1617,25 @@ class CommandProvider(ComputeProvider):
             )
 
         record_error: BaseException | None = None
-        while True:
-            try:
-                self._record_provision_instance(
-                    instance_id,
-                    payload,
-                    gpu_type=str(gpu_type),
-                    model_config=str(model_config),
-                    volume_id=volume_id,
-                )
-                break
-            except KeyboardInterrupt:
-                if interrupt_state.handle_first():
-                    continue
-                forced = True
-                try:
-                    self._record_provision_instance(
-                        instance_id,
-                        payload,
-                        gpu_type=str(gpu_type),
-                        model_config=str(model_config),
-                        volume_id=volume_id,
-                    )
-                except KeyboardInterrupt:
-                    pass
-                except BaseException as rec_exc:
-                    if getattr(rec_exc, "skip_termination", False):
-                        self.discard_provisioned_instance(instance_id)
-                        raise
-                    record_error = rec_exc
-                break
-            except BaseException as rec_exc:
-                if getattr(rec_exc, "skip_termination", False):
-                    self.discard_provisioned_instance(instance_id)
-                    raise
-                record_error = rec_exc
-                break
+        try:
+            self._record_provision_instance(
+                instance_id,
+                payload,
+                gpu_type=str(gpu_type),
+                model_config=str(model_config),
+                volume_id=volume_id,
+            )
+        except BaseException as rec_exc:
+            if getattr(rec_exc, "skip_termination", False):
+                self.discard_provisioned_instance(instance_id)
+                raise
+            record_error = rec_exc
 
-        forced = forced or interrupt_state.stage == "second"
-        interrupted = result.interrupted or interrupt_state.first_seen()
-        if forced:
-            raise self._forced_stop_failure(instance_id, record_error)
-
-        if interrupted:
-            if record_error is not None:
-                raise self._cleanup_provision_instance(instance_id, record_error)
-            self._cleanup_after_first_interrupt(instance_id)
+        presses = guard.presses()
+        if presses >= 2:
+            self._raise_startup_forced_interrupt(instance_id, record_error)
+        if presses >= 1:
+            self._cleanup_after_first_interrupt(instance_id, record_error=record_error)
 
         if record_error is not None:
             raise self._cleanup_provision_instance(instance_id, record_error)
@@ -1528,36 +1686,46 @@ class CommandProvider(ComputeProvider):
             )
             return built, rate_info
 
-        while True:
-            try:
-                instance, rate_info = _build_instance()
-                break
-            except KeyboardInterrupt:
-                if interrupt_state.handle_first():
-                    continue
-                forced = True
-                break
-            except ProviderConfigError as exc:
-                raise self._cleanup_provision_instance(
-                    instance_id, ProvisionError(str(exc))
-                ) from None
-            except ProviderError as exc:
-                raise self._cleanup_provision_instance(instance_id, exc) from None
-            except BaseException as exc:
-                raise self._cleanup_provision_instance(instance_id, exc)
+        try:
+            instance, rate_info = _build_instance()
+        except ProviderConfigError as exc:
+            presses = guard.presses()
+            if presses >= 2:
+                self._raise_startup_forced_interrupt(instance_id, record_error)
+            if presses >= 1:
+                self._cleanup_after_first_interrupt(instance_id, record_error=record_error)
+            raise self._cleanup_provision_instance(instance_id, ProvisionError(str(exc))) from None
+        except ProviderError as exc:
+            presses = guard.presses()
+            if presses >= 2:
+                self._raise_startup_forced_interrupt(instance_id, record_error)
+            if presses >= 1:
+                self._cleanup_after_first_interrupt(instance_id, record_error=record_error)
+            raise self._cleanup_provision_instance(instance_id, exc) from None
+        except BaseException as exc:
+            presses = guard.presses()
+            if presses >= 2:
+                self._raise_startup_forced_interrupt(instance_id, record_error)
+            if presses >= 1:
+                self._cleanup_after_first_interrupt(instance_id, record_error=record_error)
+            raise self._cleanup_provision_instance(instance_id, exc)
 
-        forced = forced or interrupt_state.stage == "second"
-        interrupted = result.interrupted or interrupt_state.first_seen()
-        if forced:
-            raise self._forced_stop_failure(instance_id, record_error)
-        if interrupted:
-            self._cleanup_after_first_interrupt(instance_id)
+        presses = guard.presses()
+        if presses >= 2:
+            self._raise_startup_forced_interrupt(instance_id, record_error)
+        if presses >= 1:
+            self._cleanup_after_first_interrupt(instance_id, record_error=record_error)
 
         with self._lock:
             self._instances[instance_id] = instance
             self._created_at[instance_id] = instance.created_at
             self._effective_rates[instance_id] = rate_info["effective"]
             self._arm_deadman_timers(instance_id)
+        presses = guard.presses()
+        if presses >= 2:
+            self._raise_startup_forced_interrupt(instance_id, record_error)
+        if presses >= 1:
+            self._cleanup_after_first_interrupt(instance_id, record_error=record_error)
         return instance
 
     def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
@@ -1669,67 +1837,113 @@ class CommandProvider(ComputeProvider):
                 "localhost, 127.0.0.1, ::1, or host.docker.internal."
             ) from None
 
+    def _raise_stop_interrupted(self, instance_id: str) -> None:
+        guidance = self._manual_termination_guidance(instance_id)
+        message = _join_sentences(
+            f"Provider definition '{self._definition.name}': termination of instance "
+            f"{instance_id} was interrupted",
+            guidance,
+        )
+        print(f"[{self._definition.name}] ERROR: {message}", file=sys.stderr, flush=True)
+        with self._lock:
+            self._instances.pop(instance_id, None)
+            self._created_at.pop(instance_id, None)
+            self._effective_rates.pop(instance_id, None)
+            self._cancel_timers(instance_id)
+            self._interrupted_ids.add(instance_id)
+            self._termination_failures[instance_id] = message
+        exc = KeyboardInterrupt()
+        _mark_skip_termination(exc)
+        raise exc
+
+    def _wait_retry(self, seconds: float, guard: _StopInterruptGuard) -> bool:
+        end_time = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            if guard.check_abort():
+                return True
+            remaining = end_time - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(INTERRUPT_POLL_SECONDS, remaining))
+
     def terminate(self, instance_id: str) -> None:
         validated_id = validate_instance_id(instance_id)
         terminate_lock = self._get_terminate_lock(validated_id)
-        with terminate_lock:
-            with self._lock:
-                if validated_id in self._discarded_ids or validated_id in self._terminated_ids:
-                    return
-                if validated_id in self._termination_failures:
-                    raise TerminationError(self._termination_failures[validated_id])
-                self._cancel_timers(validated_id)
-            argv = render_instance_argv(self._definition, "terminate", instance_id=validated_id)
-            last_reason = "termination was not confirmed"
-            for attempt in range(1, MAX_TERMINATE_ATTEMPTS + 1):
-                try:
-                    self._run_control_command(
-                        "terminate",
-                        argv,
-                        timeout=self._definition.timeout_seconds["terminate"],
-                    )
-                except KeyboardInterrupt:
-                    with self._lock:
-                        self._instances.pop(validated_id, None)
-                        self._created_at.pop(validated_id, None)
-                        self._effective_rates.pop(validated_id, None)
-                        self._cancel_timers(validated_id)
-                    raise
-                except Exception:
-                    pass
-                try:
-                    confirmed, reason = self._status_confirmation(validated_id)
-                except KeyboardInterrupt:
-                    with self._lock:
-                        self._instances.pop(validated_id, None)
-                        self._created_at.pop(validated_id, None)
-                        self._effective_rates.pop(validated_id, None)
-                        self._cancel_timers(validated_id)
-                    raise
-                if confirmed:
-                    with self._lock:
-                        self._instances.pop(validated_id, None)
-                        self._created_at.pop(validated_id, None)
-                        self._effective_rates.pop(validated_id, None)
-                        self._cancel_timers(validated_id)
-                        self._terminated_ids.add(validated_id)
-                        self._termination_failures.pop(validated_id, None)
-                    return
-                last_reason = reason
-                if attempt < MAX_TERMINATE_ATTEMPTS and self._retry_delay_seconds > 0:
-                    time.sleep(self._retry_delay_seconds)
-            message = (
-                f"Provider definition '{self._definition.name}': failed to confirm termination "
-                f"of instance {validated_id} after {MAX_TERMINATE_ATTEMPTS} attempt(s) "
-                f"({last_reason}). {self._manual_termination_guidance(validated_id)}"
-            )
-            with self._lock:
-                self._instances.pop(validated_id, None)
-                self._created_at.pop(validated_id, None)
-                self._effective_rates.pop(validated_id, None)
-                self._cancel_timers(validated_id)
-                self._termination_failures[validated_id] = message
-            raise TerminationError(message)
+        with _StopInterruptGuard(self, validated_id) as guard:
+            lock_acquired = False
+            try:
+                while not terminate_lock.acquire(timeout=INTERRUPT_POLL_SECONDS):
+                    if guard.check_abort():
+                        self._raise_stop_interrupted(validated_id)
+                lock_acquired = True
+                with self._lock:
+                    if validated_id in self._discarded_ids or validated_id in self._terminated_ids:
+                        return
+                    if validated_id in self._interrupted_ids:
+                        exc = KeyboardInterrupt()
+                        _mark_skip_termination(exc)
+                        raise exc
+                    if validated_id in self._termination_failures:
+                        raise TerminationError(self._termination_failures[validated_id])
+                    self._cancel_timers(validated_id)
+                argv = render_instance_argv(self._definition, "terminate", instance_id=validated_id)
+                last_reason = "termination was not confirmed"
+                for attempt in range(1, MAX_TERMINATE_ATTEMPTS + 1):
+                    if guard.check_abort():
+                        self._raise_stop_interrupted(validated_id)
+                    try:
+                        self._run_control_command(
+                            "terminate",
+                            argv,
+                            timeout=self._definition.timeout_seconds["terminate"],
+                            interrupt_guard=guard,
+                        )
+                    except Exception:
+                        pass
+                    if guard.aborted or guard.check_abort():
+                        self._raise_stop_interrupted(validated_id)
+                    try:
+                        confirmed, reason = self._status_confirmation(
+                            validated_id,
+                            interrupt_guard=guard,
+                        )
+                    except Exception:
+                        confirmed, reason = False, "status command failed"
+                    if guard.aborted or guard.check_abort():
+                        self._raise_stop_interrupted(validated_id)
+                    if confirmed:
+                        with self._lock:
+                            self._instances.pop(validated_id, None)
+                            self._created_at.pop(validated_id, None)
+                            self._effective_rates.pop(validated_id, None)
+                            self._cancel_timers(validated_id)
+                            self._terminated_ids.add(validated_id)
+                            self._termination_failures.pop(validated_id, None)
+                            self._interrupted_ids.discard(validated_id)
+                        return
+                    last_reason = reason
+                    if attempt < MAX_TERMINATE_ATTEMPTS:
+                        if self._retry_delay_seconds > 0:
+                            if self._wait_retry(self._retry_delay_seconds, guard):
+                                self._raise_stop_interrupted(validated_id)
+                        elif guard.check_abort():
+                            self._raise_stop_interrupted(validated_id)
+                message = _join_sentences(
+                    f"Provider definition '{self._definition.name}': failed to confirm "
+                    f"termination of instance {validated_id} after "
+                    f"{MAX_TERMINATE_ATTEMPTS} attempt(s) ({last_reason}).",
+                    self._manual_termination_guidance(validated_id),
+                )
+                with self._lock:
+                    self._instances.pop(validated_id, None)
+                    self._created_at.pop(validated_id, None)
+                    self._effective_rates.pop(validated_id, None)
+                    self._cancel_timers(validated_id)
+                    self._termination_failures[validated_id] = message
+                raise TerminationError(message)
+            finally:
+                if lock_acquired:
+                    terminate_lock.release()
 
 
 def command_provider_class(definition: CommandDefinition) -> type[CommandProvider]:
