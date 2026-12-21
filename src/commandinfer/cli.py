@@ -26,13 +26,24 @@ from pathlib import Path
 from typing import Any
 
 from commandinfer import batch
-from commandinfer.providers.base import InstanceInfo, apply_vllm_overrides, load_model_config
-from commandinfer.providers.runpod import RunPodProvider
+from commandinfer.providers.base import (
+    InstanceInfo,
+    ProviderError,
+    apply_vllm_overrides,
+    load_model_config,
+)
+from commandinfer.providers.registry import (
+    DEFAULT_PROVIDER_NAME,
+    UnknownProviderError,
+    available_providers,
+    get_provider_class,
+)
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
 
 DEFAULT_STATE_FILE = Path(".commandinfer") / "instances.json"
 DEFAULT_CONTEXT_RESERVE = 4096
 REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
+_COMMANDS = ("up", "exec", "batch", "status", "down", "bench")
 
 
 def _positive_int(value: str) -> int:
@@ -63,15 +74,6 @@ def _positive_float(value: str) -> float:
     if parsed <= 0:
         raise argparse.ArgumentTypeError(f"value must be a positive number, got {parsed}")
     return parsed
-
-
-def _normalize_cloud_type(value: str) -> str:
-    normalized = value.strip().upper()
-    if normalized not in ("SECURE", "COMMUNITY"):
-        raise argparse.ArgumentTypeError(
-            f"invalid cloud type: {value!r} (choose from 'SECURE', 'COMMUNITY')"
-        )
-    return normalized
 
 
 def _extract_vllm_overrides(args: argparse.Namespace) -> dict[str, int]:
@@ -130,21 +132,102 @@ def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
     return record
 
 
-def _default_provider_factory(
-    *,
-    max_runtime_seconds: float | None,
-    cloud_type: str,
-    vllm_api_key: str | None,
-    idle_timeout_seconds: float | None = None,
-    terminate_on_exit: bool = False,
-) -> RunPodProvider:
-    return RunPodProvider(
-        vllm_api_key=vllm_api_key,
-        cloud_type=cloud_type,
-        max_runtime_seconds=max_runtime_seconds,
-        idle_timeout_seconds=idle_timeout_seconds,
-        terminate_on_exit=terminate_on_exit,
-    )
+def _locate_command(argv: Sequence[str]) -> tuple[str | None, int]:
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--state-file":
+            index += 2
+            continue
+        if token.startswith("--state-file="):
+            index += 1
+            continue
+        if token in ("-h", "--help"):
+            return None, index
+        if token.startswith("-"):
+            index += 1
+            continue
+        if token in _COMMANDS:
+            return token, index
+        return None, index
+    return None, len(argv)
+
+
+def _scan_provider_argument(
+    argv: Sequence[str], start: int, subcommand: str
+) -> tuple[str | None, str | None]:
+    """Read CommandInfer's own --provider without touching delegated/child argv."""
+    if subcommand not in ("up", "exec", "batch", "status", "down"):
+        return None, None
+    values: list[str] = []
+    index = start
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            break
+        if token == "--provider":
+            if index + 1 >= len(argv) or argv[index + 1] == "--" or argv[index + 1].startswith("-"):
+                return None, "argument --provider: expected one argument"
+            values.append(argv[index + 1])
+            index += 2
+            continue
+        if token.startswith("--provider="):
+            values.append(token.split("=", 1)[1])
+            index += 1
+            continue
+        index += 1
+    if len(values) > 1:
+        return None, "--provider must be specified at most once"
+    return (values[0] if values else None), None
+
+
+def _resolve_provider(provider_name: str) -> tuple[str, Any]:
+    key = provider_name.strip()
+    provider_cls = get_provider_class(key)
+    return key, provider_cls
+
+
+def _record_provider_name(record: Mapping[str, Any]) -> str:
+    if "provider" not in record:
+        return DEFAULT_PROVIDER_NAME
+    provider = record.get("provider")
+    if not isinstance(provider, str) or not provider.strip():
+        raise UnknownProviderError(provider)
+    return provider.strip()
+
+
+def _child_record(record: Mapping[str, Any], pod_id: str) -> dict[str, Any]:
+    copied = dict(record)
+    copied.setdefault("instance_id", pod_id)
+    return copied
+
+
+def _create_provider(
+    provider_cls: Any,
+    args: argparse.Namespace,
+    subcommand: str,
+    provider_factory: Callable[..., Any] | None,
+    **common: Any,
+) -> Any:
+    if provider_factory is not None:
+        hook_kwargs = dict(common)
+        hook_kwargs["cloud_type"] = getattr(args, "cloud_type", "SECURE")
+        return provider_factory(**hook_kwargs)
+    from_cli_args = getattr(provider_cls, "from_cli_args", None)
+    if callable(from_cli_args):
+        return from_cli_args(args, **common)
+    if callable(provider_cls):
+        return provider_cls(**common)
+    raise ProviderError(f"Provider for {subcommand!r} cannot be instantiated.")
+
+
+def _endpoint_for_record(provider: Any, provider_cls: Any, record: Mapping[str, Any]) -> str:
+    endpoint_fn = getattr(provider, "endpoint_for_record", None)
+    if not callable(endpoint_fn):
+        endpoint_fn = getattr(provider_cls, "endpoint_for_record", None)
+    if callable(endpoint_fn):
+        return str(endpoint_fn(record))
+    return str(record.get("openai_base_url") or record.get("endpoint_url") or "")
 
 
 def build_exec_env(
@@ -231,7 +314,7 @@ def _estimate_record_cost_usd(record: Mapping[str, Any]) -> float | None:
 
 def cmd_exec(
     args: argparse.Namespace,
-    provider_factory: Callable[..., RunPodProvider],
+    provider_factory: Callable[..., Any] | None,
 ) -> int:
     cmd_argv = list(args.exec_cmd)
     if cmd_argv and cmd_argv[0] == "--":
@@ -265,6 +348,17 @@ def cmd_exec(
                 return 2
             record = next(iter(state.values()))
 
+        record_provider = _record_provider_name(record)
+        get_provider_class(record_provider)
+        explicit_provider = getattr(args, "provider_explicit", None)
+        if explicit_provider is not None and explicit_provider != record_provider:
+            print(
+                f"[exec] ERROR: --provider {explicit_provider!r} conflicts with tracked instance "
+                f"{record.get('instance_id')!r} provider {record_provider!r}.",
+                file=sys.stderr,
+            )
+            return 2
+
         cli_overrides = _extract_vllm_overrides(args)
         config_ref = str(record.get("model_config") or args.config)
         cfg = load_model_config(config_ref)
@@ -293,6 +387,8 @@ def cmd_exec(
                 )
 
     # Normal on-demand mode: provision, run child, report cost to stderr, guarantee Terminate
+    provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
+    provider_cls = get_provider_class(provider_name)
     vllm_overrides = _extract_vllm_overrides(args)
     cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
     hardware_cfg = cfg.get("hardware", {})
@@ -305,10 +401,13 @@ def cmd_exec(
         else int(runtime_cfg.get("startup_timeout_seconds", 240))
     )
 
-    provider = provider_factory(
+    provider = _create_provider(
+        provider_cls,
+        args,
+        "exec",
+        provider_factory,
         max_runtime_seconds=args.max_runtime,
         idle_timeout_seconds=args.idle_timeout,
-        cloud_type=args.cloud_type,
         vllm_api_key=args.vllm_api_key,
         terminate_on_exit=True,
     )
@@ -316,7 +415,7 @@ def cmd_exec(
     managed_kwargs: dict[str, Any] = {
         "gpu_type": gpu_type,
         "model_config": args.config,
-        "volume_id": args.volume_id,
+        "volume_id": getattr(args, "volume_id", None),
         "timeout": timeout,
     }
     if vllm_overrides:
@@ -350,26 +449,17 @@ def cmd_exec(
 
 def cmd_batch(
     args: argparse.Namespace,
-    provider_factory: Callable[..., RunPodProvider],
+    provider_factory: Callable[..., Any] | None,
 ) -> int:
     """Run a fixed-concurrency worker pool of JSONL tasks against an on-demand or reused pod."""
-    effective_volume_id = None if args.no_volume else args.volume_id
+    provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
+    provider_cls = get_provider_class(provider_name)
+    cloud_type = getattr(args, "cloud_type", None)
+    effective_volume_id = (
+        None if getattr(args, "no_volume", False) else getattr(args, "volume_id", None)
+    )
 
     # 1. Pre-flight config validation (before any Pod provisioning -> exit 2)
-    if (
-        not args.reuse
-        and not args.instance_id
-        and args.cloud_type == "COMMUNITY"
-        and effective_volume_id
-    ):
-        print(
-            "[batch] ERROR: --cloud-type COMMUNITY cannot be combined with a RunPod Network Volume "
-            f"(volume_id={effective_volume_id!r}). Pass --no-volume (or unset RUNPOD_VOLUME_ID), "
-            "or use --cloud-type SECURE.",
-            file=sys.stderr,
-        )
-        return 2
-
     resume_mode = args.resume_mode or batch.DEFAULT_RESUME_MODE
     if args.resume_mode is not None and not args.resume:
         print("[batch] ERROR: --resume-mode requires --resume.", file=sys.stderr)
@@ -438,6 +528,17 @@ def cmd_batch(
                 return 2
             record = next(iter(state.values()))
 
+        record_provider = _record_provider_name(record)
+        get_provider_class(record_provider)
+        explicit_provider = getattr(args, "provider_explicit", None)
+        if explicit_provider is not None and explicit_provider != record_provider:
+            print(
+                f"[batch] ERROR: --provider {explicit_provider!r} conflicts with tracked instance "
+                f"{record.get('instance_id')!r} provider {record_provider!r}.",
+                file=sys.stderr,
+            )
+            return 2
+
         cli_overrides = _extract_vllm_overrides(args)
         config_ref = str(record.get("model_config") or args.config)
         try:
@@ -484,7 +585,7 @@ def cmd_batch(
             total_manifest_tasks=len(all_tasks),
             instance_id=str(record.get("instance_id") or ""),
             gpu_type=str(record.get("gpu_type") or ""),
-            cloud_type=args.cloud_type,
+            cloud_type=cloud_type,
         )
         print(
             f"[batch] Reused pod {record['instance_id']} (left running).",
@@ -513,13 +614,17 @@ def cmd_batch(
         args.max_runtime,
         max_budget_usd=args.max_budget_usd,
         gpu_type=gpu_type,
-        cloud_type=args.cloud_type,
+        cloud_type=str(cloud_type or "SECURE"),
+        provider=provider_cls,
     )
 
-    provider = provider_factory(
+    provider = _create_provider(
+        provider_cls,
+        args,
+        "batch",
+        provider_factory,
         max_runtime_seconds=effective_max_runtime,
         idle_timeout_seconds=args.idle_timeout,
-        cloud_type=args.cloud_type,
         vllm_api_key=args.vllm_api_key,
         terminate_on_exit=True,
     )
@@ -566,7 +671,7 @@ def cmd_batch(
             total_manifest_tasks=len(all_tasks),
             instance_id=instance.instance_id,
             gpu_type=instance.gpu_type,
-            cloud_type=args.cloud_type,
+            cloud_type=cloud_type,
         )
         print(
             f"[batch] Terminating pod {instance.instance_id}...",
@@ -578,8 +683,10 @@ def cmd_batch(
 
 def cmd_up(
     args: argparse.Namespace,
-    provider_factory: Callable[..., RunPodProvider],
+    provider_factory: Callable[..., Any] | None,
 ) -> int:
+    provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
+    provider_cls = get_provider_class(provider_name)
     vllm_overrides = _extract_vllm_overrides(args)
     cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
     hardware_cfg = cfg.get("hardware", {})
@@ -592,16 +699,19 @@ def cmd_up(
         else int(runtime_cfg.get("startup_timeout_seconds", 240))
     )
 
-    provider = provider_factory(
+    provider = _create_provider(
+        provider_cls,
+        args,
+        "up",
+        provider_factory,
         max_runtime_seconds=args.max_runtime,
-        cloud_type=args.cloud_type,
         vllm_api_key=args.vllm_api_key,
     )
 
     provision_kwargs: dict[str, Any] = {
         "gpu_type": gpu_type,
         "model_config": args.config,
-        "volume_id": args.volume_id,
+        "volume_id": getattr(args, "volume_id", None),
     }
     if vllm_overrides:
         provision_kwargs["vllm_overrides"] = vllm_overrides
@@ -632,7 +742,29 @@ def cmd_up(
 
     state_file = Path(args.state_file)
     state = load_state(state_file)
+    existing = state.get(instance.instance_id)
+    if existing is not None:
+        try:
+            existing_provider = _record_provider_name(existing)
+        except UnknownProviderError:
+            existing_provider = None
+        if existing_provider != provider_name:
+            try:
+                provider.terminate(instance.instance_id)
+            except Exception as term_exc:
+                print(
+                    f"[up] WARNING: Failed to terminate {instance.instance_id}: {term_exc}",
+                    file=sys.stderr,
+                )
+            print(
+                f"[up] ERROR: Instance '{instance.instance_id}' is already tracked for provider "
+                f"{existing_provider!r}; refusing to overwrite with {provider_name!r}.",
+                file=sys.stderr,
+            )
+            return 2
+
     record = instance_to_record(instance)
+    record["provider"] = provider_name
     if vllm_overrides:
         record["vllm_overrides"] = dict(vllm_overrides)
     state[instance.instance_id] = record
@@ -647,9 +779,24 @@ def cmd_up(
     return 0
 
 
+def _record_provider_plans(
+    target_ids: Sequence[str],
+    state: Mapping[str, Mapping[str, Any]],
+    args: argparse.Namespace,
+) -> list[tuple[str, dict[str, Any], str, Any]]:
+    fallback_provider = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
+    plans: list[tuple[str, dict[str, Any], str, Any]] = []
+    for pod_id in target_ids:
+        record = _child_record(state.get(pod_id, {}), pod_id)
+        provider_name = _record_provider_name(record) if pod_id in state else fallback_provider
+        provider_cls = get_provider_class(provider_name)
+        plans.append((pod_id, record, provider_name, provider_cls))
+    return plans
+
+
 def cmd_status(
     args: argparse.Namespace,
-    provider_factory: Callable[..., RunPodProvider],
+    provider_factory: Callable[..., Any] | None,
 ) -> int:
     state_file = Path(args.state_file)
     state = load_state(state_file)
@@ -664,14 +811,20 @@ def cmd_status(
         print("No tracked instances found.")
         return 0
 
-    provider = provider_factory(
-        max_runtime_seconds=None,
-        cloud_type="SECURE",
-        vllm_api_key=None,
-    )
-
-    for pod_id in target_ids:
-        rec = state.get(pod_id, {})
+    plans = _record_provider_plans(target_ids, state, args)
+    providers: dict[str, Any] = {}
+    for pod_id, rec, provider_name, provider_cls in plans:
+        provider = providers.get(provider_name)
+        if provider is None:
+            provider = _create_provider(
+                provider_cls,
+                args,
+                "status",
+                provider_factory,
+                max_runtime_seconds=None,
+                vllm_api_key=None,
+            )
+            providers[provider_name] = provider
         try:
             cost_usd = provider.get_cost_estimate(pod_id)
             cost_str = f"${cost_usd:.4f}"
@@ -679,7 +832,10 @@ def cmd_status(
             cost_str = f"unavailable ({exc})"
 
         gpu = rec.get("gpu_type", "unknown")
-        url = rec.get("openai_base_url", f"https://{pod_id}-8000.proxy.runpod.net/v1")
+        try:
+            url = _endpoint_for_record(provider, provider_cls, rec)
+        except ProviderError:
+            url = str(rec.get("openai_base_url") or rec.get("endpoint_url") or "")
         print(f"- {pod_id} | gpu={gpu} | est_cost={cost_str} | url={url}")
 
     return 0
@@ -687,7 +843,7 @@ def cmd_status(
 
 def cmd_down(
     args: argparse.Namespace,
-    provider_factory: Callable[..., RunPodProvider],
+    provider_factory: Callable[..., Any] | None,
 ) -> int:
     state_file = Path(args.state_file)
     state = load_state(state_file)
@@ -708,13 +864,20 @@ def cmd_down(
         )
         return 2
 
-    provider = provider_factory(
-        max_runtime_seconds=None,
-        cloud_type="SECURE",
-        vllm_api_key=None,
-    )
-
-    for pod_id in target_ids:
+    plans = _record_provider_plans(target_ids, state, args)
+    providers: dict[str, Any] = {}
+    for pod_id, _rec, provider_name, provider_cls in plans:
+        provider = providers.get(provider_name)
+        if provider is None:
+            provider = _create_provider(
+                provider_cls,
+                args,
+                "down",
+                provider_factory,
+                max_runtime_seconds=None,
+                vllm_api_key=None,
+            )
+            providers[provider_name] = provider
         provider.terminate(pod_id)
         state.pop(pod_id, None)
         print(f"[down] Terminated pod {pod_id}")
@@ -743,7 +906,16 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return int(runner(args.bench_args))
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _add_provider_arguments(
+    provider_cls: Any, parser: argparse.ArgumentParser, subcommand: str
+) -> None:
+    adder = getattr(provider_cls, "add_cli_arguments", None)
+    if callable(adder):
+        adder(parser, subcommand)
+
+
+def build_parser(provider_name: str = DEFAULT_PROVIDER_NAME) -> argparse.ArgumentParser:
+    provider_key, provider_cls = _resolve_provider(provider_name)
     parser = argparse.ArgumentParser(
         prog="commandinfer",
         description="CommandInfer CLI for on-demand cloud GPU inference pods.",
@@ -755,10 +927,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
+    provider_help = (
+        f"Compute provider name (default: {DEFAULT_PROVIDER_NAME}; "
+        f"available: {', '.join(available_providers())})."
+    )
 
     up_parser = subparsers.add_parser(
         "up", help="Provision a GPU pod and wait until /v1/models is ready."
     )
+    up_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    _add_provider_arguments(provider_cls, up_parser, "up")
     up_parser.add_argument(
         "--config",
         default="qwen3.8-27b",
@@ -768,19 +946,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--gpu",
         default=None,
         help="GPU type override (default: hardware.recommended_gpu from config).",
-    )
-    up_parser.add_argument(
-        "--volume-id",
-        default=os.environ.get("RUNPOD_VOLUME_ID"),
-        help="RunPod Network Volume ID to mount at /workspace (or set RUNPOD_VOLUME_ID).",
-    )
-    up_parser.add_argument(
-        "--cloud-type",
-        "--cloud",
-        dest="cloud_type",
-        default="SECURE",
-        type=_normalize_cloud_type,
-        help="RunPod cloud tier: SECURE or COMMUNITY (default: SECURE; SECURE required for Network Volumes).",
     )
     up_parser.add_argument(
         "--timeout",
@@ -818,6 +983,8 @@ def build_parser() -> argparse.ArgumentParser:
         "exec",
         help="Provision (or reuse) a pod, inject COMMANDINFER_* env vars, run a command, and terminate.",
     )
+    exec_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    _add_provider_arguments(provider_cls, exec_parser, "exec")
     exec_parser.add_argument(
         "--config",
         default="qwen3.8-27b",
@@ -827,19 +994,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--gpu",
         default=None,
         help="GPU type override (default: hardware.recommended_gpu from config).",
-    )
-    exec_parser.add_argument(
-        "--volume-id",
-        default=os.environ.get("RUNPOD_VOLUME_ID"),
-        help="RunPod Network Volume ID to mount at /workspace (or set RUNPOD_VOLUME_ID).",
-    )
-    exec_parser.add_argument(
-        "--cloud-type",
-        "--cloud",
-        dest="cloud_type",
-        default="SECURE",
-        type=_normalize_cloud_type,
-        help="RunPod cloud tier: SECURE or COMMUNITY (default: SECURE; SECURE required for Network Volumes).",
     )
     exec_parser.add_argument(
         "--timeout",
@@ -905,6 +1059,8 @@ def build_parser() -> argparse.ArgumentParser:
         "batch",
         help="Run a fixed-concurrency worker pool of JSONL tasks with budget/circuit-breaker guards.",
     )
+    batch_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    _add_provider_arguments(provider_cls, batch_parser, "batch")
     batch_parser.add_argument(
         "--tasks",
         required=True,
@@ -1019,24 +1175,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="GPU type override (default: hardware.recommended_gpu from config).",
     )
     batch_parser.add_argument(
-        "--volume-id",
-        default=os.environ.get("RUNPOD_VOLUME_ID"),
-        help="RunPod Network Volume ID to mount at /workspace (or set RUNPOD_VOLUME_ID).",
-    )
-    batch_parser.add_argument(
-        "--no-volume",
-        action="store_true",
-        help="Explicitly disable Network Volume mounting even if RUNPOD_VOLUME_ID is set (required for COMMUNITY cloud).",
-    )
-    batch_parser.add_argument(
-        "--cloud-type",
-        "--cloud",
-        dest="cloud_type",
-        default="SECURE",
-        type=_normalize_cloud_type,
-        help="RunPod cloud tier: SECURE or COMMUNITY (case-insensitive; default: SECURE).",
-    )
-    batch_parser.add_argument(
         "--timeout",
         type=_positive_int,
         default=None,
@@ -1094,6 +1232,8 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser = subparsers.add_parser(
         "status", help="Show tracked instances and estimated cumulative USD cost."
     )
+    status_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    _add_provider_arguments(provider_cls, status_parser, "status")
     status_parser.add_argument(
         "instance_id",
         nargs="?",
@@ -1104,6 +1244,8 @@ def build_parser() -> argparse.ArgumentParser:
     down_parser = subparsers.add_parser(
         "down", help="Permanently terminate a pod (never stops/pauses)."
     )
+    down_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    _add_provider_arguments(provider_cls, down_parser, "down")
     down_parser.add_argument(
         "instance_id",
         nargs="?",
@@ -1133,28 +1275,61 @@ def build_parser() -> argparse.ArgumentParser:
 def main(
     argv: Sequence[str] | None = None,
     *,
-    provider_factory: Callable[..., RunPodProvider] = _default_provider_factory,
+    provider_factory: Callable[..., Any] | None = None,
 ) -> int:
-    parser = build_parser()
-    args, unknown = parser.parse_known_args(argv)
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    subcommand, subcommand_index = _locate_command(argv_list)
+    if subcommand == "bench":
+        return cmd_bench(argparse.Namespace(bench_args=argv_list[subcommand_index + 1 :]))
 
-    if args.command == "bench":
-        args.bench_args = [*unknown, *args.bench_args]
-        return cmd_bench(args)
+    explicit_provider: str | None = None
+    provider_error: str | None = None
+    if subcommand is not None:
+        explicit_provider, provider_error = _scan_provider_argument(
+            argv_list, subcommand_index + 1, subcommand
+        )
+    if provider_error is not None:
+        print(f"[{subcommand or 'command'}] ERROR: {provider_error}", file=sys.stderr)
+        return 2
+
+    requested_provider = explicit_provider or DEFAULT_PROVIDER_NAME
+    try:
+        provider_key, provider_cls = _resolve_provider(requested_provider)
+    except UnknownProviderError as exc:
+        print(f"[{subcommand or 'command'}] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    parser = build_parser(provider_key)
+    args, unknown = parser.parse_known_args(argv_list)
 
     if unknown:
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
 
-    if args.command == "up":
-        return cmd_up(args, provider_factory)
-    if args.command == "exec":
-        return cmd_exec(args, provider_factory)
-    if args.command == "batch":
-        return cmd_batch(args, provider_factory)
-    if args.command == "status":
-        return cmd_status(args, provider_factory)
-    if args.command == "down":
-        return cmd_down(args, provider_factory)
+    if subcommand in ("up", "exec", "batch", "status", "down"):
+        args.provider = provider_key
+        args.provider_explicit = provider_key if explicit_provider is not None else None
+        validator = getattr(provider_cls, "validate_cli_args", None)
+        if callable(validator):
+            try:
+                validator(args, args.command)
+            except ValueError as exc:
+                print(f"[{args.command}] ERROR: {exc}", file=sys.stderr)
+                return 2
+
+    try:
+        if args.command == "up":
+            return cmd_up(args, provider_factory)
+        if args.command == "exec":
+            return cmd_exec(args, provider_factory)
+        if args.command == "batch":
+            return cmd_batch(args, provider_factory)
+        if args.command == "status":
+            return cmd_status(args, provider_factory)
+        if args.command == "down":
+            return cmd_down(args, provider_factory)
+    except UnknownProviderError as exc:
+        print(f"[{args.command}] ERROR: {exc}", file=sys.stderr)
+        return 2
 
     parser.error(f"Unknown command: {args.command}")
     return 2

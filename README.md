@@ -67,6 +67,7 @@ CommandInfer/
 │   ├── download_models.py              # Network Volume へのモデル事前ダウンロード（python -m commandinfer.download_models）
 │   ├── providers/                      # クラウド別ライフサイクル制御（ComputeProvider 実装）
 │   │   ├── base.py                     # ComputeProvider 共通インターフェース・YAML 設定ローダ・vLLM 引数ビルダー
+│   │   ├── registry.py                 # プロバイダ登録・名前解決（--provider の選択先）
 │   │   └── runpod.py                   # RunPod GraphQL API 実装（デッドマンズスイッチ付き）
 │   ├── benchmarks/
 │   │   └── eval_throughput.py          # 高並列スループット・APC ヒット率・コスト計測（commandinfer bench）
@@ -135,7 +136,7 @@ pipx install commandinfer
 
 ### 環境変数
 
-RunPod を利用する場合は以下の環境変数を設定してください。
+RunPod（既定プロバイダ `runpod`）を利用する場合は以下の環境変数を設定してください。
 
 ```bash
 export RUNPOD_API_KEY="your-runpod-api-key"       # 必須: RunPod API キー
@@ -183,6 +184,8 @@ python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8 --dry-run
 | `commandinfer status` | 追跡中 Pod の GPU 種別・推定累積コスト・OpenAI 互換 URL を表示 |
 | `commandinfer down` | 指定した Pod（1 台のみ追跡中なら ID 省略可、または `--all` で全件）を永久 Terminate（Stop しない）して状態から削除 |
 | `commandinfer bench` | `commandinfer.benchmarks.eval_throughput`（`src/commandinfer/benchmarks/eval_throughput.py`）による高並列スループット・APC ヒット率・コストベンチマークを実行 |
+
+実行環境はプロバイダ登録制（`src/commandinfer/providers/registry.py`）で、既定は `runpod` です。`up`・`exec`・`batch`・`status`・`down` は `--provider <name>` で実行環境を選択でき、`bench` は `eval_throughput.py` 側で同じく `--provider` を受け付けます（未知の名前は候補一覧つきで終了コード 2）。状態ファイルには各レコードの `provider` を保存し、`status` / `down` はレコードごとにそのプロバイダで処理します（`provider` を持たない旧形式のレコードは `runpod` として扱います）。
 
 ### CLI ワンショット実行（`commandinfer exec`・推奨）
 

@@ -54,6 +54,12 @@ def test_runpod_user_agent_uses_package_version() -> None:
     assert runpod.DEFAULT_USER_AGENT == f"CommandInfer/{_pyproject_version()}"
 
 
+def test_default_user_agent_lives_at_package_root() -> None:
+    expected = f"CommandInfer/{_pyproject_version()}"
+    assert commandinfer.DEFAULT_USER_AGENT == expected
+    assert runpod.DEFAULT_USER_AGENT == commandinfer.DEFAULT_USER_AGENT
+
+
 def test_proxy_default_user_agent_has_no_version() -> None:
     assert vllm_proxy.DEFAULT_USER_AGENT == "CommandInfer"
 
@@ -214,6 +220,7 @@ def test_wheel_contents(wheel_path: Path) -> None:
         "commandinfer/batch.py",
         "commandinfer/vllm_proxy.py",
         "commandinfer/download_models.py",
+        "commandinfer/providers/registry.py",
         "commandinfer/providers/runpod.py",
         "commandinfer/benchmarks/eval_throughput.py",
         "commandinfer/configs/__init__.py",

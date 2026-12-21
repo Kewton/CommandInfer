@@ -145,6 +145,22 @@ def test_cloud_specific_default_hourly_rates_and_budget_cap() -> None:
         == 600
     )
 
+    class _CustomRateProvider:
+        @classmethod
+        def hourly_rate(cls, gpu_type: str, **options: Any) -> float:
+            return 10.0
+
+    assert (
+        batch.compute_effective_max_runtime(
+            3600,
+            max_budget_usd=1.0,
+            gpu_type="any",
+            cloud_type="SECURE",
+            provider=_CustomRateProvider,
+        )
+        == 660
+    )
+
 
 def test_batch_rejects_invalid_task_schemas_with_exit_2_without_provisioning(
     tmp_path: Path,

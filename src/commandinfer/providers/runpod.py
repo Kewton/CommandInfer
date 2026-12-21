@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import atexit
 import logging
 import os
@@ -16,19 +17,22 @@ from typing import Any
 
 import httpx
 
-from commandinfer import __version__
+from commandinfer import DEFAULT_USER_AGENT
 from commandinfer.providers.base import (
     AuthenticationError,
     ComputeProvider,
     HealthCheckTimeoutError,
     InstanceInfo,
     InstanceStatus,
+    ProviderCapabilities,
+    ProviderConfigError,
     ProviderError,
     ProvisionError,
     TerminationError,
     apply_vllm_overrides,
     build_vllm_args,
     load_model_config,
+    normalize_openai_base_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,7 +41,6 @@ RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
 RUNPOD_REST_API_URL = "https://rest.runpod.io/v1"
 RUNPOD_PROXY_URL_TEMPLATE = "https://{pod_id}-{port}.proxy.runpod.net"
 
-DEFAULT_USER_AGENT = f"CommandInfer/{__version__}"
 DEFAULT_MAX_HEALTH_AUTH_ERRORS = 3
 DEFAULT_COST_CACHE_TTL_SECONDS = 60.0
 DEFAULT_GRAPHQL_MAX_RETRIES = 2
@@ -150,6 +153,16 @@ def build_proxy_url(pod_id: str, port: int = 8000) -> str:
     return RUNPOD_PROXY_URL_TEMPLATE.format(pod_id=pod_id, port=port)
 
 
+def normalize_cloud_type(value: str) -> str:
+    """Parse and normalize a RunPod cloud tier name for argparse."""
+    normalized = value.strip().upper()
+    if normalized not in ("SECURE", "COMMUNITY"):
+        raise argparse.ArgumentTypeError(
+            f"invalid cloud type: {value!r} (choose from 'SECURE', 'COMMUNITY')"
+        )
+    return normalized
+
+
 class RunPodProvider(ComputeProvider):
     """RunPod GPU compute provider using the RunPod GraphQL API.
 
@@ -159,6 +172,100 @@ class RunPodProvider(ComputeProvider):
       ``idle_timeout_seconds`` that automatically terminates pods if forgotten.
     - Optionally terminates any still-active pods when the Python process exits.
     """
+
+    name = "runpod"
+    capabilities = ProviderCapabilities(
+        billing=True,
+        watchdog=True,
+        volumes=True,
+        managed_lifecycle=True,
+        default_concurrency=16,
+    )
+
+    @classmethod
+    def add_cli_arguments(cls, parser: argparse.ArgumentParser, subcommand: str) -> None:
+        """Register RunPod-specific CLI arguments for ``subcommand``."""
+        if subcommand == "bench":
+            parser.add_argument(
+                "--volume-id",
+                default=os.environ.get("RUNPOD_VOLUME_ID"),
+                help="RunPod Network Volume ID for --provision (or set RUNPOD_VOLUME_ID).",
+            )
+            return
+        if subcommand in ("up", "exec"):
+            parser.add_argument(
+                "--volume-id",
+                default=os.environ.get("RUNPOD_VOLUME_ID"),
+                help="RunPod Network Volume ID to mount at /workspace (or set RUNPOD_VOLUME_ID).",
+            )
+            parser.add_argument(
+                "--cloud-type",
+                "--cloud",
+                dest="cloud_type",
+                default="SECURE",
+                type=normalize_cloud_type,
+                help="RunPod cloud tier: SECURE or COMMUNITY (default: SECURE; SECURE required for Network Volumes).",
+            )
+            return
+        if subcommand == "batch":
+            parser.add_argument(
+                "--volume-id",
+                default=os.environ.get("RUNPOD_VOLUME_ID"),
+                help="RunPod Network Volume ID to mount at /workspace (or set RUNPOD_VOLUME_ID).",
+            )
+            parser.add_argument(
+                "--no-volume",
+                action="store_true",
+                help="Explicitly disable Network Volume mounting even if RUNPOD_VOLUME_ID is set (required for COMMUNITY cloud).",
+            )
+            parser.add_argument(
+                "--cloud-type",
+                "--cloud",
+                dest="cloud_type",
+                default="SECURE",
+                type=normalize_cloud_type,
+                help="RunPod cloud tier: SECURE or COMMUNITY (case-insensitive; default: SECURE).",
+            )
+
+    @classmethod
+    def validate_cli_args(cls, args: argparse.Namespace, subcommand: str) -> None:
+        """Reject COMMUNITY cloud combined with a Network Volume before provisioning."""
+        if subcommand != "batch":
+            return
+        if getattr(args, "reuse", False) or getattr(args, "instance_id", None):
+            return
+        effective_volume_id = (
+            None if getattr(args, "no_volume", False) else getattr(args, "volume_id", None)
+        )
+        if getattr(args, "cloud_type", "SECURE") == "COMMUNITY" and effective_volume_id:
+            raise ProviderConfigError(
+                "--cloud-type COMMUNITY cannot be combined with a RunPod Network Volume "
+                f"(volume_id={effective_volume_id!r}). Pass --no-volume "
+                "(or unset RUNPOD_VOLUME_ID), or use --cloud-type SECURE."
+            )
+
+    @classmethod
+    def from_cli_args(cls, args: argparse.Namespace, **common: Any) -> RunPodProvider:
+        """Create a RunPod provider from parsed CLI args and shared options."""
+        kwargs = dict(common)
+        kwargs.setdefault("cloud_type", getattr(args, "cloud_type", "SECURE"))
+        return cls(**kwargs)
+
+    @classmethod
+    def endpoint_for_record(cls, record: Mapping[str, Any]) -> str:
+        """Return the OpenAI base URL for a saved RunPod state record."""
+        raw_url = record.get("openai_base_url") or record.get("endpoint_url")
+        if raw_url:
+            return normalize_openai_base_url(str(raw_url))
+        instance_id = record.get("instance_id")
+        if not instance_id:
+            raise ProviderError("RunPod record is missing an endpoint URL or instance ID.")
+        return normalize_openai_base_url(build_proxy_url(str(instance_id), port=8000))
+
+    @classmethod
+    def hourly_rate(cls, gpu_type: str, **options: Any) -> float:
+        """Return the default RunPod hourly USD rate for a GPU type and cloud tier."""
+        return get_default_hourly_rate(gpu_type, str(options.get("cloud_type") or "SECURE"))
 
     def __init__(
         self,

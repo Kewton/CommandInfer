@@ -30,7 +30,9 @@ from typing import Any
 
 import httpx
 
-from commandinfer.providers.runpod import DEFAULT_USER_AGENT, get_default_hourly_rate
+from commandinfer import DEFAULT_USER_AGENT
+from commandinfer.providers.base import ComputeProvider
+from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, get_provider_class
 from commandinfer.vllm_proxy import (
     DEFAULT_PROXY_IMAGE,
     PROXY_PLACEHOLDER_API_KEY,
@@ -487,12 +489,19 @@ def compute_effective_max_runtime(
     max_budget_usd: float | None,
     gpu_type: str,
     cloud_type: str,
+    provider: type[ComputeProvider] | ComputeProvider | str | None = None,
 ) -> int | None:
     """Cap container-side MAX_RUNTIME_SECONDS using --max-budget-usd and cloud-tier hourly rate."""
     if max_budget_usd is None or max_budget_usd <= 0:
         return max_runtime
 
-    hourly_rate = get_default_hourly_rate(gpu_type, cloud_type)
+    if provider is None:
+        rate_source = get_provider_class(DEFAULT_PROVIDER_NAME)
+    elif isinstance(provider, str):
+        rate_source = get_provider_class(provider)
+    else:
+        rate_source = provider
+    hourly_rate = rate_source.hourly_rate(gpu_type, cloud_type=cloud_type)
     if hourly_rate <= 0:
         return max_runtime
 

@@ -575,6 +575,56 @@ def test_cli_up_and_exec_vllm_overrides_docker_args_and_context_budget(
     assert exec_data["model"] == "qwen3.8-27b-nvfp4"
 
 
+def test_cli_exec_does_not_consume_provider_in_child_argv(tmp_path: Path) -> None:
+    import json
+
+    import sys as _sys
+
+    out_json = tmp_path / "child_args.json"
+    fake = FakeRunPodProvider(cost_usd=0.0)
+    child_script = f"import json, sys; open({str(out_json)!r}, 'w').write(json.dumps(sys.argv[1:]))"
+    rc = cli.main(
+        [
+            "exec",
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            _sys.executable,
+            "-c",
+            child_script,
+            "--provider",
+            "unknown",
+            "--provider=fake",
+            "--provider",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert json.loads(out_json.read_text(encoding="utf-8")) == [
+        "--provider",
+        "unknown",
+        "--provider=fake",
+        "--provider",
+    ]
+    assert fake.terminated_ids == ["pod_cli_123"]
+
+
+def test_cli_provider_equals_syntax_selects_provider(tmp_path: Path) -> None:
+    state_file = tmp_path / "instances.json"
+    fake = FakeRunPodProvider()
+    rc = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "up",
+            "--provider=runpod",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert cli.load_state(state_file)["pod_cli_123"]["provider"] == "runpod"
+
+
 def test_cli_accepts_max_runtime_seconds_alias_on_up_and_exec() -> None:
     parser = cli.build_parser()
     up_args = parser.parse_args(
