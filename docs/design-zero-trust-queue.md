@@ -261,7 +261,7 @@ The other connection settings are applied outside a transaction and verified:
 `synchronous = FULL`, `foreign_keys = ON`, and the WAL setting (a `:memory:`
 database reports `memory`, which is allowed).
 
-## 4. Destination data policy
+## 4. Destination data policy (Planned)
 
 Every outbound destination is classified, and the classification is recorded on
 the job and snapshotted on the attempt.
@@ -284,7 +284,7 @@ policy version and who approved it. The file is validated against the job's
 `running`. Secrets are referenced by environment or secret name, never written
 into the registry or the queue. A raw key must not appear in any queue column.
 
-## 5. Billing safety
+## 5. Billing safety (Planned)
 
 Billing safety is a set of guarantees, not a best effort. A change that touches
 these guarantees must name the tests that prove they still hold.
@@ -383,34 +383,32 @@ behaviour is unchanged.
 
 The retry decision is a pure function of the assembled result, the job's
 `allow_empty_patch` setting, the attempt count, the attempt limit and whether a
-`verify_cmd` was configured. A blank `verify_cmd` is treated as absent. The rule
-order is: measured anomalies, the `wall_clock` stop, the independent Verify
-result, the empty patch, then the non-empty patch. The first matching rule
-decides.
+`verify_cmd` was configured. A blank `verify_cmd` is treated as absent. The rows
+below are evaluated top to bottom; the first match decides.
 
 Anomalies fail with no retry and come from measured values only: a safety
 violation, a diff extraction error, a deadline, an interrupt, a configuration
 error, an OOM, an exit code other than 0 or 1. `stop_class` is self-reported, so
-it is used only for `wall_clock` (no retry: an empty patch fails, a non-empty
-patch is `review_ready`) and for `budget` in the `unverified_turn_limit` retry.
+it is used only to forbid a retry on `wall_clock` and to require `budget` for the
+`unverified_turn_limit` retry.
 
 | Condition | Target status | Retry |
 | --- | --- | --- |
 | Safety violation, extraction error, deadline, interrupt, config error, OOM | failed | no |
 | Exit code other than 0 or 1 | failed | no |
-| `wall_clock` stop, empty patch | failed | no |
-| `wall_clock` stop, non-empty patch | review_ready | no |
 | Independent Verify could not start | failed | no |
 | Independent Verify executed and failed | failed | no |
-| Verify passed, agent exit 0, non-empty patch with hash and safety, non-blank `verify_cmd`, Verify exit 0 | verified_ready | no |
-| Verify passed but agent exit is 1 | review_ready | no |
-| Verify passed, empty patch | failed | no |
+| Verify passed, empty patch, `allow_empty_patch = 1`, exit 0, at least one inference success | review_ready | no |
+| Verify passed, empty patch, otherwise | failed | no |
 | Verify passed, `inference_requests = 0` | failed | no |
+| Verify passed, agent exit 0, non-empty patch with hash and safety, non-blank `verify_cmd`, Verify exit 0 | verified_ready | no |
+| Verify passed, otherwise (for example agent exit 1) | review_ready | no |
 | Empty patch, `allow_empty_patch = 1`, exit 0, at least one inference success | review_ready | no |
 | Empty patch, `allow_empty_patch = 1`, anything else | failed | no |
-| Empty patch, extraction ok, `inference_requests > 0`, attempts remain | retry_pending (`empty_patch`) | yes |
 | Empty patch, `inference_requests` is 0 or NULL | failed | no |
 | Empty patch, attempt limit reached | failed | no |
+| Empty patch, `wall_clock` stop | failed | no |
+| Empty patch, extraction ok, `inference_requests > 0`, attempts remain | retry_pending (`empty_patch`) | yes |
 | Non-empty patch, `inference_requests = 0` | failed | no |
 | Non-empty patch, no `verify_cmd`, statistics unfinalized (`NULL`) | review_ready | no |
 | Non-empty patch, no `verify_cmd`, agent history unknown | review_ready | no |
@@ -427,7 +425,7 @@ count never retries, so a retry cannot loop on a broken upstream. The QueueStore
 not this decision, checks that the independent Verify used the same base
 revision and image as the attempt.
 
-## 8. Docker multi-layer isolation
+## 8. Docker multi-layer isolation (Planned)
 
 Docker isolation is layered so that one failed layer does not silently expose
 the network.
@@ -450,8 +448,8 @@ the network.
   network and cannot see the agent's runtime state. A Verify that cannot start
   is a failure, not a pass.
 
-The isolation audit reads proxy refusals and upstream errors as evidence of
-isolation; a command exit status of 0 is never proof of a connection.
+The isolation audit reads proxy refusals and upstream errors as evidence; a
+command exit status of 0 is never proof of a connection.
 
 ## 9. Multi-harness AgentAdapter
 
@@ -474,7 +472,7 @@ result     = adapter.normalize_result(report, measured=measurements)
 Phase 0 ships no real harness. A concrete adapter arrives with its harness and
 implements the same two methods.
 
-## 10. SWE-bench zero-leakage integration
+## 10. SWE-bench zero-leakage integration (Planned)
 
 The evaluation pipeline stays zero-leakage. The queue and the runner may carry
 a task identifier, the base revision and the problem statement, but never a gold
@@ -483,7 +481,7 @@ patches and repository files only. Nobody working on an Issue looks up the
 upstream fix, the gold data or the history of an evaluated repository to make a
 result better.
 
-## 11. AttachedContainerRunner: strict and proxy_only
+## 11. AttachedContainerRunner: strict and proxy_only (Planned)
 
 An attached container is a target the queue does not create. It is reached
 through a runner with two policies.
@@ -502,7 +500,7 @@ through a runner with two policies.
 Both policies snapshot `isolation_level` on the attempt, so an audit can tell
 which policy ran.
 
-## 12. Extension plan
+## 12. Extension plan (Planned)
 
 The contracts are shaped so later backends do not change the queue semantics.
 

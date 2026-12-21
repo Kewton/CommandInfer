@@ -22,7 +22,7 @@ or a provider.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +30,7 @@ RESULT_SCHEMA_VERSION = "1.0"
 MAX_RESULT_BYTES = 1024 * 1024
 MAX_SUMMARY_BYTES = 64 * 1024
 MAX_NOTES = 100
+MAX_JSON_DEPTH = 64
 
 STOP_CLASSES = (
     "completed",
@@ -139,15 +140,13 @@ def parse_agent_report(payload: Mapping[str, Any]) -> AgentReport:
     summary = payload.get("summary", "")
     if not isinstance(summary, str):
         raise ResultContractError("summary must be a string")
-    if len(summary.encode("utf-8")) > MAX_SUMMARY_BYTES:
-        raise ResultContractError(f"summary exceeds {MAX_SUMMARY_BYTES} bytes")
+    _validate_summary(summary)
     notes_raw = payload.get("notes", ())
     if not isinstance(notes_raw, (list, tuple)) or any(
         not isinstance(note, str) for note in notes_raw
     ):
         raise ResultContractError("notes must be a list of strings")
-    if len(notes_raw) > MAX_NOTES:
-        raise ResultContractError(f"notes exceeds {MAX_NOTES} items")
+    _validate_notes(notes_raw)
     return AgentReport(
         schema_version=version,
         stop_reason=stop_reason,
@@ -280,9 +279,11 @@ class AgentResult:
         }
 
     def to_json(self) -> str:
+        _validate_summary(self.summary)
+        _validate_notes(self.notes)
         try:
             return json.dumps(self.to_dict(), sort_keys=True, allow_nan=False)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ResultContractError(f"result.json cannot be serialized: {exc}") from exc
 
 
@@ -298,6 +299,8 @@ def build_result(report: AgentReport, measured: MeasuredOutcome) -> AgentResult:
         raise ResultContractError(
             f"Agent report must carry schema_version {RESULT_SCHEMA_VERSION!r}"
         )
+    _validate_summary(report.summary)
+    _validate_notes(report.notes)
     return AgentResult(
         schema_version=RESULT_SCHEMA_VERSION,
         stop_reason=report.stop_reason,
@@ -317,14 +320,17 @@ def parse_result_json(text: str) -> AgentResult:
     """
     if not isinstance(text, str):
         raise ResultContractError("result.json must be text")
-    if len(text.encode("utf-8")) > MAX_RESULT_BYTES:
+    if _utf8_len(text, "result.json") > MAX_RESULT_BYTES:
         raise ResultContractError(f"result.json exceeds {MAX_RESULT_BYTES} bytes (1 MiB)")
     try:
         payload = json.loads(text, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise ResultContractError(f"result.json is not valid JSON: {exc}") from exc
+    except RecursionError as exc:
+        raise ResultContractError("result.json is nested too deeply") from exc
     if not isinstance(payload, Mapping):
         raise ResultContractError("result.json must be a JSON object")
+    _check_depth(payload)
     _reject_unknown(payload, _RESULT_KEYS, "result.json")
     version = payload.get("schema_version")
     if not isinstance(version, str) or version != RESULT_SCHEMA_VERSION:
@@ -343,11 +349,13 @@ def parse_result_json(text: str) -> AgentResult:
     summary = payload.get("summary", "")
     if not isinstance(summary, str):
         raise ResultContractError("summary must be a string")
+    _validate_summary(summary)
     notes_raw = payload.get("notes", ())
     if not isinstance(notes_raw, (list, tuple)) or any(
         not isinstance(note, str) for note in notes_raw
     ):
         raise ResultContractError("notes must be a list of strings")
+    _validate_notes(notes_raw)
     measured_raw = payload.get("trusted")
     if not isinstance(measured_raw, Mapping):
         raise ResultContractError("trusted must be a JSON object")
@@ -416,11 +424,12 @@ def decide_attempt(
 ) -> AttemptDecision:
     """Apply the Selective Retry table to one assembled attempt.
 
-    The rule order is: measured anomalies, the ``wall_clock`` stop, the
-    independent verify result, the empty patch, then the non-empty patch.  The
-    first matching rule decides, and only ``empty_patch`` and
-    ``unverified_turn_limit`` ask for a retry.  A blank ``verify_cmd`` means no
-    verify was configured.
+    The rule order is: measured anomalies, the independent verify result, the
+    empty patch, then the non-empty patch.  The first matching rule decides, and
+    only ``empty_patch`` and ``unverified_turn_limit`` ask for a retry.  A blank
+    ``verify_cmd`` means no verify was configured.  A ``wall_clock`` stop only
+    forbids a retry; it does not change how the verify result or the patch is
+    classified.
 
     The QueueStore, not this function, checks that the independent Verify used
     the same base revision and image as the attempt; here only the measured
@@ -452,11 +461,6 @@ def decide_attempt(
     if measured.exit_code not in (0, 1):
         return AttemptDecision("failed")
 
-    if result.stop_class == "wall_clock":
-        if measured.patch_bytes == 0:
-            return AttemptDecision("failed")
-        return AttemptDecision("review_ready")
-
     if measured.verify_start_failed:
         return AttemptDecision("failed")
     if measured.verify_executed is True and measured.verify_passed is False:
@@ -480,7 +484,7 @@ def decide_attempt(
         return _empty_patch_decision(
             measured,
             allow_empty_patch=allow_empty_patch,
-            retry_allowed=True,
+            retry_allowed=result.stop_class != "wall_clock",
             attempt_count=attempt_count,
             max_attempts=max_attempts,
         )
@@ -554,6 +558,37 @@ def _retry(reason: str) -> AttemptDecision:
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _utf8_len(text: str, label: str) -> int:
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ResultContractError(f"{label} is not valid UTF-8: {exc}") from exc
+
+
+def _check_depth(value: Any, limit: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > limit:
+            raise ResultContractError("result.json is nested too deeply")
+        if isinstance(current, Mapping):
+            stack.extend((child, depth + 1) for child in current.values())
+        elif isinstance(current, (list, tuple)):
+            stack.extend((child, depth + 1) for child in current)
+
+
+def _validate_summary(summary: str) -> None:
+    if _utf8_len(summary, "summary") > MAX_SUMMARY_BYTES:
+        raise ResultContractError(f"summary exceeds {MAX_SUMMARY_BYTES} bytes")
+
+
+def _validate_notes(notes: Sequence[str]) -> None:
+    if len(notes) > MAX_NOTES:
+        raise ResultContractError(f"notes exceeds {MAX_NOTES} items")
+    for index, note in enumerate(notes):
+        _utf8_len(note, f"notes[{index}]")
 
 
 def _require_optional_bool(value: Any, name: str) -> None:

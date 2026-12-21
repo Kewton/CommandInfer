@@ -174,6 +174,23 @@ def test_initialize_schema_rolls_back_a_failed_creation(
         connection.close()
 
 
+def test_initialize_schema_rolls_back_on_autocommit_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "autocommit-fail.db"
+    connection = sqlite3.connect(database, autocommit=True)
+    original = schema.ddl_statements()
+    monkeypatch.setattr(schema, "ddl_statements", lambda: (original[0], "CREATE TABLE broken ("))
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            schema.initialize_schema(connection)
+        assert _tables(connection) == set()
+        assert connection.in_transaction is False
+    finally:
+        connection.close()
+
+
 def test_initialize_schema_rejects_a_missing_version_row(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM schema_meta")
     conn.commit()
@@ -228,6 +245,56 @@ def test_concurrent_initialization_from_two_processes(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Added columns and defaults
 # ---------------------------------------------------------------------------
+
+
+def test_initialize_schema_with_autocommit_connection(tmp_path: Path) -> None:
+    database = tmp_path / "autocommit.db"
+    connection = sqlite3.connect(database, autocommit=True)
+    try:
+        applied = schema.initialize_schema(connection)
+        assert applied["journal_mode"] == "wal"
+        assert _tables(connection) == set(schema.TABLE_NAMES)
+        assert connection.in_transaction is False
+    finally:
+        connection.close()
+
+
+def test_refused_foreign_database_keeps_journal_mode_and_content(tmp_path: Path) -> None:
+    database = tmp_path / "foreign.db"
+    connection = sqlite3.connect(database)
+    connection.execute("CREATE TABLE other_app (x INTEGER)")
+    connection.execute("INSERT INTO other_app VALUES (7)")
+    connection.commit()
+    before_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+    before_bytes = database.read_bytes()
+    try:
+        with pytest.raises(schema.SchemaInitializationError, match="other application"):
+            schema.initialize_schema(connection)
+        assert before_mode == "delete"
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == before_mode
+        assert connection.execute("SELECT x FROM other_app").fetchone() == (7,)
+        assert database.read_bytes() == before_bytes
+    finally:
+        connection.close()
+
+
+def test_wrong_version_database_keeps_journal_mode(tmp_path: Path) -> None:
+    database = tmp_path / "old.db"
+    connection = sqlite3.connect(database)
+    for statement in schema.ddl_statements():
+        connection.execute(statement)
+    connection.execute("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '99')")
+    connection.commit()
+    before_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+    before_bytes = database.read_bytes()
+    try:
+        with pytest.raises(schema.SchemaInitializationError, match="schema_version"):
+            schema.initialize_schema(connection)
+        assert before_mode == "delete"
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == before_mode
+        assert database.read_bytes() == before_bytes
+    finally:
+        connection.close()
 
 
 def test_added_columns_exist(conn: sqlite3.Connection) -> None:
@@ -499,6 +566,16 @@ def test_parent_rows_cannot_be_deleted(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM drain_runs WHERE id = ?", (drain_id,))
 
 
+def test_drain_referenced_only_by_an_attempt_cannot_be_deleted(
+    conn: sqlite3.Connection,
+) -> None:
+    drain_id = insert_drain(conn)
+    job_id = insert_job(conn)
+    insert_attempt(conn, job_id, drain_id=drain_id)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("DELETE FROM drain_runs WHERE id = ?", (drain_id,))
+
+
 def test_verify_columns_are_consistent(conn: sqlite3.Connection) -> None:
     job_id = insert_job(conn)
     with pytest.raises(sqlite3.IntegrityError):
@@ -658,6 +735,28 @@ def test_design_document_is_self_contained() -> None:
         assert topic in text, topic
     line_count = len(text.splitlines())
     assert 350 <= line_count <= 550, line_count
+
+
+def test_design_document_marks_unimplemented_chapters_planned() -> None:
+    lines = DESIGN_DOC.read_text(encoding="utf-8").splitlines()
+    for prefix in ("## 4.", "## 5.", "## 8.", "## 10.", "## 11.", "## 12."):
+        heading = next(line for line in lines if line.startswith(prefix))
+        assert "(Planned)" in heading, heading
+
+
+def test_design_document_decision_table_is_in_code_order() -> None:
+    text = DESIGN_DOC.read_text(encoding="utf-8")
+    markers = [
+        "| Independent Verify could not start |",
+        "| Independent Verify executed and failed |",
+        "| Verify passed, empty patch, `allow_empty_patch = 1`",
+        "| Verify passed, empty patch, otherwise |",
+        "| Verify passed, `inference_requests = 0` |",
+        "| Verify passed, agent exit 0, non-empty patch",
+        "| Empty patch, extraction ok",
+    ]
+    positions = [text.index(marker) for marker in markers]
+    assert positions == sorted(positions)
 
 
 def test_design_document_has_no_local_or_scratch_references() -> None:

@@ -1,6 +1,9 @@
 """Shared data contracts for the zero-trust job queue (Phase 0)."""
 
 from commandinfer.contracts.agent_result import (
+    MAX_NOTES,
+    MAX_RESULT_BYTES,
+    MAX_SUMMARY_BYTES,
     NORMAL_STOP_CLASSES,
     RESULT_SCHEMA_VERSION,
     RETRY_EMPTY_PATCH,
@@ -22,6 +25,9 @@ from commandinfer.contracts.agent_result import (
 )
 
 __all__ = [
+    "MAX_NOTES",
+    "MAX_RESULT_BYTES",
+    "MAX_SUMMARY_BYTES",
     "NORMAL_STOP_CLASSES",
     "RESULT_SCHEMA_VERSION",
     "RETRY_EMPTY_PATCH",

@@ -408,14 +408,11 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
     raise SchemaInitializationError(f"could not enable WAL: {last_error}")
 
 
-def configure_connection(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Set the required pragmas outside a transaction and verify they applied.
-
-    ``busy_timeout`` is set first so a concurrent initializer waits instead of
-    failing.  ``:memory:`` databases cannot use WAL, so ``memory`` is accepted
-    there.
-    """
+def _apply_busy_timeout(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+
+
+def _apply_final_pragmas(conn: sqlite3.Connection) -> dict[str, Any]:
     _enable_wal(conn)
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -436,6 +433,25 @@ def configure_connection(conn: sqlite3.Connection) -> dict[str, Any]:
     return applied
 
 
+def configure_connection(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Set the required pragmas outside a transaction and verify they applied.
+
+    ``busy_timeout`` is set first so a concurrent initializer waits instead of
+    failing.  ``:memory:`` databases cannot use WAL, so ``memory`` is accepted
+    there.  ``initialize_schema`` applies the file-changing pragmas only after it
+    has accepted the database, so a refused database is not touched.
+    """
+    _apply_busy_timeout(conn)
+    return _apply_final_pragmas(conn)
+
+
+def _rollback_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        conn.execute("ROLLBACK")
+    except sqlite3.OperationalError:
+        pass
+
+
 def _table_names(conn: sqlite3.Connection) -> set[str]:
     return {
         str(row[0])
@@ -449,15 +465,16 @@ def initialize_schema(conn: sqlite3.Connection) -> dict[str, Any]:
     """Create the schema on a fresh database, or validate an existing one.
 
     A call from inside an open transaction is refused.  Checking, creating and
-    recording the version happen inside one ``BEGIN IMMEDIATE`` transaction, so
-    a failure leaves no table behind and two concurrent initializers serialize.
-    Only a database with none of the four tables is initialized; foreign tables,
-    a partial schema or a different ``schema_version`` are errors and nothing is
-    migrated or dropped.
+    recording the version happen inside one ``BEGIN IMMEDIATE`` transaction,
+    ended with SQL ``COMMIT``/``ROLLBACK`` so an ``autocommit=True`` connection
+    behaves the same: a failure leaves no table behind and no open transaction.
+    Two concurrent initializers serialize.  The database is accepted (or created)
+    before WAL is enabled, so a foreign, partial or wrong-version database keeps
+    its journal mode and content.
     """
     if conn.in_transaction:
         raise SchemaInitializationError("cannot initialize schema inside an open transaction")
-    applied = configure_connection(conn)
+    _apply_busy_timeout(conn)
     conn.execute("BEGIN IMMEDIATE")
     try:
         existing = _table_names(conn)
@@ -488,11 +505,11 @@ def initialize_schema(conn: sqlite3.Connection) -> dict[str, Any]:
                 raise SchemaInitializationError(
                     f"unsupported schema_version {found!r}; expected {SCHEMA_VERSION}"
                 )
-        conn.commit()
+        conn.execute("COMMIT")
     except BaseException:
-        conn.rollback()
+        _rollback_quietly(conn)
         raise
-    return applied
+    return _apply_final_pragmas(conn)
 
 
 __all__ = [
