@@ -1,0 +1,522 @@
+# Zero-trust batch queue: design (Phase 0)
+
+This document fixes the data and policy contracts that every later phase of the
+zero-trust batch inference and job-control platform builds on. It is written to
+be read on its own: a reader does not need any uncommitted note or an external
+repository to understand the schema, the destination policy, the billing safety
+rules, the isolation layers, the harness abstraction, or the extension plan.
+
+Phase 0 delivers design and contracts only. The QueueStore CRUD, leases, CLI
+subcommands, Docker execution, proxy changes and managed-provider integration
+arrive in later Issues. Every section marks what is implemented now and what is
+planned.
+
+## 1. Scope and phase map
+
+| Phase | Delivers | Status in this Issue |
+| --- | --- | --- |
+| 0 | This design, the SQLite DDL, `result.json` v1.0, `classify_stop_reason`, the Selective Retry table, the `AgentAdapter` protocol | Implemented as contracts |
+| 1 | QueueStore CRUD, leases, CLI subcommands, migrations | Planned |
+| 2 | JobRunner for local execution and attempt bookkeeping | Planned |
+| 3 | `jobqueue/retry_policy.py` wiring Selective Retry into queue transitions and a circuit breaker | Planned |
+| 4 | Docker multi-layer isolation and the independent Verify runner | Planned |
+| 5 | SWE-bench zero-leakage integration | Planned |
+| 6-7 | k8s/k3s runners and resource recovery | Planned |
+| 8 | PostgreSQL distributed QueueStore | Planned |
+
+The invariants that never change across phases:
+
+- A managed resource is terminated on every exit path, including errors and
+  interrupts, and termination is confirmed before a run is recorded as done.
+- A worker self-report never overwrites a measured fact.
+- A network destination outside the local machine is used only when the job's
+  data policy and the administrator registry both allow it.
+- Evaluation stays zero-leakage: no gold patch, gold test or upstream fix
+  reaches a prompt, a model or a selection step.
+
+## 2. Architecture and responsibility boundaries
+
+The platform is a set of components with narrow, testable responsibilities.
+
+- **Controller.** Accepts CLI and API requests, validates a job against the
+  destination policy, persists it, and reports state. It owns no long-running
+  work.
+- **QueueStore.** The only component that reads and writes the database. It
+  enforces cross-row and cross-table conditions inside one transaction, plus
+  lease expiry and state-transition order. Phase 0 defines its schema; Phase 1
+  implements it.
+- **Provider.** Abstracts a compute backend: provision, inspect ownership,
+  terminate. The RunPod provider is one implementation. A provider never stores
+  a raw credential in the database.
+- **Proxy.** The only network path an agent may use. It enforces an endpoint
+  allowlist, refuses redirects, redacts credentials, and records request
+  counts. A job that requires isolation may talk only through it.
+- **JobRunner.** Owns one attempt end to end: build the invocation through an
+  adapter, start the process or container, measure the outcome, quarantine the
+  patch, run the independent Verify, assemble `result.json`, and hand the
+  attempt back to the QueueStore.
+- **AgentAdapter.** Translates a job request into a harness-specific
+  invocation and normalizes a self-report plus measurements into the shared
+  result. It does not implement a real harness in Phase 0.
+
+The dependency direction is one way. The package under `src/commandinfer/`
+never imports the evaluation scripts under `scripts/`; the scripts import the
+contract from the package. This keeps the distributed wheel free of the
+evaluation tooling.
+
+## 3. SQLite schema
+
+The authoritative DDL is [schema.py](../src/commandinfer/jobqueue/schema.py).
+This section explains the intent and the guarantees; the full statement text
+lives in the module so it cannot drift from the tests. There are four tables:
+`schema_meta`, `drain_runs`, `jobs` and `job_attempts`.
+
+### 3.1 schema_meta
+
+`schema_meta` stores the schema version as the row
+`('schema_version', '1')`. The version is a string in the database. An
+initialization checks it before doing anything else. The table is created
+together with the rest and is never migrated in place in Phase 0.
+
+### 3.2 jobs
+
+A job is one unit of work. The row records what to run, where, under which
+policy, and what happened.
+
+- **status**: `queued`, `running`, `retry_pending`, `verified_ready`,
+  `review_ready`, `failed`, `applied`, `cancelled`.
+- **data_policy**: `local_only` (default), `approved_endpoints`,
+  `cloud_allowed`. See section 4.
+- **target_mode**: `repo`, `image` or `container`. The matching target column
+  is mandatory: `repo_path`, `docker_image` or `target_container`.
+- **isolation_policy**: `strict` (default) or `proxy_only`. `proxy_only`
+  requires `target_mode = 'container'` and `data_policy = 'cloud_allowed'`;
+  every other combination is rejected.
+- **prompt, verify_cmd, allow_empty_patch, agent_harness** and the agent
+  binary/configuration columns describe the attempt template.
+- **current_drain_id** is a foreign key to `drain_runs`. It is set exactly when
+  `status = 'running'`.
+- **attempt_count, max_attempts, max_iterations, timeout_seconds, priority**
+  bound the work.
+- **result_json, patch_sha256, patch_bytes, applied_commit, applied_at** record
+  the artifact and its application.
+- `retry_meta_prompt` carries the suffix meta instruction the runner appended
+  on a retry, and `last_error` keeps the last failure text.
+
+The state machine is:
+
+```text
+queued ──> running ──> verified_ready ──> applied
+                   ├─> review_ready ──> applied
+                   ├─> failed
+                   └─> retry_pending ──> running
+queued/review_ready/failed ──> cancelled
+```
+
+`verified_ready` is the only state that asserts a clean independent Verify.
+Its row CHECK requires both `verify_cmd` and `base_sha` to be present and
+non-blank. An unverified candidate, including a non-editing report allowed by
+`allow_empty_patch = 1`, stops at `review_ready`. `allow_empty_patch` only
+permits an empty report; it never weakens the promotion condition to
+`verified_ready`.
+
+The per-attempt checks that need another row or a timestamp ordering are not
+row CHECKs. The QueueStore performs them in the same completion transaction:
+state-transition order, the "same drain, latest attempt" rule, agreement with
+the destination registry, date formats and ordering, and the absence of raw
+credentials.
+
+### 3.3 drain_runs
+
+A drain is one bounded run of the queue, usually tied to a managed resource.
+Batch result status and resource recovery are deliberately separate, because a
+run can end while a resource still needs to be reclaimed.
+
+- **status**: `running`, `completed`, `stopped`, `interrupted`, `failed`.
+- **resource_status**: `none`, `provisioning`, `active`, `terminating`,
+  `terminated`, `cleanup_failed`.
+- **ownership_ref** and **provider_instance_id** identify the resource. Raw
+  credentials never go here.
+- **termination_confirmed_at** is set exactly when `resource_status =
+  'terminated'`, in both directions: a terminated resource must carry the
+  confirmation, and a confirmation may not appear on a resource that is not
+  terminated.
+- **cleanup_error** is mandatory when `resource_status = 'cleanup_failed'`.
+- **billing_start_at, hourly_rate_usd, budget_usd, max_runtime_seconds,
+  deadline_at, total_cost_usd, stop_reason** record the cost envelope and the
+  result.
+- **provider_name, provider_billing, termination_grace_seconds, summary_json**
+  keep the provider detail and the batch summary.
+
+A resource that is not yet confirmed terminated is never silently forgotten.
+Except for `resource_status = 'none'`, a row must carry `ownership_ref` or
+`provider_instance_id`, so a later run can find it and reclaim it.
+`resource_status = 'none'` must not carry a `provider_instance_id`, so a row
+cannot claim a resource it does not have. A `cleanup_failed` row keeps a
+non-blank `cleanup_error` for the operator.
+
+The recovery state machine is:
+
+```text
+none ──> provisioning ──> active ──> terminating ──> terminated
+                                     └─> cleanup_failed ──> terminating
+terminated ──> (row retained; confirmation recorded)
+```
+
+A `cleanup_failed` state blocks new launches that would depend on the same
+ownership scope until the resource is confirmed terminated. The QueueStore, not
+the row CHECK, enforces that launch gate.
+
+### 3.4 job_attempts
+
+An attempt is one execution of a job. It is immutable history for the things
+that were measured.
+
+- **job_id** and **attempt_no** form a unique pair. `UNIQUE (job_id,
+  attempt_no)` rejects a duplicate attempt number.
+- **drain_id** and **job_id** are foreign keys with `ON DELETE RESTRICT`.
+  `drain_runs` references no other table, so there is no cycle.
+- **status**: `running`, `succeeded`, `failed`, `timed_out`, `interrupted`,
+  `aborted`.
+- **agent_harness, model_name** snapshot what ran. **data_policy,
+  destination_ids_json** snapshot the policy decision.
+- **base_sha, image_digest** snapshot the input.
+- **container_owned** records whether this attempt must reclaim a container.
+- **isolation_level**: `strict` or `proxy_only`.
+- **proxy_token_id** is an identifier, never a raw token.
+- **patch_safety_passed, patch_sha256, patch_bytes** describe the quarantined
+  patch.
+- **verify_executed, verify_passed, verify_exit_code** describe the independent
+  Verify. When Verify did not run, both the pass flag and the exit code are
+  NULL; when it passed, the exit code is 0.
+- **inference_requests** counts inference POSTs that received an upstream 2xx
+  for this attempt. NULL means the final statistics are not finalized; it is
+  distinct from a confirmed zero. Transfer attempts are counted separately.
+- **stop_reason, stop_class, exit_code, retry_reason** describe how the attempt
+  ended. `retry_reason` is NULL, `empty_patch` or `unverified_turn_limit`.
+- **runner_metadata_json** is a JSON object for runner-specific recovery data.
+- **lease_expires_at** is reserved for the future distributed lease and may be
+  NULL.
+
+A `running` attempt carries no `finished_at`; every non-running attempt carries
+one. The row CHECKs also reject a pass flag without an executed Verify and a
+passed Verify with a non-zero exit code.
+
+### 3.5 Row CHECKs and QueueStore checks
+
+The database enforces what a single row can prove:
+
+- enumerated values for status, policy, target mode, isolation, binary mode,
+  configuration mode, retry reason and stop class;
+- non-blank strings, with NULL allowed only where the column is optional;
+- JSON shape (array or object) for every JSON column;
+- the `running` equivalence for `current_drain_id` and `finished_at`;
+- the target-mode column requirement;
+- the `proxy_only` combination rule;
+- the `verified_ready` requirement for `verify_cmd` and `base_sha`;
+- the `approved_endpoints` requirement for a non-empty destination array and a
+  policy version;
+- the resource-status, confirmation, ownership and cleanup-error rules;
+- the uniqueness of `(job_id, attempt_no)`;
+- the Verify consistency rules.
+
+The QueueStore enforces what a single row cannot:
+
+- references to other tables or rows and the completion that adopts only the
+  running drain and the latest attempt;
+- the order of state transitions;
+- agreement with the administrator destination registry;
+- date formats and timestamp ordering;
+- the absence of raw credentials and other secret patterns;
+- the launch gate while a resource is `cleanup_failed`.
+
+### 3.6 Initialization and connection settings
+
+Initialization accepts only a database that has none of the four tables. It
+creates all four and inserts `schema_version = 1` in one transaction. A
+database that has some but not all of the tables is an error, and so is a
+version other than 1. Nothing is migrated or dropped automatically.
+
+The connection settings are applied outside a transaction and verified to have
+taken effect:
+
+- `journal_mode = WAL` (a `:memory:` database reports `memory`, which is
+  allowed);
+- `synchronous = FULL`;
+- `foreign_keys = ON`;
+- `busy_timeout = 5000`.
+
+## 4. Destination data policy
+
+Every outbound destination is classified, and the classification is recorded on
+the job and snapshotted on the attempt.
+
+- **local_only** is the default. Inference stays on the local machine or a
+  local model endpoint. No remote provider receives the prompt or the
+  repository.
+- **approved_endpoints** allows only destinations named in the administrator
+  registry. The job must carry a non-empty `approved_destination_ids_json`
+  array and a non-blank `destination_policy_version`. A row that claims this
+  policy without both is rejected by the database.
+- **cloud_allowed** allows a remote endpoint chosen by the run, but still
+  records the destination ids on the attempt so an audit can reconstruct where
+  data went.
+
+The registry is a file named `destinations.yaml`, maintained by the
+administrator, not by a worker. Each entry has an id, a provider, an endpoint, a
+policy version and who approved it. The file is validated against the job's
+`destination_policy_version` in the same transaction that moves a job to
+`running`. Secrets are referenced by environment or secret name, never written
+into the registry or the queue. A raw key must not appear in any queue column.
+
+## 5. Billing safety
+
+Billing safety is a set of guarantees, not a best effort. A change that touches
+these guarantees must name the tests that prove they still hold.
+
+- **Startup intent commit.** Before a provider resource is created, the
+  controller commits a `drain_runs` row with `resource_status = 'provisioning'`
+  and the intended budget and deadline. A crash after the commit leaves a row
+  that later recovery can find.
+- **Ownership confirmation.** Once a resource exists, the row records
+  `ownership_ref` or `provider_instance_id` before any work starts. An
+  unconfirmed resource is never dropped from the table.
+- **Conservative budget and deadline.** The budget and the deadline are
+  derived conservatively from `hourly_rate_usd`, `max_runtime_seconds`,
+  `termination_grace_seconds` and the current time. The estimate rounds
+  spending up and the remaining time down, so the deadline is reached before
+  the budget is exceeded in the normal case.
+- **Independent terminate.** Termination is a separate operation from the batch
+  result. It is attempted on every exit path: success, error, timeout and
+  interrupt. A failed termination is retried and, if it still fails, recorded
+  as `cleanup_failed` with `cleanup_error`.
+- **Termination confirmation.** A resource is `terminated` only after the
+  provider confirms it, and only then is `termination_confirmed_at` written.
+  The row CHECK enforces the equivalence.
+- **Cleanup gate.** While any resource for the ownership scope is
+  `cleanup_failed`, the QueueStore refuses a new launch that would depend on
+  that scope. This stops a leak from becoming a second leak.
+- **Existing safety stays.** The managed pod is always terminated on exit,
+  `max_runtime_seconds` and idle timeouts are enforced, batch budget caps and
+  consecutive-failure stops are unchanged. Phase 0 adds no code path that can
+  weaken them.
+
+## 6. result.json v1.0
+
+The contract implementation is
+[agent_result.py](../src/commandinfer/contracts/agent_result.py). The runner
+assembles the document; the agent only writes a self-report.
+
+A document looks like this:
+
+```json
+{
+  "schema_version": "1.0",
+  "stop_reason": "completed",
+  "stop_class": "completed",
+  "summary": "short human summary",
+  "notes": ["optional note"],
+  "trusted": {
+    "exit_code": 0,
+    "patch_extracted": true,
+    "patch_bytes": 42,
+    "patch_sha256": "...",
+    "verify_executed": true,
+    "verify_passed": true,
+    "verify_exit_code": 0,
+    "verify_start_failed": false,
+    "security_passed": true,
+    "security_violations": [],
+    "inference_requests": 7,
+    "runner_executed": true,
+    "agent_executed_after_last_edit": true,
+    "interrupted": false,
+    "deadline_exceeded": false,
+    "config_error": false,
+    "oom": false
+  }
+}
+```
+
+Trust rules:
+
+- The self-report and the measurements are different types. The assembler
+  copies `exit_code`, the patch data, the independent Verify result,
+  `security` and `inference_requests` from the measurements only.
+- A self-reported key with a trusted name is discarded. If the worker writes
+  `exit_code: 99`, the assembled document still carries the measured value.
+- `stop_class` is recomputed from `stop_reason` with the shared
+  `classify_stop_reason`. A file that carries a different class is rejected on
+  parse.
+- Only the string `"1.0"` is accepted as the version. A number, or any other
+  string, is rejected.
+- Unknown keys in the trusted part (and at the top level) are rejected on
+  parse, so a file cannot smuggle in a field the contract does not define.
+
+`classify_stop_reason`, `STOP_CLASSES` and `NORMAL_STOP_CLASSES` live in the
+contract module. [swebench_analyze.py](../scripts/swebench_analyze.py) imports
+them and re-exports the same names, so the existing classification, including
+`no_stop_event` and `hidden_path`, is preserved byte for byte. The analysis
+behaviour is unchanged.
+
+## 7. Selective Retry decision table
+
+The retry decision is a pure function of the assembled result, the job's
+`allow_empty_patch` setting, the attempt count, the attempt limit and whether a
+`verify_cmd` was configured. The rule order is: anomalies, the independent
+Verify result, the empty patch, then the non-empty patch. The first matching
+rule decides.
+
+Anomalies fail with no retry: a safety violation, a diff extraction error, a
+deadline, an interrupt, a configuration error, an OOM, an exit code other than
+0 or 1, and any abnormal stop class.
+
+| Condition | Target status | Retry |
+| --- | --- | --- |
+| Safety violation, extraction error, deadline, interrupt, config error, OOM | failed | no |
+| Exit code other than 0 or 1 | failed | no |
+| Abnormal stop class (offline, policy blocked, hidden path, stream, guard, no event, other) | failed | no |
+| Independent Verify could not start | failed | no |
+| Independent Verify executed and failed | failed | no |
+| Verify passed, agent exit 0, non-empty patch with hash, safety passed | verified_ready | no |
+| Verify passed but agent exit is 1 | review_ready | no |
+| Empty patch, `allow_empty_patch = 1`, exit 0, at least one inference success | review_ready | no |
+| Empty patch, `allow_empty_patch = 1`, anything else | failed | no |
+| Empty patch, extraction ok, `inference_requests > 0`, attempts remain | retry_pending (`empty_patch`) | yes |
+| Empty patch, `inference_requests` is 0 or NULL | failed | no |
+| Empty patch, attempt limit reached | failed | no |
+| Non-empty patch, `inference_requests = 0` | failed | no |
+| Non-empty patch, no `verify_cmd`, statistics unfinalized (`NULL`) | review_ready | no |
+| Non-empty patch, no `verify_cmd`, verification history unknown | review_ready | no |
+| Non-empty patch, no `verify_cmd`, attempt limit reached | review_ready | no |
+| Non-empty patch, no `verify_cmd`, runner did not execute, agent did not run after the last edit, stop class budget, `inference_requests > 0` | retry_pending (`unverified_turn_limit`) | yes |
+| Non-empty patch, `verify_cmd` declared but Verify did not execute | review_ready | no |
+| Non-empty patch, no `verify_cmd`, otherwise | review_ready | no |
+
+Only `empty_patch` and `unverified_turn_limit` return a retry. Each returns a
+suffix meta instruction that is appended to the next prompt: the first asks for
+the smallest correct edit and a test run, the second asks for the verification
+command to be run after the last edit. An explicit zero or an unknown inference
+count never retries, so a retry cannot loop on a broken upstream.
+
+## 8. Docker multi-layer isolation
+
+Docker isolation is layered so that one failed layer does not silently expose
+the network.
+
+- **Per-attempt internal network.** Each attempt gets its own Docker network
+  created with `--internal`. There is no default route from the task container
+  to the outside.
+- **Gateway precheck.** Before the task starts, the runner checks that the
+  network's IPv4 gateway mode is `isolated` (`gateway_mode_ipv4 = isolated`). If
+  the check fails, the attempt fails closed and does not start.
+- **Proxy-only egress.** The task container may reach only the proxy sidecar on
+  that network. The proxy enforces an endpoint allowlist, refuses redirects,
+  injects the real credential itself, and logs request counts. The task never
+  holds the real credential.
+- **Patch quarantine.** The diff the agent produced is extracted and inspected
+  before Verify. A patch that fails the safety inspection is not applied. The
+  patch hash and byte count are recorded on the attempt.
+- **Independent Verify.** Verify runs in a separate container with
+  `--network none`, on the same base revision and image, so it cannot reach the
+  network and cannot see the agent's runtime state. A Verify that cannot start
+  is a failure, not a pass.
+
+The isolation audit in the analysis pipeline reads proxy refusals and upstream
+errors as the evidence of isolation. It never treats a command exit status of 0
+as proof of a connection.
+
+## 9. Multi-harness AgentAdapter
+
+The protocol is in [base.py](../src/commandinfer/adapters/base.py) and depends
+only on the standard library and the local contract types.
+
+```text
+invocation = adapter.build_invocation(request)
+result     = adapter.normalize_result(report, measured=measurements)
+```
+
+- `build_invocation` returns an argument array, extra environment variables and
+  any configuration files the runner must materialize. It never returns a shell
+  string.
+- `normalize_result` takes the agent's self-report and the measurements as
+  separate arguments. The adapter cannot move a measured value into the trusted
+  part from the report; it calls the shared assembler.
+- `harness_name` identifies the harness for the attempt snapshot.
+
+Phase 0 ships no real harness. A concrete adapter arrives with its harness and
+implements the same two methods.
+
+## 10. SWE-bench zero-leakage integration
+
+The evaluation pipeline stays zero-leakage. The queue and the runner may carry
+a task identifier, the base revision and the problem statement, but never a gold
+patch, a gold test or an upstream fix. The selection stages read candidate
+patches and repository files only. Nobody working on an Issue looks up the
+upstream fix, the gold data or the history of an evaluated repository to make a
+result better.
+
+## 11. AttachedContainerRunner: strict and proxy_only
+
+An attached container is a target the queue does not create. It is reached
+through a runner with two policies.
+
+- **strict** is the default. The attached container is placed on the
+  per-attempt internal network, the proxy is the only egress, and no external
+  endpoint is used.
+- **proxy_only** is allowed only for a container target with
+  `data_policy = 'cloud_allowed'`. The agent talks only through the audited
+  proxy; direct egress is refused. The database row CHECK rejects every other
+  combination, so the invalid configuration cannot be stored.
+
+Both policies snapshot `isolation_level` on the attempt, so an audit can tell
+which policy ran.
+
+## 12. Extension plan
+
+The contracts are shaped so later backends do not change the queue semantics.
+
+### 12.1 k8s/k3s (Phase 6-7)
+
+A Kubernetes runner maps `drain_runs.resource_status` to the lifecycle of a
+Job or Pod: `provisioning` while it is being created, `active` while it runs,
+`terminating` during deletion, and `terminated` only after the API confirms
+deletion. Ownership is recorded through a namespace and label reference.
+`termination_confirmed_at` is written only after that confirmation.
+`cleanup_failed` keeps the row and blocks a new launch in the same scope.
+
+### 12.2 PostgreSQL distributed QueueStore (Phase 8)
+
+A distributed QueueStore keeps the same logical schema, with the row CHECKs
+translated to table constraints and the cross-row rules from section 3.5 moved
+into the same transaction. The QueueStore interface, the `result.json` contract
+and the Selective Retry table do not change. SQLite remains the default for a
+single machine. The distributed store is an opt-in backend, and the leases it
+needs already have a reserved column (`lease_expires_at`) on `job_attempts`.
+
+## 13. What is implemented now and what is planned
+
+Implemented in Phase 0:
+
+- the SQLite DDL, connection settings and initialization rules in
+  [schema.py](../src/commandinfer/jobqueue/schema.py);
+- the `result.json` v1.0 contract, the shared `classify_stop_reason` and the
+  Selective Retry decision in
+  [agent_result.py](../src/commandinfer/contracts/agent_result.py);
+- the `AgentAdapter` protocol in
+  [base.py](../src/commandinfer/adapters/base.py);
+- the re-export shim in [swebench_analyze.py](../scripts/swebench_analyze.py).
+
+Planned, with no code in this Issue:
+
+- QueueStore CRUD, leases, migrations and CLI subcommands (Phase 1);
+- the JobRunner and attempt bookkeeping (Phase 2);
+- `retry_policy.py` integration and the circuit breaker (Phase 3);
+- Docker isolation and the independent Verify runner (Phase 4);
+- SWE-bench integration (Phase 5);
+- k8s/k3s runners and PostgreSQL (Phases 6-8).
+
+The design follows the team roles and authority in the
+[team harness](dev/team-harness.md). In particular, cost-safety and
+evaluation-integrity code are sensitive scope, and no worker starts a pod,
+sends to a paid provider or runs a real evaluation.

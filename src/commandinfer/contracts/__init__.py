@@ -1,0 +1,43 @@
+"""Shared data contracts for the zero-trust job queue (Phase 0)."""
+
+from commandinfer.contracts.agent_result import (
+    NORMAL_STOP_CLASSES,
+    RESULT_SCHEMA_VERSION,
+    RETRY_EMPTY_PATCH,
+    RETRY_REASONS,
+    RETRY_UNVERIFIED_TURN_LIMIT,
+    STOP_CLASSES,
+    SUFFIX_META_INSTRUCTIONS,
+    AgentReport,
+    AgentResult,
+    AttemptDecision,
+    MeasuredOutcome,
+    ResultContractError,
+    build_result,
+    build_suffix_meta_instruction,
+    classify_stop_reason,
+    decide_attempt,
+    parse_agent_report,
+    parse_result_json,
+)
+
+__all__ = [
+    "NORMAL_STOP_CLASSES",
+    "RESULT_SCHEMA_VERSION",
+    "RETRY_EMPTY_PATCH",
+    "RETRY_REASONS",
+    "RETRY_UNVERIFIED_TURN_LIMIT",
+    "STOP_CLASSES",
+    "SUFFIX_META_INSTRUCTIONS",
+    "AgentReport",
+    "AgentResult",
+    "AttemptDecision",
+    "MeasuredOutcome",
+    "ResultContractError",
+    "build_result",
+    "build_suffix_meta_instruction",
+    "classify_stop_reason",
+    "decide_attempt",
+    "parse_agent_report",
+    "parse_result_json",
+]
