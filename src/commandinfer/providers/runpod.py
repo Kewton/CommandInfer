@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 
 from commandinfer import DEFAULT_USER_AGENT
-from commandinfer.config import load_rate_overrides
+from commandinfer.config import RUNPOD_GPU_TYPE_ALIASES, load_rate_overrides
 from commandinfer.providers.base import (
     AuthenticationError,
     ComputeProvider,
@@ -50,22 +50,7 @@ DEFAULT_RETRY_BACKOFF_CAP_SECONDS = 15.0
 DEFAULT_REST_TERMINATE_ATTEMPTS = 3
 DEFAULT_REST_RETRY_BACKOFF_SECONDS = 1.0
 
-GPU_TYPE_ALIASES: dict[str, str] = {
-    "rtx pro 6000": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "rtx pro 6000 blackwell": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "nvidia rtx pro 6000 blackwell server edition": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-    "b200": "NVIDIA B200",
-    "nvidia b200": "NVIDIA B200",
-    "l40s": "NVIDIA L40S",
-    "nvidia l40s": "NVIDIA L40S",
-    "a6000": "NVIDIA RTX A6000",
-    "rtx a6000": "NVIDIA RTX A6000",
-    "nvidia rtx a6000": "NVIDIA RTX A6000",
-    "rtx 6000 ada": "NVIDIA RTX 6000 Ada Generation",
-    "nvidia rtx 6000 ada generation": "NVIDIA RTX 6000 Ada Generation",
-    "a100": "NVIDIA A100 80GB PCIe",
-    "a100-80gb": "NVIDIA A100 80GB PCIe",
-}
+GPU_TYPE_ALIASES: dict[str, str] = RUNPOD_GPU_TYPE_ALIASES
 
 DEFAULT_HOURLY_RATES_USD: dict[str, float] = {
     "NVIDIA RTX PRO 6000 Blackwell Server Edition": 2.69,

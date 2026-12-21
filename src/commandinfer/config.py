@@ -23,8 +23,29 @@ SERVING_KEYS: tuple[str, ...] = (
     "startup_timeout_seconds",
 )
 RATE_CLOUD_TIERS: tuple[str, ...] = ("SECURE", "COMMUNITY")
+RUNPOD_GPU_TYPE_ALIASES: dict[str, str] = {
+    "rtx pro 6000": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "rtx pro 6000 blackwell": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "nvidia rtx pro 6000 blackwell server edition": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "b200": "NVIDIA B200",
+    "nvidia b200": "NVIDIA B200",
+    "l40s": "NVIDIA L40S",
+    "nvidia l40s": "NVIDIA L40S",
+    "a6000": "NVIDIA RTX A6000",
+    "rtx a6000": "NVIDIA RTX A6000",
+    "nvidia rtx a6000": "NVIDIA RTX A6000",
+    "rtx 6000 ada": "NVIDIA RTX 6000 Ada Generation",
+    "nvidia rtx 6000 ada generation": "NVIDIA RTX 6000 Ada Generation",
+    "a100": "NVIDIA A100 80GB PCIe",
+    "a100-80gb": "NVIDIA A100 80GB PCIe",
+}
 
 RateOverrides = dict[str, dict[str, dict[str, float]]]
+
+
+def normalize_runpod_gpu_type(gpu_type: str) -> str:
+    """Normalize a friendly RunPod GPU name or alias to its RunPod GPU type ID."""
+    return RUNPOD_GPU_TYPE_ALIASES.get(gpu_type.strip().lower(), gpu_type.strip())
 
 
 class ConfigError(ValueError):
@@ -515,11 +536,12 @@ def load_rate_overrides(
                 gpu_name = str(gpu_raw).strip()
                 if not gpu_name:
                     raise ConfigError(f"{label}: rates.yaml contains an empty GPU name")
-                resolved = (
-                    str(gpu_normalizer(gpu_name)).strip()
-                    if gpu_normalizer is not None
-                    else gpu_name
-                )
+                if gpu_normalizer is not None:
+                    resolved = str(gpu_normalizer(gpu_name)).strip()
+                elif provider == "runpod":
+                    resolved = normalize_runpod_gpu_type(gpu_name)
+                else:
+                    resolved = gpu_name
                 if not resolved:
                     raise ConfigError(f"{label}: rates.yaml contains an invalid GPU name")
                 if resolved in tier_rates:

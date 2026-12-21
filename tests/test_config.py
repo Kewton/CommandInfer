@@ -28,9 +28,11 @@ from commandinfer.config import (
     redact_config_for_display,
 )
 from commandinfer.download_models import resolve_targets
+from commandinfer.providers import runpod as runpod_module
 from commandinfer.providers.base import (
     InstanceInfo,
     InstanceStatus,
+    ProviderConfigError,
     apply_vllm_overrides,
     build_vllm_args,
 )
@@ -206,6 +208,31 @@ def _write_tasks(path: Path) -> Path:
 def _patch_batch_no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
     monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+
+
+def _capture_timer_intervals(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    intervals: list[float] = []
+
+    class _FakeTimer:
+        def __init__(
+            self,
+            interval: float,
+            function: Any,
+            args: Any = None,
+            kwargs: Any = None,
+        ) -> None:
+            self.interval = interval
+            self.daemon = False
+            intervals.append(float(interval))
+
+        def start(self) -> None:
+            return None
+
+        def cancel(self) -> None:
+            return None
+
+    monkeypatch.setattr(runpod_module.threading, "Timer", _FakeTimer)
+    return intervals
 
 
 def test_bundled_configs_match_previous_build_vllm_args_and_views() -> None:
@@ -1071,3 +1098,346 @@ def test_config_source_type_contract() -> None:
     assert source.kind == "bundled"
     assert source.overrides_bundled is False
     assert config.display_path(Path.home() / "x.yaml") == "~/x.yaml"
+
+
+def test_rates_drive_cap_timer_cost_estimate_and_batch_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-same-rate"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    _write(cfg_dir / "rates.yaml", {"runpod": {"SECURE": {"L40S": 3.5}}})
+    _patch_batch_no_network(monkeypatch)
+    intervals = _capture_timer_intervals(monkeypatch)
+    captured_inputs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            body = json.loads(request.content.decode("utf-8"))
+            query = body["query"]
+            if "podFindAndDeployOnDemand" in query:
+                pod_input = body["variables"]["input"]
+                captured_inputs.append(pod_input)
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "podFindAndDeployOnDemand": {
+                                "id": "pod_same_rate",
+                                "name": pod_input["name"],
+                                "desiredStatus": "RUNNING",
+                                "costPerHr": 0.5,
+                            }
+                        }
+                    },
+                )
+            if "GetPod" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "pod": {
+                                "id": "pod_same_rate",
+                                "costPerHr": 0.5,
+                                "runtime": {"uptimeInSeconds": 300},
+                            }
+                        }
+                    },
+                )
+            if "podTerminate" in query:
+                return httpx.Response(200, json={"data": {"podTerminate": None}})
+            raise AssertionError(f"Unexpected GraphQL query: {query}")
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen3.8-27b"}]})
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    created_providers: list[RunPodProvider] = []
+
+    def factory(**kwargs: Any) -> RunPodProvider:
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        provider = RunPodProvider(
+            api_key="test-key",
+            cloud_type=kwargs.get("cloud_type", "SECURE"),
+            max_runtime_seconds=kwargs.get("max_runtime_seconds"),
+            max_budget_usd=kwargs.get("max_budget_usd"),
+            requested_max_runtime_seconds=kwargs.get("requested_max_runtime_seconds"),
+            idle_timeout_seconds=kwargs.get("idle_timeout_seconds"),
+            vllm_api_key=kwargs.get("vllm_api_key"),
+            poll_interval=0.01,
+            terminate_on_exit=False,
+            http_client=client,
+            cost_cache_ttl_seconds=0.0,
+            rest_retry_backoff_seconds=0.0,
+        )
+        created_providers.append(provider)
+        return provider
+
+    tasks_file = _write_tasks(tmp_path / "tasks.jsonl")
+    out_dir = tmp_path / "out_same_rate"
+    rc = cli.main(
+        [
+            "batch",
+            "--config",
+            "qwen3.8-27b",
+            "--gpu",
+            "L40S",
+            "--max-runtime",
+            "3600",
+            "--max-budget-usd",
+            "1.0",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+        ],
+        provider_factory=factory,
+    )
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+
+    expected_cap = int(1.0 / 3.5 * 3600) + 300
+    expected_estimate = round((300.0 / 3600.0) * 3.5, 6)
+    assert len(captured_inputs) == 1
+    env_map = {item["key"]: item["value"] for item in captured_inputs[0]["env"]}
+    assert env_map["MAX_RUNTIME_SECONDS"] == str(expected_cap)
+    assert intervals == [expected_cap]
+    assert len(created_providers) == 1
+    assert created_providers[0].get_cost_estimate("pod_same_rate") == pytest.approx(
+        expected_estimate
+    )
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["estimated_cost_usd"] == pytest.approx(expected_estimate)
+
+
+def test_fallback_gpu_cap_and_timer_use_selected_gpu_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg-fallback-rate"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    _write(
+        cfg_dir / "rates.yaml",
+        {
+            "runpod": {
+                "SECURE": {
+                    "NVIDIA RTX PRO 6000 Blackwell Server Edition": 2.0,
+                    "NVIDIA B200": 8.0,
+                }
+            }
+        },
+    )
+    intervals = _capture_timer_intervals(monkeypatch)
+    captured_inputs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.runpod.io"
+        body = json.loads(request.content.decode("utf-8"))
+        assert "podFindAndDeployOnDemand" in body["query"]
+        pod_input = body["variables"]["input"]
+        captured_inputs.append(pod_input)
+        if pod_input["gpuTypeId"] == "NVIDIA RTX PRO 6000 Blackwell Server Edition":
+            return httpx.Response(
+                200,
+                json={"errors": [{"message": "There are no longer any instances available"}]},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "podFindAndDeployOnDemand": {
+                        "id": "pod_fallback_rate",
+                        "name": pod_input["name"],
+                        "desiredStatus": "RUNNING",
+                        "costPerHr": 8.0,
+                    }
+                }
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        cloud_type="SECURE",
+        max_runtime_seconds=2100,
+        max_budget_usd=1.0,
+        requested_max_runtime_seconds=3600,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+    instance = provider.provision(
+        gpu_type="NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        model_config="qwen3.8-27b-nvfp4-131k",
+    )
+    assert [entry["gpuTypeId"] for entry in captured_inputs] == [
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA B200",
+    ]
+    caps = [
+        {item["key"]: item["value"] for item in entry["env"]}["MAX_RUNTIME_SECONDS"]
+        for entry in captured_inputs
+    ]
+    assert caps == ["2100", "750"]
+    assert intervals == [750]
+    assert instance.gpu_type == "NVIDIA B200"
+
+
+def test_unknown_rate_with_budget_issues_zero_requests_and_blocks_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-unknown-budget"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    _patch_batch_no_network(monkeypatch)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise AssertionError(f"Unexpected network request: {request.url}")
+
+    direct_client = httpx.Client(transport=httpx.MockTransport(handler))
+    direct_provider = RunPodProvider(
+        api_key="test-key",
+        cloud_type="SECURE",
+        max_runtime_seconds=int(1.0 / 1.09 * 3600) + 300,
+        max_budget_usd=1.0,
+        requested_max_runtime_seconds=3600,
+        terminate_on_exit=False,
+        http_client=direct_client,
+    )
+    with pytest.raises(ProviderConfigError, match="rates.yaml"):
+        direct_provider.provision("Unknown GPU XYZ", "qwen3.8-27b")
+    assert requests == []
+
+    factory_calls: list[dict[str, Any]] = []
+
+    def factory(**kwargs: Any) -> RunPodProvider:
+        factory_calls.append(dict(kwargs))
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        return RunPodProvider(
+            api_key="test-key",
+            cloud_type=kwargs.get("cloud_type", "SECURE"),
+            max_runtime_seconds=kwargs.get("max_runtime_seconds"),
+            max_budget_usd=kwargs.get("max_budget_usd"),
+            requested_max_runtime_seconds=kwargs.get("requested_max_runtime_seconds"),
+            terminate_on_exit=False,
+            http_client=client,
+        )
+
+    tasks_file = _write_tasks(tmp_path / "tasks.jsonl")
+    rc_unknown = cli.main(
+        [
+            "batch",
+            "--config",
+            "qwen3.8-27b",
+            "--gpu",
+            "Unknown GPU XYZ",
+            "--max-budget-usd",
+            "1.0",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_unknown"),
+        ],
+        provider_factory=factory,
+    )
+    out = capsys.readouterr()
+    assert rc_unknown == 2
+    assert factory_calls == []
+    assert requests == []
+    assert "rates.yaml" in out.err
+
+    fallback_cfg = _write(
+        tmp_path / "fallback-unknown.yaml",
+        {
+            "model": {"id": "test/model"},
+            "hardware": {
+                "recommended_gpu": "L40S",
+                "fallback_gpus": ["Unknown Fallback GPU XYZ"],
+            },
+        },
+    )
+    rc_fallback = cli.main(
+        [
+            "batch",
+            "--config",
+            str(fallback_cfg),
+            "--max-budget-usd",
+            "1.0",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_fallback_unknown"),
+        ],
+        provider_factory=factory,
+    )
+    out = capsys.readouterr()
+    assert rc_fallback == 2
+    assert factory_calls == []
+    assert requests == []
+    assert "Unknown Fallback GPU XYZ" in out.err
+    assert "rates.yaml" in out.err
+
+    fallback_client = httpx.Client(transport=httpx.MockTransport(handler))
+    fallback_provider = RunPodProvider(
+        api_key="test-key",
+        cloud_type="SECURE",
+        max_runtime_seconds=int(1.0 / 1.09 * 3600) + 300,
+        max_budget_usd=1.0,
+        requested_max_runtime_seconds=3600,
+        terminate_on_exit=False,
+        http_client=fallback_client,
+    )
+    with pytest.raises(ProviderConfigError, match="rates.yaml"):
+        fallback_provider.provision(gpu_type="L40S", model_config=str(fallback_cfg))
+    assert requests == []
+
+
+def test_config_list_rejects_duplicate_gpu_aliases_without_provider_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-duplicate-alias"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    _write(
+        cfg_dir / "rates.yaml",
+        "runpod:\n  SECURE:\n    L40S: 1.0\n    NVIDIA L40S: 2.0\n",
+    )
+
+    rc = cli.main(["config", "list"])
+    out = capsys.readouterr()
+    assert rc == 2
+    assert "qwen3.8-27b | source=bundled" in out.out
+    assert "duplicate GPU" in out.err
+
+    repo_src = Path(__file__).resolve().parent.parent / "src"
+    env = {
+        **os.environ,
+        "COMMANDINFER_CONFIG_DIR": str(cfg_dir),
+        "PYTHONPATH": str(repo_src),
+    }
+    code = (
+        "import sys\n"
+        "from commandinfer import cli\n"
+        "rc = cli.main(['config', 'list'])\n"
+        "imported = any(\n"
+        "    name == 'commandinfer.providers' or name.startswith('commandinfer.providers.')\n"
+        "    for name in sys.modules\n"
+        ")\n"
+        "print('PROVIDER_IMPORTED=' + str(imported))\n"
+        "raise SystemExit(rc)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "PROVIDER_IMPORTED=False" in result.stdout
+    assert "qwen3.8-27b | source=bundled" in result.stdout
+    assert "duplicate GPU" in result.stderr
