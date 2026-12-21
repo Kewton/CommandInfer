@@ -2286,6 +2286,11 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             raw_length = cl_headers[0].strip()
             if not raw_length or not re.fullmatch(r"[0-9]+", raw_length):
                 return None, 400, "invalid content-length"
+            max_length_text = str(max_bytes)
+            if len(raw_length) > len(max_length_text) or (
+                len(raw_length) == len(max_length_text) and raw_length > max_length_text
+            ):
+                return None, 413, "request body too large"
             length = int(raw_length)
             if length > max_bytes:
                 return None, 413, "request body too large"
@@ -2842,7 +2847,9 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                     is_sse or resp.chunked or content_length_raw is None or bad_content_length
                 )
                 expected_length = (
-                    int(content_length_raw) if content_length_raw is not None else None
+                    int(content_length_raw)
+                    if content_length_raw is not None and not resp.chunked
+                    else None
                 )
             keep_alive = (
                 client_keepalive
@@ -2930,18 +2937,6 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                             lease, phase=phase, started=started, reused=reused
                         )
                         aborted = True
-                if not aborted:
-                    try:
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
-                        if lease is not None and not lease.cancelled:
-                            lease.count_once("client_disconnect")
-                        self.log_message(
-                            "CLIENT_DISCONNECT method=%s path=%s", self.command, self.path
-                        )
-                        self.close_connection = True
-                        aborted = True
             elif not bodyless_response:
                 while True:
                     try:
@@ -2987,6 +2982,16 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                     self._record_stream_upstream_error(
                         lease, phase=phase, started=started, reused=reused
                     )
+                    aborted = True
+            if not aborted and use_chunked:
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+                    if lease is not None and not lease.cancelled:
+                        lease.count_once("client_disconnect")
+                    self.log_message("CLIENT_DISCONNECT method=%s path=%s", self.command, self.path)
+                    self.close_connection = True
                     aborted = True
             if aborted:
                 return

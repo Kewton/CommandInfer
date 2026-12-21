@@ -4634,6 +4634,7 @@ def test_sse_with_content_length_truncation_counts_error_and_bad_upstream_conten
             raw = _raw_http_until_close(proxy_port, sse_request)
             assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200")
             assert b"data: x" in raw
+            assert not raw.endswith(b"0\r\n\r\n")
             captured = capsys.readouterr()
             assert "UPSTREAM_ERROR phase=stream" in captured.err
             assert "OK " not in captured.err
@@ -5190,4 +5191,180 @@ def test_sigterm_with_inflight_request_cuts_and_finalizes(tmp_path: Path) -> Non
         if process is not None and process.poll() is None:
             process.kill()
             process.wait(timeout=5.0)
+        upstream.close()
+
+
+def test_legacy_sse_content_length_truncation_omits_terminal_chunk(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    upstream = MockUpstream()
+
+    def _responder(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+        if rec["request_id"] != "sse-truncate":
+            _default_responder(handler, rec)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Content-Length", "100")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(b"data: x")
+        handler.wfile.flush()
+        handler.close_connection = True
+
+    upstream.responder = _responder
+    try:
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=None)
+        try:
+            capsys.readouterr()
+            body = b'{"model":"m"}'
+            request = _raw_post_request(
+                TOKEN_A,
+                [f"Content-Length: {len(body)}".encode("ascii"), b"X-Request-Id: sse-truncate"],
+                body=body,
+                connection=b"keep-alive",
+            )
+            raw = _raw_http_until_close(proxy_port, request)
+            assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200")
+            assert b"data: x" in raw
+            assert not raw.endswith(b"0\r\n\r\n")
+            captured = capsys.readouterr()
+            assert "UPSTREAM_ERROR phase=stream" in captured.err
+            assert "OK " not in captured.err
+            assert "Traceback" not in captured.err
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_upstream_chunked_takes_precedence_over_content_length(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    upstream = MockUpstream()
+
+    def _responder(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+        if rec["request_id"] != "chunked-with-cl":
+            _default_responder(handler, rec)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", "100")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(b"5\r\nhello\r\n0\r\n\r\n")
+        handler.wfile.flush()
+        handler.close_connection = True
+
+    upstream.responder = _responder
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            capsys.readouterr()
+            body = b'{"model":"m"}'
+            request = _raw_post_request(
+                TOKEN_A,
+                [
+                    f"Content-Length: {len(body)}".encode("ascii"),
+                    b"X-Request-Id: chunked-with-cl",
+                ],
+                body=body,
+                connection=b"close",
+            )
+            raw = _raw_http_until_close(proxy_port, request)
+            assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200")
+            assert b"hello" in raw
+            assert raw.endswith(b"0\r\n\r\n")
+            captured = capsys.readouterr()
+            assert "OK 200" in captured.err
+            assert "UPSTREAM_ERROR" not in captured.err
+            raw_stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: (
+                    att["allowed_requests"] == 1
+                    and att["inference_requests_provisional"] == 1
+                    and att["upstream_error"] == 0
+                ),
+                timeout=2.0,
+            )
+            assert raw_stats is not None
+            assert raw_stats["attempts"]["tid-a-0001"]["upstream_error"] == 0
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_auth_oversized_content_length_digits_returns_413(
+    tmp_path: Path,
+) -> None:
+    upstream = MockUpstream()
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            huge_length = "9" * 4301
+            request = _raw_post_request(
+                TOKEN_A,
+                [f"Content-Length: {huge_length}".encode("ascii")],
+                body=b"",
+                connection=b"keep-alive",
+            )
+            raw = _raw_http_until_close(proxy_port, request)
+            assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 413"), raw[:200]
+            assert b"connection: close" in raw.lower()
+            assert len(upstream.hits) == 0
+
+            server.audit.finalize_for_shutdown(timeout=0.5)
+            data = vllm_proxy.read_proxy_stats(stats_dir / "stats.json", token_id="tid-a-0001")
+            assert data is not None
+            attempt = data["attempts"]["tid-a-0001"]
+            assert attempt["client_disconnect"] == 0
+            assert attempt["allowed_requests"] == 0
+            assert attempt["upstream_error"] == 0
+        finally:
+            _stop_proxy(server)
+    finally:
         upstream.close()
