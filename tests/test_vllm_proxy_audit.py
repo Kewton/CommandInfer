@@ -2147,20 +2147,97 @@ def _raw_http_until_close(
     *,
     host: str = "127.0.0.1",
     timeout: float = 2.0,
+    half_close: bool = False,
 ) -> bytes:
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall(payload)
+        if half_close:
+            sock.shutdown(socket.SHUT_WR)
         chunks: list[bytes] = []
         while True:
             try:
                 data = sock.recv(65536)
             except TimeoutError:
                 pytest.fail("connection was left open")
+            except ConnectionResetError:
+                break
             if not data:
                 break
             chunks.append(data)
         return b"".join(chunks)
+
+
+def _raw_read_http_headers(sock: socket.socket) -> tuple[int, dict[str, str], bytes]:
+    sock.settimeout(2.0)
+    buffer = b""
+    while b"\r\n\r\n" not in buffer:
+        data = sock.recv(65536)
+        if not data:
+            raise AssertionError("unexpected EOF before response headers")
+        buffer += data
+    head, rest = buffer.split(b"\r\n\r\n", 1)
+    lines = head.split(b"\r\n")
+    status = int(lines[0].split(b" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if b":" in line:
+            key, value = line.split(b":", 1)
+            headers[key.decode("latin1").lower()] = value.decode("latin1").strip()
+    return status, headers, rest
+
+
+def _raw_read_response(sock: socket.socket) -> tuple[int, dict[str, str], bytes]:
+    sock.settimeout(2.0)
+    buffer = b""
+    while b"\r\n\r\n" not in buffer:
+        data = sock.recv(65536)
+        if not data:
+            raise AssertionError("unexpected EOF before response headers")
+        buffer += data
+    head, rest = buffer.split(b"\r\n\r\n", 1)
+    lines = head.split(b"\r\n")
+    status = int(lines[0].split(b" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if b":" in line:
+            key, value = line.split(b":", 1)
+            headers[key.decode("latin1").lower()] = value.decode("latin1").strip()
+    if "content-length" in headers:
+        length = int(headers["content-length"])
+        while len(rest) < length:
+            data = sock.recv(65536)
+            if not data:
+                break
+            rest += data
+        return status, headers, rest[:length]
+    if headers.get("transfer-encoding", "").lower() == "chunked":
+        body = bytearray()
+        raw = rest
+        while True:
+            while b"\r\n" not in raw:
+                data = sock.recv(65536)
+                if not data:
+                    raise AssertionError("unexpected EOF in chunked response")
+                raw += data
+            line, raw = raw.split(b"\r\n", 1)
+            size = int(line.split(b";", 1)[0], 16)
+            if size == 0:
+                while len(raw) < 2:
+                    data = sock.recv(65536)
+                    if not data:
+                        break
+                    raw += data
+                break
+            while len(raw) < size + 2:
+                data = sock.recv(65536)
+                if not data:
+                    raise AssertionError("unexpected EOF in chunked body")
+                raw += data
+            body.extend(raw[:size])
+            raw = raw[size + 2 :]
+        return status, headers, bytes(body)
+    return status, headers, b""
 
 
 def _sse_blocking_responder(
@@ -2772,8 +2849,91 @@ def _raw_post_request(
     return b"\r\n".join(lines) + b"\r\n\r\n" + body
 
 
-def test_strict_request_framing_rejects_ambiguous_content_length_and_encoding(
+@pytest.mark.parametrize(
+    "case_id,extra_headers,body,half_close",
+    [
+        (
+            "chunked_size_lf_only",
+            [b"Transfer-Encoding: chunked"],
+            b"5\nhello\r\n0\r\n\r\n",
+            False,
+        ),
+        (
+            "chunked_terminator_lf_only",
+            [b"Transfer-Encoding: chunked"],
+            b"5\r\nhello\n0\r\n\r\n",
+            False,
+        ),
+        (
+            "chunked_trailer_lf_only",
+            [b"Transfer-Encoding: chunked"],
+            b"0\r\nX-T: v\n\r\n",
+            False,
+        ),
+        (
+            "chunked_trailer_eof_mid",
+            [b"Transfer-Encoding: chunked"],
+            b"0\r\nX-T: v",
+            True,
+        ),
+        (
+            "chunked_size_line_too_long",
+            [b"Transfer-Encoding: chunked"],
+            b"0" * (vllm_proxy.MAX_CHUNKED_LINE_BYTES + 1) + b"\r\n",
+            False,
+        ),
+        (
+            "chunked_trailer_line_too_long",
+            [b"Transfer-Encoding: chunked"],
+            b"0\r\nX-T: " + b"a" * (vllm_proxy.MAX_CHUNKED_LINE_BYTES + 1) + b"\r\n\r\n",
+            False,
+        ),
+        (
+            "chunked_trailers_too_many",
+            [b"Transfer-Encoding: chunked"],
+            b"0\r\n" + b"X-T: v\r\n" * (vllm_proxy.MAX_CHUNKED_TRAILER_LINES + 1) + b"\r\n",
+            False,
+        ),
+        (
+            "chunked_trailers_too_long",
+            [b"Transfer-Encoding: chunked"],
+            b"0\r\n" + (b"X-T: " + b"a" * 40000 + b"\r\n") * 2 + b"\r\n",
+            False,
+        ),
+        (
+            "multiple_transfer_encoding",
+            [b"Transfer-Encoding: chunked", b"Transfer-Encoding: chunked"],
+            b"0\r\n\r\n",
+            False,
+        ),
+        ("empty_transfer_encoding", [b"Transfer-Encoding: "], b"", False),
+        ("unsupported_transfer_encoding", [b"Transfer-Encoding: gzip"], b"", False),
+        (
+            "te_and_content_length",
+            [b"Transfer-Encoding: chunked", b"Content-Length: 0"],
+            b"0\r\n\r\n",
+            False,
+        ),
+        (
+            "duplicate_content_length",
+            [b"Content-Length: 0", b"Content-Length: 0"],
+            b"",
+            False,
+        ),
+        ("content_length_plus", [b"Content-Length: +5"], b"abcde", False),
+        ("content_length_underscore", [b"Content-Length: 1_0"], b"0123456789", False),
+        ("content_length_hex", [b"Content-Length: 0x5"], b"abcde", False),
+        ("content_length_comma", [b"Content-Length: 5, 5"], b"abcde", False),
+        ("content_length_non_ascii", [b"Content-Length: \xd9\xa5"], b"abcde", False),
+    ],
+    ids=lambda value: value if isinstance(value, str) and " " not in value else None,
+)
+def test_auth_raw_socket_malformed_bodies_are_rejected_and_closed(
     tmp_path: Path,
+    case_id: str,
+    extra_headers: list[bytes],
+    body: bytes,
+    half_close: bool,
 ) -> None:
     upstream = MockUpstream()
     tokens_file = tmp_path / "ctrl" / "tokens.json"
@@ -2797,43 +2957,75 @@ def test_strict_request_framing_rejects_ambiguous_content_length_and_encoding(
         )
         server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
         try:
-            bad_cases: list[tuple[list[bytes], bytes]] = [
-                (
-                    [b"Transfer-Encoding: chunked", b"Transfer-Encoding: chunked"],
-                    b"0\r\n\r\n",
-                ),
-                ([b"Transfer-Encoding: "], b""),
-                ([b"Transfer-Encoding: gzip"], b""),
-                ([b"Transfer-Encoding: chunked", b"Content-Length: 0"], b"0\r\n\r\n"),
-                ([b"Content-Length: 0", b"Content-Length: 0"], b""),
-                ([b"Content-Length: +5"], b"abcde"),
-                ([b"Content-Length: 1_0"], b"0123456789"),
-                ([b"Content-Length: 0x5"], b"abcde"),
-                ([b"Content-Length: 5, 5"], b"abcde"),
-                ([b"Content-Length: \xd9\xa5"], b"abcde"),
-            ]
-            for extra_headers, body in bad_cases:
-                request = _raw_post_request(
-                    TOKEN_A,
-                    extra_headers,
-                    body=body,
-                    connection=b"keep-alive",
-                )
-                raw = _raw_http_until_close(proxy_port, request)
-                assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 400"), raw
-                assert b"connection: close" in raw.lower()
+            request = _raw_post_request(
+                TOKEN_A,
+                extra_headers,
+                body=body,
+                connection=b"keep-alive",
+            )
+            raw = _raw_http_until_close(proxy_port, request, half_close=half_close)
+            assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 400"), (case_id, raw[:200])
+            assert b"connection: close" in raw.lower(), case_id
+            assert len(upstream.hits) == 0, case_id
             assert len(upstream.hits) == 0
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
 
-            valid_chunked = _raw_post_request(
+
+def test_auth_raw_socket_normal_requests_reuse_same_connection(tmp_path: Path) -> None:
+    upstream = MockUpstream()
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=2.0)
+        try:
+            first_body = b'{"model":"m"}'
+            first_request = _raw_post_request(
+                TOKEN_A,
+                [f"Content-Length: {len(first_body)}".encode("ascii")],
+                body=first_body,
+                connection=b"keep-alive",
+            )
+            sock.sendall(first_request)
+            status_1, headers_1, _body_1 = _raw_read_response(sock)
+            assert status_1 == 200
+            assert headers_1["connection"] == "keep-alive"
+
+            second_request = _raw_post_request(
                 TOKEN_A,
                 [b"Transfer-Encoding: chunked"],
                 body=b"5\r\nhello\r\n0\r\n\r\n",
+                connection=b"keep-alive",
             )
-            raw = _raw_http_until_close(proxy_port, valid_chunked)
-            assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200")
-            assert len(upstream.hits) == 1
-            assert upstream.hits[0]["body"] == "hello"
+            sock.sendall(second_request)
+            status_2, headers_2, body_2 = _raw_read_response(sock)
+            assert status_2 == 200
+            assert headers_2["connection"] == "keep-alive"
+            assert b'"ok": true' in body_2
+            assert len(upstream.hits) == 2
+            assert upstream.hits[0]["body"] == first_body.decode("utf-8")
+            assert upstream.hits[1]["body"] == "hello"
         finally:
+            sock.close()
             _stop_proxy(server)
     finally:
         upstream.close()
@@ -4225,6 +4417,679 @@ def test_single_file_startup_without_auth_keeps_legacy_startup_log(tmp_path: Pat
             process.kill()
             process.wait(timeout=5.0)
         upstream.close()
+
+
+def _kev_keepalive_responder(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+    if rec["method"] == "DELETE" and rec["path"].startswith("/v1/kev/sessions/"):
+        handler.send_response(204)
+        handler.send_header("Connection", "keep-alive")
+        handler.end_headers()
+        return
+    payload = json.dumps({"ok": True, "path": rec["path"]}).encode("utf-8")
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(payload)))
+    handler.send_header("Connection", "keep-alive")
+    handler.end_headers()
+    handler.wfile.write(payload)
+    handler.wfile.flush()
+
+
+def test_auth_enabled_kev_204_sends_no_chunked_and_keeps_connection(
+    tmp_path: Path,
+) -> None:
+    vllm_upstream = MockUpstream()
+    kev_upstream = MockUpstream()
+    kev_upstream.responder = _kev_keepalive_responder
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        vllm_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{vllm_upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        kev_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{kev_upstream.port}",
+            api_key="",
+            timeout=vllm_proxy.DEFAULT_KEV_UPSTREAM_TIMEOUT,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{vllm_upstream.port}"],
+            approved_kev_upstream_addrs=[f"127.0.0.1:{kev_upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(vllm_cfg, kev_upstream=kev_cfg, audit=audit)
+        sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=2.0)
+        try:
+            delete_request = (
+                b"\r\n".join(
+                    [
+                        b"DELETE /v1/kev/sessions/task-1 HTTP/1.1",
+                        b"Host: ci-vllm-proxy",
+                        f"Authorization: Bearer {TOKEN_A}".encode("ascii"),
+                        b"Connection: keep-alive",
+                        b"Content-Length: 0",
+                    ]
+                )
+                + b"\r\n\r\n"
+            )
+            sock.sendall(delete_request)
+            status, headers, rest = _raw_read_http_headers(sock)
+            assert status == 204
+            assert "transfer-encoding" not in headers
+            assert headers.get("connection") == "keep-alive"
+            assert rest == b""
+            sock.settimeout(0.15)
+            try:
+                extra = sock.recv(4096)
+            except TimeoutError:
+                extra = None
+            assert extra is None, f"unexpected bytes after 204 response: {extra!r}"
+            sock.settimeout(2.0)
+            health_request = (
+                b"\r\n".join(
+                    [
+                        b"GET /v1/kev/health HTTP/1.1",
+                        b"Host: ci-vllm-proxy",
+                        f"Authorization: Bearer {TOKEN_A}".encode("ascii"),
+                        b"Connection: keep-alive",
+                    ]
+                )
+                + b"\r\n\r\n"
+            )
+            sock.sendall(health_request)
+            status_2, headers_2, body_2 = _raw_read_response(sock)
+            assert status_2 == 200
+            assert headers_2.get("connection") == "keep-alive"
+            assert json.loads(body_2)["path"] == "/v1/kev/health"
+            assert [hit["method"] for hit in kev_upstream.hits] == ["DELETE", "GET"]
+        finally:
+            sock.close()
+            _stop_proxy(server)
+    finally:
+        vllm_upstream.close()
+        kev_upstream.close()
+
+
+def test_legacy_204_response_remains_unchanged_without_auth(tmp_path: Path) -> None:
+    vllm_upstream = MockUpstream()
+    kev_upstream = MockUpstream()
+    kev_upstream.responder = _kev_keepalive_responder
+    try:
+        vllm_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{vllm_upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        kev_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{kev_upstream.port}",
+            api_key="",
+            timeout=vllm_proxy.DEFAULT_KEV_UPSTREAM_TIMEOUT,
+            allow_local_http=True,
+        )
+        server, proxy_port = _start_proxy(vllm_cfg, kev_upstream=kev_cfg, audit=None)
+        try:
+            delete_request = (
+                b"\r\n".join(
+                    [
+                        b"DELETE /v1/kev/sessions/task-1 HTTP/1.1",
+                        b"Host: ci-vllm-proxy",
+                        b"Connection: close",
+                    ]
+                )
+                + b"\r\n\r\n"
+            )
+            raw = _raw_http_until_close(proxy_port, delete_request)
+            assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 204")
+            assert b"transfer-encoding: chunked" in raw.lower()
+            assert raw.endswith(b"0\r\n\r\n")
+        finally:
+            _stop_proxy(server)
+    finally:
+        vllm_upstream.close()
+        kev_upstream.close()
+
+
+def test_sse_with_content_length_truncation_counts_error_and_bad_upstream_content_length(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    upstream = MockUpstream()
+
+    def _responder(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+        request_id = rec["request_id"]
+        if request_id == "sse-truncate":
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            handler.send_header("Content-Length", "100")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b"data: x\n\n")
+            handler.wfile.flush()
+            handler.close_connection = True
+            return
+        if request_id == "bad-cl":
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", "+5")
+            handler.send_header("Connection", "keep-alive")
+            handler.end_headers()
+            handler.wfile.write(b"hello")
+            handler.wfile.flush()
+            return
+        if request_id == "dup-cl":
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", "5")
+            handler.send_header("Content-Length", "5")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            try:
+                handler.wfile.write(b"hello")
+                handler.wfile.flush()
+            except OSError:
+                pass
+            handler.close_connection = True
+            return
+        _default_responder(handler, rec)
+
+    upstream.responder = _responder
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            capsys.readouterr()
+            body = b'{"model":"m"}'
+            sse_request = _raw_post_request(
+                TOKEN_A,
+                [f"Content-Length: {len(body)}".encode("ascii"), b"X-Request-Id: sse-truncate"],
+                body=body,
+                connection=b"keep-alive",
+            )
+            raw = _raw_http_until_close(proxy_port, sse_request)
+            assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200")
+            assert b"data: x" in raw
+            captured = capsys.readouterr()
+            assert "UPSTREAM_ERROR phase=stream" in captured.err
+            assert "OK " not in captured.err
+            truncated_stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: (
+                    att["upstream_error"] == 1 and att["inference_requests_provisional"] == 1
+                ),
+                timeout=2.0,
+            )
+            assert truncated_stats is not None
+            assert truncated_stats["attempts"]["tid-a-0001"]["allowed_requests"] == 1
+
+            bad_cl_request = _raw_post_request(
+                TOKEN_A,
+                [f"Content-Length: {len(body)}".encode("ascii"), b"X-Request-Id: bad-cl"],
+                body=body,
+                connection=b"keep-alive",
+            )
+            raw_bad_cl = _raw_http_until_close(proxy_port, bad_cl_request)
+            assert raw_bad_cl.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200")
+            assert b"connection: close" in raw_bad_cl.lower()
+            assert b"transfer-encoding: chunked" in raw_bad_cl.lower()
+            assert b"hello" in raw_bad_cl
+            assert b"content-length" not in raw_bad_cl.lower()
+
+            dup_cl_request = _raw_post_request(
+                TOKEN_A,
+                [f"Content-Length: {len(body)}".encode("ascii"), b"X-Request-Id: dup-cl"],
+                body=body,
+                connection=b"keep-alive",
+            )
+            raw_dup_cl = _raw_http_until_close(proxy_port, dup_cl_request)
+            assert raw_dup_cl.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200")
+            assert b"connection: close" in raw_dup_cl.lower()
+            assert b"transfer-encoding: chunked" in raw_dup_cl.lower()
+            assert b"hello" in raw_dup_cl
+            assert b"content-length" not in raw_dup_cl.lower()
+
+            final_stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: (
+                    att["allowed_requests"] == 3
+                    and att["inference_requests_provisional"] == 3
+                    and att["upstream_error"] == 1
+                ),
+                timeout=2.0,
+            )
+            assert final_stats is not None
+            assert "Traceback" not in capsys.readouterr().err
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+class _FakeLeaseStatus:
+    def __init__(self, active: bool) -> None:
+        self._active = active
+
+    def is_active(self) -> bool:
+        return self._active
+
+
+class _SequencedLeaseStatus:
+    def __init__(self, *values: bool) -> None:
+        self._values = list(values)
+        self._index = 0
+
+    def is_active(self) -> bool:
+        index = min(self._index, len(self._values) - 1)
+        self._index += 1
+        return self._values[index]
+
+
+@pytest.mark.parametrize("exc_type", [OSError, ValueError, AttributeError])
+@pytest.mark.parametrize("raise_at", ["do_handshake", "settimeout"])
+def test_tls_handshake_errors_become_request_cancelled_or_upstream_error(
+    exc_type: type[Exception], raise_at: str
+) -> None:
+    class _FakeSSLSocket:
+        def setblocking(self, flag: bool) -> None:
+            pass
+
+        def do_handshake(self) -> None:
+            if raise_at == "do_handshake":
+                raise exc_type("closed by other thread")
+
+        def settimeout(self, timeout: float | None) -> None:
+            if raise_at == "settimeout":
+                raise exc_type("closed by other thread")
+
+    with pytest.raises(vllm_proxy._RequestCancelled):
+        vllm_proxy._tls_handshake_interruptible(
+            _FakeSSLSocket(),
+            1.0,
+            _SequencedLeaseStatus(True, False),  # type: ignore[arg-type]
+        )
+    with pytest.raises(OSError) as active_error:
+        vllm_proxy._tls_handshake_interruptible(
+            _FakeSSLSocket(),
+            1.0,
+            _FakeLeaseStatus(True),  # type: ignore[arg-type]
+        )
+    assert not isinstance(active_error.value, vllm_proxy._RequestCancelled)
+
+
+def test_tls_handshake_value_error_without_cancel_returns_502_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class _FakeSSLSocket:
+        def setblocking(self, flag: bool) -> None:
+            pass
+
+        def do_handshake(self) -> None:
+            raise ValueError("handshake transport disappeared")
+
+        def settimeout(self, timeout: float | None) -> None:
+            pass
+
+        def shutdown(self, how: int) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _FakeSSLContext:
+        def wrap_socket(
+            self,
+            sock: Any,
+            *,
+            server_hostname: str | None = None,
+            do_handshake_on_connect: bool = True,
+        ) -> _FakeSSLSocket:
+            return _FakeSSLSocket()
+
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    _write_tokens_atomic(
+        tokens_file,
+        _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+    )
+    upstream_cfg = vllm_proxy.parse_upstream_url(
+        "https://approved.example/v1",
+        api_key=REAL_API_KEY,
+    )
+    audit = vllm_proxy.ProxyAuditConfig(
+        tokens_file=tokens_file,
+        stats_dir=stats_dir,
+        table_poll_seconds=60.0,
+        approved_upstream_addrs=["127.0.0.1:443"],
+    )
+    raw_placeholder = object()
+    monkeypatch.setattr(
+        vllm_proxy,
+        "_connect_pinned_socket",
+        lambda *args, **kwargs: raw_placeholder,
+    )
+    server = vllm_proxy.create_proxy_server(
+        listen_host="127.0.0.1",
+        listen_port=0,
+        upstream=upstream_cfg,
+        allowed_hosts=["ci-vllm-proxy"],
+        ssl_context=_FakeSSLContext(),  # type: ignore[arg-type]
+        audit=audit,
+    )
+    proxy_port = int(server.server_address[1])
+    threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.02},
+        daemon=True,
+    ).start()
+    try:
+        capsys.readouterr()
+        status, _, _, _ = _send(
+            proxy_port,
+            token=TOKEN_A,
+            method="POST",
+            path="/v1/chat/completions",
+            body=b'{"model":"m"}',
+            timeout=3.0,
+        )
+        assert status == 502
+        captured = capsys.readouterr()
+        assert "Traceback" not in captured.err
+        assert "UPSTREAM_ERROR" in captured.err
+        raw_stats = _wait_for_attempt(
+            stats_dir,
+            "tid-a-0001",
+            lambda att: att["upstream_error"] == 1,
+            timeout=2.0,
+        )
+        assert raw_stats is not None
+        attempt = raw_stats["attempts"]["tid-a-0001"]
+        assert attempt["allowed_requests"] == 0
+        assert attempt["inference_requests_provisional"] == 0
+        assert attempt["upstream_error"] == 1
+    finally:
+        _stop_proxy(server)
+
+
+def test_inactive_lease_forward_start_closes_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream = MockUpstream()
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        original_forward = vllm_proxy.VLLMProxyRequestHandler._forward_request
+
+        def _cancel_before_forward(
+            self_handler: Any,
+            *,
+            body: bytes,
+            is_kev: bool,
+            lease: Any,
+        ) -> None:
+            if lease is not None:
+                lease.cancelled = True
+            original_forward(
+                self_handler,
+                body=body,
+                is_kev=is_kev,
+                lease=lease,
+            )
+
+        monkeypatch.setattr(
+            vllm_proxy.VLLMProxyRequestHandler,
+            "_forward_request",
+            _cancel_before_forward,
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=1.0)
+        try:
+            with pytest.raises(
+                (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)
+            ):
+                _send(
+                    proxy_port,
+                    conn=conn,
+                    keep_connection=True,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    body=b'{"model":"m"}',
+                    timeout=1.0,
+                )
+            assert len(upstream.hits) == 0
+        finally:
+            conn.close()
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_inactive_lease_before_pooled_reuse_closes_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vllm_upstream = MockUpstream()
+    kev_upstream = MockUpstream()
+    kev_upstream.responder = _kev_keepalive_responder
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        vllm_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{vllm_upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        kev_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{kev_upstream.port}",
+            api_key="",
+            timeout=vllm_proxy.DEFAULT_KEV_UPSTREAM_TIMEOUT,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{vllm_upstream.port}"],
+            approved_kev_upstream_addrs=[f"127.0.0.1:{kev_upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(vllm_cfg, kev_upstream=kev_cfg, audit=audit)
+        try:
+            assert _send(proxy_port, token=TOKEN_A, method="GET", path="/v1/kev/health")[0] == 200
+            original_forward = vllm_proxy.VLLMProxyRequestHandler._forward_request
+
+            def _second_active_check_false(
+                self_handler: Any,
+                *,
+                body: bytes,
+                is_kev: bool,
+                lease: Any,
+            ) -> None:
+                if lease is not None and is_kev:
+                    real_is_active = lease.is_active
+                    calls = {"count": 0}
+
+                    def _flaky_is_active() -> bool:
+                        calls["count"] += 1
+                        if calls["count"] == 1:
+                            return real_is_active()
+                        return False
+
+                    lease.is_active = _flaky_is_active
+                original_forward(
+                    self_handler,
+                    body=body,
+                    is_kev=is_kev,
+                    lease=lease,
+                )
+
+            monkeypatch.setattr(
+                vllm_proxy.VLLMProxyRequestHandler,
+                "_forward_request",
+                _second_active_check_false,
+            )
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=1.0)
+            try:
+                with pytest.raises(
+                    (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)
+                ):
+                    _send(
+                        proxy_port,
+                        conn=conn,
+                        keep_connection=True,
+                        token=TOKEN_A,
+                        method="POST",
+                        path="/v1/kev/guard",
+                        body=b"{}",
+                        timeout=1.0,
+                    )
+                assert len(kev_upstream.hits) == 1
+            finally:
+                conn.close()
+        finally:
+            _stop_proxy(server)
+    finally:
+        vllm_upstream.close()
+        kev_upstream.close()
+
+
+def test_wait_for_finalized_proxy_stats_rejects_non_finite_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        vllm_proxy,
+        "read_proxy_stats",
+        lambda *args, **kwargs: {"ok": True},
+    )
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            vllm_proxy.wait_for_finalized_proxy_stats(tmp_path / "stats.json", timeout=bad)
+        with pytest.raises(ValueError):
+            vllm_proxy.wait_for_finalized_proxy_stats(tmp_path / "stats.json", poll_interval=bad)
+    with pytest.raises(ValueError):
+        vllm_proxy.wait_for_finalized_proxy_stats(tmp_path / "stats.json", timeout=True)
+    with pytest.raises(ValueError):
+        vllm_proxy.wait_for_finalized_proxy_stats(tmp_path / "stats.json", poll_interval=True)
+
+
+def test_connect_and_tls_waits_use_selectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[str] = []
+    real_selector = vllm_proxy.selectors.DefaultSelector
+
+    class _SpySelector:
+        def __init__(self) -> None:
+            created.append("selector")
+            self._inner = real_selector()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr(vllm_proxy.selectors, "DefaultSelector", _SpySelector)
+    sock_a, sock_b = socket.socketpair()
+    try:
+
+        class _FakeSSLSock:
+            def __init__(self) -> None:
+                self.handshake_calls = 0
+
+            def fileno(self) -> int:
+                return sock_a.fileno()
+
+            def setblocking(self, flag: bool) -> None:
+                pass
+
+            def settimeout(self, timeout: float | None) -> None:
+                pass
+
+            def do_handshake(self) -> None:
+                self.handshake_calls += 1
+                if self.handshake_calls == 1:
+                    raise vllm_proxy.ssl.SSLWantReadError("want read")
+
+        sock_b.sendall(b"x")
+        vllm_proxy._tls_handshake_interruptible(
+            _FakeSSLSock(),  # type: ignore[arg-type]
+            1.0,
+            None,
+        )
+        assert len(created) == 1
+
+        class _FakeConnectSock:
+            def fileno(self) -> int:
+                return sock_a.fileno()
+
+            def setblocking(self, flag: bool) -> None:
+                pass
+
+            def connect(self, address: tuple[str, int]) -> None:
+                raise BlockingIOError()
+
+            def settimeout(self, timeout: float | None) -> None:
+                pass
+
+            def getsockopt(self, level: int, option: int) -> int:
+                return 0
+
+        vllm_proxy._connect_socket_interruptible(
+            _FakeConnectSock(),  # type: ignore[arg-type]
+            ("127.0.0.1", 1),
+            1.0,
+            None,
+        )
+        assert len(created) == 2
+    finally:
+        sock_a.close()
+        sock_b.close()
 
 
 def test_sigterm_with_inflight_request_cuts_and_finalizes(tmp_path: Path) -> None:

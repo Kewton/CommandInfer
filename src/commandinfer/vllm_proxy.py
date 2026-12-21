@@ -43,7 +43,7 @@ import os
 import queue
 import re
 import secrets
-import select
+import selectors
 import signal
 import socket
 import ssl
@@ -81,6 +81,9 @@ DEFAULT_PIDS_LIMIT = 128
 DEFAULT_REVOKE_GRACE_SECONDS = 10.0
 DEFAULT_TOKEN_TABLE_POLL_SECONDS = 0.1
 DEFAULT_IDLE_CONNECTION_TIMEOUT = 30.0
+MAX_CHUNKED_LINE_BYTES = 65536
+MAX_CHUNKED_TRAILER_LINES = 100
+MAX_CHUNKED_TRAILER_BYTES = 65536
 TOKENS_SCHEMA_VERSION = 1
 STATS_SCHEMA_VERSION = 1
 DEFAULT_CTRL_DIR_CONTAINER = "/run/ci-proxy-ctrl"
@@ -973,6 +976,13 @@ def wait_for_finalized_proxy_stats(
     poll_interval: float = 0.05,
 ) -> dict[str, Any] | None:
     """Poll ``read_proxy_stats`` until finalized stats are readable or ``timeout`` expires."""
+    for name, value in (("timeout", timeout), ("poll_interval", poll_interval)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+        ):
+            raise ValueError(f"{name} must be a finite number")
     deadline = time.monotonic() + max(0.0, float(timeout))
     sleep_interval = max(0.001, float(poll_interval))
     while True:
@@ -1119,34 +1129,60 @@ def _connect_socket_interruptible(
     timeout: float,
     lease: _ActiveRequest | None,
 ) -> None:
-    sock.setblocking(False)
+    def cancelled() -> bool:
+        return lease is not None and not lease.is_active()
+
     try:
+        sock.setblocking(False)
         sock.connect(address)
         sock.settimeout(timeout)
         return
     except BlockingIOError:
         pass
+    except OSError:
+        if cancelled():
+            raise _RequestCancelled("request cancelled during connect") from None
+        raise
+    except (ValueError, AttributeError):
+        if cancelled():
+            raise _RequestCancelled("request cancelled during connect") from None
+        raise OSError("connect failed") from None
     deadline = time.monotonic() + timeout
-    while True:
-        if lease is not None and not lease.is_active():
-            raise _RequestCancelled("request cancelled during connect")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("timed out")
+    selector = selectors.DefaultSelector()
+    try:
         try:
-            _, writable, _ = select.select([], [sock], [], min(0.05, remaining))
-        except (OSError, ValueError):
-            if lease is not None and not lease.is_active():
+            selector.register(sock, selectors.EVENT_WRITE)
+        except (OSError, ValueError, AttributeError):
+            if cancelled():
                 raise _RequestCancelled("request cancelled during connect") from None
-            raise
-        if lease is not None and not lease.is_active():
-            raise _RequestCancelled("request cancelled during connect")
-        if writable:
-            error_code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-            if error_code:
-                raise OSError(error_code, os.strerror(error_code))
-            sock.settimeout(timeout)
-            return
+            raise OSError("connect wait failed") from None
+        while True:
+            if cancelled():
+                raise _RequestCancelled("request cancelled during connect")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out")
+            try:
+                events = selector.select(min(0.05, remaining))
+            except (OSError, ValueError, AttributeError, KeyError):
+                if cancelled():
+                    raise _RequestCancelled("request cancelled during connect") from None
+                raise OSError("connect wait failed") from None
+            if cancelled():
+                raise _RequestCancelled("request cancelled during connect")
+            if events:
+                try:
+                    error_code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if error_code:
+                        raise OSError(error_code, os.strerror(error_code))
+                    sock.settimeout(timeout)
+                except (OSError, ValueError, AttributeError):
+                    if cancelled():
+                        raise _RequestCancelled("request cancelled during connect") from None
+                    raise OSError("connect failed") from None
+                return
+    finally:
+        selector.close()
 
 
 def _tls_handshake_interruptible(
@@ -1154,35 +1190,56 @@ def _tls_handshake_interruptible(
     timeout: float,
     lease: _ActiveRequest | None,
 ) -> None:
-    ssl_sock.setblocking(False)
+    def cancelled() -> bool:
+        return lease is not None and not lease.is_active()
+
+    try:
+        ssl_sock.setblocking(False)
+    except (OSError, ValueError, AttributeError):
+        if cancelled():
+            raise _RequestCancelled("request cancelled during TLS handshake") from None
+        raise OSError("TLS handshake setup failed") from None
     deadline = time.monotonic() + timeout
-    while True:
-        if lease is not None and not lease.is_active():
-            raise _RequestCancelled("request cancelled during TLS handshake")
-        try:
-            ssl_sock.do_handshake()
-            ssl_sock.settimeout(timeout)
-            return
-        except ssl.SSLWantReadError:
-            read_wait = True
-            write_wait = False
-        except ssl.SSLWantWriteError:
-            read_wait = False
-            write_wait = True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("TLS handshake timed out")
-        try:
-            select.select(
-                [ssl_sock] if read_wait else [],
-                [ssl_sock] if write_wait else [],
-                [],
-                min(0.05, remaining),
-            )
-        except (OSError, ValueError):
-            if lease is not None and not lease.is_active():
-                raise _RequestCancelled("request cancelled during TLS handshake") from None
-            raise
+    selector = selectors.DefaultSelector()
+    registered = False
+    try:
+        while True:
+            if cancelled():
+                raise _RequestCancelled("request cancelled during TLS handshake")
+            try:
+                ssl_sock.do_handshake()
+            except ssl.SSLWantReadError:
+                wait_event = selectors.EVENT_READ
+            except ssl.SSLWantWriteError:
+                wait_event = selectors.EVENT_WRITE
+            except (OSError, ValueError, AttributeError):
+                if cancelled():
+                    raise _RequestCancelled("request cancelled during TLS handshake") from None
+                raise OSError("TLS handshake failed") from None
+            else:
+                try:
+                    ssl_sock.settimeout(timeout)
+                except (OSError, ValueError, AttributeError):
+                    if cancelled():
+                        raise _RequestCancelled("request cancelled during TLS handshake") from None
+                    raise OSError("TLS handshake failed") from None
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("TLS handshake timed out")
+            try:
+                if registered:
+                    selector.modify(ssl_sock, wait_event)
+                else:
+                    selector.register(ssl_sock, wait_event)
+                    registered = True
+                selector.select(min(0.05, remaining))
+            except (OSError, ValueError, AttributeError, KeyError):
+                if cancelled():
+                    raise _RequestCancelled("request cancelled during TLS handshake") from None
+                raise OSError("TLS handshake wait failed") from None
+    finally:
+        selector.close()
 
 
 def _connect_pinned_socket(
@@ -1440,11 +1497,11 @@ class _ActiveRequest:
 def _close_socket(sock: socket.socket) -> None:
     try:
         sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
+    except (OSError, ValueError, AttributeError):
         pass
     try:
         sock.close()
-    except OSError:
+    except (OSError, ValueError, AttributeError):
         pass
 
 
@@ -1454,11 +1511,11 @@ def _close_connection(conn: Any) -> None:
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
+            except (OSError, ValueError, AttributeError):
                 pass
             try:
                 sock.close()
-            except OSError:
+            except (OSError, ValueError, AttributeError):
                 pass
     except Exception:
         pass
@@ -2265,15 +2322,30 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             return None, 400, "truncated request body"
         return body, None, None
 
+    def _read_strict_crlf_line(self) -> tuple[bytes | None, str | None]:
+        line = self.rfile.readline(MAX_CHUNKED_LINE_BYTES + 1)
+        if not line:
+            return None, "truncated chunked request"
+        if len(line) > MAX_CHUNKED_LINE_BYTES:
+            return None, "chunked line too long"
+        if not line.endswith(b"\r\n"):
+            return None, "chunked line missing crlf"
+        return line[:-2], None
+
     def _read_chunked_body(
         self, max_bytes: int, *, strict: bool
     ) -> tuple[bytes | None, int | None, str | None]:
         chunks: list[bytes] = []
         total = 0
         while True:
-            line = self.rfile.readline(65536)
-            if not line:
-                return None, 400, "truncated chunked request"
+            if strict:
+                line, line_err = self._read_strict_crlf_line()
+                if line_err is not None or line is None:
+                    return None, 400, line_err or "truncated chunked request"
+            else:
+                line = self.rfile.readline(65536)
+                if not line:
+                    return None, 400, "truncated chunked request"
             size_token = line.split(b";", 1)[0].strip()
             if strict and not re.fullmatch(rb"[0-9A-Fa-f]+", size_token):
                 return None, 400, "invalid chunk size"
@@ -2284,10 +2356,27 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             if chunk_size < 0:
                 return None, 400, "invalid chunk size"
             if chunk_size == 0:
-                while True:
-                    trailer = self.rfile.readline(65536)
-                    if not trailer or trailer in (b"\r\n", b"\n"):
-                        break
+                if strict:
+                    trailer_lines = 0
+                    trailer_bytes = 0
+                    while True:
+                        trailer_line, trailer_err = self._read_strict_crlf_line()
+                        if trailer_err is not None or trailer_line is None:
+                            return None, 400, trailer_err or "truncated chunked request"
+                        if trailer_line == b"":
+                            break
+                        trailer_lines += 1
+                        trailer_bytes += len(trailer_line) + 2
+                        if (
+                            trailer_lines > MAX_CHUNKED_TRAILER_LINES
+                            or trailer_bytes > MAX_CHUNKED_TRAILER_BYTES
+                        ):
+                            return None, 400, "chunked trailers too large"
+                else:
+                    while True:
+                        trailer = self.rfile.readline(65536)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
                 break
             total += chunk_size
             if total > max_bytes:
@@ -2296,7 +2385,10 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             if len(data) != chunk_size:
                 return None, 400, "truncated chunk body"
             crlf = self.rfile.read(2)
-            if crlf not in (b"\r\n", b"\n"):
+            if strict:
+                if crlf != b"\r\n":
+                    return None, 400, "malformed chunk terminator"
+            elif crlf not in (b"\r\n", b"\n"):
                 return None, 400, "malformed chunk terminator"
             chunks.append(data)
         return b"".join(chunks), None, None
@@ -2363,12 +2455,14 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 if conn.sock is not None:
                     try:
                         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    except OSError:
-                        pass
+                    except (OSError, ValueError, AttributeError):
+                        if lease is not None and not lease.is_active():
+                            raise _RequestCancelled("request cancelled after connect") from None
                     try:
                         conn.sock.settimeout(target.timeout)
-                    except OSError:
-                        pass
+                    except (OSError, ValueError, AttributeError):
+                        if lease is not None and not lease.is_active():
+                            raise _RequestCancelled("request cancelled after connect") from None
                 conn.timeout = target.timeout
                 return conn
             except _RequestCancelled:
@@ -2554,6 +2648,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         lease: _ActiveRequest | None,
     ) -> None:
         if lease is not None and not lease.is_active():
+            self.close_connection = True
             return
         if lease is not None:
             lease.add_bytes("bytes_in", len(body))
@@ -2595,6 +2690,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 pooled = self.server.acquire_kev_conn()
                 if pooled is not None:
                     if lease is not None and not lease.is_active():
+                        self.close_connection = True
                         try:
                             pooled.close()
                         except Exception:
@@ -2725,19 +2821,37 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                     lease.count_once("inference_requests")
 
             content_type = resp.getheader("Content-Type") or ""
-            content_length_raw = resp.getheader("Content-Length")
+            content_length_headers = [
+                value for name, value in resp.getheaders() if name.lower() == "content-length"
+            ]
+            content_length_raw: str | None = None
+            if len(content_length_headers) == 1:
+                length_text = content_length_headers[0].strip()
+                if length_text and re.fullmatch(r"[0-9]+", length_text):
+                    content_length_raw = length_text
+            bad_content_length = bool(content_length_headers) and content_length_raw is None
             is_sse = "text/event-stream" in content_type.lower()
-            use_chunked = is_sse or resp.chunked or (content_length_raw is None)
-            expected_length: int | None = None
-            if not use_chunked and content_length_raw is not None:
-                length_text = content_length_raw.strip()
-                if re.fullmatch(r"[0-9]+", length_text):
-                    expected_length = int(length_text)
+            bodyless_response = self.server.audit is not None and (
+                100 <= resp.status < 200 or resp.status in {204, 304}
+            )
+            if bodyless_response:
+                use_chunked = False
+                expected_length: int | None = None
+            else:
+                use_chunked = (
+                    is_sse or resp.chunked or content_length_raw is None or bad_content_length
+                )
+                expected_length = (
+                    int(content_length_raw) if content_length_raw is not None else None
+                )
             keep_alive = (
                 client_keepalive
                 and (lease is None or not lease.cancelled)
                 and 200 <= resp.status < 300
+                and not bad_content_length
             )
+            if bad_content_length:
+                self.close_connection = True
 
             try:
                 self.send_response(resp.status, resp.reason)
@@ -2745,7 +2859,9 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                     low = hdr_name.lower()
                     if low in _HOP_BY_HOP_HEADERS or low == "location":
                         continue
-                    if use_chunked and low == "content-length":
+                    if low == "content-length" and (
+                        use_chunked or bad_content_length or bodyless_response
+                    ):
                         continue
                     self.send_header(hdr_name, hdr_val)
 
@@ -2769,6 +2885,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             phase = "stream"
 
             aborted = False
+            upstream_body_bytes = 0
             if use_chunked:
                 while True:
                     try:
@@ -2787,6 +2904,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         break
                     if not chunk:
                         break
+                    upstream_body_bytes += len(chunk)
                     try:
                         self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
                         self.wfile.write(chunk)
@@ -2824,8 +2942,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         )
                         self.close_connection = True
                         aborted = True
-            else:
-                wrote_bytes = 0
+            elif not bodyless_response:
                 while True:
                     try:
                         chunk = resp.read1(65536)
@@ -2843,6 +2960,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         break
                     if not chunk:
                         break
+                    upstream_body_bytes += len(chunk)
                     try:
                         self.wfile.write(chunk)
                         self.wfile.flush()
@@ -2855,18 +2973,21 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         self.close_connection = True
                         aborted = True
                         break
-                    wrote_bytes += len(chunk)
                     if lease is not None:
                         lease.add_bytes("bytes_out", len(chunk))
-                if not aborted and expected_length is not None and wrote_bytes < expected_length:
-                    if lease is not None and lease.cancelled:
-                        self.close_connection = True
-                        aborted = True
-                    else:
-                        self._record_stream_upstream_error(
-                            lease, phase=phase, started=started, reused=reused
-                        )
-                        aborted = True
+            if (
+                not aborted
+                and expected_length is not None
+                and upstream_body_bytes < expected_length
+            ):
+                if lease is not None and lease.cancelled:
+                    self.close_connection = True
+                    aborted = True
+                else:
+                    self._record_stream_upstream_error(
+                        lease, phase=phase, started=started, reused=reused
+                    )
+                    aborted = True
             if aborted:
                 return
 
