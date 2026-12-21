@@ -1,6 +1,6 @@
 [project]
 name = "commandinfer"
-version = "0.2.0"
+version = "0.3.0"
 description = "Cloud GPU inference orchestration platform for high-concurrency open-weight LLMs"
 readme = "README.md"
 license = { file = "LICENSE" }
