@@ -22,11 +22,13 @@ from commandinfer.providers.registry import (
     register_provider,
 )
 from commandinfer.providers.runpod import RunPodProvider
+from commandinfer.providers.endpoint import EndpointProvider
 
 __all__ = [
     "AuthenticationError",
     "ComputeProvider",
     "DEFAULT_PROVIDER",
+    "EndpointProvider",
     "HealthCheckTimeoutError",
     "InstanceInfo",
     "InstanceStatus",

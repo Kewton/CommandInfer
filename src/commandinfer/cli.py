@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from commandinfer import batch
 from commandinfer.providers.base import (
@@ -365,6 +366,66 @@ def _provider_class_secret_env_names(provider_cls: Any) -> tuple[str, ...]:
     return _secret_names_from_value(getattr(capabilities, "secret_env", ()))
 
 
+def _default_model_config(provider_cls: Any) -> str | None:
+    missing = object()
+    value = getattr(provider_cls, "default_model_config", missing)
+    if value is missing:
+        return "qwen3.8-27b"
+    if value is None:
+        return None
+    return str(value)
+
+
+def _provider_default_concurrency(provider_cls: Any) -> int:
+    capabilities = _provider_capabilities_value(provider_cls)
+    value = getattr(capabilities, "default_concurrency", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 16
+
+
+def _provider_is_unmanaged(provider: Any) -> bool:
+    capabilities = _provider_capabilities_value(provider)
+    return getattr(capabilities, "managed_lifecycle", None) is False
+
+
+def _resolve_batch_concurrency(args: argparse.Namespace, provider_cls: Any) -> int:
+    default_concurrency = _provider_default_concurrency(provider_cls)
+    requested = getattr(args, "concurrency", None)
+    if requested is None:
+        return default_concurrency
+    if requested > default_concurrency:
+        print(
+            f"[batch] WARNING: --concurrency {requested} exceeds the provider default "
+            f"({default_concurrency}); tasks may contend for server capacity.",
+            file=sys.stderr,
+        )
+    return requested
+
+
+def _safe_url_for_output(url: str) -> str:
+    try:
+        parsed = urlsplit(str(url).strip())
+    except ValueError:
+        return ""
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    netloc = host_fmt if parsed.port is None else f"{host_fmt}:{parsed.port}"
+    path = parsed.path or ""
+    return f"{parsed.scheme}://{netloc}{path}"
+
+
+def _served_model_name_from_config(cfg: Mapping[str, Any]) -> str | None:
+    model = cfg.get("model") if isinstance(cfg, Mapping) else None
+    if isinstance(model, Mapping):
+        value = model.get("served_model_name") or model.get("id")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def _record_secret_env_names(record: Mapping[str, Any]) -> tuple[str, ...]:
     raw = record.get(STATE_SECRET_ENV_NAMES_KEY)
     if not isinstance(raw, (list, tuple)):
@@ -556,6 +617,13 @@ def cmd_exec(
 
         record_provider = _record_provider_name(record)
         record_provider_cls = get_provider_class(record_provider)
+        if record_provider == "endpoint":
+            print(
+                "[exec] ERROR: endpoint does not support --reuse or --instance-id; "
+                "connect directly with --endpoint-url.",
+                file=sys.stderr,
+            )
+            return 2
         explicit_provider = getattr(args, "provider_explicit", None)
         if explicit_provider is not None and explicit_provider != record_provider:
             print(
@@ -566,7 +634,19 @@ def cmd_exec(
             return 2
 
         cli_overrides = _extract_vllm_overrides(args)
-        config_ref = str(record.get("model_config") or args.config)
+        config_ref = str(
+            record.get("model_config")
+            or args.config
+            or _default_model_config(record_provider_cls)
+            or ""
+        )
+        if not config_ref:
+            print(
+                f"[exec] ERROR: Tracked instance {record.get('instance_id')!r} has no model_config; "
+                "pass --config.",
+                file=sys.stderr,
+            )
+            return 2
         cfg = load_model_config(config_ref)
         saved_overrides = (
             record.get("vllm_overrides")
@@ -607,9 +687,23 @@ def cmd_exec(
     # Normal on-demand mode: provision, run child, report cost to stderr, guarantee Terminate
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
-    vllm_overrides = _extract_vllm_overrides(args)
-    cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
-    rejection = _reject_inference_key("exec", _resolve_new_inference_key(args, cfg))
+    is_endpoint = provider_name == "endpoint"
+    if is_endpoint:
+        from commandinfer.providers.endpoint import resolve_endpoint_settings
+
+        settings = resolve_endpoint_settings(args)
+        cfg = settings.config
+        config_ref = settings.model_config or settings.served_model_name
+        vllm_overrides: dict[str, int] = {}
+        rejection = _reject_inference_key("exec", settings.api_key)
+    else:
+        config_ref = _default_model_config(provider_cls) if args.config is None else args.config
+        vllm_overrides = _extract_vllm_overrides(args)
+        if config_ref is None:
+            print("[exec] ERROR: No model config is available; pass --config.", file=sys.stderr)
+            return 2
+        cfg = apply_vllm_overrides(load_model_config(config_ref), vllm_overrides)
+        rejection = _reject_inference_key("exec", _resolve_new_inference_key(args, cfg))
     if rejection is not None:
         return rejection
     hardware_cfg = cfg.get("hardware", {})
@@ -638,7 +732,7 @@ def cmd_exec(
 
     managed_kwargs: dict[str, Any] = {
         "gpu_type": gpu_type,
-        "model_config": args.config,
+        "model_config": config_ref,
         "volume_id": getattr(args, "volume_id", None),
         "timeout": timeout,
     }
@@ -646,29 +740,61 @@ def cmd_exec(
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
     exit_code = 1
-    with provider.managed_instance(**managed_kwargs) as instance:
-        extra_secret_envs = _provider_secret_env_names(provider)
-        child_env = build_exec_env(
-            cfg,
-            openai_base_url=instance.openai_base_url,
-            api_key=instance.api_key,
-            context_reserve=args.context_reserve,
-            extra_secret_envs=extra_secret_envs,
-        )
-        try:
-            exit_code = _run_child_process(cmd_argv, child_env)
-        finally:
+    entered = False
+    try:
+        with provider.managed_instance(**managed_kwargs) as instance:
+            entered = True
+            extra_secret_envs = _provider_secret_env_names(provider)
+            if is_endpoint:
+                served_name = _served_model_name_from_config(cfg) or ""
+                print(
+                    f"[exec] provider={provider_name} "
+                    f"endpoint_url={_safe_url_for_output(instance.openai_base_url)} "
+                    f"served_model_name={served_name}",
+                    file=sys.stderr,
+                )
+            child_env = build_exec_env(
+                cfg,
+                openai_base_url=instance.openai_base_url,
+                api_key=instance.api_key,
+                context_reserve=args.context_reserve,
+                extra_secret_envs=extra_secret_envs,
+            )
             try:
-                est_cost = provider.get_cost_estimate(instance.instance_id)
-                print(
-                    f"[exec] Estimated cost for pod {instance.instance_id}: ${est_cost:.4f} USD (terminating...)",
-                    file=sys.stderr,
-                )
-            except Exception as cost_exc:
-                print(
-                    f"[exec] Estimated cost unavailable ({cost_exc}); terminating pod {instance.instance_id}...",
-                    file=sys.stderr,
-                )
+                exit_code = _run_child_process(cmd_argv, child_env)
+            finally:
+                try:
+                    est_cost = provider.get_cost_estimate(instance.instance_id)
+                    if _provider_is_unmanaged(provider):
+                        print(
+                            f"[exec] Estimated cost for endpoint: ${est_cost:.4f} USD "
+                            "(external server; no termination).",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            f"[exec] Estimated cost for pod {instance.instance_id}: "
+                            f"${est_cost:.4f} USD (terminating...)",
+                            file=sys.stderr,
+                        )
+                except Exception as cost_exc:
+                    if _provider_is_unmanaged(provider):
+                        print(
+                            f"[exec] Estimated cost unavailable ({cost_exc}); "
+                            "external endpoint; no termination.",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            f"[exec] Estimated cost unavailable ({cost_exc}); "
+                            f"terminating pod {instance.instance_id}...",
+                            file=sys.stderr,
+                        )
+    except ProviderError as exc:
+        if not entered and _provider_is_unmanaged(provider):
+            print(f"[exec] ERROR: {exc}", file=sys.stderr)
+            return 1
+        raise
 
     return exit_code
 
@@ -680,6 +806,7 @@ def cmd_batch(
     """Run a fixed-concurrency worker pool of JSONL tasks against an on-demand or reused pod."""
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
+    is_endpoint = provider_name == "endpoint"
     cloud_type = getattr(args, "cloud_type", None)
     effective_volume_id = (
         None if getattr(args, "no_volume", False) else getattr(args, "volume_id", None)
@@ -756,6 +883,13 @@ def cmd_batch(
 
         record_provider = _record_provider_name(record)
         record_provider_cls = get_provider_class(record_provider)
+        if record_provider == "endpoint":
+            print(
+                "[batch] ERROR: endpoint does not support --reuse or --instance-id; "
+                "connect directly with --endpoint-url.",
+                file=sys.stderr,
+            )
+            return 2
         explicit_provider = getattr(args, "provider_explicit", None)
         if explicit_provider is not None and explicit_provider != record_provider:
             print(
@@ -766,7 +900,19 @@ def cmd_batch(
             return 2
 
         cli_overrides = _extract_vllm_overrides(args)
-        config_ref = str(record.get("model_config") or args.config)
+        config_ref = str(
+            record.get("model_config")
+            or args.config
+            or _default_model_config(record_provider_cls)
+            or ""
+        )
+        if not config_ref:
+            print(
+                f"[batch] ERROR: Tracked instance {record.get('instance_id')!r} has no "
+                "model_config; pass --config.",
+                file=sys.stderr,
+            )
+            return 2
         try:
             cfg = load_model_config(config_ref)
         except (FileNotFoundError, ValueError) as exc:
@@ -802,11 +948,13 @@ def cmd_batch(
             extra_secret_envs=extra_secret_envs,
         )
 
+        reuse_concurrency = _resolve_batch_concurrency(args, record_provider_cls)
+        reuse_cloud_type = cloud_type if record_provider == DEFAULT_PROVIDER_NAME else None
         exit_code, _summary = batch.run_batch_pool(
             pending_tasks,
             base_exec_env=base_exec_env,
             output_dir=output_dir,
-            concurrency=args.concurrency,
+            concurrency=reuse_concurrency,
             extra_secret_envs=extra_secret_envs,
             docker_concurrency=args.docker_concurrency,
             task_timeout=float(args.task_timeout),
@@ -824,7 +972,10 @@ def cmd_batch(
             total_manifest_tasks=len(all_tasks),
             instance_id=str(record.get("instance_id") or ""),
             gpu_type=str(record.get("gpu_type") or ""),
-            cloud_type=cloud_type,
+            cloud_type=reuse_cloud_type,
+            provider=record_provider,
+            endpoint_url=_safe_url_for_output(openai_base_url),
+            served_model_name=_served_model_name_from_config(cfg),
         )
         print(
             f"[batch] Reused pod {record['instance_id']} (left running).",
@@ -833,13 +984,26 @@ def cmd_batch(
         return exit_code
 
     # 3. On-demand mode: provision, wait for readiness, run pool, guarantee Terminate
-    vllm_overrides = _extract_vllm_overrides(args)
-    try:
-        cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"[batch] ERROR: {exc}", file=sys.stderr)
-        return 2
-    rejection = _reject_inference_key("batch", _resolve_new_inference_key(args, cfg))
+    if is_endpoint:
+        from commandinfer.providers.endpoint import resolve_endpoint_settings
+
+        settings = resolve_endpoint_settings(args)
+        cfg = settings.config
+        config_ref = settings.model_config or settings.served_model_name
+        vllm_overrides: dict[str, int] = {}
+        rejection = _reject_inference_key("batch", settings.api_key)
+    else:
+        config_ref = _default_model_config(provider_cls) if args.config is None else args.config
+        if config_ref is None:
+            print("[batch] ERROR: No model config is available; pass --config.", file=sys.stderr)
+            return 2
+        vllm_overrides = _extract_vllm_overrides(args)
+        try:
+            cfg = apply_vllm_overrides(load_model_config(config_ref), vllm_overrides)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[batch] ERROR: {exc}", file=sys.stderr)
+            return 2
+        rejection = _reject_inference_key("batch", _resolve_new_inference_key(args, cfg))
     if rejection is not None:
         return rejection
 
@@ -851,6 +1015,7 @@ def cmd_batch(
         if args.timeout is not None
         else int(runtime_cfg.get("startup_timeout_seconds", 240))
     )
+    concurrency = _resolve_batch_concurrency(args, provider_cls)
 
     try:
         effective_max_runtime = batch.compute_effective_max_runtime(
@@ -880,7 +1045,7 @@ def cmd_batch(
 
     managed_kwargs: dict[str, Any] = {
         "gpu_type": gpu_type,
-        "model_config": args.config,
+        "model_config": config_ref,
         "volume_id": effective_volume_id,
         "timeout": timeout,
     }
@@ -888,47 +1053,73 @@ def cmd_batch(
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
     exit_code = 1
-    with provider.managed_instance(**managed_kwargs) as instance:
-        extra_secret_envs = _provider_secret_env_names(provider)
-        base_exec_env = build_exec_env(
-            cfg,
-            openai_base_url=instance.openai_base_url,
-            api_key=instance.api_key,
-            context_reserve=args.context_reserve,
-            extra_secret_envs=extra_secret_envs,
-        )
-        exit_code, _summary = batch.run_batch_pool(
-            pending_tasks,
-            base_exec_env=base_exec_env,
-            output_dir=output_dir,
-            concurrency=args.concurrency,
-            extra_secret_envs=extra_secret_envs,
-            docker_concurrency=args.docker_concurrency,
-            task_timeout=float(args.task_timeout),
-            drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
-            max_budget_usd=args.max_budget_usd,
-            max_consecutive_errors=args.max_consecutive_errors,
-            progress_interval=args.progress_interval,
-            cost_fn=lambda: provider.get_cost_estimate(instance.instance_id),
-            health_check_fn=lambda: batch.check_vllm_health(
-                instance.openai_base_url, instance.api_key
-            ),
-            metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(
-                instance.openai_base_url, instance.api_key
-            ),
-            isolate_network=args.isolate_network,
-            proxy_image=args.proxy_image,
-            allow_local_upstream=args.allow_local_upstream,
-            skipped_count=skipped_count,
-            total_manifest_tasks=len(all_tasks),
-            instance_id=instance.instance_id,
-            gpu_type=instance.gpu_type,
-            cloud_type=cloud_type,
-        )
-        print(
-            f"[batch] Terminating pod {instance.instance_id}...",
-            file=sys.stderr,
-        )
+    entered = False
+    try:
+        with provider.managed_instance(**managed_kwargs) as instance:
+            entered = True
+            extra_secret_envs = _provider_secret_env_names(provider)
+            base_exec_env = build_exec_env(
+                cfg,
+                openai_base_url=instance.openai_base_url,
+                api_key=instance.api_key,
+                context_reserve=args.context_reserve,
+                extra_secret_envs=extra_secret_envs,
+            )
+            allow_local_upstream = args.allow_local_upstream
+            if is_endpoint:
+                from commandinfer.providers.endpoint import endpoint_allows_local_upstream
+
+                allow_local_upstream = allow_local_upstream or endpoint_allows_local_upstream(
+                    instance.openai_base_url
+                )
+            exit_code, _summary = batch.run_batch_pool(
+                pending_tasks,
+                base_exec_env=base_exec_env,
+                output_dir=output_dir,
+                concurrency=concurrency,
+                extra_secret_envs=extra_secret_envs,
+                docker_concurrency=args.docker_concurrency,
+                task_timeout=float(args.task_timeout),
+                drain_timeout=(
+                    float(args.drain_timeout) if args.drain_timeout is not None else None
+                ),
+                max_budget_usd=args.max_budget_usd,
+                max_consecutive_errors=args.max_consecutive_errors,
+                progress_interval=args.progress_interval,
+                cost_fn=lambda: provider.get_cost_estimate(instance.instance_id),
+                health_check_fn=lambda: batch.check_vllm_health(
+                    instance.openai_base_url, instance.api_key
+                ),
+                metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(
+                    instance.openai_base_url, instance.api_key
+                ),
+                isolate_network=args.isolate_network,
+                proxy_image=args.proxy_image,
+                allow_local_upstream=allow_local_upstream,
+                skipped_count=skipped_count,
+                total_manifest_tasks=len(all_tasks),
+                instance_id=instance.instance_id,
+                gpu_type=instance.gpu_type,
+                cloud_type=cloud_type,
+                provider=provider_name,
+                endpoint_url=_safe_url_for_output(instance.openai_base_url),
+                served_model_name=_served_model_name_from_config(cfg),
+            )
+            if is_endpoint:
+                print(
+                    "[batch] Endpoint batch finished (external server is not terminated).",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[batch] Terminating pod {instance.instance_id}...",
+                    file=sys.stderr,
+                )
+    except ProviderError as exc:
+        if not entered and _provider_is_unmanaged(provider):
+            print(f"[batch] ERROR: {exc}", file=sys.stderr)
+            return 1
+        raise
 
     return exit_code
 
@@ -939,8 +1130,12 @@ def cmd_up(
 ) -> int:
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
+    config_ref = _default_model_config(provider_cls) if args.config is None else args.config
+    if config_ref is None:
+        print("[up] ERROR: No model config is available; pass --config.", file=sys.stderr)
+        return 2
     vllm_overrides = _extract_vllm_overrides(args)
-    cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
+    cfg = apply_vllm_overrides(load_model_config(config_ref), vllm_overrides)
     rejection = _reject_inference_key("up", _resolve_new_inference_key(args, cfg))
     if rejection is not None:
         return rejection
@@ -969,7 +1164,7 @@ def cmd_up(
 
     provision_kwargs: dict[str, Any] = {
         "gpu_type": gpu_type,
-        "model_config": args.config,
+        "model_config": config_ref,
         "volume_id": getattr(args, "volume_id", None),
     }
     if vllm_overrides:
@@ -1239,8 +1434,8 @@ def build_parser(
     _add_provider_arguments(provider_cls, up_parser, "up")
     up_parser.add_argument(
         "--config",
-        default="qwen3.8-27b",
-        help="Model config name or YAML path (default: qwen3.8-27b).",
+        default=None,
+        help="Model config name or YAML path (default: provider default; runpod: qwen3.8-27b).",
     )
     up_parser.add_argument(
         "--gpu",
@@ -1287,8 +1482,8 @@ def build_parser(
     _add_provider_arguments(provider_cls, exec_parser, "exec")
     exec_parser.add_argument(
         "--config",
-        default="qwen3.8-27b",
-        help="Model config name or YAML path (default: qwen3.8-27b).",
+        default=None,
+        help="Model config name or YAML path (default: provider default; runpod: qwen3.8-27b).",
     )
     exec_parser.add_argument(
         "--gpu",
@@ -1369,8 +1564,11 @@ def build_parser(
     batch_parser.add_argument(
         "--concurrency",
         type=_positive_int,
-        default=16,
-        help="Maximum number of concurrent worker slots (default: 16).",
+        default=None,
+        help=(
+            "Maximum number of concurrent worker slots "
+            "(default: provider default; runpod: 16, endpoint: 4)."
+        ),
     )
     batch_parser.add_argument(
         "--docker-concurrency",
@@ -1466,8 +1664,8 @@ def build_parser(
     )
     batch_parser.add_argument(
         "--config",
-        default="qwen3.8-27b",
-        help="Model config name or YAML path (default: qwen3.8-27b).",
+        default=None,
+        help="Model config name or YAML path (default: provider default; runpod: qwen3.8-27b).",
     )
     batch_parser.add_argument(
         "--gpu",

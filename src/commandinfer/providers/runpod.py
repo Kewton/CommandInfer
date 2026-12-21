@@ -174,6 +174,7 @@ class RunPodProvider(ComputeProvider):
     """
 
     name = "runpod"
+    default_model_config = "qwen3.8-27b"
     capabilities = ProviderCapabilities(
         billing=True,
         watchdog=True,

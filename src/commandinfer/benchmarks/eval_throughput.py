@@ -35,7 +35,7 @@ from typing import Any
 
 import httpx
 
-from commandinfer.providers.base import load_model_config
+from commandinfer.providers.base import ProviderError, load_model_config
 from commandinfer.providers.registry import (
     DEFAULT_PROVIDER_NAME,
     UnknownProviderError,
@@ -540,8 +540,8 @@ def build_parser(
     )
     parser.add_argument(
         "--config",
-        default="qwen3.8-27b",
-        help="Model config name or YAML path (default: qwen3.8-27b).",
+        default=None,
+        help="Model config name or YAML path (default: provider default; runpod: qwen3.8-27b).",
     )
     parser.add_argument(
         "--gpu",
@@ -660,10 +660,49 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[bench] ERROR: {exc}", file=sys.stderr)
             return 2
 
-    cfg = load_model_config(args.config)
-    model_name = args.model or str(
-        cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"]
-    )
+    is_endpoint = provider_key == "endpoint"
+    config_ref: str | None = None
+    endpoint_api_key: str | None = None
+    endpoint_base_url: str | None = None
+    if is_endpoint:
+        from commandinfer.providers.endpoint import EndpointProvider, resolve_endpoint_settings
+
+        try:
+            settings = resolve_endpoint_settings(args)
+        except ValueError as exc:
+            print(f"[bench] ERROR: {exc}", file=sys.stderr)
+            return 2
+        model_name = settings.served_model_name
+        endpoint_api_key = settings.api_key
+        endpoint_base_url = settings.endpoint.base_url
+        endpoint_provider = EndpointProvider(
+            endpoint_url=endpoint_base_url,
+            api_key_env=settings.api_key_env,
+            api_key=settings.api_key,
+            served_model_name=model_name,
+            context_length=settings.context_length,
+        )
+        instance = endpoint_provider.provision(
+            "endpoint", settings.model_config or settings.served_model_name
+        )
+        wait_timeout = min(10.0, float(getattr(args, "request_timeout", 10.0)))
+        try:
+            endpoint_base_url = endpoint_provider.wait_until_ready(
+                instance.instance_id, timeout=wait_timeout
+            )
+        except ProviderError as exc:
+            print(f"[bench] ERROR: {exc}", file=sys.stderr)
+            return 1
+        cfg: dict[str, Any] = settings.config
+    else:
+        if args.config is None:
+            config_ref = str(getattr(provider_cls, "default_model_config", None) or "qwen3.8-27b")
+        else:
+            config_ref = args.config
+        cfg = load_model_config(config_ref)
+        model_name = args.model or str(
+            cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"]
+        )
 
     shared_prefix = build_shared_prefix(args.prefix_tokens)
     sweep_levels = parse_sweep_levels(args.sweep) if args.sweep else None
@@ -719,7 +758,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         ]
 
-    if args.provision:
+    if is_endpoint:
+        assert endpoint_base_url is not None
+        reports = asyncio.run(
+            _execute(
+                base_url=endpoint_base_url,
+                api_key=endpoint_api_key,
+                hourly_rate=0.0,
+                cold_start_s=None,
+            )
+        )
+    elif args.provision:
+        assert config_ref is not None
         gpu_type = args.gpu or str(cfg.get("hardware", {}).get("recommended_gpu", "NVIDIA L40S"))
         timeout = int(cfg.get("runtime", {}).get("startup_timeout_seconds", 240))
         from_cli_args = getattr(provider_cls, "from_cli_args", None)
@@ -733,7 +783,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         t_boot = time.monotonic()
         with provider.managed_instance(
             gpu_type=gpu_type,
-            model_config=args.config,
+            model_config=config_ref,
             volume_id=getattr(args, "volume_id", None),
             timeout=timeout,
         ) as instance:

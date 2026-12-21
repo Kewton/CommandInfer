@@ -793,6 +793,9 @@ def run_batch_pool(
     instance_id: str | None = None,
     gpu_type: str | None = None,
     cloud_type: str | None = None,
+    provider: str | None = None,
+    endpoint_url: str | None = None,
+    served_model_name: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Execute tasks in a fixed-concurrency worker pool and write artifacts.
 
@@ -1378,6 +1381,9 @@ def run_batch_pool(
         "instance_id": instance_id,
         "gpu_type": gpu_type,
         "cloud_type": cloud_type,
+        "provider": provider,
+        "endpoint_url": endpoint_url,
+        "served_model_name": served_model_name,
         "concurrency": concurrency,
         "docker_concurrency": docker_concurrency,
         "isolate_network": isolate_network,
