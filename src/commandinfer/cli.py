@@ -16,13 +16,17 @@ from typing import TYPE_CHECKING
 
 import argparse
 import importlib
+import inspect
 import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,8 +41,23 @@ if TYPE_CHECKING:
 DEFAULT_STATE_FILE = Path(".commandinfer") / "instances.json"
 DEFAULT_CONTEXT_RESERVE = 4096
 REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
+STATE_LOCK_TIMEOUT_SECONDS = 30.0
+STATE_LOCK_POLL_SECONDS = 0.05
 _COMMANDS = ("up", "exec", "batch", "status", "down", "bench", "config")
 _UNSET = object()
+_STATE_LOCKS = threading.local()
+
+
+class StateFileError(RuntimeError):
+    """Raised when the state file cannot be safely read or written."""
+
+
+class _InstanceCollisionError(RuntimeError):
+    def __init__(self, instance_id: str, existing_provider: str | None) -> None:
+        self.instance_id = instance_id
+        self.existing_provider = existing_provider
+        super().__init__(instance_id)
+        self.skip_termination = True
 
 
 def _positive_int(value: str) -> int:
@@ -82,27 +101,181 @@ def _extract_vllm_overrides(args: argparse.Namespace) -> dict[str, int]:
     return overrides
 
 
-def load_state(state_file: Path) -> dict[str, dict[str, Any]]:
-    """Load tracked instances from the local JSON state file."""
+@contextmanager
+def _state_lock(
+    state_file: Path,
+    *,
+    create_parent: bool = True,
+    timeout: float | None = None,
+):
+    """Acquire an exclusive advisory lock for ``state_file`` (reentrant per thread)."""
+    import fcntl
+
+    if timeout is None:
+        timeout = STATE_LOCK_TIMEOUT_SECONDS
+    key = os.path.abspath(str(state_file))
+    held = getattr(_STATE_LOCKS, "held", None)
+    if held is None:
+        held = {}
+        _STATE_LOCKS.held = held
+    if key in held:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+            if held[key] <= 0:
+                del held[key]
+        return
+
+    parent = state_file.parent
+    if create_parent:
+        parent.mkdir(parents=True, exist_ok=True)
+    elif not parent.exists():
+        yield
+        return
+
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for the state file lock ({state_file.name})."
+                    ) from None
+                time.sleep(STATE_LOCK_POLL_SECONDS)
+        held[key] = 1
+        try:
+            yield
+        finally:
+            del held[key]
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def _read_state_file_unlocked(state_file: Path) -> dict[str, dict[str, Any]]:
     if not state_file.exists():
         return {}
-    with state_file.open("r", encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict):
-        return {}
+    if state_file.is_dir():
+        raise StateFileError(f"{state_file.name} is a directory, not a state file.")
+    try:
+        with state_file.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError:
+        raise StateFileError(
+            f"State file {state_file.name} contains invalid JSON; refusing to overwrite it."
+        ) from None
+    except UnicodeDecodeError:
+        raise StateFileError(
+            f"State file {state_file.name} is not valid UTF-8; refusing to overwrite it."
+        ) from None
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise StateFileError(f"Cannot read state file {state_file.name}: {reason}") from None
+    if not isinstance(data, dict) or any(not isinstance(value, dict) for value in data.values()):
+        raise StateFileError(
+            f"State file {state_file.name} must contain a JSON object of instance records; "
+            "refusing to overwrite it."
+        )
     return data
 
 
-def save_state(state_file: Path, state: dict[str, dict[str, Any]]) -> None:
-    """Persist tracked instances to the local JSON state file (0600 permissions)."""
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    with state_file.open("w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, sort_keys=True)
-        f.write("\n")
+def _write_state_file_unlocked(state_file: Path, state: dict[str, dict[str, Any]]) -> None:
+    if not state:
+        try:
+            state_file.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            raise StateFileError(f"Cannot remove empty state file: {reason}") from None
+        return
+    parent = state_file.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{state_file.name}.", suffix=".tmp", dir=str(parent))
+    tmp_path = Path(tmp_name)
     try:
-        os.chmod(state_file, 0o600)
-    except OSError:
-        pass
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, state_file)
+    except BaseException as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        if isinstance(exc, OSError):
+            reason = exc.strerror or type(exc).__name__
+            raise StateFileError(f"Cannot write state file: {reason}") from None
+        raise
+
+
+def load_state(state_file: Path) -> dict[str, dict[str, Any]]:
+    """Load tracked instances from the local JSON state file."""
+    if not state_file.exists() and not state_file.parent.exists():
+        return {}
+    with _state_lock(state_file, create_parent=False):
+        return _read_state_file_unlocked(state_file)
+
+
+def save_state(state_file: Path, state: dict[str, dict[str, Any]]) -> None:
+    """Persist tracked instances atomically under an exclusive lock (0600 permissions)."""
+    with _state_lock(state_file, create_parent=True):
+        _write_state_file_unlocked(state_file, state)
+
+
+def update_state(
+    state_file: Path,
+    mutator: Callable[[dict[str, dict[str, Any]]], Any],
+) -> Any:
+    """Read-modify-write the state file under one lock, preserving other records."""
+    with _state_lock(state_file, create_parent=True):
+        state = load_state(state_file)
+        result = mutator(state)
+        save_state(state_file, state)
+        return result
+
+
+def _state_writable_reason(state_file: Path) -> str | None:
+    try:
+        with _state_lock(state_file, create_parent=True):
+            _read_state_file_unlocked(state_file)
+            parent = state_file.parent
+            fd, probe_name = tempfile.mkstemp(
+                prefix=f".{state_file.name}.", suffix=".probe", dir=str(parent)
+            )
+            os.close(fd)
+            try:
+                Path(probe_name).unlink()
+            except OSError:
+                pass
+    except Exception as exc:
+        if isinstance(exc, OSError):
+            reason = exc.strerror or type(exc).__name__
+        else:
+            reason = str(exc) or type(exc).__name__
+        return reason
+    return None
 
 
 def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
@@ -131,6 +304,216 @@ def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
     if isinstance(vllm_overrides, Mapping) and vllm_overrides:
         record["vllm_overrides"] = dict(vllm_overrides)
     return record
+
+
+def _safe_exc_reason(exc: BaseException) -> str:
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    message = str(exc).strip()
+    if not message:
+        return type(exc).__name__
+    if len(message) > 200:
+        return message[:200] + "..."
+    return message
+
+
+def _build_instance_record(
+    instance: InstanceInfo,
+    provider_key: str,
+    *,
+    provider: Any = None,
+    in_use_by: str | None = None,
+    vllm_overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    record = instance_to_record(instance)
+    record["provider"] = provider_key
+    if isinstance(vllm_overrides, Mapping) and vllm_overrides:
+        record["vllm_overrides"] = dict(vllm_overrides)
+    if provider is not None:
+        extra_secret_envs = _unstripped_secret_env_names(provider)
+        if extra_secret_envs:
+            record[STATE_SECRET_ENV_NAMES_KEY] = list(extra_secret_envs)
+    if in_use_by:
+        record["in_use_by"] = in_use_by
+        record["in_use_pid"] = os.getpid()
+    return record
+
+
+def _save_provisioned_record(
+    state_file: Path,
+    instance_id: str,
+    record: dict[str, Any],
+    provider_key: str,
+) -> None:
+    from commandinfer.providers.registry import UnknownProviderError
+
+    def _mutate(state: dict[str, dict[str, Any]]) -> None:
+        existing = state.get(instance_id)
+        if existing is not None:
+            existing_provider: str | None
+            try:
+                existing_provider = _record_provider_name(existing)
+            except UnknownProviderError:
+                existing_provider = None
+            if existing_provider != provider_key:
+                raise _InstanceCollisionError(instance_id, existing_provider)
+        state[instance_id] = record
+
+    update_state(state_file, _mutate)
+
+
+def _remove_state_record(state_file: Path, instance_id: str) -> None:
+    def _mutate(state: dict[str, dict[str, Any]]) -> None:
+        state.pop(instance_id, None)
+
+    update_state(state_file, _mutate)
+
+
+def _mark_record_in_use(state_file: Path, instance_id: str, command: str) -> None:
+    def _mutate(state: dict[str, dict[str, Any]]) -> None:
+        record = state.get(instance_id)
+        if record is None:
+            raise StateFileError(
+                f"Tracked instance {instance_id} disappeared before it could be marked in use."
+            )
+        record["in_use_by"] = command
+        record["in_use_pid"] = os.getpid()
+
+    update_state(state_file, _mutate)
+
+
+def _clear_record_in_use(state_file: Path, instance_id: str, command: str) -> None:
+    def _mutate(state: dict[str, dict[str, Any]]) -> None:
+        record = state.get(instance_id)
+        if record is None:
+            return
+        if record.get("in_use_by") != command or record.get("in_use_pid") != os.getpid():
+            return
+        record.pop("in_use_by", None)
+        record.pop("in_use_pid", None)
+
+    try:
+        update_state(state_file, _mutate)
+    except Exception:
+        pass
+
+
+def _pid_is_alive(pid: Any) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _record_in_use(record: Mapping[str, Any]) -> bool:
+    command = record.get("in_use_by")
+    if not isinstance(command, str) or not command:
+        return False
+    return _pid_is_alive(record.get("in_use_pid"))
+
+
+def _partition_in_use(
+    state: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    usable: dict[str, dict[str, Any]] = {}
+    excluded: list[str] = []
+    for instance_id in sorted(state):
+        record = state[instance_id]
+        if _record_in_use(record):
+            excluded.append(instance_id)
+        else:
+            usable[instance_id] = dict(record)
+    return usable, excluded
+
+
+def _print_skipped_in_use(command: str, excluded: Iterable[str]) -> None:
+    ids = list(excluded)
+    if ids:
+        print(
+            f"[{command}] Skipping in-use instance(s): {', '.join(ids)}",
+            file=sys.stderr,
+        )
+
+
+def _managed_instance_accepts_hook(provider: Any, hook_name: str) -> bool:
+    method = getattr(provider, "managed_instance", None)
+    if not callable(method):
+        return False
+    try:
+        signature = inspect.signature(method)
+    except (TypeError, ValueError):
+        return False
+    if hook_name in signature.parameters:
+        return True
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
+
+
+def _build_managed_hooks(
+    state_file: Path,
+    command: str,
+    provider: Any,
+    provider_key: str,
+    *,
+    tolerant: bool = False,
+) -> dict[str, Callable[[InstanceInfo], None]]:
+    from commandinfer.providers.base import ProviderError
+
+    hooks: dict[str, Callable[[InstanceInfo], None]] = {}
+
+    def on_provisioned(instance: InstanceInfo) -> None:
+        record = _build_instance_record(
+            instance,
+            provider_key,
+            provider=provider,
+            in_use_by=command,
+        )
+        try:
+            _save_provisioned_record(state_file, instance.instance_id, record, provider_key)
+        except _InstanceCollisionError:
+            raise
+        except Exception as exc:
+            reason = _safe_exc_reason(exc)
+            if tolerant:
+                print(
+                    f"[{command}] WARNING: failed to record instance {instance.instance_id} in "
+                    f"the state file ({reason}); continuing without tracking it.",
+                    file=sys.stderr,
+                )
+                return
+            raise ProviderError(
+                f"Failed to save state record for instance {instance.instance_id}: {reason}"
+            ) from None
+
+    def on_terminated(instance: InstanceInfo) -> None:
+        try:
+            _remove_state_record(state_file, instance.instance_id)
+        except Exception as exc:
+            reason = _safe_exc_reason(exc)
+            if tolerant:
+                print(
+                    f"[{command}] WARNING: failed to remove instance {instance.instance_id} "
+                    f"from the state file ({reason}); remove its record manually.",
+                    file=sys.stderr,
+                )
+                return
+            raise ProviderError(
+                f"Failed to remove state record for terminated instance "
+                f"{instance.instance_id}: {reason}"
+            ) from None
+
+    hooks["on_provisioned"] = on_provisioned
+    hooks["on_terminated"] = on_terminated
+    return hooks
 
 
 def _matches_long_option(token: str, option: str) -> bool:
@@ -684,7 +1067,11 @@ def cmd_exec(
     # Reuse mode: inject env vars from an existing tracked instance without terminating on exit
     if args.reuse or args.instance_id:
         state_file = Path(args.state_file)
-        state = load_state(state_file)
+        try:
+            state = load_state(state_file)
+        except StateFileError as exc:
+            print(f"[exec] ERROR: {exc}", file=sys.stderr)
+            return 2
         if args.instance_id:
             record = state.get(args.instance_id)
             if record is None:
@@ -693,15 +1080,18 @@ def cmd_exec(
                     file=sys.stderr,
                 )
                 return 2
+            selected_id = args.instance_id
         else:
-            if len(state) != 1:
+            usable, excluded = _partition_in_use(state)
+            _print_skipped_in_use("exec", excluded)
+            if len(usable) != 1:
                 print(
                     f"[exec] ERROR: --reuse requires exactly 1 tracked instance in {state_file} "
-                    f"(found {len(state)}). Pass --instance-id <pod_id> explicitly.",
+                    f"(found {len(usable)}). Pass --instance-id <pod_id> explicitly.",
                     file=sys.stderr,
                 )
                 return 2
-            record = next(iter(state.values()))
+            selected_id, record = next(iter(usable.items()))
 
         record_provider = _record_provider_name(record)
         record_provider_cls = get_provider_class(record_provider)
@@ -753,7 +1143,8 @@ def cmd_exec(
             except ValueError as exc:
                 print(f"[exec] ERROR: {exc}", file=sys.stderr)
                 return 2
-        rejection = _reject_inference_key("exec", _stringify_inference_key(record.get("api_key")))
+        api_key = record.get("api_key")
+        rejection = _reject_inference_key("exec", _stringify_inference_key(api_key))
         if rejection is not None:
             return rejection
         extra_secret_envs = tuple(
@@ -767,19 +1158,32 @@ def cmd_exec(
         child_env = build_exec_env(
             cfg,
             openai_base_url=str(record["openai_base_url"]),
-            api_key=record.get("api_key"),
+            api_key=api_key,
             context_reserve=args.context_reserve,
             extra_secret_envs=extra_secret_envs,
         )
         try:
-            return _run_child_process(cmd_argv, child_env)
+            _mark_record_in_use(state_file, selected_id, "exec")
+        except Exception as exc:
+            print(
+                f"[exec] ERROR: state file could not be updated before reuse: "
+                f"{_safe_exc_reason(exc)}",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            try:
+                return _run_child_process(cmd_argv, child_env)
+            finally:
+                est = _estimate_record_cost_usd(record)
+                if est is not None:
+                    print(
+                        f"[exec] Reused pod {record['instance_id']} (left running; "
+                        f"est. cost=${est:.4f} USD)",
+                        file=sys.stderr,
+                    )
         finally:
-            est = _estimate_record_cost_usd(record)
-            if est is not None:
-                print(
-                    f"[exec] Reused pod {record['instance_id']} (left running; est. cost=${est:.4f} USD)",
-                    file=sys.stderr,
-                )
+            _clear_record_in_use(state_file, selected_id, "exec")
 
     # Normal on-demand mode: provision, run child, report cost to stderr, guarantee Terminate
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
@@ -861,6 +1265,30 @@ def cmd_exec(
     if vllm_overrides:
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
+    state_file = Path(args.state_file)
+    hooks_enabled = not _provider_is_unmanaged(provider)
+    if hooks_enabled:
+        state_reason = _state_writable_reason(state_file)
+        if state_reason is not None:
+            print(
+                f"[exec] WARNING: state file is not writable ({state_reason}); continuing "
+                "without tracking this instance.",
+                file=sys.stderr,
+            )
+            hooks_enabled = False
+    if hooks_enabled:
+        hooks = _build_managed_hooks(
+            state_file,
+            "exec",
+            provider,
+            provider_name,
+            tolerant=True,
+        )
+        if _managed_instance_accepts_hook(provider, "on_provisioned"):
+            managed_kwargs["on_provisioned"] = hooks["on_provisioned"]
+        if _managed_instance_accepts_hook(provider, "on_terminated"):
+            managed_kwargs["on_terminated"] = hooks["on_terminated"]
+
     exit_code = 1
     entered = False
     try:
@@ -912,6 +1340,14 @@ def cmd_exec(
                             f"terminating pod {instance.instance_id}...",
                             file=sys.stderr,
                         )
+    except _InstanceCollisionError as exc:
+        print(
+            f"[exec] ERROR: Instance '{exc.instance_id}' is already tracked for provider "
+            f"{exc.existing_provider!r}; refusing to overwrite or terminate it. Check the "
+            "tracked instance manually before removing its record.",
+            file=sys.stderr,
+        )
+        return 2
     except ProviderError as exc:
         if not entered and _provider_is_unmanaged(provider):
             print(f"[exec] ERROR: {exc}", file=sys.stderr)
@@ -988,7 +1424,11 @@ def cmd_batch(
     # 2. Reuse mode: use existing tracked instance without terminating on exit
     if args.reuse or args.instance_id:
         state_file = Path(args.state_file)
-        state = load_state(state_file)
+        try:
+            state = load_state(state_file)
+        except StateFileError as exc:
+            print(f"[batch] ERROR: {exc}", file=sys.stderr)
+            return 2
         if args.instance_id:
             record = state.get(args.instance_id)
             if record is None:
@@ -997,15 +1437,18 @@ def cmd_batch(
                     file=sys.stderr,
                 )
                 return 2
+            selected_id = args.instance_id
         else:
-            if len(state) != 1:
+            usable, excluded = _partition_in_use(state)
+            _print_skipped_in_use("batch", excluded)
+            if len(usable) != 1:
                 print(
                     f"[batch] ERROR: --reuse requires exactly 1 tracked instance in {state_file} "
-                    f"(found {len(state)}). Pass --instance-id <pod_id> explicitly.",
+                    f"(found {len(usable)}). Pass --instance-id <pod_id> explicitly.",
                     file=sys.stderr,
                 )
                 return 2
-            record = next(iter(state.values()))
+            selected_id, record = next(iter(usable.items()))
 
         record_provider = _record_provider_name(record)
         record_provider_cls = get_provider_class(record_provider)
@@ -1081,39 +1524,53 @@ def cmd_batch(
 
         reuse_concurrency = _resolve_batch_concurrency(args, record_provider_cls)
         reuse_cloud_type = cloud_type if record_provider == DEFAULT_PROVIDER_NAME else None
-        exit_code, _summary = batch.run_batch_pool(
-            pending_tasks,
-            base_exec_env=base_exec_env,
-            output_dir=output_dir,
-            concurrency=reuse_concurrency,
-            extra_secret_envs=extra_secret_envs,
-            docker_concurrency=args.docker_concurrency,
-            task_timeout=float(args.task_timeout),
-            drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
-            max_budget_usd=args.max_budget_usd,
-            max_consecutive_errors=args.max_consecutive_errors,
-            progress_interval=args.progress_interval,
-            cost_fn=lambda: _estimate_record_cost_usd(record),
-            health_check_fn=lambda: batch.check_vllm_health(openai_base_url, api_key),
-            metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(openai_base_url, api_key),
-            isolate_network=args.isolate_network,
-            proxy_image=args.proxy_image,
-            allow_local_upstream=args.allow_local_upstream,
-            skipped_count=skipped_count,
-            total_manifest_tasks=len(all_tasks),
-            instance_id=str(record.get("instance_id") or ""),
-            gpu_type=str(record.get("gpu_type") or ""),
-            cloud_type=reuse_cloud_type,
-            provider=record_provider,
-            endpoint_url=_safe_url_for_output(openai_base_url),
-            served_model_name=_served_model_name_from_config(cfg),
-            config_source=_config_source_payload(config_source),
-        )
-        print(
-            f"[batch] Reused pod {record['instance_id']} (left running).",
-            file=sys.stderr,
-        )
-        return exit_code
+        try:
+            _mark_record_in_use(state_file, selected_id, "batch")
+        except Exception as exc:
+            print(
+                f"[batch] ERROR: state file could not be updated before reuse: "
+                f"{_safe_exc_reason(exc)}",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            exit_code, _summary = batch.run_batch_pool(
+                pending_tasks,
+                base_exec_env=base_exec_env,
+                output_dir=output_dir,
+                concurrency=reuse_concurrency,
+                extra_secret_envs=extra_secret_envs,
+                docker_concurrency=args.docker_concurrency,
+                task_timeout=float(args.task_timeout),
+                drain_timeout=(
+                    float(args.drain_timeout) if args.drain_timeout is not None else None
+                ),
+                max_budget_usd=args.max_budget_usd,
+                max_consecutive_errors=args.max_consecutive_errors,
+                progress_interval=args.progress_interval,
+                cost_fn=lambda: _estimate_record_cost_usd(record),
+                health_check_fn=lambda: batch.check_vllm_health(openai_base_url, api_key),
+                metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(openai_base_url, api_key),
+                isolate_network=args.isolate_network,
+                proxy_image=args.proxy_image,
+                allow_local_upstream=args.allow_local_upstream,
+                skipped_count=skipped_count,
+                total_manifest_tasks=len(all_tasks),
+                instance_id=str(record.get("instance_id") or selected_id),
+                gpu_type=str(record.get("gpu_type") or ""),
+                cloud_type=reuse_cloud_type,
+                provider=record_provider,
+                endpoint_url=_safe_url_for_output(openai_base_url),
+                served_model_name=_served_model_name_from_config(cfg),
+                config_source=_config_source_payload(config_source),
+            )
+            print(
+                f"[batch] Reused pod {record['instance_id']} (left running).",
+                file=sys.stderr,
+            )
+            return exit_code
+        finally:
+            _clear_record_in_use(state_file, selected_id, "batch")
 
     # 3. On-demand mode: provision, wait for readiness, run pool, guarantee Terminate
     config_source: config_module.ModelConfigSource | None = None
@@ -1212,6 +1669,30 @@ def cmd_batch(
     if vllm_overrides:
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
+    state_file = Path(args.state_file)
+    hooks_enabled = not _provider_is_unmanaged(provider)
+    if hooks_enabled:
+        state_reason = _state_writable_reason(state_file)
+        if state_reason is not None:
+            print(
+                f"[batch] WARNING: state file is not writable ({state_reason}); continuing "
+                "without tracking this instance.",
+                file=sys.stderr,
+            )
+            hooks_enabled = False
+    if hooks_enabled:
+        hooks = _build_managed_hooks(
+            state_file,
+            "batch",
+            provider,
+            provider_name,
+            tolerant=True,
+        )
+        if _managed_instance_accepts_hook(provider, "on_provisioned"):
+            managed_kwargs["on_provisioned"] = hooks["on_provisioned"]
+        if _managed_instance_accepts_hook(provider, "on_terminated"):
+            managed_kwargs["on_terminated"] = hooks["on_terminated"]
+
     exit_code = 1
     entered = False
     try:
@@ -1288,6 +1769,14 @@ def cmd_batch(
                     f"[batch] Terminating pod {instance.instance_id}...",
                     file=sys.stderr,
                 )
+    except _InstanceCollisionError as exc:
+        print(
+            f"[batch] ERROR: Instance '{exc.instance_id}' is already tracked for provider "
+            f"{exc.existing_provider!r}; refusing to overwrite or terminate it. Check the "
+            "tracked instance manually before removing its record.",
+            file=sys.stderr,
+        )
+        return 2
     except ProviderError as exc:
         if not entered and _provider_is_unmanaged(provider):
             print(f"[batch] ERROR: {exc}", file=sys.stderr)
@@ -1304,12 +1793,12 @@ def cmd_up(
     from commandinfer.providers.base import apply_vllm_overrides
     from commandinfer.providers.registry import (
         DEFAULT_PROVIDER_NAME,
-        UnknownProviderError,
         get_provider_class,
     )
 
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
+    state_file = Path(args.state_file)
     config_ref = _default_model_config(provider_cls) if args.config is None else args.config
     if config_ref is None:
         print("[up] ERROR: No model config is available; pass --config.", file=sys.stderr)
@@ -1379,6 +1868,44 @@ def cmd_up(
     )
 
     try:
+        record = _build_instance_record(
+            instance,
+            provider_name,
+            provider=provider,
+            vllm_overrides=vllm_overrides,
+        )
+        _save_provisioned_record(state_file, instance.instance_id, record, provider_name)
+    except _InstanceCollisionError as exc:
+        try:
+            provider.terminate(instance.instance_id)
+        except Exception as term_exc:
+            print(
+                f"[up] WARNING: Failed to terminate {instance.instance_id}: "
+                f"{_safe_exc_reason(term_exc)}",
+                file=sys.stderr,
+            )
+        print(
+            f"[up] ERROR: Instance '{instance.instance_id}' is already tracked for provider "
+            f"{exc.existing_provider!r}; refusing to overwrite with {provider_name!r}.",
+            file=sys.stderr,
+        )
+        return 2
+    except BaseException:
+        print(
+            f"[up] Failed to record pod {instance.instance_id}; terminating pod to prevent idle billing...",
+            file=sys.stderr,
+        )
+        try:
+            provider.terminate(instance.instance_id)
+        except Exception as term_exc:
+            print(
+                f"[up] WARNING: Failed to terminate {instance.instance_id}: "
+                f"{_safe_exc_reason(term_exc)}",
+                file=sys.stderr,
+            )
+        raise
+
+    try:
         ready_url = provider.wait_until_ready(instance.instance_id, timeout=timeout)
         instance.endpoint_url = ready_url
     except BaseException:
@@ -1390,56 +1917,19 @@ def cmd_up(
             provider.terminate(instance.instance_id)
         except Exception as term_exc:
             print(
-                f"[up] WARNING: Failed to terminate {instance.instance_id}: {term_exc}",
+                f"[up] WARNING: Failed to terminate {instance.instance_id}: "
+                f"{_safe_exc_reason(term_exc)}",
                 file=sys.stderr,
             )
-        raise
-
-    try:
-        state_file = Path(args.state_file)
-        state = load_state(state_file)
-        existing = state.get(instance.instance_id)
-        if existing is not None:
+        else:
             try:
-                existing_provider = _record_provider_name(existing)
-            except UnknownProviderError:
-                existing_provider = None
-            if existing_provider != provider_name:
-                try:
-                    provider.terminate(instance.instance_id)
-                except Exception as term_exc:
-                    print(
-                        f"[up] WARNING: Failed to terminate {instance.instance_id}: {term_exc}",
-                        file=sys.stderr,
-                    )
+                _remove_state_record(state_file, instance.instance_id)
+            except Exception as remove_exc:
                 print(
-                    f"[up] ERROR: Instance '{instance.instance_id}' is already tracked for provider "
-                    f"{existing_provider!r}; refusing to overwrite with {provider_name!r}.",
+                    f"[up] WARNING: Failed to remove state record for terminated instance "
+                    f"{instance.instance_id}: {_safe_exc_reason(remove_exc)}",
                     file=sys.stderr,
                 )
-                return 2
-
-        record = instance_to_record(instance)
-        record["provider"] = provider_name
-        if vllm_overrides:
-            record["vllm_overrides"] = dict(vllm_overrides)
-        extra_secret_envs = _unstripped_secret_env_names(provider)
-        if extra_secret_envs:
-            record[STATE_SECRET_ENV_NAMES_KEY] = list(extra_secret_envs)
-        state[instance.instance_id] = record
-        save_state(state_file, state)
-    except BaseException:
-        print(
-            f"[up] Failed to record pod {instance.instance_id}; terminating pod to prevent idle billing...",
-            file=sys.stderr,
-        )
-        try:
-            provider.terminate(instance.instance_id)
-        except Exception as term_exc:
-            print(
-                f"[up] WARNING: Failed to terminate {instance.instance_id}: {term_exc}",
-                file=sys.stderr,
-            )
         raise
 
     print(f"[ready] instance_id    : {instance.instance_id}")
@@ -1475,7 +1965,11 @@ def cmd_status(
     from commandinfer.providers.base import ProviderError
 
     state_file = Path(args.state_file)
-    state = load_state(state_file)
+    try:
+        state = load_state(state_file)
+    except StateFileError as exc:
+        print(f"[status] ERROR: {exc}", file=sys.stderr)
+        return 2
 
     target_ids: list[str]
     if args.instance_id:
@@ -1513,7 +2007,12 @@ def cmd_status(
             url = _endpoint_for_record(provider, provider_cls, rec)
         except ProviderError:
             url = str(rec.get("openai_base_url") or rec.get("endpoint_url") or "")
-        print(f"- {pod_id} | gpu={gpu} | est_cost={cost_str} | url={url}")
+        in_use_suffix = ""
+        if _record_in_use(rec):
+            in_use_suffix = (
+                f" | in_use=yes (by {rec.get('in_use_by')}, pid {rec.get('in_use_pid')})"
+            )
+        print(f"- {pod_id} | gpu={gpu} | est_cost={cost_str} | url={url}{in_use_suffix}")
 
     return 0
 
@@ -1522,18 +2021,31 @@ def cmd_down(
     args: argparse.Namespace,
     provider_factory: Callable[..., Any] | None,
 ) -> int:
+    from commandinfer.providers.base import ProviderError
+
     state_file = Path(args.state_file)
-    state = load_state(state_file)
+    try:
+        state = load_state(state_file)
+    except StateFileError as exc:
+        print(f"[down] ERROR: {exc}", file=sys.stderr)
+        return 2
 
     if args.all:
-        target_ids = sorted(state.keys())
+        usable, excluded = _partition_in_use(state)
+        _print_skipped_in_use("down", excluded)
+        target_ids = sorted(usable.keys())
         if not target_ids:
             print("No tracked instances to terminate.")
             return 0
     elif args.instance_id:
         target_ids = [args.instance_id]
     elif len(state) == 1:
-        target_ids = list(state.keys())
+        usable, excluded = _partition_in_use(state)
+        _print_skipped_in_use("down", excluded)
+        target_ids = sorted(usable.keys())
+        if not target_ids:
+            print("No tracked instances to terminate.")
+            return 0
     else:
         print(
             "Specify an instance_id or pass --all when multiple (or zero) instances are tracked.",
@@ -1543,25 +2055,55 @@ def cmd_down(
 
     plans = _record_provider_plans(target_ids, state, args)
     providers: dict[str, Any] = {}
+    failed_ids: list[str] = []
     for pod_id, _rec, provider_name, provider_cls in plans:
         provider = providers.get(provider_name)
         if provider is None:
-            provider = _create_provider(
-                provider_cls,
-                args,
-                "down",
-                provider_factory,
-                max_runtime_seconds=None,
-                vllm_api_key=None,
-                terminate_on_exit=False,
-            )
+            try:
+                provider = _create_provider(
+                    provider_cls,
+                    args,
+                    "down",
+                    provider_factory,
+                    max_runtime_seconds=None,
+                    vllm_api_key=None,
+                    terminate_on_exit=False,
+                )
+            except Exception as create_exc:
+                print(
+                    f"[down] ERROR: could not create provider for {pod_id}: "
+                    f"{_safe_exc_reason(create_exc)}",
+                    file=sys.stderr,
+                )
+                failed_ids.append(pod_id)
+                continue
             providers[provider_name] = provider
-        provider.terminate(pod_id)
-        state.pop(pod_id, None)
+        try:
+            provider.terminate(pod_id)
+        except ProviderError as exc:
+            print(f"[down] ERROR: Failed to terminate pod {pod_id}: {exc}", file=sys.stderr)
+            failed_ids.append(pod_id)
+            continue
+        except Exception as exc:
+            print(
+                f"[down] ERROR: Failed to terminate pod {pod_id}: {_safe_exc_reason(exc)}",
+                file=sys.stderr,
+            )
+            failed_ids.append(pod_id)
+            continue
+        try:
+            _remove_state_record(state_file, pod_id)
+        except Exception as remove_exc:
+            print(
+                f"[down] ERROR: Terminated pod {pod_id} but failed to remove its state record: "
+                f"{_safe_exc_reason(remove_exc)}",
+                file=sys.stderr,
+            )
+            failed_ids.append(pod_id)
+            continue
         print(f"[down] Terminated pod {pod_id}")
 
-    save_state(state_file, state)
-    return 0
+    return 1 if failed_ids else 0
 
 
 def _cmd_config_list() -> int:

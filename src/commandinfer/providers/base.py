@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -317,8 +317,15 @@ class ComputeProvider(ABC):
         volume_id: str | None = None,
         timeout: int = 180,
         vllm_overrides: Mapping[str, Any] | None = None,
+        on_provisioned: Callable[[InstanceInfo], None] | None = None,
+        on_terminated: Callable[[InstanceInfo], None] | None = None,
     ) -> Iterator[InstanceInfo]:
-        """Provision, wait for readiness, and guarantee termination on exit."""
+        """Provision, wait for readiness, and guarantee termination on exit.
+
+        ``on_provisioned`` runs immediately after ``provision`` returns (before
+        readiness waiting) and ``on_terminated`` runs only after ``terminate``
+        succeeds. Both hooks are optional for backward compatibility.
+        """
         try:
             entry_capabilities = self.capabilities
         except Exception:
@@ -337,7 +344,15 @@ class ComputeProvider(ABC):
         if vllm_overrides:
             provision_kwargs["vllm_overrides"] = vllm_overrides
         instance = self.provision(**provision_kwargs)
+        skip_termination_override = False
         try:
+            if on_provisioned is not None:
+                try:
+                    on_provisioned(instance)
+                except BaseException as exc:
+                    if getattr(exc, "skip_termination", False):
+                        skip_termination_override = True
+                    raise
             ready_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
             instance.endpoint_url = ready_url
             instance.status = InstanceStatus.READY
@@ -356,13 +371,15 @@ class ComputeProvider(ABC):
                     final_managed_lifecycle = managed_flag
                 if isinstance(billing_flag, bool):
                     final_billing = billing_flag
-            skip_termination = (
+            skip_termination = skip_termination_override or (
                 entry_managed_lifecycle is False
                 and final_managed_lifecycle is False
                 and final_billing is False
             )
             if not skip_termination:
                 self.terminate(instance.instance_id)
+                if on_terminated is not None:
+                    on_terminated(instance)
 
 
 def has_custom_hourly_rate(provider_target: Any) -> bool:

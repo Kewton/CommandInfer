@@ -2180,3 +2180,94 @@ def test_managed_instance_terminates_on_wait_interrupt_and_user_exception() -> N
             raise RuntimeError("user failure")
     assert failing.terminate_calls == 1
     assert failing.backend.destructive_operations == 1
+
+
+def _state_hooks(state_file: Path, instance_id_holder: list[str]) -> tuple[Any, Any]:
+    def on_provisioned(instance: InstanceInfo) -> None:
+        instance_id_holder.append(instance.instance_id)
+
+        def _mutate(state: dict[str, dict[str, Any]]) -> None:
+            state[instance.instance_id] = {
+                "instance_id": instance.instance_id,
+                "provider": "runpod",
+            }
+
+        cli.update_state(state_file, _mutate)
+
+    def on_terminated(instance: InstanceInfo) -> None:
+        def _mutate(state: dict[str, dict[str, Any]]) -> None:
+            state.pop(instance.instance_id, None)
+
+        cli.update_state(state_file, _mutate)
+
+    return on_provisioned, on_terminated
+
+
+def test_managed_instance_hooks_remove_record_when_termination_confirmed(
+    tmp_path: Path,
+) -> None:
+    state_file = tmp_path / "instances.json"
+    seen: list[str] = []
+    on_provisioned, on_terminated = _state_hooks(state_file, seen)
+    provider = _WaitInterruptProvider()
+    with pytest.raises(KeyboardInterrupt):
+        with provider.managed_instance(
+            "gpu",
+            "qwen3.8-27b",
+            timeout=5,
+            on_provisioned=on_provisioned,
+            on_terminated=on_terminated,
+        ):
+            pass
+    assert seen
+    assert cli.load_state(state_file) == {}
+    assert provider.terminate_calls == 1
+    assert provider.backend.destructive_operations == 1
+
+
+def test_managed_instance_hooks_keep_record_when_termination_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    state_file = tmp_path / "instances.json"
+    seen: list[str] = []
+    on_provisioned, on_terminated = _state_hooks(state_file, seen)
+    provider = _WaitInterruptProvider()
+    provider.backend.fail_terminate = True
+    with pytest.raises(TerminationError):
+        with provider.managed_instance(
+            "gpu",
+            "qwen3.8-27b",
+            timeout=5,
+            on_provisioned=on_provisioned,
+            on_terminated=on_terminated,
+        ):
+            pass
+    assert seen
+    state = cli.load_state(state_file)
+    assert seen[0] in state
+    assert provider.terminate_calls == 1
+    assert provider.backend.destructive_operations == 0
+
+
+def test_managed_instance_skips_termination_for_skip_marked_hook_error() -> None:
+    class _CollisionError(RuntimeError):
+        skip_termination = True
+
+    provider = _RecordingDummyProvider()
+    terminated: list[InstanceInfo] = []
+
+    def on_provisioned(_instance: InstanceInfo) -> None:
+        raise _CollisionError("collision")
+
+    with pytest.raises(_CollisionError):
+        with provider.managed_instance(
+            "gpu",
+            "qwen3.8-27b",
+            timeout=5,
+            on_provisioned=on_provisioned,
+            on_terminated=lambda instance: terminated.append(instance),
+        ):
+            pass
+    assert provider.terminate_calls == 0
+    assert provider.backend.destructive_operations == 0
+    assert terminated == []
