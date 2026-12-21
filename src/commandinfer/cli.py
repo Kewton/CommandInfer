@@ -506,10 +506,22 @@ def _clear_record_in_use(state_file: Path, instance_id: str, command: str) -> No
 def _command_record_connection_error(record: Mapping[str, Any]) -> str | None:
     try:
         raw_provider = _record_provider_name(record)
-        provider_key, provider_cls = _resolve_provider(raw_provider)
     except Exception:
         return None
-    if not (_provider_is_command(provider_cls) or _provider_is_command(provider_key)):
+    provider_key = raw_provider
+    provider_is_command = raw_provider.startswith("command:")
+    try:
+        provider_key, provider_cls = _resolve_provider(raw_provider)
+    except Exception:
+        if not provider_is_command:
+            return None
+    else:
+        provider_is_command = (
+            provider_is_command
+            or _provider_is_command(provider_cls)
+            or _provider_is_command(provider_key)
+        )
+    if not provider_is_command:
         return None
     raw_url = record.get("openai_base_url")
     reason: str | None = None

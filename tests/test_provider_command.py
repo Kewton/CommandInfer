@@ -310,6 +310,7 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
         touch_marker("FAKE_CLOUD_ID_READY_FILE")
         wait_marker_file("FAKE_CLOUD_ID_RELEASE_FILE")
         touch_marker("FAKE_CLOUD_ID_EXIT_READY_FILE")
+        wait_marker_file("FAKE_CLOUD_ID_HOLD_RELEASE_FILE")
         blanks = int(os.environ.get("FAKE_CLOUD_TRAILING_BLANK_LINES", "0"))
         for _ in range(blanks):
             print("", flush=True)
@@ -3618,6 +3619,7 @@ def test_real_sigint_startup_phases(
     id_ready = tmp_path / f"{suffix}.id.ready"
     id_release = tmp_path / f"{suffix}.id.release"
     id_exit = tmp_path / f"{suffix}.id.exit"
+    id_hold_release = tmp_path / f"{suffix}.id.hold.release"
     env: dict[str, str] = {"FAKE_CLOUD_INSTANCE_ID": instance_id}
     if phase == "start":
         env["FAKE_CLOUD_START_READY_FILE"] = str(start_ready)
@@ -3627,6 +3629,8 @@ def test_real_sigint_startup_phases(
         env["FAKE_CLOUD_ID_RELEASE_FILE"] = str(id_release)
         if phase == "record":
             env["FAKE_CLOUD_ID_EXIT_READY_FILE"] = str(id_exit)
+            if command == "bench":
+                env["FAKE_CLOUD_ID_HOLD_RELEASE_FILE"] = str(id_hold_release)
     harness.write_definition(provider_name, hourly_cost_usd=1.0, env=env)
 
     proc, out_path, err_path, handles = _spawn_cli_process(
@@ -3678,6 +3682,12 @@ def test_real_sigint_startup_phases(
                 _release_marker(id_release)
                 _wait_for_path(id_exit)
                 _send_sigint(proc)
+                if command == "bench":
+                    _wait_for_file_text(
+                        err_path,
+                        "Interrupt received; waiting for the provisioning result.",
+                    )
+                    _release_marker(id_hold_release)
             if lock_fd is not None:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 os.close(lock_fd)
@@ -3741,13 +3751,14 @@ def _reuse_command_args(
     child_marker: Path,
     tasks_file: Path | None,
     output_dir: Path,
+    include_provider: bool = True,
 ) -> list[str]:
+    provider_args = ["--provider", provider_name] if include_provider else []
     if command == "exec":
         selector = ["--instance-id", instance_id] if instance_id else ["--reuse"]
         return [
             "exec",
-            "--provider",
-            provider_name,
+            *provider_args,
             *selector,
             "--",
             sys.executable,
@@ -3758,8 +3769,7 @@ def _reuse_command_args(
     assert tasks_file is not None
     return [
         "batch",
-        "--provider",
-        provider_name,
+        *provider_args,
         *selector,
         "--tasks",
         str(tasks_file),
@@ -4188,3 +4198,118 @@ def test_up_sigint_during_final_record_save_goes_to_stop_confirmation(
     else:
         assert instance_id in state
         assert state[instance_id]["openai_base_url"].startswith("http://127.0.0.1:")
+
+
+@pytest.mark.parametrize("definition_state", ["missing", "broken"])
+@pytest.mark.parametrize("command", ["exec", "batch"])
+@pytest.mark.parametrize("selector", ["reuse", "instance-id"])
+def test_reuse_rejects_incomplete_command_record_without_readable_definition(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    definition_state: str,
+    command: str,
+    selector: str,
+) -> None:
+    provider_name = f"unavailable-{definition_state}-{command}-{selector}"
+    if definition_state == "broken":
+        (harness.providers_dir / f"{provider_name}.yaml").write_text(
+            "kind: command\nprovision: [\n", encoding="utf-8"
+        )
+    instance_id = f"incomplete-{definition_state}-{command}-{selector}"
+    record = _command_record(instance_id, provider=f"command:{provider_name}")
+    record["openai_base_url"] = ""
+    record["endpoint_url"] = ""
+    original = {instance_id: record}
+    cli.save_state(harness.state_file, original)
+    child_marker = tmp_path / f"{provider_name}.child"
+    tasks_file = _write_tasks(
+        tmp_path,
+        [
+            {
+                "id": "t1",
+                "cmd": [
+                    sys.executable,
+                    "-c",
+                    f"open({str(child_marker)!r}, 'w').write('ran')",
+                ],
+            }
+        ],
+    )
+    args = _reuse_command_args(
+        command,
+        provider_name,
+        instance_id=instance_id if selector == "instance-id" else None,
+        reuse=selector == "reuse",
+        child_marker=child_marker,
+        tasks_file=tasks_file,
+        output_dir=tmp_path / f"{provider_name}.out",
+        include_provider=False,
+    )
+    rc = harness.run(["--state-file", str(harness.state_file), *args])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert instance_id in err
+    assert "down" in err
+    assert f"--provider command:{provider_name}" in err
+    assert not child_marker.exists()
+    assert harness.state() == original
+    assert harness.calls() == []
+
+
+@pytest.mark.parametrize("definition_state", ["missing", "broken"])
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_reuse_excludes_incomplete_record_with_missing_or_broken_definition(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    definition_state: str,
+    command: str,
+) -> None:
+    valid_provider = f"valid-{command}"
+    harness.write_definition(valid_provider, hourly_cost_usd=1.0)
+    invalid_provider = f"unavailable-count-{definition_state}-{command}"
+    if definition_state == "broken":
+        (harness.providers_dir / f"{invalid_provider}.yaml").write_text(
+            "kind: command\nprovision: [\n", encoding="utf-8"
+        )
+    invalid_id = f"incomplete-skip-{definition_state}-{command}"
+    valid_id = f"valid-skip-{definition_state}-{command}"
+    invalid_record = _command_record(invalid_id, provider=f"command:{invalid_provider}")
+    invalid_record["openai_base_url"] = ""
+    invalid_record["endpoint_url"] = ""
+    valid_record = _command_record(valid_id, provider=f"command:{valid_provider}")
+    original = {invalid_id: invalid_record, valid_id: valid_record}
+    cli.save_state(harness.state_file, original)
+    child_marker = tmp_path / f"count-child-{definition_state}-{command}"
+    tasks_file = _write_tasks(
+        tmp_path,
+        [
+            {
+                "id": "t1",
+                "cmd": [
+                    sys.executable,
+                    "-c",
+                    f"open({str(child_marker)!r}, 'w').write('ran')",
+                ],
+            }
+        ],
+    )
+    args = _reuse_command_args(
+        command,
+        valid_provider,
+        instance_id=None,
+        reuse=True,
+        child_marker=child_marker,
+        tasks_file=tasks_file,
+        output_dir=tmp_path / f"count-out-{definition_state}-{command}",
+        include_provider=False,
+    )
+    rc = harness.run(["--state-file", str(harness.state_file), *args])
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    assert invalid_id in err
+    assert "Skipping unusable" in err
+    assert f"commandinfer down {invalid_id} --provider command:{invalid_provider}" in err
+    assert child_marker.exists()
+    assert harness.state() == original
