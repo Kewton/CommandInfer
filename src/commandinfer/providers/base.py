@@ -384,14 +384,22 @@ class ComputeProvider(ABC):
             yield instance
         finally:
             final_managed_lifecycle: bool | None = None
+            final_billing: bool | None = None
             try:
                 final_capabilities = self.capabilities
             except Exception:
                 final_capabilities = None
             if isinstance(final_capabilities, ProviderCapabilities):
-                flag = final_capabilities.managed_lifecycle
-                if isinstance(flag, bool):
-                    final_managed_lifecycle = flag
-            skip_termination = entry_managed_lifecycle is False and final_managed_lifecycle is False
+                managed_flag = final_capabilities.managed_lifecycle
+                billing_flag = final_capabilities.billing
+                if isinstance(managed_flag, bool):
+                    final_managed_lifecycle = managed_flag
+                if isinstance(billing_flag, bool):
+                    final_billing = billing_flag
+            skip_termination = (
+                entry_managed_lifecycle is False
+                and final_managed_lifecycle is False
+                and final_billing is False
+            )
             if not skip_termination:
                 self.terminate(instance.instance_id)

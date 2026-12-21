@@ -646,33 +646,29 @@ def cmd_exec(
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
     exit_code = 1
-    try:
-        with provider.managed_instance(**managed_kwargs) as instance:
-            extra_secret_envs = _provider_secret_env_names(provider)
-            child_env = build_exec_env(
-                cfg,
-                openai_base_url=instance.openai_base_url,
-                api_key=instance.api_key,
-                context_reserve=args.context_reserve,
-                extra_secret_envs=extra_secret_envs,
-            )
+    with provider.managed_instance(**managed_kwargs) as instance:
+        extra_secret_envs = _provider_secret_env_names(provider)
+        child_env = build_exec_env(
+            cfg,
+            openai_base_url=instance.openai_base_url,
+            api_key=instance.api_key,
+            context_reserve=args.context_reserve,
+            extra_secret_envs=extra_secret_envs,
+        )
+        try:
+            exit_code = _run_child_process(cmd_argv, child_env)
+        finally:
             try:
-                exit_code = _run_child_process(cmd_argv, child_env)
-            finally:
-                try:
-                    est_cost = provider.get_cost_estimate(instance.instance_id)
-                    print(
-                        f"[exec] Estimated cost for pod {instance.instance_id}: ${est_cost:.4f} USD (terminating...)",
-                        file=sys.stderr,
-                    )
-                except Exception as cost_exc:
-                    print(
-                        f"[exec] Estimated cost unavailable ({cost_exc}); terminating pod {instance.instance_id}...",
-                        file=sys.stderr,
-                    )
-    except ProviderConfigError as exc:
-        print(f"[exec] ERROR: {exc}", file=sys.stderr)
-        return 2
+                est_cost = provider.get_cost_estimate(instance.instance_id)
+                print(
+                    f"[exec] Estimated cost for pod {instance.instance_id}: ${est_cost:.4f} USD (terminating...)",
+                    file=sys.stderr,
+                )
+            except Exception as cost_exc:
+                print(
+                    f"[exec] Estimated cost unavailable ({cost_exc}); terminating pod {instance.instance_id}...",
+                    file=sys.stderr,
+                )
 
     return exit_code
 
@@ -892,51 +888,47 @@ def cmd_batch(
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
     exit_code = 1
-    try:
-        with provider.managed_instance(**managed_kwargs) as instance:
-            extra_secret_envs = _provider_secret_env_names(provider)
-            base_exec_env = build_exec_env(
-                cfg,
-                openai_base_url=instance.openai_base_url,
-                api_key=instance.api_key,
-                context_reserve=args.context_reserve,
-                extra_secret_envs=extra_secret_envs,
-            )
-            exit_code, _summary = batch.run_batch_pool(
-                pending_tasks,
-                base_exec_env=base_exec_env,
-                output_dir=output_dir,
-                concurrency=args.concurrency,
-                extra_secret_envs=extra_secret_envs,
-                docker_concurrency=args.docker_concurrency,
-                task_timeout=float(args.task_timeout),
-                drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
-                max_budget_usd=args.max_budget_usd,
-                max_consecutive_errors=args.max_consecutive_errors,
-                progress_interval=args.progress_interval,
-                cost_fn=lambda: provider.get_cost_estimate(instance.instance_id),
-                health_check_fn=lambda: batch.check_vllm_health(
-                    instance.openai_base_url, instance.api_key
-                ),
-                metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(
-                    instance.openai_base_url, instance.api_key
-                ),
-                isolate_network=args.isolate_network,
-                proxy_image=args.proxy_image,
-                allow_local_upstream=args.allow_local_upstream,
-                skipped_count=skipped_count,
-                total_manifest_tasks=len(all_tasks),
-                instance_id=instance.instance_id,
-                gpu_type=instance.gpu_type,
-                cloud_type=cloud_type,
-            )
-            print(
-                f"[batch] Terminating pod {instance.instance_id}...",
-                file=sys.stderr,
-            )
-    except ProviderConfigError as exc:
-        print(f"[batch] ERROR: {exc}", file=sys.stderr)
-        return 2
+    with provider.managed_instance(**managed_kwargs) as instance:
+        extra_secret_envs = _provider_secret_env_names(provider)
+        base_exec_env = build_exec_env(
+            cfg,
+            openai_base_url=instance.openai_base_url,
+            api_key=instance.api_key,
+            context_reserve=args.context_reserve,
+            extra_secret_envs=extra_secret_envs,
+        )
+        exit_code, _summary = batch.run_batch_pool(
+            pending_tasks,
+            base_exec_env=base_exec_env,
+            output_dir=output_dir,
+            concurrency=args.concurrency,
+            extra_secret_envs=extra_secret_envs,
+            docker_concurrency=args.docker_concurrency,
+            task_timeout=float(args.task_timeout),
+            drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
+            max_budget_usd=args.max_budget_usd,
+            max_consecutive_errors=args.max_consecutive_errors,
+            progress_interval=args.progress_interval,
+            cost_fn=lambda: provider.get_cost_estimate(instance.instance_id),
+            health_check_fn=lambda: batch.check_vllm_health(
+                instance.openai_base_url, instance.api_key
+            ),
+            metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(
+                instance.openai_base_url, instance.api_key
+            ),
+            isolate_network=args.isolate_network,
+            proxy_image=args.proxy_image,
+            allow_local_upstream=args.allow_local_upstream,
+            skipped_count=skipped_count,
+            total_manifest_tasks=len(all_tasks),
+            instance_id=instance.instance_id,
+            gpu_type=instance.gpu_type,
+            cloud_type=cloud_type,
+        )
+        print(
+            f"[batch] Terminating pod {instance.instance_id}...",
+            file=sys.stderr,
+        )
 
     return exit_code
 

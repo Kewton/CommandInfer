@@ -7,29 +7,35 @@ A caller supplies ``scenario_runner(scenario_name)`` returning a
 :class:`ScenarioHarness`: a configured provider (wired to an offline mock
 backend) plus callables reading the mock's actual termination request count and
 destructive operation count, and an optional cleanup callback. The contract
-executes every scenario itself: it enters ``managed_instance``, raises inside
-the body, injects wait interruption/timeout, counts calls to
-``provider.terminate``, calls ``terminate`` twice, takes repeated cost
-estimates, and runs the real ``build_exec_env``/``build_task_env`` with
+executes every scenario itself: it enters ``managed_instance``, raises its own
+exception inside the body, drives the real ``wait_until_ready`` path, counts
+calls to ``provider.terminate`` and ``provider.wait_until_ready``, calls
+``terminate`` twice, takes repeated cost estimates and terminates managed
+instances, and runs the real ``build_exec_env``/``build_task_env`` with
 synthetic secrets from both the parent environment and task settings.
 
 Caller preparation per scenario:
 
 - ``body_exception`` / ``body_keyboard_interrupt``: provider wired to a mock
-  whose provision and readiness succeed; the contract raises inside the
-  ``managed_instance`` body.
-- ``wait_interrupt`` / ``wait_timeout``: same ready provider; the contract
-  replaces ``wait_until_ready`` with KeyboardInterrupt /
-  ``HealthCheckTimeoutError``.
+  whose provision and readiness succeed; the contract raises its own exception
+  object inside the ``managed_instance`` body and requires that exact object.
+- ``wait_interrupt``: mock readiness inquiry raises ``KeyboardInterrupt`` while
+  waiting; the contract calls ``managed_instance`` with a short timeout.
+- ``wait_timeout``: mock never reports ready and caps its inquiry count so an
+  implementation that ignores timeout cannot hang; the contract calls
+  ``managed_instance`` with a short timeout and requires a ``ProviderError``.
 - ``terminate_idempotent``: provider+mock where provisioning and termination
-  work; the contract provisions and calls ``terminate`` twice.
+  work; the contract provisions and calls ``terminate`` twice (continuing to
+  the second call even if the first raises).
 - ``terminate_failure``: mock must reject termination and record the request,
-  so ``provider.terminate`` raises a ProviderError.
+  so termination failure propagates only after the body was entered.
 - ``cost_estimate``: mock must let provisioning and ``get_cost_estimate``
-  succeed repeatedly; non-billing providers return zero.
+  succeed repeatedly; managed instances are always terminated by the contract
+  (even when an estimate raises).
 - ``secret_env``: provider must declare its class/instance secret names; the
-  contract synthesizes secrets for them plus RUNPOD_API_KEY/HF_TOKEN, runs the
-  real env builders, and checks they do not remain.
+  contract synthesizes secrets for them plus RUNPOD_API_KEY/HF_TOKEN in parent
+  and task environments, passes only the provider-declared names as
+  ``extra_secret_envs``, runs the real env builders, and checks none remain.
 - ``cleanup`` (optional) runs after each scenario, even on failure.
 """
 
@@ -42,7 +48,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from commandinfer.providers.base import (
-    HealthCheckTimeoutError,
+    MANAGEMENT_SECRET_ENV_NAMES,
     ProviderCapabilities,
     ProviderConfigError,
     ProviderError,
@@ -70,10 +76,10 @@ DEFAULT_SCENARIOS: tuple[str, ...] = (
 )
 
 SECRET_ENV_SNAPSHOT_NAMES: tuple[str, ...] = ("build_exec_env", "build_task_env")
-MANAGEMENT_SECRET_ENV_NAMES: tuple[str, ...] = ("RUNPOD_API_KEY", "HF_TOKEN")
 CONTRACT_GPU_TYPE = "NVIDIA L40S"
 CONTRACT_MODEL_CONFIG = "qwen3.8-27b"
 CONTRACT_TIMEOUT_SECONDS = 5
+CONTRACT_WAIT_TIMEOUT_SECONDS = 0.05
 CONTRACT_KEEP_ENV_NAME = "CONTRACT_KEEP_ME"
 CONTRACT_KEEP_PARENT_VALUE = "contract-parent-keep"
 CONTRACT_KEEP_TASK_VALUE = "contract-task-keep"
@@ -107,9 +113,12 @@ class _ScenarioResult:
     provider: object
     capabilities: ProviderCapabilities
     provider_terminate_calls: int = 0
+    wait_calls: int = 0
     mock_terminate_calls: int = 0
     destructive_operations: int = 0
     error: BaseException | None = None
+    body_entered: bool = False
+    expected_body_error: BaseException | None = None
     cost_estimates: tuple[Any, ...] = ()
     secret_env_names: tuple[str, ...] = ()
     env_snapshots: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
@@ -138,51 +147,26 @@ def _require_capabilities(provider: object, scenario: str) -> ProviderCapabiliti
 
 
 @contextmanager
-def _count_terminate_calls(provider: object):
+def _count_method_calls(provider: object, method_name: str):
     state = {"count": 0}
-    original = getattr(provider, "terminate")
+    original = getattr(provider, method_name)
     provider_dict = getattr(provider, "__dict__", {})
-    had_instance_attr = "terminate" in provider_dict
-    previous_instance_attr = provider_dict.get("terminate")
+    had_instance_attr = method_name in provider_dict
+    previous_instance_attr = provider_dict.get(method_name)
 
     def counted(*args: Any, **kwargs: Any) -> Any:
         state["count"] += 1
         return original(*args, **kwargs)
 
-    setattr(provider, "terminate", counted)
+    setattr(provider, method_name, counted)
     try:
         yield state
     finally:
         if had_instance_attr:
-            setattr(provider, "terminate", previous_instance_attr)
+            setattr(provider, method_name, previous_instance_attr)
         else:
             try:
-                delattr(provider, "terminate")
-            except AttributeError:
-                pass
-
-
-@contextmanager
-def _override_wait(provider: object, error: BaseException | None):
-    if error is None:
-        yield
-        return
-    provider_dict = getattr(provider, "__dict__", {})
-    had_instance_attr = "wait_until_ready" in provider_dict
-    previous_instance_attr = provider_dict.get("wait_until_ready")
-
-    def failing_wait(instance_id: str, timeout: int = 180) -> str:
-        raise error
-
-    setattr(provider, "wait_until_ready", failing_wait)
-    try:
-        yield
-    finally:
-        if had_instance_attr:
-            setattr(provider, "wait_until_ready", previous_instance_attr)
-        else:
-            try:
-                delattr(provider, "wait_until_ready")
+                delattr(provider, method_name)
             except AttributeError:
                 pass
 
@@ -201,12 +185,11 @@ def _secret_names_from_value(value: Any) -> tuple[str, ...]:
     return tuple(name for name in items if isinstance(name, str) and name)
 
 
-def _declared_secret_env_names(
+def _provider_declared_secret_env_names(
     provider: object,
     capabilities: ProviderCapabilities,
 ) -> tuple[str, ...]:
-    names: list[str] = list(MANAGEMENT_SECRET_ENV_NAMES)
-    names.extend(_secret_names_from_value(capabilities.secret_env))
+    names: list[str] = list(_secret_names_from_value(capabilities.secret_env))
     names_fn = getattr(provider, "secret_env_names", None)
     if callable(names_fn):
         names.extend(_secret_names_from_value(names_fn()))
@@ -220,20 +203,24 @@ def _execute_secret_env(
     from commandinfer import batch, cli
 
     error: BaseException | None = None
-    declared: tuple[str, ...] = ()
+    all_secret_names: tuple[str, ...] = ()
     snapshots: dict[str, dict[str, str]] = {}
     try:
-        declared = _declared_secret_env_names(provider, capabilities)
+        provider_declared = _provider_declared_secret_env_names(provider, capabilities)
+        all_secret_names = tuple(dict.fromkeys([*MANAGEMENT_SECRET_ENV_NAMES, *provider_declared]))
         parent_env: dict[str, str] = {
             CONTRACT_KEEP_ENV_NAME: CONTRACT_KEEP_PARENT_VALUE,
             **{
                 name: f"contract-parent-secret-{index}-{name}"
-                for index, name in enumerate(declared)
+                for index, name in enumerate(all_secret_names)
             },
         }
         task_env: dict[str, str] = {
             CONTRACT_KEEP_ENV_NAME: CONTRACT_KEEP_TASK_VALUE,
-            **{name: f"contract-task-secret-{index}-{name}" for index, name in enumerate(declared)},
+            **{
+                name: f"contract-task-secret-{index}-{name}"
+                for index, name in enumerate(all_secret_names)
+            },
         }
         config = {
             "model": {"id": CONTRACT_MODEL_CONFIG},
@@ -244,17 +231,17 @@ def _execute_secret_env(
             openai_base_url="https://contract.invalid/v1",
             api_key="ci-contract-key",
             base_env=parent_env,
-            extra_secret_envs=declared,
+            extra_secret_envs=provider_declared,
         )
         batch_env = batch.build_task_env(
             parent_env,
             task_env,
-            extra_secret_envs=declared,
+            extra_secret_envs=provider_declared,
         )
         snapshots = {"build_exec_env": exec_env, "build_task_env": batch_env}
     except BaseException as exc:
         error = exc
-    return error, declared, snapshots
+    return error, all_secret_names, snapshots
 
 
 def _execute_scenario(
@@ -268,6 +255,9 @@ def _execute_scenario(
     secret_names: tuple[str, ...] = ()
     env_snapshots: dict[str, dict[str, str]] = {}
     provider_terminate_calls = 0
+    wait_calls = 0
+    body_entered = False
+    expected_body_error: BaseException | None = None
 
     if scenario in (
         SCENARIO_BODY_EXCEPTION,
@@ -276,55 +266,79 @@ def _execute_scenario(
         SCENARIO_WAIT_TIMEOUT,
         SCENARIO_TERMINATE_FAILURE,
     ):
-        wait_error: BaseException | None = None
-        if scenario == SCENARIO_WAIT_INTERRUPT:
-            wait_error = KeyboardInterrupt()
-        elif scenario == SCENARIO_WAIT_TIMEOUT:
-            wait_error = HealthCheckTimeoutError("contract wait timeout")
-        with _override_wait(provider, wait_error):
-            with _count_terminate_calls(provider) as counter:
+        body_error: BaseException | None = None
+        if scenario == SCENARIO_BODY_EXCEPTION:
+            expected_body_error = RuntimeError("contract body exception")
+            body_error = expected_body_error
+        elif scenario == SCENARIO_BODY_KEYBOARD_INTERRUPT:
+            expected_body_error = KeyboardInterrupt()
+            body_error = expected_body_error
+        timeout = (
+            CONTRACT_WAIT_TIMEOUT_SECONDS
+            if scenario in (SCENARIO_WAIT_INTERRUPT, SCENARIO_WAIT_TIMEOUT)
+            else CONTRACT_TIMEOUT_SECONDS
+        )
+        with _count_method_calls(provider, "wait_until_ready") as wait_counter:
+            with _count_method_calls(provider, "terminate") as terminate_counter:
                 try:
                     with provider.managed_instance(  # type: ignore[attr-defined]
                         CONTRACT_GPU_TYPE,
                         CONTRACT_MODEL_CONFIG,
-                        timeout=CONTRACT_TIMEOUT_SECONDS,
+                        timeout=timeout,
                     ):
-                        if scenario == SCENARIO_BODY_EXCEPTION:
-                            raise RuntimeError("contract body exception")
-                        if scenario == SCENARIO_BODY_KEYBOARD_INTERRUPT:
-                            raise KeyboardInterrupt()
+                        body_entered = True
+                        if body_error is not None:
+                            raise body_error
                 except BaseException as exc:
                     error = exc
-                provider_terminate_calls = int(counter["count"])
+                provider_terminate_calls = int(terminate_counter["count"])
+                wait_calls = int(wait_counter["count"])
     elif scenario == SCENARIO_TERMINATE_IDEMPOTENT:
-        try:
-            instance = provider.provision(  # type: ignore[attr-defined]
-                CONTRACT_GPU_TYPE,
-                CONTRACT_MODEL_CONFIG,
-            )
-            with _count_terminate_calls(provider) as counter:
-                try:
-                    provider.terminate(instance.instance_id)  # type: ignore[attr-defined]
-                    provider.terminate(instance.instance_id)  # type: ignore[attr-defined]
-                except BaseException as exc:
-                    error = exc
-                provider_terminate_calls = int(counter["count"])
-        except BaseException as exc:
-            error = exc
-    elif scenario == SCENARIO_COST_ESTIMATE:
-        try:
-            instance = provider.provision(  # type: ignore[attr-defined]
-                CONTRACT_GPU_TYPE,
-                CONTRACT_MODEL_CONFIG,
-            )
-            estimates = []
-            for _ in range(3):
-                estimates.append(
-                    provider.get_cost_estimate(instance.instance_id)  # type: ignore[attr-defined]
+        instance = None
+        with _count_method_calls(provider, "terminate") as terminate_counter:
+            try:
+                instance = provider.provision(  # type: ignore[attr-defined]
+                    CONTRACT_GPU_TYPE,
+                    CONTRACT_MODEL_CONFIG,
                 )
-            cost_estimates = tuple(estimates)
-        except BaseException as exc:
-            error = exc
+            except BaseException as exc:
+                error = exc
+            if instance is not None:
+                for _ in range(2):
+                    try:
+                        provider.terminate(instance.instance_id)  # type: ignore[attr-defined]
+                    except BaseException as exc:
+                        if error is None:
+                            error = exc
+            provider_terminate_calls = int(terminate_counter["count"])
+    elif scenario == SCENARIO_COST_ESTIMATE:
+        instance = None
+        cost_error: BaseException | None = None
+        with _count_method_calls(provider, "terminate") as terminate_counter:
+            try:
+                instance = provider.provision(  # type: ignore[attr-defined]
+                    CONTRACT_GPU_TYPE,
+                    CONTRACT_MODEL_CONFIG,
+                )
+                estimates = []
+                for _ in range(3):
+                    estimates.append(
+                        provider.get_cost_estimate(  # type: ignore[attr-defined]
+                            instance.instance_id
+                        )
+                    )
+                cost_estimates = tuple(estimates)
+            except BaseException as exc:
+                cost_error = exc
+            finally:
+                if instance is not None and capabilities.managed_lifecycle:
+                    try:
+                        provider.terminate(instance.instance_id)  # type: ignore[attr-defined]
+                    except BaseException as exc:
+                        if cost_error is None:
+                            cost_error = exc
+            provider_terminate_calls = int(terminate_counter["count"])
+        error = cost_error
     elif scenario == SCENARIO_SECRET_ENV:
         error, secret_names, env_snapshots = _execute_secret_env(provider, capabilities)
     else:
@@ -335,9 +349,12 @@ def _execute_scenario(
         provider=provider,
         capabilities=capabilities,
         provider_terminate_calls=provider_terminate_calls,
+        wait_calls=wait_calls,
         mock_terminate_calls=mock_terminate_calls,
         destructive_operations=destructive_operations,
         error=error,
+        body_entered=body_entered,
+        expected_body_error=expected_body_error,
         cost_estimates=cost_estimates,
         secret_env_names=secret_names,
         env_snapshots=env_snapshots,
@@ -353,6 +370,31 @@ def _require_error(
         actual = type(result.error).__name__ if result.error is not None else "no error"
         raise ProviderContractViolation(
             f"{scenario}: expected {expected.__name__} to propagate, got {actual}."
+        )
+
+
+def _require_same_body_error(scenario: str, result: _ScenarioResult) -> None:
+    expected = result.expected_body_error
+    if expected is None or result.error is not expected:
+        actual = type(result.error).__name__ if result.error is not None else "no error"
+        expected_name = type(expected).__name__ if expected is not None else "body error"
+        raise ProviderContractViolation(
+            f"{scenario}: contract-created {expected_name} must propagate as the same "
+            f"exception object, got {actual}."
+        )
+
+
+def _require_body_entered(scenario: str, result: _ScenarioResult, expected: bool) -> None:
+    if result.body_entered is not expected:
+        state = "entered" if result.body_entered else "not entered"
+        wanted = "must be entered" if expected else "must not be entered"
+        raise ProviderContractViolation(f"{scenario}: managed_instance body {state} but {wanted}.")
+
+
+def _require_wait_called(scenario: str, result: _ScenarioResult) -> None:
+    if result.wait_calls < 1:
+        raise ProviderContractViolation(
+            f"{scenario}: wait_until_ready was not called before waiting failed."
         )
 
 
@@ -394,7 +436,8 @@ def _require_termination(scenario: str, result: _ScenarioResult) -> None:
 def _check_cost_estimate(scenario: str, result: _ScenarioResult) -> None:
     if result.error is not None:
         raise ProviderContractViolation(
-            f"{scenario}: cost estimate raised {type(result.error).__name__}: {result.error}"
+            f"{scenario}: cost estimate or cleanup raised "
+            f"{type(result.error).__name__}: {result.error}"
         )
     estimates: list[float] = []
     for raw in result.cost_estimates:
@@ -426,6 +469,7 @@ def _check_cost_estimate(scenario: str, result: _ScenarioResult) -> None:
         raise ProviderContractViolation(
             f"{scenario}: non-billing provider must estimate zero cost, got {estimates!r}."
         )
+    _require_termination(scenario, result)
 
 
 def _check_secret_env(scenario: str, result: _ScenarioResult) -> None:
@@ -457,21 +501,27 @@ def _check_secret_env(scenario: str, result: _ScenarioResult) -> None:
 
 def _check_scenario(scenario: str, result: _ScenarioResult) -> None:
     if scenario == SCENARIO_BODY_EXCEPTION:
-        _require_error(scenario, result, RuntimeError)
+        _require_body_entered(scenario, result, True)
+        _require_same_body_error(scenario, result)
         _require_termination(scenario, result)
     elif scenario == SCENARIO_BODY_KEYBOARD_INTERRUPT:
-        _require_error(scenario, result, KeyboardInterrupt)
+        _require_body_entered(scenario, result, True)
+        _require_same_body_error(scenario, result)
         _require_termination(scenario, result)
     elif scenario == SCENARIO_WAIT_INTERRUPT:
+        _require_body_entered(scenario, result, False)
+        _require_wait_called(scenario, result)
         _require_error(scenario, result, KeyboardInterrupt)
         _require_termination(scenario, result)
     elif scenario == SCENARIO_WAIT_TIMEOUT:
+        _require_body_entered(scenario, result, False)
+        _require_wait_called(scenario, result)
         _require_error(scenario, result, ProviderError)
         _require_termination(scenario, result)
     elif scenario == SCENARIO_TERMINATE_IDEMPOTENT:
         if result.error is not None:
             raise ProviderContractViolation(
-                f"{scenario}: second terminate raised {type(result.error).__name__}: {result.error}"
+                f"{scenario}: terminate raised {type(result.error).__name__}: {result.error}"
             )
         if result.provider_terminate_calls != 2:
             raise ProviderContractViolation(
@@ -492,12 +542,9 @@ def _check_scenario(scenario: str, result: _ScenarioResult) -> None:
                 f"{result.mock_terminate_calls}."
             )
     elif scenario == SCENARIO_TERMINATE_FAILURE:
+        _require_body_entered(scenario, result, True)
         if result.capabilities.managed_lifecycle:
-            if not isinstance(result.error, ProviderError):
-                actual = type(result.error).__name__ if result.error is not None else "no error"
-                raise ProviderContractViolation(
-                    f"{scenario}: termination failure must propagate ProviderError, got {actual}."
-                )
+            _require_error(scenario, result, ProviderError)
             if result.provider_terminate_calls != 1:
                 raise ProviderContractViolation(
                     f"{scenario}: managed lifecycle must attempt terminate once, got "

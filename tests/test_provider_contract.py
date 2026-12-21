@@ -6,6 +6,7 @@ import ast
 import json
 import math
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ import pytest
 from commandinfer import batch, cli, vllm_proxy
 from commandinfer.providers import contract, registry
 from commandinfer.providers.base import (
+    MANAGEMENT_SECRET_ENV_NAMES,
     ComputeProvider,
     HealthCheckTimeoutError,
     InstanceInfo,
@@ -49,16 +51,42 @@ def _minimal_config() -> dict[str, Any]:
 
 
 class _DummyBackend:
-    def __init__(self, *, fail_terminate: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_terminate: bool = False,
+        ready_behavior: str = "ready",
+        max_polls: int = 200,
+    ) -> None:
         self.fail_terminate = fail_terminate
+        self.ready_behavior = ready_behavior
+        self.max_polls = max_polls
         self.terminate_requests = 0
         self.destructive_operations = 0
+        self.poll_count = 0
+        self.live_instances: set[str] = set()
+
+    @property
+    def live_count(self) -> int:
+        return len(self.live_instances)
+
+    def start(self, instance_id: str) -> None:
+        self.live_instances.add(instance_id)
+
+    def check_ready(self) -> bool:
+        self.poll_count += 1
+        if self.poll_count > self.max_polls:
+            raise AssertionError("mock poll limit exceeded")
+        if self.ready_behavior == "interrupt":
+            raise KeyboardInterrupt()
+        return self.ready_behavior == "ready"
 
     def terminate(self, instance_id: str) -> None:
         self.terminate_requests += 1
         if self.fail_terminate:
             raise TerminationError(f"termination failed for {instance_id}")
         self.destructive_operations += 1
+        self.live_instances.discard(instance_id)
 
 
 class _DummyProvider(ComputeProvider):
@@ -110,6 +138,7 @@ class _DummyProvider(ComputeProvider):
                 "volume_id": volume_id,
             }
         )
+        self.backend.start(instance_id)
         return InstanceInfo(
             instance_id=instance_id,
             endpoint_url=f"https://{instance_id}.invalid",
@@ -123,7 +152,13 @@ class _DummyProvider(ComputeProvider):
         )
 
     def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
-        return f"https://{instance_id}.invalid"
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            if self.backend.check_ready():
+                return f"https://{instance_id}.invalid"
+            if time.monotonic() >= deadline:
+                raise HealthCheckTimeoutError(f"timed out waiting for {instance_id}")
+            time.sleep(0.001)
 
     def get_cost_estimate(self, instance_id: str) -> float:
         if not self.capabilities.billing:
@@ -301,6 +336,114 @@ class _WaitInterruptProvider(_RecordingDummyProvider):
         raise KeyboardInterrupt()
 
 
+class _IgnoresTimeoutProvider(_DummyProvider):
+    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+        while not self.backend.check_ready():
+            pass
+        return f"https://{instance_id}.invalid"
+
+
+class _WrongTimeoutExceptionProvider(_DummyProvider):
+    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+        if not self.backend.check_ready():
+            raise RuntimeError("wrong timeout exception")
+        return f"https://{instance_id}.invalid"
+
+
+class _SwallowWaitInterruptProvider(_DummyProvider):
+    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+        try:
+            self.backend.check_ready()
+        except KeyboardInterrupt:
+            return f"https://{instance_id}.invalid"
+        return f"https://{instance_id}.invalid"
+
+
+class _PreBodyRuntimeErrorProvider(_DummyProvider):
+    @contextmanager
+    def managed_instance(
+        self,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+        timeout: int = 180,
+        vllm_overrides: dict[str, Any] | None = None,
+    ):
+        raise RuntimeError("raised before entering the managed body")
+        yield None
+
+
+class _ReissuedBodyExceptionProvider(_DummyProvider):
+    @contextmanager
+    def managed_instance(
+        self,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+        timeout: int = 180,
+        vllm_overrides: dict[str, Any] | None = None,
+    ):
+        instance = self.provision(
+            gpu_type=gpu_type,
+            model_config=model_config,
+            volume_id=volume_id,
+        )
+        try:
+            instance.endpoint_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
+            instance.status = InstanceStatus.READY
+            try:
+                yield instance
+            except RuntimeError as exc:
+                raise RuntimeError(f"reissued: {exc}") from None
+            except KeyboardInterrupt:
+                raise KeyboardInterrupt() from None
+        finally:
+            self.terminate(instance.instance_id)
+
+
+class _CookedTimeoutWithoutWaitProvider(_DummyProvider):
+    @contextmanager
+    def managed_instance(
+        self,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+        timeout: int = 180,
+        vllm_overrides: dict[str, Any] | None = None,
+    ):
+        instance = self.provision(
+            gpu_type=gpu_type,
+            model_config=model_config,
+            volume_id=volume_id,
+        )
+        try:
+            raise HealthCheckTimeoutError("cooked timeout without calling wait_until_ready")
+        finally:
+            self.terminate(instance.instance_id)
+
+
+class _WaitTimeoutInTerminateFailureProvider(_DummyProvider):
+    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+        raise HealthCheckTimeoutError("wait failed before the body")
+
+
+class _ExplodingCostProvider(_DummyProvider):
+    def get_cost_estimate(self, instance_id: str) -> float:
+        raise RuntimeError("cost query failed")
+
+
+class _FailFirstTerminateProvider(_DummyProvider):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._terminate_calls = 0
+
+    def terminate(self, instance_id: str) -> None:
+        self._terminate_calls += 1
+        if self._terminate_calls == 1:
+            raise TerminationError("first terminate failed")
+        super().terminate(instance_id)
+
+
 class _FlakyCapabilitiesProvider(_RecordingDummyProvider):
     def __init__(self) -> None:
         self._caps: ProviderCapabilities | None = None
@@ -320,9 +463,25 @@ class _FlakyCapabilitiesProvider(_RecordingDummyProvider):
         self._caps = value
 
 
-def _scenario_harness_factory(provider_cls: Any, **kwargs: Any) -> Any:
+def _scenario_harness_factory(
+    provider_cls: Any,
+    *,
+    captured_backends: list[_DummyBackend] | None = None,
+    **kwargs: Any,
+) -> Any:
     def factory(scenario: str) -> contract.ScenarioHarness:
-        backend = _DummyBackend(fail_terminate=(scenario == contract.SCENARIO_TERMINATE_FAILURE))
+        if scenario == contract.SCENARIO_WAIT_INTERRUPT:
+            ready_behavior = "interrupt"
+        elif scenario == contract.SCENARIO_WAIT_TIMEOUT:
+            ready_behavior = "never_ready"
+        else:
+            ready_behavior = "ready"
+        backend = _DummyBackend(
+            fail_terminate=(scenario == contract.SCENARIO_TERMINATE_FAILURE),
+            ready_behavior=ready_behavior,
+        )
+        if captured_backends is not None:
+            captured_backends.append(backend)
         provider = provider_cls(backend=backend, **kwargs)
         return contract.ScenarioHarness(
             provider=provider,
@@ -334,16 +493,31 @@ def _scenario_harness_factory(provider_cls: Any, **kwargs: Any) -> Any:
 
 
 class _RunPodMock:
-    def __init__(self, *, fail_terminate: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_terminate: bool = False,
+        health_mode: str = "ready",
+        max_polls: int = 200,
+    ) -> None:
         self.fail_terminate = fail_terminate
+        self.health_mode = health_mode
+        self.max_polls = max_polls
         self.mock_terminate_calls = 0
         self.destructive_operations = 0
+        self.poll_count = 0
+        self.live_pods: set[str] = set()
+
+    @property
+    def live_count(self) -> int:
+        return len(self.live_pods)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.url.host == "api.runpod.io":
             body = json.loads(request.content.decode("utf-8"))
             query = body["query"]
             if "podFindAndDeployOnDemand" in query:
+                self.live_pods.add("pod_contract_rp")
                 return httpx.Response(
                     200,
                     json={
@@ -375,6 +549,7 @@ class _RunPodMock:
                 if self.fail_terminate:
                     return httpx.Response(500, text="graphql failure")
                 self.destructive_operations += 1
+                self.live_pods.discard("pod_contract_rp")
                 return httpx.Response(200, json={"data": {"podTerminate": None}})
             raise AssertionError(f"Unexpected GraphQL query: {query}")
 
@@ -383,17 +558,39 @@ class _RunPodMock:
             if self.fail_terminate:
                 return httpx.Response(400, text="bad request")
             self.destructive_operations += 1
+            self.live_pods.discard("pod_contract_rp")
             return httpx.Response(204)
 
         if request.url.path == "/v1/models":
+            self.poll_count += 1
+            if self.poll_count > self.max_polls:
+                raise AssertionError("mock poll limit exceeded")
+            if self.health_mode == "interrupt":
+                raise KeyboardInterrupt()
+            if self.health_mode == "never_ready":
+                return httpx.Response(503, text="starting")
             return httpx.Response(200, json={"data": []})
 
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
 
 class _RunPodScenarioRunner:
+    def __init__(self, captured_mocks: list[_RunPodMock] | None = None) -> None:
+        self.captured_mocks = captured_mocks
+
     def __call__(self, scenario: str) -> contract.ScenarioHarness:
-        mock = _RunPodMock(fail_terminate=(scenario == contract.SCENARIO_TERMINATE_FAILURE))
+        if scenario == contract.SCENARIO_WAIT_INTERRUPT:
+            health_mode = "interrupt"
+        elif scenario == contract.SCENARIO_WAIT_TIMEOUT:
+            health_mode = "never_ready"
+        else:
+            health_mode = "ready"
+        mock = _RunPodMock(
+            fail_terminate=(scenario == contract.SCENARIO_TERMINATE_FAILURE),
+            health_mode=health_mode,
+        )
+        if self.captured_mocks is not None:
+            self.captured_mocks.append(mock)
         client = httpx.Client(transport=httpx.MockTransport(mock.handler))
         provider = RunPodProvider(
             api_key="test-key",
@@ -533,22 +730,116 @@ def test_provider_contract_rejects_leaked_instance_secret_env() -> None:
         contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_SECRET_ENV])
 
 
+def test_provider_contract_rejects_body_exception_before_entering_body() -> None:
+    runner = _scenario_harness_factory(_PreBodyRuntimeErrorProvider)
+    with pytest.raises(contract.ProviderContractViolation, match="body"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_BODY_EXCEPTION])
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [contract.SCENARIO_BODY_EXCEPTION, contract.SCENARIO_BODY_KEYBOARD_INTERRUPT],
+)
+def test_provider_contract_requires_same_body_exception_object(scenario: str) -> None:
+    runner = _scenario_harness_factory(_ReissuedBodyExceptionProvider)
+    with pytest.raises(contract.ProviderContractViolation, match="same exception object"):
+        contract.run_provider_contract(runner, scenarios=[scenario])
+
+
+def test_provider_contract_rejects_timeout_ignoring_provider_without_hanging() -> None:
+    runner = _scenario_harness_factory(_IgnoresTimeoutProvider)
+    started = time.monotonic()
+    with pytest.raises(contract.ProviderContractViolation, match="ProviderError"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_WAIT_TIMEOUT])
+    assert time.monotonic() - started < 2.0
+
+
+def test_provider_contract_rejects_wrong_timeout_exception_type() -> None:
+    runner = _scenario_harness_factory(_WrongTimeoutExceptionProvider)
+    with pytest.raises(contract.ProviderContractViolation, match="ProviderError"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_WAIT_TIMEOUT])
+
+
+def test_provider_contract_rejects_swallowed_wait_interrupt() -> None:
+    runner = _scenario_harness_factory(_SwallowWaitInterruptProvider)
+    with pytest.raises(contract.ProviderContractViolation, match="wait_interrupt"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_WAIT_INTERRUPT])
+
+
+def test_provider_contract_requires_wait_until_ready_called_on_timeout() -> None:
+    runner = _scenario_harness_factory(_CookedTimeoutWithoutWaitProvider)
+    with pytest.raises(contract.ProviderContractViolation, match="wait_until_ready"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_WAIT_TIMEOUT])
+
+
+def test_provider_contract_distinguishes_terminate_failure_from_wait_failure() -> None:
+    runner = _scenario_harness_factory(_WaitTimeoutInTerminateFailureProvider)
+    with pytest.raises(contract.ProviderContractViolation, match="body"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_TERMINATE_FAILURE])
+
+
+def test_provider_contract_cost_and_idempotent_leave_zero_live_instances() -> None:
+    backends: list[_DummyBackend] = []
+    runner = _scenario_harness_factory(_DummyProvider, captured_backends=backends)
+    contract.run_provider_contract(
+        runner,
+        scenarios=[contract.SCENARIO_COST_ESTIMATE, contract.SCENARIO_TERMINATE_IDEMPOTENT],
+    )
+    assert len(backends) == 2
+    assert [backend.live_count for backend in backends] == [0, 0]
+
+    mocks: list[_RunPodMock] = []
+    runpod_runner = _RunPodScenarioRunner(captured_mocks=mocks)
+    contract.run_provider_contract(
+        runpod_runner,
+        scenarios=[contract.SCENARIO_COST_ESTIMATE, contract.SCENARIO_TERMINATE_IDEMPOTENT],
+    )
+    assert len(mocks) == 2
+    assert [mock.live_count for mock in mocks] == [0, 0]
+
+
+def test_provider_contract_cost_estimate_terminates_when_estimate_raises() -> None:
+    backends: list[_DummyBackend] = []
+    runner = _scenario_harness_factory(_ExplodingCostProvider, captured_backends=backends)
+    with pytest.raises(contract.ProviderContractViolation, match="cost_estimate"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_COST_ESTIMATE])
+    assert len(backends) == 1
+    assert backends[0].live_count == 0
+    assert backends[0].terminate_requests == 1
+    assert backends[0].destructive_operations == 1
+
+
+def test_provider_contract_idempotent_cleans_up_when_first_terminate_fails() -> None:
+    backends: list[_DummyBackend] = []
+    runner = _scenario_harness_factory(_FailFirstTerminateProvider, captured_backends=backends)
+    with pytest.raises(contract.ProviderContractViolation, match="terminate_idempotent"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_TERMINATE_IDEMPOTENT])
+    assert len(backends) == 1
+    assert backends[0].live_count == 0
+    assert backends[0].terminate_requests == 1
+    assert backends[0].destructive_operations == 1
+
+
 def test_contract_secret_env_checks_management_defaults_with_empty_declarations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen_parent: list[dict[str, str]] = []
     seen_task: list[dict[str, str]] = []
+    seen_exec_extra: list[tuple[str, ...]] = []
+    seen_task_extra: list[tuple[str, ...]] = []
     real_exec = cli.build_exec_env
     real_task = batch.build_task_env
 
     def _exec_spy(*args: Any, **kwargs: Any) -> dict[str, str]:
         seen_parent.append(dict(kwargs.get("base_env") or {}))
+        seen_exec_extra.append(tuple(kwargs.get("extra_secret_envs") or ()))
         return real_exec(*args, **kwargs)
 
     def _task_spy(
         base_env: Any, task_env: Any = None, extra_secret_envs: Any = ()
     ) -> dict[str, str]:
         seen_task.append(dict(task_env or {}))
+        seen_task_extra.append(tuple(extra_secret_envs or ()))
         return real_task(base_env, task_env, extra_secret_envs=extra_secret_envs)
 
     monkeypatch.setattr(cli, "build_exec_env", _exec_spy)
@@ -565,6 +856,37 @@ def test_contract_secret_env_checks_management_defaults_with_empty_declarations(
     assert "HF_TOKEN" in seen_parent[0]
     assert seen_task and "RUNPOD_API_KEY" in seen_task[0]
     assert "HF_TOKEN" in seen_task[0]
+    assert seen_exec_extra == [()]
+    assert seen_task_extra == [()]
+
+
+def test_contract_secret_env_passes_only_provider_declared_names_as_extra(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_exec_extra: list[tuple[str, ...]] = []
+    seen_task_extra: list[tuple[str, ...]] = []
+    real_exec = cli.build_exec_env
+    real_task = batch.build_task_env
+
+    def _exec_spy(*args: Any, **kwargs: Any) -> dict[str, str]:
+        seen_exec_extra.append(tuple(kwargs.get("extra_secret_envs") or ()))
+        return real_exec(*args, **kwargs)
+
+    def _task_spy(
+        base_env: Any, task_env: Any = None, extra_secret_envs: Any = ()
+    ) -> dict[str, str]:
+        seen_task_extra.append(tuple(extra_secret_envs or ()))
+        return real_task(base_env, task_env, extra_secret_envs=extra_secret_envs)
+
+    monkeypatch.setattr(cli, "build_exec_env", _exec_spy)
+    monkeypatch.setattr(batch, "build_task_env", _task_spy)
+    runner = _scenario_harness_factory(_DummyProvider)
+    contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_SECRET_ENV])
+    expected = {"DUMMY_CLASS_SECRET", "DUMMY_INSTANCE_SECRET"}
+    assert set(seen_exec_extra[0]) == expected
+    assert set(seen_task_extra[0]) == expected
+    assert not set(seen_exec_extra[0]) & set(MANAGEMENT_SECRET_ENV_NAMES)
+    assert not set(seen_task_extra[0]) & set(MANAGEMENT_SECRET_ENV_NAMES)
 
 
 def test_contract_module_does_not_import_pytest() -> None:
@@ -667,6 +989,17 @@ def test_managed_instance_terminates_when_final_capabilities_unreadable() -> Non
     provider = _FlakyCapabilitiesProvider()
     with provider.managed_instance("gpu", "qwen3.8-27b", timeout=5):
         pass
+    assert provider.terminate_calls == 1
+    assert provider.backend.destructive_operations == 1
+
+
+def test_managed_instance_terminates_when_final_billing_is_true() -> None:
+    provider = _RecordingDummyProvider(billing=False, managed_lifecycle=False)
+    with provider.managed_instance("gpu", "qwen3.8-27b", timeout=5):
+        provider.capabilities = ProviderCapabilities(
+            billing=True,
+            managed_lifecycle=False,
+        )
     assert provider.terminate_calls == 1
     assert provider.backend.destructive_operations == 1
 
@@ -1749,6 +2082,41 @@ def test_cli_exec_propagates_termination_failure(
             provider_factory=lambda **_: provider,
         )
     assert provider.terminate_calls == 1
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_cli_post_launch_provider_config_error_is_not_remapped(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _RecordingDummyProvider()
+
+    def _raise_config_error(*_args: Any, **_kwargs: Any) -> Any:
+        raise ProviderConfigError("post-launch configuration failure")
+
+    if command == "exec":
+        monkeypatch.setattr(cli, "_run_child_process", _raise_config_error)
+        argv = ["exec", "--config", "qwen3.8-27b", "--", sys.executable, "-c", "pass"]
+    else:
+        monkeypatch.setattr(batch, "run_batch_pool", _raise_config_error)
+        tasks_file = _write_tasks(
+            tmp_path / "tasks.jsonl",
+            [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+        )
+        argv = [
+            "batch",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out"),
+        ]
+    with pytest.raises(ProviderConfigError, match="post-launch configuration failure"):
+        cli.main(argv, provider_factory=lambda **_: provider)
+    assert provider.terminate_calls == 1
+    assert provider.backend.destructive_operations == 1
 
 
 def test_cli_unmanaged_provider_performs_zero_destructive_operations(
