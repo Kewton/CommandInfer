@@ -38,13 +38,16 @@ import hmac
 import http.client
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
 import secrets
+import select
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -203,7 +206,7 @@ class UpstreamConfig:
     port: int
     base_prefix: str  # e.g. "" or "/api" (never ends with "/" or "/v1")
     host_header: str
-    api_key: str
+    api_key: str = field(repr=False)
     user_agent: str = DEFAULT_USER_AGENT
     timeout: float = DEFAULT_UPSTREAM_TIMEOUT
     max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
@@ -398,6 +401,29 @@ def _is_int_not_bool(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _validate_finite_seconds(
+    name: str,
+    value: Any,
+    *,
+    allow_zero: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{name} must be a finite number")
+    if allow_zero:
+        if numeric < 0:
+            raise ValueError(f"{name} must be >= 0")
+    elif numeric <= 0:
+        raise ValueError(f"{name} must be > 0")
+    return numeric
+
+
+def _shutdown_grace_margin(grace: float) -> float:
+    return min(1.0, max(0.25, grace)) if grace > 0 else 0.25
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -589,14 +615,22 @@ def _proxy_tokens_payload(table: ProxyTokenTable) -> dict[str, Any]:
     }
 
 
-def ensure_proxy_control_dir(path: Path | str) -> Path:
-    directory = Path(path)
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _open_real_directory(path: Path, *, mode: int = 0o700, create: bool = True) -> Path:
+    if create:
+        path.mkdir(parents=True, exist_ok=True, mode=mode)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
     try:
-        os.chmod(directory, 0o700)
-    except OSError:
-        pass
-    return directory
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("not a directory")
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    return path
+
+
+def ensure_proxy_control_dir(path: Path | str) -> Path:
+    return _open_real_directory(Path(path), mode=0o700, create=True)
 
 
 def ensure_proxy_stats_dir(path: Path | str) -> Path:
@@ -611,21 +645,25 @@ def _atomic_write_json(
     temp_prefix: str = ".tmp-",
 ) -> None:
     directory = path.parent
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _open_real_directory(directory, mode=0o700, create=True)
     fd, tmp_name = tempfile.mkstemp(prefix=temp_prefix, suffix=".tmp", dir=str(directory))
+    fd_open = True
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd_open = False
             json.dump(payload, handle, sort_keys=True, indent=2)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_name, path)
-        try:
-            os.chmod(path, mode)
-        except OSError:
-            pass
+        os.chmod(path, mode)
     except BaseException:
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -638,7 +676,7 @@ _TOKEN_PATH_LOCKS_GUARD = threading.Lock()
 
 
 def _token_thread_lock(path: Path) -> threading.RLock:
-    key = str(path.absolute())
+    key = str(path.resolve())
     with _TOKEN_PATH_LOCKS_GUARD:
         lock = _TOKEN_PATH_LOCKS.get(key)
         if lock is None:
@@ -653,19 +691,20 @@ def _locked_tokens_file(path: Path) -> Iterator[None]:
     lock = _token_thread_lock(path)
     with lock:
         lock_path = path.parent / ".tokens.lock"
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        locked = False
         try:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
+            os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
             yield
         finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             os.close(fd)
 
 
@@ -770,19 +809,30 @@ def revoke_proxy_token(
             raise TokenTableError("tokens_file_missing")
         existing = _load_tokens_table_from_path(path)
         candidate = token.encode("utf-8", "surrogateescape") if token is not None else None
-        keep: dict[str, ProxyTokenEntry] = {}
-        removed = False
+        by_token: list[str] = []
+        by_token_id: list[str] = []
         for raw_token, entry in existing.tokens.items():
-            remove_by_token = candidate is not None and hmac.compare_digest(
+            if candidate is not None and hmac.compare_digest(
                 raw_token.encode("utf-8", "surrogateescape"), candidate
-            )
-            remove_by_id = token_id is not None and entry.token_id == token_id
-            if remove_by_token or remove_by_id:
-                removed = True
-                continue
-            keep[raw_token] = entry
-        if not removed:
+            ):
+                by_token.append(raw_token)
+            if token_id is not None and entry.token_id == token_id:
+                by_token_id.append(raw_token)
+        if token is not None and token_id is not None:
+            if len(by_token) != 1 or len(by_token_id) != 1 or by_token[0] != by_token_id[0]:
+                raise TokenTableError("token_and_token_id_mismatch")
+            remove_keys = {by_token[0]}
+        elif token is not None:
+            remove_keys = set(by_token)
+        else:
+            remove_keys = set(by_token_id)
+        if not remove_keys:
             return existing.generation
+        keep = {
+            raw_token: entry
+            for raw_token, entry in existing.tokens.items()
+            if raw_token not in remove_keys
+        }
         new_generation = existing.generation + 1
         payload = {
             "schema_version": TOKENS_SCHEMA_VERSION,
@@ -833,7 +883,7 @@ def read_proxy_stats(
     loaded_generation = data.get("loaded_generation")
     if not _is_int_not_bool(loaded_generation) or loaded_generation < 0:
         return None
-    if data.get("table_state") not in {"ok", "missing", "invalid"}:
+    if data.get("table_state") != "ok":
         return None
     if not isinstance(data.get("finalized"), bool):
         return None
@@ -1021,6 +1071,10 @@ def _resolve_host_once(host: str, port: int) -> tuple[tuple[str, int], ...]:
     return tuple(resolved)
 
 
+class _RequestCancelled(ConnectionAbortedError):
+    """Raised internally when an in-flight request is interrupted by revocation."""
+
+
 def _resolve_pinned_addrs(
     cfg: UpstreamConfig,
     raw_addrs: str | Iterable[str] | None,
@@ -1028,19 +1082,23 @@ def _resolve_pinned_addrs(
     field_name: str,
 ) -> tuple[tuple[str, int], ...]:
     entries = _parse_approved_addr_entries(raw_addrs)
-    matching: list[tuple[str, int]] = []
-    for ip_text, port in entries:
-        if port is None or port == cfg.port:
-            pair = (ip_text, port if port is not None else cfg.port)
-            if pair not in matching:
-                matching.append(pair)
-    if matching:
+    if entries:
+        matching: list[tuple[str, int]] = []
+        for ip_text, port in entries:
+            if port is None or port == cfg.port:
+                pair = (ip_text, port if port is not None else cfg.port)
+                if pair not in matching:
+                    matching.append(pair)
+        if not matching:
+            raise ValueError(
+                f"approved upstream addresses for {field_name} do not match port {cfg.port}"
+            )
         return tuple(matching)
     if cfg.host == "host.docker.internal":
         return _resolve_host_once(cfg.host, cfg.port)
+    flag = "--approved-kev-upstream-addrs" if field_name == "kev" else "--approved-upstream-addrs"
     raise ValueError(
-        f"token auth requires an approved upstream address for {field_name}; "
-        "pass --approved-upstream-addrs"
+        f"token auth requires an approved upstream address for {field_name}; pass {flag}"
     )
 
 
@@ -1055,12 +1113,88 @@ def _with_pinned_upstream(
     return replace(cfg, pinned_addrs=_resolve_pinned_addrs(cfg, raw_addrs, field_name=field_name))
 
 
+def _connect_socket_interruptible(
+    sock: socket.socket,
+    address: tuple[str, int],
+    timeout: float,
+    lease: _ActiveRequest | None,
+) -> None:
+    sock.setblocking(False)
+    try:
+        sock.connect(address)
+        sock.settimeout(timeout)
+        return
+    except BlockingIOError:
+        pass
+    deadline = time.monotonic() + timeout
+    while True:
+        if lease is not None and not lease.is_active():
+            raise _RequestCancelled("request cancelled during connect")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        try:
+            _, writable, _ = select.select([], [sock], [], min(0.05, remaining))
+        except (OSError, ValueError):
+            if lease is not None and not lease.is_active():
+                raise _RequestCancelled("request cancelled during connect") from None
+            raise
+        if lease is not None and not lease.is_active():
+            raise _RequestCancelled("request cancelled during connect")
+        if writable:
+            error_code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if error_code:
+                raise OSError(error_code, os.strerror(error_code))
+            sock.settimeout(timeout)
+            return
+
+
+def _tls_handshake_interruptible(
+    ssl_sock: socket.socket,
+    timeout: float,
+    lease: _ActiveRequest | None,
+) -> None:
+    ssl_sock.setblocking(False)
+    deadline = time.monotonic() + timeout
+    while True:
+        if lease is not None and not lease.is_active():
+            raise _RequestCancelled("request cancelled during TLS handshake")
+        try:
+            ssl_sock.do_handshake()
+            ssl_sock.settimeout(timeout)
+            return
+        except ssl.SSLWantReadError:
+            read_wait = True
+            write_wait = False
+        except ssl.SSLWantWriteError:
+            read_wait = False
+            write_wait = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("TLS handshake timed out")
+        try:
+            select.select(
+                [ssl_sock] if read_wait else [],
+                [ssl_sock] if write_wait else [],
+                [],
+                min(0.05, remaining),
+            )
+        except (OSError, ValueError):
+            if lease is not None and not lease.is_active():
+                raise _RequestCancelled("request cancelled during TLS handshake") from None
+            raise
+
+
 def _connect_pinned_socket(
     pinned_addrs: tuple[tuple[str, int], ...],
     timeout: float,
+    *,
+    lease: _ActiveRequest | None = None,
 ) -> socket.socket:
     last_exc: OSError | None = None
     for ip_text, port in pinned_addrs:
+        if lease is not None and not lease.is_active():
+            raise _RequestCancelled("request cancelled before connect")
         try:
             ip_obj = ipaddress.ip_address(ip_text)
         except ValueError:
@@ -1068,20 +1202,29 @@ def _connect_pinned_socket(
             continue
         family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_STREAM)
+        if lease is not None and not lease.register_connect_socket(sock):
+            _close_socket(sock)
+            raise _RequestCancelled("request cancelled while creating socket")
         try:
             sock.settimeout(timeout)
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
-            sock.connect((ip_text, int(port)))
+            _connect_socket_interruptible(sock, (ip_text, int(port)), timeout, lease)
             return sock
+        except _RequestCancelled:
+            if lease is not None:
+                lease.detach_upstream_socket(sock)
+            _close_socket(sock)
+            raise
         except OSError as exc:
             last_exc = exc
-            try:
-                sock.close()
-            except OSError:
-                pass
+            if lease is not None:
+                lease.detach_upstream_socket(sock)
+            _close_socket(sock)
+            if lease is not None and not lease.is_active():
+                raise _RequestCancelled("request cancelled during connect") from None
     if last_exc is not None:
         raise last_exc
     raise OSError("no approved upstream address")
@@ -1095,12 +1238,19 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         *,
         pinned_addrs: tuple[tuple[str, int], ...],
         timeout: float,
+        lease: _ActiveRequest | None = None,
     ) -> None:
         super().__init__(host, port, timeout=timeout)
+        self.auto_open = 0
         self._pinned_addrs = tuple(pinned_addrs)
+        self._lease = lease
 
     def connect(self) -> None:
-        self.sock = _connect_pinned_socket(self._pinned_addrs, float(self.timeout or 0.0))
+        self.sock = _connect_pinned_socket(
+            self._pinned_addrs,
+            float(self.timeout or 0.0),
+            lease=self._lease,
+        )
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -1112,19 +1262,43 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         pinned_addrs: tuple[tuple[str, int], ...],
         timeout: float,
         context: ssl.SSLContext,
+        lease: _ActiveRequest | None = None,
     ) -> None:
         super().__init__(host, port, timeout=timeout, context=context)
+        self.auto_open = 0
         self._pinned_addrs = tuple(pinned_addrs)
+        self._lease = lease
 
     def connect(self) -> None:
-        raw = _connect_pinned_socket(self._pinned_addrs, float(self.timeout or 0.0))
+        raw = _connect_pinned_socket(
+            self._pinned_addrs,
+            float(self.timeout or 0.0),
+            lease=self._lease,
+        )
         try:
-            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+            if self._lease is not None:
+                ssl_sock = self._lease.wrap_socket_tracked(
+                    lambda: self._context.wrap_socket(
+                        raw,
+                        server_hostname=self.host,
+                        do_handshake_on_connect=False,
+                    )
+                )
+            else:
+                ssl_sock = self._context.wrap_socket(
+                    raw,
+                    server_hostname=self.host,
+                    do_handshake_on_connect=False,
+                )
         except BaseException:
-            try:
-                raw.close()
-            except OSError:
-                pass
+            _close_socket(raw)
+            raise
+        self.sock = ssl_sock
+        try:
+            _tls_handshake_interruptible(ssl_sock, float(self.timeout or 0.0), self._lease)
+        except BaseException:
+            _close_socket(ssl_sock)
+            self.sock = None
             raise
 
 
@@ -1192,6 +1366,25 @@ class _ActiveRequest:
         if field_name not in {"bytes_in", "bytes_out"} or amount <= 0:
             return
         self.audit._lease_increment(self, field_name, int(amount))
+
+    def is_active(self) -> bool:
+        with self._socket_lock:
+            return not self.cancelled and not self._cut_done
+
+    def register_connect_socket(self, sock: socket.socket) -> bool:
+        with self._socket_lock:
+            if self.cancelled or self._cut_done:
+                return False
+            self.upstream_sock = sock
+            return True
+
+    def wrap_socket_tracked(self, wrap_fn: Any) -> socket.socket:
+        with self._socket_lock:
+            if self.cancelled or self._cut_done:
+                raise _RequestCancelled("request cancelled before TLS wrap")
+            new_sock = wrap_fn()
+            self.upstream_sock = new_sock
+            return new_sock
 
     def attach_client(self, sock: socket.socket) -> None:
         with self._socket_lock:
@@ -1287,22 +1480,18 @@ class ProxyAuditController:
         table_poll_seconds: float = DEFAULT_TOKEN_TABLE_POLL_SECONDS,
         idle_connection_timeout: float = DEFAULT_IDLE_CONNECTION_TIMEOUT,
     ) -> None:
-        if revoke_grace_seconds < 0:
-            raise ValueError("revoke_grace_seconds must be >= 0")
-        if table_poll_seconds <= 0:
-            raise ValueError("table_poll_seconds must be > 0")
-        if idle_connection_timeout <= 0:
-            raise ValueError("idle_connection_timeout must be > 0")
+        grace = _validate_finite_seconds(
+            "revoke_grace_seconds", revoke_grace_seconds, allow_zero=True
+        )
+        poll = _validate_finite_seconds("table_poll_seconds", table_poll_seconds)
+        idle = _validate_finite_seconds("idle_connection_timeout", idle_connection_timeout)
         self.tokens_file = Path(tokens_file)
-        self.revoke_grace_seconds = float(revoke_grace_seconds)
-        self.table_poll_seconds = float(table_poll_seconds)
-        self.idle_connection_timeout = float(idle_connection_timeout)
+        self.revoke_grace_seconds = grace
+        self.table_poll_seconds = poll
+        self.idle_connection_timeout = idle
         self.stats_dir: Path | None = Path(stats_dir) if stats_dir is not None else None
         if self.stats_dir is not None:
-            try:
-                ensure_proxy_stats_dir(self.stats_dir)
-            except OSError:
-                pass
+            ensure_proxy_stats_dir(self.stats_dir)
         self.stats_file: Path | None = (
             self.stats_dir / "stats.json" if self.stats_dir is not None else None
         )
@@ -1459,27 +1648,32 @@ class ProxyAuditController:
             self._last_signature = None
             return self._set_table_unavailable_locked("missing", "tokens_file_missing")
         except TokenTableError as exc:
-            self._last_signature = signature
-            return self._set_table_unavailable_locked("invalid", str(exc))
+            reason = str(exc)
+            if reason in {
+                "tokens_file_unreadable",
+                "tokens_file_changed_during_read",
+                "tokens_file_unstable",
+            }:
+                self._last_signature = None
+            else:
+                self._last_signature = signature
+            return self._set_table_unavailable_locked("invalid", reason)
         content_key = _table_content_key(table)
-        if self._last_content is not None:
-            if table.generation < self._last_generation:
+        if table.generation < self._last_generation:
+            self._last_signature = signature
+            return self._set_table_unavailable_locked("invalid", "generation_regression")
+        if self._last_content is not None and table.generation == self._last_generation:
+            if content_key != self._last_content:
                 self._last_signature = signature
-                return self._set_table_unavailable_locked("invalid", "generation_regression")
-            if table.generation == self._last_generation:
-                if content_key != self._last_content:
-                    self._last_signature = signature
-                    return self._set_table_unavailable_locked(
-                        "invalid", "generation_content_mismatch"
-                    )
-                self._last_signature = signature
-                changed = self._table_state != "ok" or self._table_error is not None
-                self._table = table
-                self._table_state = "ok"
-                self._table_error = None
-                if changed:
-                    self._dirty = True
-                return changed
+                return self._set_table_unavailable_locked("invalid", "generation_content_mismatch")
+            self._last_signature = signature
+            changed = self._table_state != "ok" or self._table_error is not None
+            self._table = table
+            self._table_state = "ok"
+            self._table_error = None
+            if changed:
+                self._dirty = True
+            return changed
         try:
             self._check_table_against_state_locked(table)
         except TokenTableError as exc:
@@ -1617,19 +1811,14 @@ class ProxyAuditController:
         except ValueError:
             normalized_ip = str(client_ip)
         record = self._active_by_ip.get(normalized_ip)
-        if record is not None and not record.finalized:
-            return record
-        candidates = [
-            candidate
-            for candidate in self._attempts.values()
-            if not candidate.finalized and candidate.container_ip == normalized_ip
-        ]
-        if not candidates:
+        if (
+            record is None
+            or record.finalized
+            or not record.active
+            or record.preserved_from_previous
+        ):
             return None
-        candidates.sort(
-            key=lambda candidate: (candidate.generation, candidate.revoke_deadline or 0.0)
-        )
-        return candidates[-1]
+        return record
 
     def record_rejection(
         self,
@@ -1639,7 +1828,12 @@ class ProxyAuditController:
     ) -> None:
         with self._lock:
             target: _AttemptRecord | None = None
-            if record_hint is not None and not record_hint.finalized:
+            if (
+                record_hint is not None
+                and not record_hint.finalized
+                and record_hint.active
+                and not record_hint.preserved_from_previous
+            ):
                 target = record_hint
             else:
                 target = self._find_rejection_target_locked(client_ip)
@@ -1662,6 +1856,8 @@ class ProxyAuditController:
 
     def _lease_increment(self, lease: _ActiveRequest, field_name: str, amount: int) -> None:
         with self._lock:
+            if lease.cancelled and field_name not in {"bytes_in", "bytes_out"}:
+                return
             self._increment_locked(lease.record, field_name, amount)
 
     def _finalize_record_locked(
@@ -1669,7 +1865,12 @@ class ProxyAuditController:
         record: _AttemptRecord,
         generation: int,
     ) -> bool:
-        if record.finalized or record.inflight != 0:
+        if (
+            record.finalized
+            or record.inflight != 0
+            or record.preserved_from_previous
+            or self._table_state != "ok"
+        ):
             return False
         record.finalized = True
         record.finalized_generation = int(generation)
@@ -1686,7 +1887,7 @@ class ProxyAuditController:
         if self._table_state != "ok":
             return
         for record in list(self._attempts.values()):
-            if record.finalized or record.preserved_from_previous or record.active:
+            if record.finalized or record.active:
                 continue
             if record.revoke_deadline is None:
                 continue
@@ -1694,7 +1895,7 @@ class ProxyAuditController:
                 if now >= record.revoke_deadline and not record.cut_done:
                     record.cut_done = True
                     self._cut_leases_for_record_locked(record)
-            else:
+            elif not record.preserved_from_previous:
                 self._finalize_record_locked(record, self._last_generation)
 
     def _release_lease(self, lease: _ActiveRequest) -> None:
@@ -1712,23 +1913,27 @@ class ProxyAuditController:
                     and record.revoke_deadline is not None
                     and record.inflight == 0
                     and not record.preserved_from_previous
+                    and self._table_state == "ok"
                 ):
                     self._finalize_record_locked(record, self._last_generation)
             self._dirty = True
             self._write_stats_locked()
 
     def finalize_for_shutdown(self, *, timeout: float | None = None) -> None:
-        grace = self.revoke_grace_seconds if timeout is None else max(0.0, float(timeout))
+        if timeout is None:
+            grace = self.revoke_grace_seconds
+        else:
+            grace = _validate_finite_seconds("timeout", timeout, allow_zero=True)
         start = time.monotonic()
         cut_deadline = start + grace
-        hard_deadline = start + grace + (min(1.0, max(0.25, grace)) if grace > 0 else 0.25)
+        hard_deadline = start + grace + _shutdown_grace_margin(grace)
         cut_done = False
         with self._lock:
             self._shutting_down = True
             pending = [
                 record
                 for record in self._attempts.values()
-                if not record.finalized and not record.preserved_from_previous
+                if not record.finalized and record.inflight > 0
             ]
             total_inflight = sum(record.inflight for record in pending)
         while total_inflight > 0:
@@ -1747,7 +1952,7 @@ class ProxyAuditController:
                 total_inflight = sum(
                     record.inflight
                     for record in self._attempts.values()
-                    if not record.finalized and not record.preserved_from_previous
+                    if not record.finalized and record.inflight > 0
                 )
         with self._lock:
             if self._table_state == "ok":
@@ -1996,51 +2201,51 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             return self._dispatch_other_method
         raise AttributeError(name)
 
-    def _read_request_body(self) -> tuple[bytes | None, int | None, str | None]:
+    def _read_request_body(
+        self, *, strict: bool = False
+    ) -> tuple[bytes | None, int | None, str | None]:
         """Read inbound request body supporting Content-Length and chunked transfer."""
-        te = self.headers.get("Transfer-Encoding")
+        max_bytes = self.server.upstream.max_body_bytes
+        te_headers = self.headers.get_all("Transfer-Encoding") or []
         cl_headers = self.headers.get_all("Content-Length") or []
 
+        if strict:
+            if len(te_headers) > 1:
+                return None, 400, "duplicate transfer-encoding"
+            if len(cl_headers) > 1:
+                return None, 400, "duplicate content-length"
+            te = te_headers[0] if te_headers else None
+            if te is not None and cl_headers:
+                return None, 400, "conflicting content-length and transfer-encoding"
+            if te is not None:
+                te_value = te.strip()
+                if not te_value:
+                    return None, 400, "empty transfer-encoding"
+                if te_value.lower() != "chunked":
+                    return None, 400, "unsupported transfer-encoding"
+                return self._read_chunked_body(max_bytes, strict=True)
+            if not cl_headers:
+                return b"", None, None
+            raw_length = cl_headers[0].strip()
+            if not raw_length or not re.fullmatch(r"[0-9]+", raw_length):
+                return None, 400, "invalid content-length"
+            length = int(raw_length)
+            if length > max_bytes:
+                return None, 413, "request body too large"
+            if length == 0:
+                return b"", None, None
+            body = self.rfile.read(length)
+            if len(body) != length:
+                return None, 400, "truncated request body"
+            return body, None, None
+
+        te = te_headers[0] if te_headers else None
         if te and cl_headers:
             return None, 400, "conflicting content-length and transfer-encoding"
-
-        max_bytes = self.server.upstream.max_body_bytes
-
         if te:
             if te.strip().lower() != "chunked":
                 return None, 400, "unsupported transfer-encoding"
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                line = self.rfile.readline(65536)
-                if not line:
-                    return None, 400, "truncated chunked request"
-                size_str = line.split(b";", 1)[0].strip()
-                try:
-                    chunk_size = int(size_str, 16)
-                except ValueError:
-                    return None, 400, "invalid chunk size"
-                if chunk_size < 0:
-                    return None, 400, "invalid chunk size"
-                if chunk_size == 0:
-                    # Consume trailing headers + CRLF
-                    while True:
-                        trailer = self.rfile.readline(65536)
-                        if not trailer or trailer in (b"\r\n", b"\n"):
-                            break
-                    break
-                total += chunk_size
-                if total > max_bytes:
-                    return None, 413, "request body too large"
-                data = self.rfile.read(chunk_size)
-                if len(data) != chunk_size:
-                    return None, 400, "truncated chunk body"
-                crlf = self.rfile.read(2)
-                if crlf not in (b"\r\n", b"\n"):
-                    return None, 400, "malformed chunk terminator"
-                chunks.append(data)
-            return b"".join(chunks), None, None
-
+            return self._read_chunked_body(max_bytes, strict=False)
         if not cl_headers:
             return b"", None, None
         if len(cl_headers) > 1:
@@ -2060,12 +2265,49 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             return None, 400, "truncated request body"
         return body, None, None
 
+    def _read_chunked_body(
+        self, max_bytes: int, *, strict: bool
+    ) -> tuple[bytes | None, int | None, str | None]:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            line = self.rfile.readline(65536)
+            if not line:
+                return None, 400, "truncated chunked request"
+            size_token = line.split(b";", 1)[0].strip()
+            if strict and not re.fullmatch(rb"[0-9A-Fa-f]+", size_token):
+                return None, 400, "invalid chunk size"
+            try:
+                chunk_size = int(size_token, 16)
+            except ValueError:
+                return None, 400, "invalid chunk size"
+            if chunk_size < 0:
+                return None, 400, "invalid chunk size"
+            if chunk_size == 0:
+                while True:
+                    trailer = self.rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            total += chunk_size
+            if total > max_bytes:
+                return None, 413, "request body too large"
+            data = self.rfile.read(chunk_size)
+            if len(data) != chunk_size:
+                return None, 400, "truncated chunk body"
+            crlf = self.rfile.read(2)
+            if crlf not in (b"\r\n", b"\n"):
+                return None, 400, "malformed chunk terminator"
+            chunks.append(data)
+        return b"".join(chunks), None, None
+
     def _open_upstream(
         self,
         cfg: UpstreamConfig | None = None,
         *,
         connect_timeout: float | None = None,
         connect_retries: int = 0,
+        lease: _ActiveRequest | None = None,
     ) -> http.client.HTTPConnection:
         target = cfg if cfg is not None else self.server.upstream
         effective_connect_timeout = (
@@ -2076,6 +2318,8 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         attempts = max(1, int(connect_retries) + 1)
         last_exc: Exception | None = None
         for attempt in range(attempts):
+            if lease is not None and not lease.is_active():
+                raise _RequestCancelled("request cancelled before upstream connect")
             if target.scheme == "https":
                 if target.pinned_addrs:
                     conn: http.client.HTTPConnection = _PinnedHTTPSConnection(
@@ -2084,6 +2328,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         pinned_addrs=target.pinned_addrs,
                         timeout=effective_connect_timeout,
                         context=self.server.ssl_context,
+                        lease=lease,
                     )
                 else:
                     conn = http.client.HTTPSConnection(
@@ -2099,6 +2344,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         target.port,
                         pinned_addrs=target.pinned_addrs,
                         timeout=effective_connect_timeout,
+                        lease=lease,
                     )
                 else:
                     conn = http.client.HTTPConnection(
@@ -2106,8 +2352,14 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         target.port,
                         timeout=effective_connect_timeout,
                     )
+            conn.auto_open = 0
             try:
                 conn.connect()
+                if lease is not None:
+                    if not lease.is_active():
+                        raise _RequestCancelled("request cancelled after connect")
+                    if conn.sock is not None and not lease.register_connect_socket(conn.sock):
+                        raise _RequestCancelled("request cancelled after connect")
                 if conn.sock is not None:
                     try:
                         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -2119,12 +2371,20 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         pass
                 conn.timeout = target.timeout
                 return conn
+            except _RequestCancelled:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
             except (TimeoutError, OSError) as exc:
                 last_exc = exc
                 try:
                     conn.close()
                 except Exception:
                     pass
+                if lease is not None and not lease.is_active():
+                    raise _RequestCancelled("request cancelled during connect") from None
                 if attempt + 1 >= attempts:
                     raise
         assert last_exc is not None
@@ -2204,7 +2464,9 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             allowed_hosts=self.server.allowed_hosts,
             allow_kev_routes=allow_kev,
         )
-        if not ok:
+        if not ok or self.command != self.command.upper():
+            if ok:
+                reason = "method_case_not_allowlisted"
             audit.record_rejection(client_ip, record_hint=record)
             self.log_message(
                 "REJECT 403 reason=%s method=%s path=%s",
@@ -2233,7 +2495,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         lease.attach_client(self.connection)
         try:
             try:
-                body, err_status, err_msg = self._read_request_body()
+                body, err_status, err_msg = self._read_request_body(strict=True)
             except (TimeoutError, OSError, ValueError):
                 if not lease.cancelled:
                     lease.count_once("client_disconnect")
@@ -2250,6 +2512,40 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
     def _is_inference_route(self) -> bool:
         return (self.command.upper(), self.path) in _INFERENCE_ROUTES
 
+    def _mark_forward_started(self, lease: _ActiveRequest | None, *, is_kev: bool) -> bool:
+        if lease is None:
+            return True
+        if not lease.is_active():
+            return False
+        lease.count_once("allowed_requests")
+        if is_kev:
+            lease.count_once("kev_requests")
+        return True
+
+    def _record_stream_upstream_error(
+        self,
+        lease: _ActiveRequest | None,
+        *,
+        phase: str,
+        started: float,
+        reused: bool,
+    ) -> None:
+        if lease is not None and lease.cancelled:
+            self.close_connection = True
+            return
+        if lease is not None:
+            lease.count_once("upstream_error")
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        self.log_message(
+            "UPSTREAM_ERROR phase=%s ms=%d reused=%s method=%s path=%s",
+            phase,
+            elapsed_ms,
+            str(reused).lower(),
+            self.command,
+            self.path,
+        )
+        self.close_connection = True
+
     def _forward_request(
         self,
         *,
@@ -2257,10 +2553,9 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         is_kev: bool,
         lease: _ActiveRequest | None,
     ) -> None:
+        if lease is not None and not lease.is_active():
+            return
         if lease is not None:
-            lease.count_once("allowed_requests")
-            if is_kev:
-                lease.count_once("kev_requests")
             lease.add_bytes("bytes_in", len(body))
 
         cfg = self.server.kev_upstream if is_kev else self.server.upstream
@@ -2299,53 +2594,104 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             if is_kev:
                 pooled = self.server.acquire_kev_conn()
                 if pooled is not None:
+                    if lease is not None and not lease.is_active():
+                        try:
+                            pooled.close()
+                        except Exception:
+                            pass
+                        return
                     conn = pooled
                     reused = True
+                    pooled_sock = conn.sock
                     if lease is not None:
                         lease.attach_upstream(conn)
-                    try:
-                        phase = "request"
-                        conn.request(
-                            self.command,
-                            upstream_path,
-                            body=req_body,
-                            headers=out_headers,
-                        )
-                        phase = "response"
-                        response_sock = conn.sock
-                        resp = conn.getresponse()
-                        if lease is not None:
-                            lease.attach_upstream_socket(response_sock)
-                    except (
-                        http.client.RemoteDisconnected,
-                        http.client.BadStatusLine,
-                        http.client.CannotSendRequest,
-                        BrokenPipeError,
-                        ConnectionResetError,
-                    ):
-                        # Stale idle keep-alive socket closed by upstream: discard and reconnect once.
-                        if lease is not None:
+                        if pooled_sock is None:
                             lease.detach_upstream(conn)
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            conn = None
+                            reused = False
+                        elif not lease.register_connect_socket(pooled_sock):
+                            lease.detach_upstream(conn)
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            conn = None
+                            raise _RequestCancelled("request cancelled before pooled request")
+                    elif pooled_sock is None:
                         try:
                             conn.close()
                         except Exception:
                             pass
                         conn = None
                         reused = False
-                        resp = None
+                    if conn is not None:
+                        try:
+                            if not self._mark_forward_started(lease, is_kev=is_kev):
+                                raise _RequestCancelled("request cancelled before pooled request")
+                            phase = "request"
+                            conn.request(
+                                self.command,
+                                upstream_path,
+                                body=req_body,
+                                headers=out_headers,
+                            )
+                            phase = "response"
+                            response_sock = conn.sock or pooled_sock
+                            resp = conn.getresponse()
+                            if lease is not None:
+                                lease.attach_upstream_socket(response_sock)
+                        except _RequestCancelled:
+                            raise
+                        except (
+                            http.client.RemoteDisconnected,
+                            http.client.BadStatusLine,
+                            http.client.CannotSendRequest,
+                            BrokenPipeError,
+                            ConnectionResetError,
+                        ):
+                            if lease is not None and not lease.is_active():
+                                raise _RequestCancelled(
+                                    "request cancelled during pooled request"
+                                ) from None
+                            # Stale idle keep-alive socket closed by upstream: discard and reconnect once.
+                            if lease is not None:
+                                lease.detach_upstream(conn)
+                                if response_sock is not None:
+                                    lease.detach_upstream_socket(response_sock)
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            conn = None
+                            reused = False
+                            resp = None
+                            response_sock = None
 
             if resp is None:
+                if lease is not None and not lease.is_active():
+                    raise _RequestCancelled("request cancelled before upstream connect")
                 phase = "connect"
                 if is_kev:
                     conn = self._open_upstream(
                         cfg,
                         connect_timeout=DEFAULT_KEV_CONNECT_TIMEOUT,
                         connect_retries=DEFAULT_KEV_CONNECT_RETRIES,
+                        lease=lease,
                     )
                 else:
-                    conn = self._open_upstream(cfg)
+                    conn = self._open_upstream(cfg, lease=lease)
                 if lease is not None:
+                    if not lease.is_active():
+                        raise _RequestCancelled("request cancelled after connect")
                     lease.attach_upstream(conn)
+                    if not lease.is_active():
+                        raise _RequestCancelled("request cancelled after connect")
+                if not self._mark_forward_started(lease, is_kev=is_kev):
+                    raise _RequestCancelled("request cancelled before upstream request")
                 phase = "request"
                 conn.request(
                     self.command,
@@ -2382,6 +2728,11 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             content_length_raw = resp.getheader("Content-Length")
             is_sse = "text/event-stream" in content_type.lower()
             use_chunked = is_sse or resp.chunked or (content_length_raw is None)
+            expected_length: int | None = None
+            if not use_chunked and content_length_raw is not None:
+                length_text = content_length_raw.strip()
+                if re.fullmatch(r"[0-9]+", length_text):
+                    expected_length = int(length_text)
             keep_alive = (
                 client_keepalive
                 and (lease is None or not lease.cancelled)
@@ -2429,18 +2780,9 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                             self.close_connection = True
                             aborted = True
                             break
-                        if lease is not None:
-                            lease.count_once("upstream_error")
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        self.log_message(
-                            "UPSTREAM_ERROR phase=%s ms=%d reused=%s method=%s path=%s",
-                            phase,
-                            elapsed_ms,
-                            str(reused).lower(),
-                            self.command,
-                            self.path,
+                        self._record_stream_upstream_error(
+                            lease, phase=phase, started=started, reused=reused
                         )
-                        self.close_connection = True
                         aborted = True
                         break
                     if not chunk:
@@ -2461,6 +2803,15 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         break
                     if lease is not None:
                         lease.add_bytes("bytes_out", len(chunk))
+                if not aborted and resp.chunked and not resp.isclosed():
+                    if lease is not None and lease.cancelled:
+                        self.close_connection = True
+                        aborted = True
+                    else:
+                        self._record_stream_upstream_error(
+                            lease, phase=phase, started=started, reused=reused
+                        )
+                        aborted = True
                 if not aborted:
                     try:
                         self.wfile.write(b"0\r\n\r\n")
@@ -2474,6 +2825,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         self.close_connection = True
                         aborted = True
             else:
+                wrote_bytes = 0
                 while True:
                     try:
                         chunk = resp.read1(65536)
@@ -2484,18 +2836,9 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                             self.close_connection = True
                             aborted = True
                             break
-                        if lease is not None:
-                            lease.count_once("upstream_error")
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        self.log_message(
-                            "UPSTREAM_ERROR phase=%s ms=%d reused=%s method=%s path=%s",
-                            phase,
-                            elapsed_ms,
-                            str(reused).lower(),
-                            self.command,
-                            self.path,
+                        self._record_stream_upstream_error(
+                            lease, phase=phase, started=started, reused=reused
                         )
-                        self.close_connection = True
                         aborted = True
                         break
                     if not chunk:
@@ -2512,8 +2855,18 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         self.close_connection = True
                         aborted = True
                         break
+                    wrote_bytes += len(chunk)
                     if lease is not None:
                         lease.add_bytes("bytes_out", len(chunk))
+                if not aborted and expected_length is not None and wrote_bytes < expected_length:
+                    if lease is not None and lease.cancelled:
+                        self.close_connection = True
+                        aborted = True
+                    else:
+                        self._record_stream_upstream_error(
+                            lease, phase=phase, started=started, reused=reused
+                        )
+                        aborted = True
             if aborted:
                 return
 
@@ -2534,6 +2887,9 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 str(is_sse).lower(),
                 elapsed_ms,
             )
+        except _RequestCancelled:
+            self.close_connection = True
+            return
         except TimeoutError:
             if lease is not None and lease.cancelled:
                 self.close_connection = True
@@ -2621,12 +2977,11 @@ def create_proxy_server(
         )
         pinned_kev = None
         if kev_upstream is not None:
-            kev_raw = (
-                audit.approved_kev_upstream_addrs
-                if audit.approved_kev_upstream_addrs is not None
-                else audit.approved_upstream_addrs
+            pinned_kev = _with_pinned_upstream(
+                kev_upstream,
+                audit.approved_kev_upstream_addrs,
+                field_name="kev",
             )
-            pinned_kev = _with_pinned_upstream(kev_upstream, kev_raw, field_name="kev")
         audit_controller = ProxyAuditController(
             tokens_file=audit.tokens_file,
             stats_dir=audit.stats_dir,
@@ -2665,6 +3020,8 @@ class IsolatedProxyHandle:
     docker_bin: str = "docker"
     log_proc: subprocess.Popen[Any] | None = None
     log_file: Any = None
+    stats_mounted: bool = False
+    shutdown_grace_seconds: float = DEFAULT_REVOKE_GRACE_SECONDS
 
 
 def _sanitize_docker_token(raw: str, max_len: int = 32) -> str:
@@ -2730,6 +3087,17 @@ def _approved_addrs_env_value(value: str | Iterable[str] | None) -> str | None:
     return ",".join(items) or None
 
 
+def _reject_symlink_path(path: Path, label: str) -> None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise ValueError(f"proxy {label} is not accessible") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"proxy {label} must not be a symlink")
+
+
 def _resolve_mount_owner(paths: list[Path]) -> tuple[int, int] | None:
     if not paths:
         return None
@@ -2740,11 +3108,23 @@ def _resolve_mount_owner(paths: list[Path]) -> tuple[int, int] | None:
         st = path.stat()
         owners.add((st.st_uid, st.st_gid))
     if len(owners) > 1:
-        raise ValueError("proxy control and stats directories must share an owner")
+        raise ValueError("proxy control, stats, and tokens files must share an owner")
     uid, gid = next(iter(owners))
-    if uid == 0:
-        raise ValueError("proxy control directories must not be owned by UID 0")
+    if uid <= 0:
+        raise ValueError("proxy control directories must be owned by UID > 0")
+    if gid < 0:
+        raise ValueError("proxy control directories must have GID >= 0")
     return uid, gid
+
+
+def _validate_container_uid_gid(uid: Any, gid: Any) -> tuple[int, int]:
+    if not _is_int_not_bool(uid) or not _is_int_not_bool(gid):
+        raise ValueError("container_uid and container_gid must be integers")
+    if uid <= 0:
+        raise ValueError("container_uid must be > 0")
+    if gid < 0:
+        raise ValueError("container_gid must be >= 0")
+    return int(uid), int(gid)
 
 
 def build_proxy_docker_create_cmd(
@@ -2783,10 +3163,20 @@ def build_proxy_docker_create_cmd(
     subprocess environment. Without ``user_agent`` the host's
     ``resolve_host_user_agent()`` is passed to the container.
     """
-    if int(pids_limit) <= 0:
-        raise ValueError("pids_limit must be > 0")
+    if (
+        isinstance(pids_limit, bool)
+        or not isinstance(pids_limit, (int, float))
+        or not math.isfinite(float(pids_limit))
+        or int(pids_limit) <= 0
+    ):
+        raise ValueError("pids_limit must be a positive finite integer")
     if tokens_file is not None and ctrl_dir is not None:
         raise ValueError("tokens_file and ctrl_dir are mutually exclusive")
+    grace_seconds: float | None = None
+    if revoke_grace_seconds is not None:
+        grace_seconds = _validate_finite_seconds(
+            "revoke_grace_seconds", revoke_grace_seconds, allow_zero=True
+        )
     if not user_agent:
         user_agent = resolve_host_user_agent()
     script_path = (proxy_script_path or Path(__file__)).resolve()
@@ -2821,22 +3211,35 @@ def build_proxy_docker_create_cmd(
     stats_mount: str | None = None
     owner_paths: list[Path] = []
     if ctrl_dir is not None:
-        ctrl_host = Path(ctrl_dir).resolve()
+        ctrl_raw = Path(ctrl_dir)
+        _reject_symlink_path(ctrl_raw, "control directory")
+        ctrl_host = ctrl_raw.resolve()
         if not ctrl_host.is_dir():
             raise ValueError("control directory does not exist")
+        token_in_dir = ctrl_host / "tokens.json"
+        _reject_symlink_path(token_in_dir, "tokens file")
         owner_paths.append(ctrl_host)
+        if token_in_dir.exists():
+            owner_paths.append(token_in_dir)
         ctrl_mount = f"{ctrl_host}:{DEFAULT_CTRL_DIR_CONTAINER}:ro"
         tokens_container_path = f"{DEFAULT_CTRL_DIR_CONTAINER}/tokens.json"
     elif tokens_file is not None:
-        tokens_host = Path(tokens_file).resolve()
+        tokens_raw = Path(tokens_file)
+        _reject_symlink_path(tokens_raw, "tokens file")
+        _reject_symlink_path(tokens_raw.parent, "control directory")
+        tokens_host = tokens_raw.resolve()
         parent = tokens_host.parent
         if not parent.is_dir():
             raise ValueError("tokens file parent directory does not exist")
         owner_paths.append(parent)
+        if tokens_host.exists():
+            owner_paths.append(tokens_host)
         ctrl_mount = f"{parent}:{DEFAULT_CTRL_DIR_CONTAINER}:ro"
         tokens_container_path = f"{DEFAULT_CTRL_DIR_CONTAINER}/{tokens_host.name}"
     if stats_dir is not None:
-        stats_host = Path(stats_dir).resolve()
+        stats_raw = Path(stats_dir)
+        _reject_symlink_path(stats_raw, "stats directory")
+        stats_host = stats_raw.resolve()
         if not stats_host.is_dir():
             raise ValueError("stats directory does not exist")
         owner_paths.append(stats_host)
@@ -2847,11 +3250,10 @@ def build_proxy_docker_create_cmd(
     if container_uid is not None or container_gid is not None:
         if container_uid is None or container_gid is None:
             raise ValueError("container_uid and container_gid must be provided together")
-        if int(container_uid) == 0:
-            raise ValueError("proxy must not run as UID 0")
-        if owner is not None and owner != (int(container_uid), int(container_gid)):
+        requested = _validate_container_uid_gid(container_uid, container_gid)
+        if owner is not None and owner != requested:
             raise ValueError("container uid/gid must match the control directory owner")
-        uid_gid = (int(container_uid), int(container_gid))
+        uid_gid = requested
     else:
         uid_gid = owner
 
@@ -2906,8 +3308,8 @@ def build_proxy_docker_create_cmd(
     approved_kev_env = _approved_addrs_env_value(approved_kev_upstream_addrs)
     if approved_kev_env:
         cmd.extend(["-e", f"VLLM_PROXY_APPROVED_KEV_UPSTREAM_ADDRS={approved_kev_env}"])
-    if revoke_grace_seconds is not None:
-        cmd.extend(["-e", f"VLLM_PROXY_REVOKE_GRACE_SECONDS={float(revoke_grace_seconds)}"])
+    if grace_seconds is not None:
+        cmd.extend(["-e", f"VLLM_PROXY_REVOKE_GRACE_SECONDS={grace_seconds}"])
     if has_api_key:
         # Value-less -e: inherited from subprocess env, never exposed in CLI argv / ps.
         cmd.extend(["-e", "COMMANDINFER_API_KEY"])
@@ -3020,6 +3422,11 @@ def start_isolated_proxy(
     build_docker_mode_label(mode)
     if drain_id is not None:
         _validate_label_value("drain_id", drain_id)
+    grace_seconds = (
+        DEFAULT_REVOKE_GRACE_SECONDS
+        if revoke_grace_seconds is None
+        else _validate_finite_seconds("revoke_grace_seconds", revoke_grace_seconds, allow_zero=True)
+    )
     if not user_agent:
         user_agent = resolve_host_user_agent()
     # Validate the raw upstream URL before any container rewrite can drop
@@ -3065,6 +3472,8 @@ def start_isolated_proxy(
         proxy_alias=proxy_alias,
         proxy_url=proxy_url,
         docker_bin=docker_bin,
+        stats_mounted=stats_dir is not None,
+        shutdown_grace_seconds=grace_seconds,
     )
 
     net_created = False
@@ -3233,6 +3642,26 @@ def teardown_isolated_proxy(
 
     container_removed = True
     if remove_container:
+        if handle.stats_mounted:
+            grace = max(0.0, float(handle.shutdown_grace_seconds))
+            stop_seconds = int(math.ceil(grace + _shutdown_grace_margin(grace) + 1.0))
+            stop_timeout = max(float(timeout), float(stop_seconds) + 5.0)
+            try:
+                subprocess.run(
+                    [
+                        handle.docker_bin,
+                        "stop",
+                        "--time",
+                        str(stop_seconds),
+                        handle.container_name,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=stop_timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
         container_removed = False
         try:
             res = subprocess.run(
@@ -3672,14 +4101,16 @@ def main(argv: list[str] | None = None) -> int:
     ):
         sys.stderr.write("[vllm_proxy] audit options require --tokens-file or --ctrl-dir\n")
         return 2
-    if args.revoke_grace_seconds < 0:
-        sys.stderr.write("[vllm_proxy] --revoke-grace-seconds must be >= 0\n")
-        return 2
-    if args.table_poll_seconds <= 0:
-        sys.stderr.write("[vllm_proxy] --table-poll-seconds must be > 0\n")
-        return 2
-    if args.idle_connection_timeout <= 0:
-        sys.stderr.write("[vllm_proxy] --idle-connection-timeout must be > 0\n")
+    try:
+        _validate_finite_seconds(
+            "--revoke-grace-seconds", args.revoke_grace_seconds, allow_zero=True
+        )
+        _validate_finite_seconds("--table-poll-seconds", args.table_poll_seconds)
+        _validate_finite_seconds("--idle-connection-timeout", args.idle_connection_timeout)
+        _validate_finite_seconds("--upstream-timeout", args.upstream_timeout)
+        _validate_finite_seconds("--kev-timeout", args.kev_timeout)
+    except ValueError as exc:
+        sys.stderr.write(f"[vllm_proxy] {exc}\n")
         return 2
 
     audit_config: ProxyAuditConfig | None = None
@@ -3725,6 +4156,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         sys.stderr.write(f"[vllm_proxy] startup error: {exc}\n")
         return 2
+    except OSError as exc:
+        sys.stderr.write(f"[vllm_proxy] startup io error: {type(exc).__name__}\n")
+        return 2
 
     def _shutdown_handler(_signum: int, _frame: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -3733,11 +4167,18 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, _shutdown_handler)
         signal.signal(signal.SIGINT, _shutdown_handler)
 
-    sys.stderr.write(
-        f"[vllm_proxy] Listening on {args.listen_host}:{args.listen_port} "
-        f"(allowed_hosts={sorted(server.allowed_hosts)}, auth={'set' if api_key else 'none'}, "
-        f"token_auth={'on' if audit_config is not None else 'off'})\n"
-    )
+    if audit_config is None:
+        sys.stderr.write(
+            f"[vllm_proxy] Listening on {args.listen_host}:{args.listen_port} "
+            f"(allowed_hosts={sorted(server.allowed_hosts)}, "
+            f"auth={'set' if api_key else 'none'})\n"
+        )
+    else:
+        sys.stderr.write(
+            f"[vllm_proxy] Listening on {args.listen_host}:{args.listen_port} "
+            f"(allowed_hosts={sorted(server.allowed_hosts)}, "
+            f"auth={'set' if api_key else 'none'}, token_auth=on)\n"
+        )
     sys.stderr.flush()
     try:
         server.serve_forever(poll_interval=0.2)
