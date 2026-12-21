@@ -20,7 +20,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,14 +28,17 @@ from typing import Any
 from commandinfer import batch
 from commandinfer.providers.base import (
     InstanceInfo,
+    ProviderConfigError,
     ProviderError,
     apply_vllm_overrides,
     load_model_config,
+    validate_inference_key_value,
 )
 from commandinfer.providers.registry import (
     DEFAULT_PROVIDER_NAME,
     UnknownProviderError,
     available_providers,
+    child_secret_env_names,
     get_provider_class,
 )
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
@@ -316,6 +319,59 @@ def _endpoint_for_record(provider: Any, provider_cls: Any, record: Mapping[str, 
     return str(record.get("openai_base_url") or record.get("endpoint_url") or "")
 
 
+def _provider_secret_env_names(provider: Any) -> tuple[str, ...]:
+    get_names = getattr(provider, "secret_env_names", None)
+    if callable(get_names):
+        return tuple(name for name in get_names() if isinstance(name, str) and name)
+    return _provider_class_secret_env_names(type(provider))
+
+
+def _provider_class_secret_env_names(provider_cls: Any) -> tuple[str, ...]:
+    capabilities = getattr(provider_cls, "capabilities", None)
+    secret_env = getattr(capabilities, "secret_env", ()) if capabilities is not None else ()
+    return tuple(name for name in secret_env or () if isinstance(name, str) and name)
+
+
+def _inference_key_values(
+    args: argparse.Namespace,
+    cfg: Mapping[str, Any] | None,
+    *,
+    record_api_key: Any = None,
+) -> list[str]:
+    values: list[str] = []
+    explicit = getattr(args, "vllm_api_key", None)
+    if isinstance(explicit, str):
+        values.append(explicit)
+    if isinstance(record_api_key, str):
+        values.append(record_api_key)
+    if isinstance(cfg, Mapping):
+        env_cfg = cfg.get("env")
+        if isinstance(env_cfg, Mapping):
+            config_key = env_cfg.get("VLLM_API_KEY")
+            if isinstance(config_key, str):
+                values.append(config_key)
+    env_key = os.environ.get("VLLM_API_KEY")
+    if isinstance(env_key, str):
+        values.append(env_key)
+    return values
+
+
+def _reject_management_inference_keys(
+    command: str,
+    args: argparse.Namespace,
+    cfg: Mapping[str, Any] | None,
+    *,
+    record_api_key: Any = None,
+) -> int | None:
+    for value in _inference_key_values(args, cfg, record_api_key=record_api_key):
+        try:
+            validate_inference_key_value(value)
+        except ProviderConfigError as exc:
+            print(f"[{command}] ERROR: {exc}", file=sys.stderr)
+            return 2
+    return None
+
+
 def build_exec_env(
     config: dict[str, Any],
     *,
@@ -323,14 +379,16 @@ def build_exec_env(
     api_key: str | None,
     context_reserve: int = DEFAULT_CONTEXT_RESERVE,
     base_env: Mapping[str, str] | None = None,
+    extra_secret_envs: Iterable[str] = (),
 ) -> dict[str, str]:
     """Build a least-privilege child process environment with COMMANDINFER_* vars.
 
-    Strips cloud management credentials (``RUNPOD_API_KEY``, ``HF_TOKEN``) so child
-    agents and tool logs never gain access to billing/control-plane keys.
+    Strips cloud management credentials, registered provider secrets, and
+    ``extra_secret_envs`` (instance-specific names) so child agents and tool
+    logs never gain access to billing/control-plane keys.
     """
     env = dict(os.environ if base_env is None else base_env)
-    for key in REDACTED_CHILD_ENV_KEYS:
+    for key in child_secret_env_names(extra_secret_envs):
         env.pop(key, None)
 
     model_cfg = config.get("model", {})
@@ -435,7 +493,7 @@ def cmd_exec(
             record = next(iter(state.values()))
 
         record_provider = _record_provider_name(record)
-        get_provider_class(record_provider)
+        record_provider_cls = get_provider_class(record_provider)
         explicit_provider = getattr(args, "provider_explicit", None)
         if explicit_provider is not None and explicit_provider != record_provider:
             print(
@@ -456,11 +514,18 @@ def cmd_exec(
         merged_overrides = {**(saved_overrides or {}), **cli_overrides}
         if merged_overrides:
             cfg = apply_vllm_overrides(cfg, merged_overrides)
+        rejection = _reject_management_inference_keys(
+            "exec", args, cfg, record_api_key=record.get("api_key")
+        )
+        if rejection is not None:
+            return rejection
+        extra_secret_envs = _provider_class_secret_env_names(record_provider_cls)
         child_env = build_exec_env(
             cfg,
             openai_base_url=str(record["openai_base_url"]),
             api_key=record.get("api_key"),
             context_reserve=args.context_reserve,
+            extra_secret_envs=extra_secret_envs,
         )
         try:
             return _run_child_process(cmd_argv, child_env)
@@ -477,6 +542,9 @@ def cmd_exec(
     provider_cls = get_provider_class(provider_name)
     vllm_overrides = _extract_vllm_overrides(args)
     cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
+    rejection = _reject_management_inference_keys("exec", args, cfg)
+    if rejection is not None:
+        return rejection
     hardware_cfg = cfg.get("hardware", {})
     runtime_cfg = cfg.get("runtime", {})
 
@@ -509,11 +577,13 @@ def cmd_exec(
 
     exit_code = 1
     with provider.managed_instance(**managed_kwargs) as instance:
+        extra_secret_envs = _provider_secret_env_names(provider)
         child_env = build_exec_env(
             cfg,
             openai_base_url=instance.openai_base_url,
             api_key=instance.api_key,
             context_reserve=args.context_reserve,
+            extra_secret_envs=extra_secret_envs,
         )
         try:
             exit_code = _run_child_process(cmd_argv, child_env)
@@ -615,7 +685,7 @@ def cmd_batch(
             record = next(iter(state.values()))
 
         record_provider = _record_provider_name(record)
-        get_provider_class(record_provider)
+        record_provider_cls = get_provider_class(record_provider)
         explicit_provider = getattr(args, "provider_explicit", None)
         if explicit_provider is not None and explicit_provider != record_provider:
             print(
@@ -643,11 +713,16 @@ def cmd_batch(
 
         openai_base_url = str(record["openai_base_url"])
         api_key = record.get("api_key")
+        rejection = _reject_management_inference_keys("batch", args, cfg, record_api_key=api_key)
+        if rejection is not None:
+            return rejection
+        extra_secret_envs = _provider_class_secret_env_names(record_provider_cls)
         base_exec_env = build_exec_env(
             cfg,
             openai_base_url=openai_base_url,
             api_key=api_key,
             context_reserve=args.context_reserve,
+            extra_secret_envs=extra_secret_envs,
         )
 
         exit_code, _summary = batch.run_batch_pool(
@@ -655,6 +730,7 @@ def cmd_batch(
             base_exec_env=base_exec_env,
             output_dir=output_dir,
             concurrency=args.concurrency,
+            extra_secret_envs=extra_secret_envs,
             docker_concurrency=args.docker_concurrency,
             task_timeout=float(args.task_timeout),
             drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
@@ -686,6 +762,9 @@ def cmd_batch(
     except (FileNotFoundError, ValueError) as exc:
         print(f"[batch] ERROR: {exc}", file=sys.stderr)
         return 2
+    rejection = _reject_management_inference_keys("batch", args, cfg)
+    if rejection is not None:
+        return rejection
 
     hardware_cfg = cfg.get("hardware", {})
     runtime_cfg = cfg.get("runtime", {})
@@ -730,17 +809,20 @@ def cmd_batch(
 
     exit_code = 1
     with provider.managed_instance(**managed_kwargs) as instance:
+        extra_secret_envs = _provider_secret_env_names(provider)
         base_exec_env = build_exec_env(
             cfg,
             openai_base_url=instance.openai_base_url,
             api_key=instance.api_key,
             context_reserve=args.context_reserve,
+            extra_secret_envs=extra_secret_envs,
         )
         exit_code, _summary = batch.run_batch_pool(
             pending_tasks,
             base_exec_env=base_exec_env,
             output_dir=output_dir,
             concurrency=args.concurrency,
+            extra_secret_envs=extra_secret_envs,
             docker_concurrency=args.docker_concurrency,
             task_timeout=float(args.task_timeout),
             drain_timeout=float(args.drain_timeout) if args.drain_timeout is not None else None,
@@ -779,6 +861,9 @@ def cmd_up(
     provider_cls = get_provider_class(provider_name)
     vllm_overrides = _extract_vllm_overrides(args)
     cfg = apply_vllm_overrides(load_model_config(args.config), vllm_overrides)
+    rejection = _reject_management_inference_keys("up", args, cfg)
+    if rejection is not None:
+        return rejection
     hardware_cfg = cfg.get("hardware", {})
     runtime_cfg = cfg.get("runtime", {})
 

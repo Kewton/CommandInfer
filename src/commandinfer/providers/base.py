@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import yaml
+
+MANAGEMENT_SECRET_ENV_NAMES: tuple[str, ...] = ("RUNPOD_API_KEY", "HF_TOKEN")
 
 
 class ProviderError(Exception):
@@ -34,6 +37,53 @@ class ProviderCapabilities:
     volumes: bool = False
     managed_lifecycle: bool = True
     default_concurrency: int = 16
+    secret_env: tuple[str, ...] = ()
+
+
+def validate_provider_capabilities(
+    capabilities: ProviderCapabilities,
+    *,
+    provider_name: str | None = None,
+) -> None:
+    """Reject capability combinations that cannot stop spending."""
+    if capabilities.billing and not capabilities.managed_lifecycle:
+        label = f"Provider {provider_name!r} " if provider_name else "Provider "
+        raise ProviderConfigError(
+            f"{label}declares capabilities.billing=True with managed_lifecycle=False; "
+            "a billing provider must guarantee instance termination."
+        )
+
+
+def validate_inference_key_env_name(env_name: str) -> str:
+    """Validate an environment variable name used as the inference key source."""
+    if not isinstance(env_name, str) or not env_name.strip():
+        raise ProviderConfigError(
+            "Inference API key environment variable name must be a non-empty string."
+        )
+    key = env_name.strip()
+    if key in MANAGEMENT_SECRET_ENV_NAMES:
+        raise ProviderConfigError(
+            f"{key} is a cloud management credential and cannot be used as the "
+            "inference API key source."
+        )
+    return key
+
+
+def validate_inference_key_value(
+    value: str | None,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Reject an inference key equal to a non-empty management credential in ``environ``."""
+    if not value:
+        return
+    env = os.environ if environ is None else environ
+    for env_name in MANAGEMENT_SECRET_ENV_NAMES:
+        secret = env.get(env_name)
+        if secret and secret == value:
+            raise ProviderConfigError(
+                f"Inference API key value matches the management credential in {env_name}; "
+                "refusing to reuse it."
+            )
 
 
 class AuthenticationError(ProviderError):
@@ -259,6 +309,10 @@ class ComputeProvider(ABC):
         """Return the estimated hourly USD rate for a GPU type."""
         return 0.0
 
+    def secret_env_names(self) -> tuple[str, ...]:
+        """Return environment variable names holding secrets for this provider instance."""
+        return tuple(self.capabilities.secret_env)
+
     @abstractmethod
     def provision(
         self,
@@ -302,6 +356,11 @@ class ComputeProvider(ABC):
         vllm_overrides: Mapping[str, Any] | None = None,
     ) -> Iterator[InstanceInfo]:
         """Provision, wait for readiness, and guarantee termination on exit."""
+        capabilities = self.capabilities
+        validate_provider_capabilities(
+            capabilities,
+            provider_name=self.name or type(self).__name__,
+        )
         provision_kwargs: dict[str, Any] = {
             "gpu_type": gpu_type,
             "model_config": model_config,
@@ -316,4 +375,5 @@ class ComputeProvider(ABC):
             instance.status = InstanceStatus.READY
             yield instance
         finally:
-            self.terminate(instance.instance_id)
+            if capabilities.managed_lifecycle:
+                self.terminate(instance.instance_id)

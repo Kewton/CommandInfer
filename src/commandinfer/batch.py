@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,7 +32,11 @@ import httpx
 
 from commandinfer import DEFAULT_USER_AGENT
 from commandinfer.providers.base import ComputeProvider
-from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, get_provider_class
+from commandinfer.providers.registry import (
+    DEFAULT_PROVIDER_NAME,
+    child_secret_env_names,
+    get_provider_class,
+)
 from commandinfer.vllm_proxy import (
     DEFAULT_PROXY_IMAGE,
     PROXY_PLACEHOLDER_API_KEY,
@@ -459,12 +463,13 @@ def parse_exit_code_list(raw: str) -> frozenset[int]:
 def build_task_env(
     base_exec_env: Mapping[str, str],
     task_env: Mapping[str, str] | None = None,
+    extra_secret_envs: Iterable[str] = (),
 ) -> dict[str, str]:
     """Merge per-task env onto base_exec_env with strict security precedence.
 
     1. Task-specific ``env`` CANNOT override reserved ``COMMANDINFER_*`` keys.
-    2. Cloud management credentials (``RUNPOD_API_KEY``, ``HF_TOKEN``) are
-       always stripped as the final step.
+    2. Secret credentials (default management keys, registered provider secrets
+       and ``extra_secret_envs``) are always stripped as the final step.
     """
     env = dict(base_exec_env)
     if task_env:
@@ -477,7 +482,7 @@ def build_task_env(
     for key, value in base_exec_env.items():
         if key.startswith(RESERVED_ENV_PREFIX):
             env[key] = value
-    for secret_key in REDACTED_CHILD_ENV_KEYS:
+    for secret_key in child_secret_env_names(extra_secret_envs):
         env.pop(secret_key, None)
 
     return env
@@ -762,6 +767,7 @@ def run_batch_pool(
     base_exec_env: Mapping[str, str],
     output_dir: Path,
     concurrency: int = 16,
+    extra_secret_envs: Iterable[str] = (),
     docker_concurrency: int | None = None,
     task_timeout: float = 2400.0,
     drain_timeout: float | None = None,
@@ -808,6 +814,7 @@ def run_batch_pool(
     effective_batch_id = batch_id or generate_batch_id()
     effective_base_env = dict(base_exec_env)
     effective_base_env["COMMANDINFER_BATCH_ID"] = effective_batch_id
+    effective_extra_secret_envs = tuple(extra_secret_envs)
 
     has_docker_tasks = any(is_docker_task(t) for t in tasks)
     all_docker_tasks = bool(tasks) and all(is_docker_task(t) for t in tasks)
@@ -933,7 +940,11 @@ def run_batch_pool(
                 if (isolated_child_base_env is not None and task.mode != "host")
                 else effective_base_env
             )
-            child_env = build_task_env(task_base_env, task.env)
+            child_env = build_task_env(
+                task_base_env,
+                task.env,
+                extra_secret_envs=effective_extra_secret_envs,
+            )
             effective_timeout = (
                 task.timeout_s if task.timeout_s is not None else float(task_timeout)
             )
