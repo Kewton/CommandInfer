@@ -33,6 +33,7 @@ from commandinfer.providers.base import (
     InstanceInfo,
     InstanceStatus,
     ProviderConfigError,
+    ProviderError,
     apply_vllm_overrides,
     build_vllm_args,
 )
@@ -1391,6 +1392,246 @@ def test_unknown_rate_with_budget_issues_zero_requests_and_blocks_fallback(
     with pytest.raises(ProviderConfigError, match="rates.yaml"):
         fallback_provider.provision(gpu_type="L40S", model_config=str(fallback_cfg))
     assert requests == []
+
+
+@pytest.mark.parametrize("mutation", ["corrupt", "change", "delete"])
+def test_cost_estimate_keeps_startup_rate_after_rates_file_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    cfg_dir = tmp_path / f"cfg-startup-rate-{mutation}"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    _write(cfg_dir / "rates.yaml", {"runpod": {"SECURE": {"L40S": 3.5}}})
+    get_pod_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        query = body["query"]
+        if "podFindAndDeployOnDemand" in query:
+            pod_input = body["variables"]["input"]
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "podFindAndDeployOnDemand": {
+                            "id": "pod_startup_rate",
+                            "name": pod_input["name"],
+                            "desiredStatus": "RUNNING",
+                            "costPerHr": 0.5,
+                        }
+                    }
+                },
+            )
+        if "GetPod" in query:
+            get_pod_calls["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "pod": {
+                            "id": "pod_startup_rate",
+                            "costPerHr": 0.5,
+                            "runtime": {"uptimeInSeconds": 3600},
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected query: {query}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        cloud_type="SECURE",
+        max_runtime_seconds=None,
+        terminate_on_exit=False,
+        http_client=client,
+        cost_cache_ttl_seconds=0.0,
+    )
+    instance = provider.provision("L40S", "qwen3.8-27b")
+    assert instance.hourly_cost_usd == pytest.approx(3.5)
+    assert instance.metadata["hourly_rate_source"] == "rates"
+
+    if mutation == "corrupt":
+        _write(
+            cfg_dir / "rates.yaml",
+            "runpod:\n  SECURE:\n    L40S: [\n",
+        )
+    elif mutation == "change":
+        _write(cfg_dir / "rates.yaml", {"runpod": {"SECURE": {"L40S": 9.0}}})
+    else:
+        (cfg_dir / "rates.yaml").unlink()
+
+    assert provider.get_cost_estimate(instance.instance_id) == pytest.approx(3.5)
+    assert get_pod_calls["n"] == 1
+
+
+def test_batch_budget_stop_works_after_rates_file_breaks_post_provision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-broken-after-provision"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    _write(cfg_dir / "rates.yaml", {"runpod": {"SECURE": {"L40S": 3.5}}})
+    _patch_batch_no_network(monkeypatch)
+    intervals = _capture_timer_intervals(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            body = json.loads(request.content.decode("utf-8"))
+            query = body["query"]
+            if "podFindAndDeployOnDemand" in query:
+                pod_input = body["variables"]["input"]
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "podFindAndDeployOnDemand": {
+                                "id": "pod_broken_rates",
+                                "name": pod_input["name"],
+                                "desiredStatus": "RUNNING",
+                                "costPerHr": 0.5,
+                            }
+                        }
+                    },
+                )
+            if "GetPod" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "pod": {
+                                "id": "pod_broken_rates",
+                                "costPerHr": 0.5,
+                                "runtime": {"uptimeInSeconds": 3600},
+                            }
+                        }
+                    },
+                )
+            if "podTerminate" in query:
+                return httpx.Response(200, json={"data": {"podTerminate": None}})
+            raise AssertionError(f"Unexpected query: {query}")
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen3.8-27b"}]})
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    def factory(**kwargs: Any) -> RunPodProvider:
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        provider = RunPodProvider(
+            api_key="test-key",
+            cloud_type=kwargs.get("cloud_type", "SECURE"),
+            max_runtime_seconds=kwargs.get("max_runtime_seconds"),
+            max_budget_usd=kwargs.get("max_budget_usd"),
+            requested_max_runtime_seconds=kwargs.get("requested_max_runtime_seconds"),
+            idle_timeout_seconds=kwargs.get("idle_timeout_seconds"),
+            vllm_api_key=kwargs.get("vllm_api_key"),
+            poll_interval=0.01,
+            terminate_on_exit=False,
+            http_client=client,
+            cost_cache_ttl_seconds=0.0,
+            rest_retry_backoff_seconds=0.0,
+        )
+        original_provision = provider.provision
+
+        def provision_then_break(*args: Any, **provision_kwargs: Any) -> InstanceInfo:
+            instance = original_provision(*args, **provision_kwargs)
+            _write(
+                cfg_dir / "rates.yaml",
+                "runpod:\n  SECURE:\n    L40S: [\n",
+            )
+            return instance
+
+        provider.provision = provision_then_break  # type: ignore[method-assign]
+        return provider
+
+    tasks_file = _write_tasks(tmp_path / "tasks.jsonl")
+    out_dir = tmp_path / "out_broken_after_provision"
+    rc = cli.main(
+        [
+            "batch",
+            "--config",
+            "qwen3.8-27b",
+            "--gpu",
+            "L40S",
+            "--max-runtime",
+            "3600",
+            "--max-budget-usd",
+            "1.0",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+        ],
+        provider_factory=factory,
+    )
+    capsys.readouterr()
+    assert rc == 1
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["stop_reason"] == "budget_exceeded"
+    assert summary["completed_tasks"] == 0
+    assert summary["unstarted"] == 1
+    assert summary["estimated_cost_usd"] == pytest.approx(3.5)
+    assert intervals == [int(1.0 / 3.5 * 3600) + 300]
+
+
+def test_unknown_rate_cost_estimate_caches_get_pod_within_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg-unknown-cache"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    get_pod_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        query = body["query"]
+        if "podFindAndDeployOnDemand" in query:
+            pod_input = body["variables"]["input"]
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "podFindAndDeployOnDemand": {
+                            "id": "pod_unknown_cache",
+                            "name": pod_input["name"],
+                            "desiredStatus": "RUNNING",
+                        }
+                    }
+                },
+            )
+        if "GetPod" in query:
+            get_pod_calls["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "pod": {
+                            "id": "pod_unknown_cache",
+                            "runtime": {"uptimeInSeconds": 60},
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected query: {query}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        cloud_type="SECURE",
+        max_runtime_seconds=None,
+        terminate_on_exit=False,
+        http_client=client,
+        cost_cache_ttl_seconds=60.0,
+    )
+    instance = provider.provision("Unknown GPU Cache Test", "qwen3.8-27b")
+    assert instance.metadata["hourly_rate_source"] == "unknown"
+    assert instance.metadata["hourly_rate_known"] is False
+
+    with pytest.raises(ProviderError, match="unknown"):
+        provider.get_cost_estimate(instance.instance_id)
+    with pytest.raises(ProviderError, match="unknown"):
+        provider.get_cost_estimate(instance.instance_id)
+    assert get_pod_calls["n"] == 1
 
 
 def test_config_list_rejects_duplicate_gpu_aliases_without_provider_import(

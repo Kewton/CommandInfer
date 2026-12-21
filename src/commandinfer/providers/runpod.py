@@ -340,8 +340,8 @@ class RunPodProvider(ComputeProvider):
 
         self._lock = threading.RLock()
         self._instances: dict[str, InstanceInfo] = {}
-        # instance_id -> (fetched_mono, base_uptime_seconds, hourly_rate_usd)
-        self._cost_cache: dict[str, tuple[float, float, float]] = {}
+        # instance_id -> (fetched_mono, base_uptime_seconds, hourly_rate_usd or None if unknown)
+        self._cost_cache: dict[str, tuple[float, float, float | None]] = {}
         self._max_runtime_timers: dict[str, threading.Timer] = {}
         self._idle_timers: dict[str, threading.Timer] = {}
         self._closed = False
@@ -594,11 +594,13 @@ class RunPodProvider(ComputeProvider):
                 actual_cost = parsed_cost
 
         override_rate = (rate_overrides.get(tier) or {}).get(selected_gpu_type_id)
+        warning_emitted = False
         if override_rate is not None:
             if actual_cost is not None and actual_cost > override_rate:
                 self._warn_actual_rate_higher(
                     selected_gpu_type_id, actual_cost, override_rate, tier
                 )
+                warning_emitted = True
             cost_per_hr = float(override_rate)
             rate_source = "rates"
         elif actual_cost is not None:
@@ -639,6 +641,8 @@ class RunPodProvider(ComputeProvider):
                 "image": image_name,
                 "hourly_rate_source": rate_source,
                 "hourly_rate_known": rate_source != "unknown",
+                "hourly_rate_usd": cost_per_hr,
+                "hourly_rate_warning_emitted": warning_emitted,
                 "cloud_type": tier,
                 **(
                     {"vllm_overrides": {k: v for k, v in vllm_overrides.items() if v is not None}}
@@ -771,16 +775,30 @@ class RunPodProvider(ComputeProvider):
             age = now_mono - fetched_mono
             if age < self._cost_cache_ttl_seconds:
                 uptime_seconds = max(0.0, base_uptime + age)
+                if cached_rate is None:
+                    raise ProviderError(
+                        f"Hourly rate for RunPod instance {instance_id} is unknown; "
+                        "add the GPU to rates.yaml."
+                    )
                 return round((uptime_seconds / 3600.0) * cached_rate, 6)
 
         uptime_seconds: float | None = None
-        hourly_rate = instance.hourly_cost_usd if instance else 0.0
+        hourly_rate: float | None = instance.hourly_cost_usd if instance else 0.0
         rate_known = (
             bool(instance.metadata.get("hourly_rate_known", True))
             if instance is not None
             else False
         )
-        tier = _rate_tier(self._cloud_type)
+        rate_source = (
+            str(instance.metadata.get("hourly_rate_source", "runpod"))
+            if instance is not None
+            else ""
+        )
+        tier = (
+            str(instance.metadata.get("cloud_type") or _rate_tier(self._cloud_type))
+            if instance is not None
+            else _rate_tier(self._cloud_type)
+        )
 
         try:
             data = self._graphql(
@@ -798,30 +816,25 @@ class RunPodProvider(ComputeProvider):
                 if parsed_cost > 0:
                     remote_cost = parsed_cost
             if instance is not None:
-                overrides = load_runpod_rate_overrides()
-                override_rate = (overrides.get(tier) or {}).get(
-                    resolve_gpu_type_id(instance.gpu_type)
-                )
-                if override_rate is not None:
+                if rate_source == "rates":
+                    hourly_rate = float(instance.hourly_cost_usd)
+                    rate_known = True
                     if (
                         remote_cost is not None
-                        and remote_cost > override_rate
+                        and remote_cost > hourly_rate
                         and not instance.metadata.get("hourly_rate_warning_emitted")
                     ):
                         self._warn_actual_rate_higher(
-                            instance.gpu_type, remote_cost, override_rate, tier
+                            instance.gpu_type, remote_cost, hourly_rate, tier
                         )
                         instance.metadata["hourly_rate_warning_emitted"] = True
-                    hourly_rate = float(override_rate)
-                    rate_known = True
-                    instance.hourly_cost_usd = hourly_rate
-                    instance.metadata["hourly_rate_source"] = "rates"
-                    instance.metadata["hourly_rate_known"] = True
-                elif remote_cost is not None:
+                elif not rate_known and remote_cost is not None:
                     hourly_rate = remote_cost
                     rate_known = True
                     instance.hourly_cost_usd = hourly_rate
+                    instance.metadata["hourly_rate_source"] = "runpod"
                     instance.metadata["hourly_rate_known"] = True
+                    instance.metadata["hourly_rate_usd"] = hourly_rate
             elif remote_cost is not None:
                 hourly_rate = remote_cost
                 rate_known = True
@@ -843,16 +856,22 @@ class RunPodProvider(ComputeProvider):
             elapsed = (datetime.now(timezone.utc) - instance.created_at).total_seconds()
             uptime_seconds = max(0.0, elapsed)
 
-        if not rate_known:
+        if not rate_known or hourly_rate is None or hourly_rate <= 0:
+            with self._lock:
+                self._cost_cache[instance_id] = (time.monotonic(), uptime_seconds, None)
             raise ProviderError(
                 f"Hourly rate for RunPod instance {instance_id} is unknown; "
                 "add the GPU to rates.yaml."
             )
 
         with self._lock:
-            self._cost_cache[instance_id] = (time.monotonic(), uptime_seconds, hourly_rate)
+            self._cost_cache[instance_id] = (
+                time.monotonic(),
+                uptime_seconds,
+                float(hourly_rate),
+            )
 
-        return round((uptime_seconds / 3600.0) * hourly_rate, 6)
+        return round((uptime_seconds / 3600.0) * float(hourly_rate), 6)
 
     def _terminate_via_rest(self, instance_id: str) -> None:
         """Terminate a RunPod pod via the REST API (DELETE /v1/pods/{id}).
