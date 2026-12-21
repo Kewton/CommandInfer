@@ -30,6 +30,8 @@ RESULT_SCHEMA_VERSION = "1.0"
 MAX_RESULT_BYTES = 1024 * 1024
 MAX_SUMMARY_BYTES = 64 * 1024
 MAX_NOTES = 100
+MAX_NOTES_BYTES = 64 * 1024
+MAX_STOP_REASON_BYTES = 1024
 MAX_JSON_DEPTH = 64
 
 STOP_CLASSES = (
@@ -137,6 +139,7 @@ def parse_agent_report(payload: Mapping[str, Any]) -> AgentReport:
     stop_reason = payload.get("stop_reason")
     if stop_reason is not None and not isinstance(stop_reason, str):
         raise ResultContractError("stop_reason must be a string or null")
+    _validate_stop_reason(stop_reason)
     summary = payload.get("summary", "")
     if not isinstance(summary, str):
         raise ResultContractError("summary must be a string")
@@ -279,6 +282,7 @@ class AgentResult:
         }
 
     def to_json(self) -> str:
+        _validate_stop_reason(self.stop_reason)
         _validate_summary(self.summary)
         _validate_notes(self.notes)
         try:
@@ -299,6 +303,7 @@ def build_result(report: AgentReport, measured: MeasuredOutcome) -> AgentResult:
         raise ResultContractError(
             f"Agent report must carry schema_version {RESULT_SCHEMA_VERSION!r}"
         )
+    _validate_stop_reason(report.stop_reason)
     _validate_summary(report.summary)
     _validate_notes(report.notes)
     return AgentResult(
@@ -324,10 +329,14 @@ def parse_result_json(text: str) -> AgentResult:
         raise ResultContractError(f"result.json exceeds {MAX_RESULT_BYTES} bytes (1 MiB)")
     try:
         payload = json.loads(text, parse_constant=_reject_json_constant)
+    except ResultContractError:
+        raise
     except json.JSONDecodeError as exc:
         raise ResultContractError(f"result.json is not valid JSON: {exc}") from exc
     except RecursionError as exc:
         raise ResultContractError("result.json is nested too deeply") from exc
+    except ValueError as exc:
+        raise ResultContractError(f"result.json is not valid JSON: {exc}") from exc
     if not isinstance(payload, Mapping):
         raise ResultContractError("result.json must be a JSON object")
     _check_depth(payload)
@@ -340,6 +349,7 @@ def parse_result_json(text: str) -> AgentResult:
     stop_reason = payload.get("stop_reason")
     if stop_reason is not None and not isinstance(stop_reason, str):
         raise ResultContractError("stop_reason must be a string or null")
+    _validate_stop_reason(stop_reason)
     stop_class = payload.get("stop_class")
     expected_class = classify_stop_reason(stop_reason)
     if not isinstance(stop_class, str) or stop_class != expected_class:
@@ -587,8 +597,18 @@ def _validate_summary(summary: str) -> None:
 def _validate_notes(notes: Sequence[str]) -> None:
     if len(notes) > MAX_NOTES:
         raise ResultContractError(f"notes exceeds {MAX_NOTES} items")
+    total = 0
     for index, note in enumerate(notes):
-        _utf8_len(note, f"notes[{index}]")
+        total += _utf8_len(note, f"notes[{index}]")
+        if total > MAX_NOTES_BYTES:
+            raise ResultContractError(f"notes exceeds {MAX_NOTES_BYTES} bytes in total")
+
+
+def _validate_stop_reason(stop_reason: str | None) -> None:
+    if stop_reason is None:
+        return
+    if _utf8_len(stop_reason, "stop_reason") > MAX_STOP_REASON_BYTES:
+        raise ResultContractError(f"stop_reason exceeds {MAX_STOP_REASON_BYTES} bytes")
 
 
 def _require_optional_bool(value: Any, name: str) -> None:

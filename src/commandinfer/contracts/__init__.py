@@ -2,7 +2,9 @@
 
 from commandinfer.contracts.agent_result import (
     MAX_NOTES,
+    MAX_NOTES_BYTES,
     MAX_RESULT_BYTES,
+    MAX_STOP_REASON_BYTES,
     MAX_SUMMARY_BYTES,
     NORMAL_STOP_CLASSES,
     RESULT_SCHEMA_VERSION,
@@ -26,7 +28,9 @@ from commandinfer.contracts.agent_result import (
 
 __all__ = [
     "MAX_NOTES",
+    "MAX_NOTES_BYTES",
     "MAX_RESULT_BYTES",
+    "MAX_STOP_REASON_BYTES",
     "MAX_SUMMARY_BYTES",
     "NORMAL_STOP_CLASSES",
     "RESULT_SCHEMA_VERSION",

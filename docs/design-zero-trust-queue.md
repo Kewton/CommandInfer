@@ -370,8 +370,9 @@ Trust rules:
 - `verify_executed` and `agent_executed_after_last_edit` are a boolean or NULL,
   never `0`/`1`; false and NULL are different facts.
 - A `security_passed` of true cannot carry a non-empty `security_violations`.
-- The document is limited to 1 MiB, a self-report summary to 64 KiB and notes
-  to 100 items. `NaN` and `Infinity` are rejected on read and on write.
+- The document is limited to 1 MiB, a self-report summary to 64 KiB, notes to
+  100 items and 64 KiB in total, and `stop_reason` to 1024 UTF-8 bytes. `NaN`
+  and `Infinity` are rejected on read and on write.
 
 `classify_stop_reason`, `STOP_CLASSES` and `NORMAL_STOP_CLASSES` live in the
 contract module. [swebench_analyze.py](../scripts/swebench_analyze.py) imports

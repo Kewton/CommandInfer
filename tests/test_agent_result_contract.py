@@ -14,7 +14,9 @@ import pytest
 from commandinfer.adapters import AgentAdapter, Invocation, InvocationRequest
 from commandinfer.contracts.agent_result import (
     MAX_NOTES,
+    MAX_NOTES_BYTES,
     MAX_RESULT_BYTES,
+    MAX_STOP_REASON_BYTES,
     MAX_SUMMARY_BYTES,
     NORMAL_STOP_CLASSES,
     RESULT_SCHEMA_VERSION,
@@ -302,6 +304,84 @@ def test_result_json_limits_apply_on_parse_and_build() -> None:
         )
     with pytest.raises(ResultContractError, match="notes"):
         build_result(AgentReport(RESULT_SCHEMA_VERSION, notes=("n",) * (MAX_NOTES + 1)), measured)
+
+
+def test_parse_result_json_wraps_json_value_errors() -> None:
+    huge_integer = "9" * 4301
+    text = '{"schema_version": "1.0", "trusted": {"exit_code": ' + huge_integer + "}}"
+    with pytest.raises(ResultContractError, match="not valid JSON"):
+        parse_result_json(text)
+
+
+def test_parse_result_json_does_not_double_wrap_result_errors() -> None:
+    text = make_result().to_json().replace('"exit_code": 0', '"exit_code": NaN')
+    with pytest.raises(ResultContractError, match="may not contain NaN"):
+        parse_result_json(text)
+
+
+def test_stop_reason_limit_applies_everywhere() -> None:
+    long_reason = "x" * (MAX_STOP_REASON_BYTES + 1)
+    measured = MeasuredOutcome(exit_code=0, patch_extracted=True, patch_bytes=1)
+    with pytest.raises(ResultContractError, match="stop_reason"):
+        parse_agent_report({"schema_version": "1.0", "stop_reason": long_reason})
+    with pytest.raises(ResultContractError, match="stop_reason"):
+        build_result(AgentReport(RESULT_SCHEMA_VERSION, stop_reason=long_reason), measured)
+    document = make_result().to_dict()
+    document["stop_reason"] = long_reason
+    document["stop_class"] = classify_stop_reason(long_reason)
+    with pytest.raises(ResultContractError, match="stop_reason"):
+        parse_result_json(json.dumps(document))
+    result = AgentResult(
+        RESULT_SCHEMA_VERSION,
+        long_reason,
+        classify_stop_reason(long_reason),
+        "",
+        (),
+        measured,
+    )
+    with pytest.raises(ResultContractError, match="stop_reason"):
+        result.to_json()
+
+
+def test_stop_reason_must_be_utf8_everywhere() -> None:
+    bad_reason = "bad \ud800"
+    measured = MeasuredOutcome(exit_code=0, patch_extracted=True, patch_bytes=1)
+    with pytest.raises(ResultContractError, match="UTF-8"):
+        parse_agent_report({"schema_version": "1.0", "stop_reason": bad_reason})
+    with pytest.raises(ResultContractError, match="UTF-8"):
+        build_result(AgentReport(RESULT_SCHEMA_VERSION, stop_reason=bad_reason), measured)
+    document = make_result().to_dict()
+    document["stop_reason"] = bad_reason
+    document["stop_class"] = classify_stop_reason(bad_reason)
+    with pytest.raises(ResultContractError, match="UTF-8"):
+        parse_result_json(json.dumps(document))
+    result = AgentResult(
+        RESULT_SCHEMA_VERSION,
+        bad_reason,
+        classify_stop_reason(bad_reason),
+        "",
+        (),
+        measured,
+    )
+    with pytest.raises(ResultContractError, match="UTF-8"):
+        result.to_json()
+
+
+def test_notes_total_bytes_limit_applies_everywhere() -> None:
+    each = "n" * (MAX_NOTES_BYTES // 2 + 1)
+    notes = (each, each)
+    measured = MeasuredOutcome(exit_code=0, patch_extracted=True, patch_bytes=1)
+    with pytest.raises(ResultContractError, match="notes"):
+        parse_agent_report({"schema_version": "1.0", "notes": list(notes)})
+    with pytest.raises(ResultContractError, match="notes"):
+        build_result(AgentReport(RESULT_SCHEMA_VERSION, notes=notes), measured)
+    document = make_result().to_dict()
+    document["notes"] = list(notes)
+    with pytest.raises(ResultContractError, match="notes"):
+        parse_result_json(json.dumps(document))
+    result = AgentResult(RESULT_SCHEMA_VERSION, "completed", "completed", "", notes, measured)
+    with pytest.raises(ResultContractError, match="notes"):
+        result.to_json()
 
 
 def test_measured_outcome_rejects_inconsistent_verify() -> None:
@@ -914,7 +994,15 @@ def test_contract_package_reexports_the_limits() -> None:
     from commandinfer.contracts import agent_result
 
     assert contracts.MAX_NOTES == agent_result.MAX_NOTES
+    assert contracts.MAX_NOTES_BYTES == agent_result.MAX_NOTES_BYTES
     assert contracts.MAX_RESULT_BYTES == agent_result.MAX_RESULT_BYTES
+    assert contracts.MAX_STOP_REASON_BYTES == agent_result.MAX_STOP_REASON_BYTES
     assert contracts.MAX_SUMMARY_BYTES == agent_result.MAX_SUMMARY_BYTES
-    for name in ("MAX_NOTES", "MAX_RESULT_BYTES", "MAX_SUMMARY_BYTES"):
+    for name in (
+        "MAX_NOTES",
+        "MAX_NOTES_BYTES",
+        "MAX_RESULT_BYTES",
+        "MAX_STOP_REASON_BYTES",
+        "MAX_SUMMARY_BYTES",
+    ):
         assert name in contracts.__all__
