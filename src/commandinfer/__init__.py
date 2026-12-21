@@ -7,4 +7,6 @@ try:
 except PackageNotFoundError:  # running from a source tree that is not installed
     __version__ = "0+unknown"
 
-__all__ = ["__version__"]
+DEFAULT_USER_AGENT = f"CommandInfer/{__version__}"
+
+__all__ = ["DEFAULT_USER_AGENT", "__version__"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -11,13 +12,28 @@ from enum import Enum
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import yaml
 
 
 class ProviderError(Exception):
     """Base exception for compute provider errors."""
+
+
+class ProviderConfigError(ValueError):
+    """Raised when provider-specific CLI arguments are invalid (exit 2)."""
+
+
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    """Static capability flags advertised by a compute provider."""
+
+    billing: bool = True
+    watchdog: bool = False
+    volumes: bool = False
+    managed_lifecycle: bool = True
+    default_concurrency: int = 16
 
 
 class AuthenticationError(ProviderError):
@@ -65,8 +81,16 @@ class InstanceInfo:
 
     @property
     def openai_base_url(self) -> str:
-        """Return the OpenAI-compatible /v1 base URL."""
-        return f"{self.endpoint_url.rstrip('/')}/v1"
+        """Return the OpenAI-compatible /v1 base URL without duplicating /v1."""
+        return normalize_openai_base_url(self.endpoint_url)
+
+
+def normalize_openai_base_url(endpoint_url: str) -> str:
+    """Append ``/v1`` unless the normalized endpoint already ends with ``/v1``."""
+    stripped = endpoint_url.rstrip("/")
+    if stripped.endswith("/v1"):
+        return stripped
+    return f"{stripped}/v1"
 
 
 def load_model_config(model_config: str | Path) -> dict[str, Any]:
@@ -205,6 +229,35 @@ class ComputeProvider(ABC):
     All provider implementations must support lifecycle management with strict
     termination semantics to prevent idle billing.
     """
+
+    name: ClassVar[str] = ""
+    capabilities: ClassVar[ProviderCapabilities] = ProviderCapabilities()
+
+    @classmethod
+    def add_cli_arguments(cls, parser: argparse.ArgumentParser, subcommand: str) -> None:
+        """Register provider-specific CLI arguments for ``subcommand``."""
+
+    @classmethod
+    def validate_cli_args(cls, args: argparse.Namespace, subcommand: str) -> None:
+        """Validate provider-specific CLI arguments before any provisioning."""
+
+    @classmethod
+    def from_cli_args(cls, args: argparse.Namespace, **common: Any) -> ComputeProvider:
+        """Create a provider instance from parsed CLI arguments."""
+        return cls(**common)
+
+    @classmethod
+    def endpoint_for_record(cls, record: Mapping[str, Any]) -> str:
+        """Return the OpenAI-compatible base URL for a saved state record."""
+        raw_url = record.get("openai_base_url") or record.get("endpoint_url")
+        if not raw_url:
+            raise ProviderError("Instance record has no endpoint URL.")
+        return normalize_openai_base_url(str(raw_url))
+
+    @classmethod
+    def hourly_rate(cls, gpu_type: str, **options: Any) -> float:
+        """Return the estimated hourly USD rate for a GPU type."""
+        return 0.0
 
     @abstractmethod
     def provision(

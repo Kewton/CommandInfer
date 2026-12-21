@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 import pytest
 
 from commandinfer import cli
+from commandinfer.benchmarks import eval_throughput
 from commandinfer.benchmarks.eval_throughput import (
+    BenchmarkReport,
     build_shared_prefix,
     build_task_messages,
     compute_apc_metrics,
@@ -19,6 +22,8 @@ from commandinfer.benchmarks.eval_throughput import (
     parse_sweep_levels,
     run_benchmark,
 )
+from commandinfer.providers.base import ComputeProvider, InstanceInfo, InstanceStatus
+from commandinfer.providers.registry import register_provider, unregister_provider
 
 
 def test_parse_prometheus_and_compute_apc_metrics() -> None:
@@ -118,6 +123,226 @@ def test_cli_bench_dispatches_to_eval_throughput(
     assert "--provision" in out
     assert "--prefix-tokens" in out
     assert "--sweep" in out
+
+
+def test_cli_bench_forwards_arguments_in_original_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, list[str]] = {}
+
+    class _FakeBenchModule:
+        @staticmethod
+        def main(argv: list[str]) -> int:
+            captured["argv"] = list(argv)
+            return 7
+
+    def _fake_import(name: str) -> _FakeBenchModule:
+        assert name == "commandinfer.benchmarks.eval_throughput"
+        return _FakeBenchModule()
+
+    monkeypatch.setattr(cli.importlib, "import_module", _fake_import)
+    rc = cli.main(
+        [
+            "bench",
+            "--provider",
+            "runpod",
+            "--base-url",
+            "https://example.invalid/v1",
+            "--provider=fake",
+            "--concurrency",
+            "20",
+            "--provision",
+        ]
+    )
+    assert rc == 7
+    assert captured["argv"] == [
+        "--provider",
+        "runpod",
+        "--base-url",
+        "https://example.invalid/v1",
+        "--provider=fake",
+        "--concurrency",
+        "20",
+        "--provision",
+    ]
+
+
+def test_eval_throughput_unknown_provider_exits_2_with_candidates(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = eval_throughput.main(["--provider", "unknown"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Unknown provider 'unknown'" in err
+    assert "runpod" in err
+
+
+def test_eval_throughput_provider_abbreviation_mismatch_exits_2(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = eval_throughput.main(
+        ["--provid", "nonexistent", "--base-url", "https://example.invalid/v1"]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "does not match" in err
+    assert "runpod" in err
+
+
+def test_cli_bench_rejects_unknown_global_option_before_subcommand(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--bogus-flag", "bench", "--help"])
+    assert exc_info.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("provider_args", [["--provider="], ["--provider", ""]])
+def test_eval_throughput_empty_provider_exits_2(
+    provider_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = eval_throughput.main(provider_args)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Unknown provider ''" in err
+    assert "runpod" in err
+
+
+@pytest.mark.parametrize("provider_args", [["--provider="], ["--provider", ""]])
+def test_cli_bench_empty_provider_exits_2(
+    provider_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = cli.main(["bench", *provider_args])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Unknown provider ''" in err
+    assert "runpod" in err
+
+
+def test_eval_throughput_provision_resolves_registered_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: dict[str, list[object]] = {
+        "created": [],
+        "managed": [],
+        "exited": [],
+    }
+
+    class FakeBenchProvider(ComputeProvider):
+        name = "fake-bench"
+
+        @classmethod
+        def add_cli_arguments(cls, parser, subcommand: str) -> None:
+            parser.add_argument("--fake-bench-option", default=None)
+
+        @classmethod
+        def from_cli_args(cls, args, **common):
+            calls["created"].append({"args": args, "common": dict(common)})
+            return cls()
+
+        def provision(self, gpu_type, model_config, volume_id=None):
+            raise AssertionError("managed_instance must be used")
+
+        def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+            return "https://fake-bench.invalid"
+
+        def get_cost_estimate(self, instance_id: str) -> float:
+            return 0.0
+
+        def terminate(self, instance_id: str) -> None:
+            calls["exited"].append(instance_id)
+
+        @contextmanager
+        def managed_instance(
+            self,
+            gpu_type: str,
+            model_config: str,
+            volume_id: str | None = None,
+            timeout: int = 180,
+            vllm_overrides=None,
+        ):
+            calls["managed"].append(
+                {
+                    "gpu_type": gpu_type,
+                    "model_config": model_config,
+                    "volume_id": volume_id,
+                    "timeout": timeout,
+                }
+            )
+            try:
+                yield InstanceInfo(
+                    instance_id="pod_fake_bench",
+                    endpoint_url="https://fake-bench.invalid",
+                    provider="fake-bench",
+                    gpu_type=gpu_type,
+                    model_config=model_config,
+                    hourly_cost_usd=1.0,
+                    api_key="fake-key",
+                    status=InstanceStatus.READY,
+                )
+            finally:
+                self.terminate("pod_fake_bench")
+
+    async def _fake_run_benchmark(**kwargs):
+        return BenchmarkReport(
+            model=kwargs["model"],
+            base_url=kwargs["base_url"],
+            concurrency=kwargs["concurrency"],
+            num_requests=kwargs["num_requests"],
+            succeeded=kwargs["num_requests"],
+            failed=0,
+            wall_time_s=0.1,
+            cold_start_s=kwargs.get("cold_start_s"),
+            total_prompt_tokens=10,
+            total_completion_tokens=5,
+            completion_tps=50.0,
+            total_tps=150.0,
+            latency_p50_s=0.1,
+            latency_p95_s=0.1,
+            latency_max_s=0.1,
+            apc_hit_rate=None,
+            apc_cache_hit_tokens=None,
+            hourly_rate_usd=kwargs["hourly_rate_usd"],
+            batch_cost_usd=0.0,
+            cost_per_completed_task_usd=0.0,
+        )
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    register_provider("fake-bench", FakeBenchProvider)
+    try:
+        rc = eval_throughput.main(
+            [
+                "--provision",
+                "--provider",
+                "fake-bench",
+                "--config",
+                "qwen3.8-27b",
+                "--concurrency",
+                "2",
+                "--num-requests",
+                "2",
+                "--fake-bench-option",
+                "xyz",
+            ]
+        )
+    finally:
+        unregister_provider("fake-bench")
+
+    assert rc == 0
+    assert len(calls["created"]) == 1
+    created = calls["created"][0]
+    assert created["common"] == {"max_runtime_seconds": 1800}
+    assert created["args"].fake_bench_option == "xyz"
+    assert calls["managed"] == [
+        {
+            "gpu_type": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            "model_config": "qwen3.8-27b",
+            "volume_id": None,
+            "timeout": 240,
+        }
+    ]
+    assert calls["exited"] == ["pod_fake_bench"]
 
 
 def test_prefix_tokens_and_sweep_helpers() -> None:

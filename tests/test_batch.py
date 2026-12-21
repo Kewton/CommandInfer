@@ -145,6 +145,70 @@ def test_cloud_specific_default_hourly_rates_and_budget_cap() -> None:
         == 600
     )
 
+    class _CustomRateProvider:
+        @classmethod
+        def hourly_rate(cls, gpu_type: str, **options: Any) -> float:
+            return 10.0
+
+    assert (
+        batch.compute_effective_max_runtime(
+            3600,
+            max_budget_usd=1.0,
+            gpu_type="any",
+            cloud_type="SECURE",
+            provider=_CustomRateProvider,
+        )
+        == 660
+    )
+
+
+def test_batch_budget_cap_rejects_provider_without_hourly_rate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.registry import register_provider, unregister_provider
+
+    _patch_no_network(monkeypatch)
+
+    def _factory_provider(**_kwargs: Any) -> Any:
+        raise AssertionError("provider must not be created")
+
+    register_provider("factory-no-rate", _factory_provider)
+    try:
+        with pytest.raises(batch.BatchConfigError, match="hourly_rate"):
+            batch.compute_effective_max_runtime(
+                3600,
+                max_budget_usd=1.0,
+                gpu_type="any",
+                cloud_type="SECURE",
+                provider="factory-no-rate",
+            )
+        tasks_file = _write_tasks(
+            tmp_path / "tasks.jsonl",
+            [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+        )
+        rc = cli.main(
+            [
+                "batch",
+                "--provider",
+                "factory-no-rate",
+                "--tasks",
+                str(tasks_file),
+                "--max-budget-usd",
+                "1.0",
+                "--output-dir",
+                str(tmp_path / "out"),
+            ],
+            provider_factory=_factory_provider,  # type: ignore[arg-type]
+        )
+    finally:
+        unregister_provider("factory-no-rate")
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "hourly_rate" in err
+    assert "--max-budget-usd" in err
+
 
 def test_batch_rejects_invalid_task_schemas_with_exit_2_without_provisioning(
     tmp_path: Path,

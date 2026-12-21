@@ -13,6 +13,7 @@ import pytest
 from commandinfer.providers.base import (
     AuthenticationError,
     HealthCheckTimeoutError,
+    InstanceInfo,
     InstanceStatus,
     TerminationError,
     build_vllm_args,
@@ -57,6 +58,44 @@ def test_gpu_alias_and_proxy_url() -> None:
     assert resolve_gpu_type_id("L40S") == "NVIDIA L40S"
     assert resolve_gpu_type_id("RTX A6000") == "NVIDIA RTX A6000"
     assert build_proxy_url("pod123", 8000) == "https://pod123-8000.proxy.runpod.net"
+
+
+@pytest.mark.parametrize(
+    "endpoint,expected",
+    [
+        ("https://host.example", "https://host.example/v1"),
+        ("https://host.example/", "https://host.example/v1"),
+        ("https://host.example/v1", "https://host.example/v1"),
+        ("https://host.example/v1/", "https://host.example/v1"),
+        ("https://host.example/my-v1", "https://host.example/my-v1/v1"),
+        ("https://host.example/api/v1/", "https://host.example/api/v1"),
+    ],
+)
+def test_openai_base_url_normalizes_v1_without_double_suffix(endpoint: str, expected: str) -> None:
+    info = InstanceInfo(
+        instance_id="pod_1",
+        endpoint_url=endpoint,
+        provider="runpod",
+        gpu_type="NVIDIA L40S",
+        model_config="qwen3.8-27b",
+    )
+    assert info.openai_base_url == expected
+
+
+def test_runpod_provider_metadata_and_capabilities() -> None:
+    assert RunPodProvider.name == "runpod"
+    caps = RunPodProvider.capabilities
+    assert caps.billing is True
+    assert caps.watchdog is True
+    assert caps.volumes is True
+    assert caps.managed_lifecycle is True
+    assert caps.default_concurrency == 16
+    assert RunPodProvider.hourly_rate("B200", cloud_type="COMMUNITY") == get_default_hourly_rate(
+        "B200", "COMMUNITY"
+    )
+    assert RunPodProvider.endpoint_for_record({"instance_id": "pod_x"}) == (
+        "https://pod_x-8000.proxy.runpod.net/v1"
+    )
 
 
 def test_runpod_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:

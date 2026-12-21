@@ -36,7 +36,11 @@ from typing import Any
 import httpx
 
 from commandinfer.providers.base import load_model_config
-from commandinfer.providers.runpod import RunPodProvider
+from commandinfer.providers.registry import (
+    DEFAULT_PROVIDER_NAME,
+    UnknownProviderError,
+    get_provider_class,
+)
 
 # Repeating reference paragraph (~50 tokens per repetition for Qwen/BPE tokenizers)
 _PREFIX_UNIT = (
@@ -468,9 +472,51 @@ def parse_sweep_levels(sweep_str: str) -> list[int]:
     return levels
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _resolve_provider(provider_name: str) -> tuple[str, Any]:
+    key = provider_name.strip()
+    return key, get_provider_class(key)
+
+
+def _scan_provider_argument(argv: Sequence[str]) -> tuple[str | None, str | None]:
+    values: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            break
+        if token == "--provider":
+            if index + 1 >= len(argv) or argv[index + 1] == "--" or argv[index + 1].startswith("-"):
+                return None, "argument --provider: expected one argument"
+            values.append(argv[index + 1])
+            index += 2
+            continue
+        if token.startswith("--provider="):
+            values.append(token.split("=", 1)[1])
+            index += 1
+            continue
+        index += 1
+    if len(values) > 1:
+        return None, "--provider must be specified at most once"
+    return (values[0] if values else None), None
+
+
+_UNSET = object()
+
+
+def build_parser(
+    provider_name: str = DEFAULT_PROVIDER_NAME,
+    *,
+    provider_default: Any = _UNSET,
+) -> argparse.ArgumentParser:
+    provider_key, provider_cls = _resolve_provider(provider_name)
+    default_provider_value = provider_key if provider_default is _UNSET else provider_default
     parser = argparse.ArgumentParser(
         description="Run a 20-way concurrency throughput & APC benchmark against vLLM."
+    )
+    parser.add_argument(
+        "--provider",
+        default=default_provider_value,
+        help="Compute provider name for --provision (default: runpod).",
     )
     parser.add_argument(
         "--base-url",
@@ -502,11 +548,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="GPU type override for --provision (default: config hardware.recommended_gpu).",
     )
-    parser.add_argument(
-        "--volume-id",
-        default=os.environ.get("RUNPOD_VOLUME_ID"),
-        help="RunPod Network Volume ID for --provision (or set RUNPOD_VOLUME_ID).",
-    )
+    adder = getattr(provider_cls, "add_cli_arguments", None)
+    if callable(adder):
+        adder(parser, "bench")
     parser.add_argument(
         "--concurrency",
         type=int,
@@ -573,8 +617,48 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    explicit_provider, provider_error = _scan_provider_argument(argv_list)
+    if provider_error is not None:
+        print(f"[bench] ERROR: {provider_error}", file=sys.stderr)
+        return 2
+    requested_provider = (
+        explicit_provider if explicit_provider is not None else DEFAULT_PROVIDER_NAME
+    )
+    try:
+        provider_key, provider_cls = _resolve_provider(requested_provider)
+    except UnknownProviderError as exc:
+        print(f"[bench] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    parser = build_parser(provider_key, provider_default=None)
+    args = parser.parse_args(argv_list)
+    if args.provider is None:
+        if explicit_provider is not None:
+            print(
+                "[bench] ERROR: --provider could not be resolved consistently.",
+                file=sys.stderr,
+            )
+            return 2
+        resolved_provider = provider_key
+    else:
+        resolved_provider = args.provider.strip()
+        if resolved_provider != provider_key:
+            print(
+                f"[bench] ERROR: --provider {args.provider!r} does not match "
+                f"the pre-resolved provider {provider_key!r}.",
+                file=sys.stderr,
+            )
+            return 2
+    args.provider = resolved_provider
+
+    validator = getattr(provider_cls, "validate_cli_args", None)
+    if callable(validator):
+        try:
+            validator(args, "bench")
+        except ValueError as exc:
+            print(f"[bench] ERROR: {exc}", file=sys.stderr)
+            return 2
 
     cfg = load_model_config(args.config)
     model_name = args.model or str(
@@ -638,12 +722,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.provision:
         gpu_type = args.gpu or str(cfg.get("hardware", {}).get("recommended_gpu", "NVIDIA L40S"))
         timeout = int(cfg.get("runtime", {}).get("startup_timeout_seconds", 240))
-        provider = RunPodProvider(max_runtime_seconds=1800)
+        from_cli_args = getattr(provider_cls, "from_cli_args", None)
+        if callable(from_cli_args):
+            provider = from_cli_args(args, max_runtime_seconds=1800)
+        elif callable(provider_cls):
+            provider = provider_cls(max_runtime_seconds=1800)
+        else:
+            print("[bench] ERROR: Provider cannot be instantiated.", file=sys.stderr)
+            return 2
         t_boot = time.monotonic()
         with provider.managed_instance(
             gpu_type=gpu_type,
             model_config=args.config,
-            volume_id=args.volume_id,
+            volume_id=getattr(args, "volume_id", None),
             timeout=timeout,
         ) as instance:
             cold_start_s = time.monotonic() - t_boot
