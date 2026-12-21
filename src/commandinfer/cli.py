@@ -12,6 +12,8 @@ Subcommands:
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import argparse
 import importlib
 import json
@@ -26,29 +28,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from commandinfer import batch
-from commandinfer.providers.base import (
-    InstanceInfo,
-    ProviderConfigError,
-    ProviderError,
-    apply_vllm_overrides,
-    load_model_config,
-    validate_inference_key_value,
-    validate_provider_capabilities,
-)
-from commandinfer.providers.registry import (
-    DEFAULT_PROVIDER_NAME,
-    UnknownProviderError,
-    available_providers,
-    child_secret_env_names,
-    get_provider_class,
-)
+from commandinfer import config as config_module
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
+
+if TYPE_CHECKING:
+    from commandinfer.providers.base import InstanceInfo
 
 DEFAULT_STATE_FILE = Path(".commandinfer") / "instances.json"
 DEFAULT_CONTEXT_RESERVE = 4096
 REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
-_COMMANDS = ("up", "exec", "batch", "status", "down", "bench")
+_COMMANDS = ("up", "exec", "batch", "status", "down", "bench", "config")
 _UNSET = object()
 
 
@@ -118,6 +107,12 @@ def save_state(state_file: Path, state: dict[str, dict[str, Any]]) -> None:
 
 def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
     """Serialize an InstanceInfo into a JSON-compatible dictionary."""
+    hourly_cost: float | None = instance.hourly_cost_usd
+    if (
+        isinstance(instance.metadata, Mapping)
+        and instance.metadata.get("hourly_rate_known") is False
+    ):
+        hourly_cost = None
     record: dict[str, Any] = {
         "instance_id": instance.instance_id,
         "endpoint_url": instance.endpoint_url,
@@ -125,7 +120,7 @@ def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
         "provider": instance.provider,
         "gpu_type": instance.gpu_type,
         "model_config": instance.model_config,
-        "hourly_cost_usd": instance.hourly_cost_usd,
+        "hourly_cost_usd": hourly_cost,
         "created_at": instance.created_at.isoformat(),
         "volume_id": instance.volume_id,
         "api_key": instance.api_key,
@@ -163,6 +158,8 @@ def _locate_command(argv: Sequence[str]) -> tuple[str | None, int]:
 
 def _exec_option_arity() -> dict[str, int]:
     """Map exec option strings to the number of following argv values they consume."""
+    from commandinfer.providers.registry import available_providers, get_provider_class
+
     arity: dict[str, int] = {
         "--provider": 1,
         "--config": 1,
@@ -273,12 +270,16 @@ def _scan_provider_argument(
 
 
 def _resolve_provider(provider_name: str) -> tuple[str, Any]:
+    from commandinfer.providers.registry import get_provider_class
+
     key = provider_name.strip()
     provider_cls = get_provider_class(key)
     return key, provider_cls
 
 
 def _record_provider_name(record: Mapping[str, Any]) -> str:
+    from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, UnknownProviderError
+
     if "provider" not in record:
         return DEFAULT_PROVIDER_NAME
     provider = record.get("provider")
@@ -309,6 +310,8 @@ def _create_provider(
         return from_cli_args(args, **common)
     if callable(provider_cls):
         return provider_cls(**common)
+    from commandinfer.providers.base import ProviderError
+
     raise ProviderError(f"Provider for {subcommand!r} cannot be instantiated.")
 
 
@@ -435,6 +438,8 @@ def _record_secret_env_names(record: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def _unstripped_secret_env_names(provider: Any) -> tuple[str, ...]:
+    from commandinfer.providers.registry import child_secret_env_names
+
     baseline = set(child_secret_env_names(()))
     extras: list[str] = []
     for name in _provider_secret_env_names(provider):
@@ -472,6 +477,8 @@ def _resolve_new_inference_key(
 def _reject_inference_key(command: str, value: str | None) -> int | None:
     if value is None:
         return None
+    from commandinfer.providers.base import ProviderConfigError, validate_inference_key_value
+
     try:
         validate_inference_key_value(value)
     except ProviderConfigError as exc:
@@ -488,6 +495,8 @@ def _reject_invalid_provider_capabilities(command: str, provider: Any) -> int | 
         capabilities = None
     if capabilities is missing:
         return None
+    from commandinfer.providers.base import ProviderConfigError, validate_provider_capabilities
+
     try:
         validate_provider_capabilities(capabilities, provider_name=_provider_label(provider))
     except ProviderConfigError as exc:
@@ -511,6 +520,8 @@ def build_exec_env(
     ``extra_secret_envs`` (instance-specific names) so child agents and tool
     logs never gain access to billing/control-plane keys.
     """
+    from commandinfer.providers.registry import child_secret_env_names
+
     env = dict(os.environ if base_env is None else base_env)
     for key in child_secret_env_names(extra_secret_envs):
         env.pop(key, None)
@@ -580,10 +591,84 @@ def _estimate_record_cost_usd(record: Mapping[str, Any]) -> float | None:
         return None
 
 
+def _config_source_payload(source: config_module.ModelConfigSource) -> dict[str, str]:
+    return {
+        "kind": source.kind,
+        "path": config_module.display_path(source.path),
+    }
+
+
+def _print_config_source(command: str, source: config_module.ModelConfigSource) -> None:
+    payload = _config_source_payload(source)
+    print(
+        f"[{command}] config source: source={payload['kind']} path={payload['path']} "
+        f"override={'yes' if source.overrides_bundled else 'no'}",
+        file=sys.stderr,
+    )
+
+
+def _candidate_gpu_types(gpu_type: str, hardware_cfg: Mapping[str, Any]) -> list[str]:
+    candidates: list[str] = [gpu_type]
+    raw_fallbacks = hardware_cfg.get("fallback_gpus") if hardware_cfg else None
+    if isinstance(raw_fallbacks, (list, tuple)):
+        for candidate in raw_fallbacks:
+            text = str(candidate)
+            if text not in candidates:
+                candidates.append(text)
+    return candidates
+
+
+def _preflight_hourly_rates(
+    command: str,
+    provider_cls: Any,
+    gpu_candidates: Sequence[str],
+    cloud_type: str,
+    *,
+    budget_usd: float | None,
+) -> int | None:
+    capabilities = getattr(provider_cls, "capabilities", None)
+    if capabilities is not None and getattr(capabilities, "billing", True) is False:
+        return None
+    hourly_rate_fn = getattr(provider_cls, "hourly_rate", None)
+    if not callable(hourly_rate_fn):
+        return None
+    if "hourly_rate" not in getattr(provider_cls, "__dict__", {}):
+        return None
+
+    checked: list[str] = []
+    for candidate in gpu_candidates:
+        if candidate in checked:
+            continue
+        checked.append(candidate)
+        try:
+            rate = float(hourly_rate_fn(candidate, cloud_type=cloud_type))
+        except ValueError as exc:
+            print(f"[{command}] ERROR: {exc}", file=sys.stderr)
+            return 2
+        if rate <= 0:
+            if budget_usd is not None and budget_usd > 0:
+                print(
+                    f"[{command}] ERROR: Hourly rate (hourly_rate) for GPU {candidate!r} is "
+                    f"unknown; add it to rates.yaml for {cloud_type}. Cannot enforce "
+                    "--max-budget-usd MAX_RUNTIME_SECONDS cap.",
+                    file=sys.stderr,
+                )
+                return 2
+            print(
+                f"[{command}] WARNING: hourly rate for GPU {candidate!r} is unknown; add it to "
+                "rates.yaml. Will use the provider-reported rate if available.",
+                file=sys.stderr,
+            )
+    return None
+
+
 def cmd_exec(
     args: argparse.Namespace,
     provider_factory: Callable[..., Any] | None,
 ) -> int:
+    from commandinfer.providers.base import ProviderError, apply_vllm_overrides
+    from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, get_provider_class
+
     cmd_argv = list(args.exec_cmd)
     if cmd_argv and cmd_argv[0] == "--":
         cmd_argv = cmd_argv[1:]
@@ -648,7 +733,12 @@ def cmd_exec(
                 file=sys.stderr,
             )
             return 2
-        cfg = load_model_config(config_ref)
+        try:
+            cfg, config_source = config_module.load_model_config_with_source(config_ref)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[exec] ERROR: {exc}", file=sys.stderr)
+            return 2
+        _print_config_source("exec", config_source)
         saved_overrides = (
             record.get("vllm_overrides")
             if isinstance(record.get("vllm_overrides"), Mapping)
@@ -656,7 +746,11 @@ def cmd_exec(
         )
         merged_overrides = {**(saved_overrides or {}), **cli_overrides}
         if merged_overrides:
-            cfg = apply_vllm_overrides(cfg, merged_overrides)
+            try:
+                cfg = apply_vllm_overrides(cfg, merged_overrides)
+            except ValueError as exc:
+                print(f"[exec] ERROR: {exc}", file=sys.stderr)
+                return 2
         rejection = _reject_inference_key("exec", _stringify_inference_key(record.get("api_key")))
         if rejection is not None:
             return rejection
@@ -689,6 +783,7 @@ def cmd_exec(
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
     is_endpoint = provider_name == "endpoint"
+    config_source: config_module.ModelConfigSource | None = None
     if is_endpoint:
         from commandinfer.providers.endpoint import resolve_endpoint_settings
 
@@ -696,6 +791,13 @@ def cmd_exec(
         cfg = settings.config
         config_ref = settings.model_config or settings.served_model_name
         vllm_overrides: dict[str, int] = {}
+        if settings.model_config:
+            try:
+                _, config_source = config_module.load_model_config_with_source(
+                    settings.model_config
+                )
+            except (FileNotFoundError, ValueError):
+                config_source = None
         rejection = _reject_inference_key("exec", settings.api_key)
     else:
         config_ref = _default_model_config(provider_cls) if args.config is None else args.config
@@ -703,8 +805,15 @@ def cmd_exec(
         if config_ref is None:
             print("[exec] ERROR: No model config is available; pass --config.", file=sys.stderr)
             return 2
-        cfg = apply_vllm_overrides(load_model_config(config_ref), vllm_overrides)
+        try:
+            cfg, config_source = config_module.load_model_config_with_source(config_ref)
+            cfg = apply_vllm_overrides(cfg, vllm_overrides)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[exec] ERROR: {exc}", file=sys.stderr)
+            return 2
         rejection = _reject_inference_key("exec", _resolve_new_inference_key(args, cfg))
+    if config_source is not None:
+        _print_config_source("exec", config_source)
     if rejection is not None:
         return rejection
     hardware_cfg = cfg.get("hardware", {})
@@ -716,6 +825,16 @@ def cmd_exec(
         if args.timeout is not None
         else int(runtime_cfg.get("startup_timeout_seconds", 240))
     )
+    if not is_endpoint:
+        rate_error = _preflight_hourly_rates(
+            "exec",
+            provider_cls,
+            _candidate_gpu_types(gpu_type, hardware_cfg),
+            str(getattr(args, "cloud_type", "SECURE") or "SECURE"),
+            budget_usd=None,
+        )
+        if rate_error is not None:
+            return rate_error
 
     provider = _create_provider(
         provider_cls,
@@ -805,6 +924,10 @@ def cmd_batch(
     provider_factory: Callable[..., Any] | None,
 ) -> int:
     """Run a fixed-concurrency worker pool of JSONL tasks against an on-demand or reused pod."""
+    from commandinfer import batch
+    from commandinfer.providers.base import ProviderError, apply_vllm_overrides
+    from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, get_provider_class
+
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
     is_endpoint = provider_name == "endpoint"
@@ -915,10 +1038,11 @@ def cmd_batch(
             )
             return 2
         try:
-            cfg = load_model_config(config_ref)
+            cfg, config_source = config_module.load_model_config_with_source(config_ref)
         except (FileNotFoundError, ValueError) as exc:
             print(f"[batch] ERROR: {exc}", file=sys.stderr)
             return 2
+        _print_config_source("batch", config_source)
         saved_overrides = (
             record.get("vllm_overrides")
             if isinstance(record.get("vllm_overrides"), Mapping)
@@ -926,7 +1050,11 @@ def cmd_batch(
         )
         merged_overrides = {**(saved_overrides or {}), **cli_overrides}
         if merged_overrides:
-            cfg = apply_vllm_overrides(cfg, merged_overrides)
+            try:
+                cfg = apply_vllm_overrides(cfg, merged_overrides)
+            except ValueError as exc:
+                print(f"[batch] ERROR: {exc}", file=sys.stderr)
+                return 2
 
         openai_base_url = str(record["openai_base_url"])
         api_key = record.get("api_key")
@@ -977,6 +1105,7 @@ def cmd_batch(
             provider=record_provider,
             endpoint_url=_safe_url_for_output(openai_base_url),
             served_model_name=_served_model_name_from_config(cfg),
+            config_source=_config_source_payload(config_source),
         )
         print(
             f"[batch] Reused pod {record['instance_id']} (left running).",
@@ -985,6 +1114,7 @@ def cmd_batch(
         return exit_code
 
     # 3. On-demand mode: provision, wait for readiness, run pool, guarantee Terminate
+    config_source: config_module.ModelConfigSource | None = None
     if is_endpoint:
         from commandinfer.providers.endpoint import resolve_endpoint_settings
 
@@ -992,6 +1122,13 @@ def cmd_batch(
         cfg = settings.config
         config_ref = settings.model_config or settings.served_model_name
         vllm_overrides: dict[str, int] = {}
+        if settings.model_config:
+            try:
+                _, config_source = config_module.load_model_config_with_source(
+                    settings.model_config
+                )
+            except (FileNotFoundError, ValueError):
+                config_source = None
         rejection = _reject_inference_key("batch", settings.api_key)
     else:
         config_ref = _default_model_config(provider_cls) if args.config is None else args.config
@@ -1000,11 +1137,14 @@ def cmd_batch(
             return 2
         vllm_overrides = _extract_vllm_overrides(args)
         try:
-            cfg = apply_vllm_overrides(load_model_config(config_ref), vllm_overrides)
+            cfg, config_source = config_module.load_model_config_with_source(config_ref)
+            cfg = apply_vllm_overrides(cfg, vllm_overrides)
         except (FileNotFoundError, ValueError) as exc:
             print(f"[batch] ERROR: {exc}", file=sys.stderr)
             return 2
         rejection = _reject_inference_key("batch", _resolve_new_inference_key(args, cfg))
+    if config_source is not None:
+        _print_config_source("batch", config_source)
     if rejection is not None:
         return rejection
 
@@ -1017,6 +1157,16 @@ def cmd_batch(
         else int(runtime_cfg.get("startup_timeout_seconds", 240))
     )
     concurrency = _resolve_batch_concurrency(args, provider_cls)
+    if not is_endpoint:
+        rate_error = _preflight_hourly_rates(
+            "batch",
+            provider_cls,
+            _candidate_gpu_types(gpu_type, hardware_cfg),
+            str(cloud_type or "SECURE"),
+            budget_usd=args.max_budget_usd,
+        )
+        if rate_error is not None:
+            return rate_error
 
     try:
         effective_max_runtime = batch.compute_effective_max_runtime(
@@ -1025,20 +1175,27 @@ def cmd_batch(
             gpu_type=gpu_type,
             cloud_type=str(cloud_type or "SECURE"),
             provider=provider_cls,
+            fallback_gpu_types=_candidate_gpu_types(gpu_type, hardware_cfg)[1:],
         )
-    except batch.BatchConfigError as exc:
+    except (batch.BatchConfigError, ValueError) as exc:
         print(f"[batch] ERROR: {exc}", file=sys.stderr)
         return 2
 
+    provider_common: dict[str, Any] = {
+        "max_runtime_seconds": effective_max_runtime,
+        "idle_timeout_seconds": args.idle_timeout,
+        "vllm_api_key": args.vllm_api_key,
+        "terminate_on_exit": True,
+    }
+    if provider_name == DEFAULT_PROVIDER_NAME:
+        provider_common["max_budget_usd"] = args.max_budget_usd
+        provider_common["requested_max_runtime_seconds"] = args.max_runtime
     provider = _create_provider(
         provider_cls,
         args,
         "batch",
         provider_factory,
-        max_runtime_seconds=effective_max_runtime,
-        idle_timeout_seconds=args.idle_timeout,
-        vllm_api_key=args.vllm_api_key,
-        terminate_on_exit=True,
+        **provider_common,
     )
     rejection = _reject_invalid_provider_capabilities("batch", provider)
     if rejection is not None:
@@ -1115,6 +1272,9 @@ def cmd_batch(
                 provider=provider_name,
                 endpoint_url=_safe_url_for_output(instance.openai_base_url),
                 served_model_name=_served_model_name_from_config(cfg),
+                config_source=(
+                    _config_source_payload(config_source) if config_source is not None else None
+                ),
             )
             if _provider_is_unmanaged(provider):
                 print(
@@ -1139,6 +1299,13 @@ def cmd_up(
     args: argparse.Namespace,
     provider_factory: Callable[..., Any] | None,
 ) -> int:
+    from commandinfer.providers.base import apply_vllm_overrides
+    from commandinfer.providers.registry import (
+        DEFAULT_PROVIDER_NAME,
+        UnknownProviderError,
+        get_provider_class,
+    )
+
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
     config_ref = _default_model_config(provider_cls) if args.config is None else args.config
@@ -1146,7 +1313,13 @@ def cmd_up(
         print("[up] ERROR: No model config is available; pass --config.", file=sys.stderr)
         return 2
     vllm_overrides = _extract_vllm_overrides(args)
-    cfg = apply_vllm_overrides(load_model_config(config_ref), vllm_overrides)
+    try:
+        cfg, config_source = config_module.load_model_config_with_source(config_ref)
+        cfg = apply_vllm_overrides(cfg, vllm_overrides)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[up] ERROR: {exc}", file=sys.stderr)
+        return 2
+    _print_config_source("up", config_source)
     rejection = _reject_inference_key("up", _resolve_new_inference_key(args, cfg))
     if rejection is not None:
         return rejection
@@ -1159,6 +1332,15 @@ def cmd_up(
         if args.timeout is not None
         else int(runtime_cfg.get("startup_timeout_seconds", 240))
     )
+    rate_error = _preflight_hourly_rates(
+        "up",
+        provider_cls,
+        _candidate_gpu_types(gpu_type, hardware_cfg),
+        str(getattr(args, "cloud_type", "SECURE") or "SECURE"),
+        budget_usd=None,
+    )
+    if rate_error is not None:
+        return rate_error
 
     provider = _create_provider(
         provider_cls,
@@ -1182,9 +1364,15 @@ def cmd_up(
         provision_kwargs["vllm_overrides"] = vllm_overrides
 
     instance = provider.provision(**provision_kwargs)
+    rate_known = (
+        bool(instance.metadata.get("hourly_rate_known", True))
+        if isinstance(instance.metadata, Mapping)
+        else True
+    )
+    rate_label = f"${instance.hourly_cost_usd:.2f}/hr" if rate_known else "unknown/hr"
     print(
         f"[up] Provisioned pod {instance.instance_id} "
-        f"(gpu={instance.gpu_type}, rate=${instance.hourly_cost_usd:.2f}/hr). "
+        f"(gpu={instance.gpu_type}, rate={rate_label}). "
         f"Waiting up to {timeout}s for /v1/models..."
     )
 
@@ -1256,7 +1444,7 @@ def cmd_up(
     print(f"[ready] openai_base_url: {instance.openai_base_url}")
     if instance.api_key:
         print(f"[ready] api_key        : {instance.api_key}")
-    print(f"[ready] gpu_type       : {instance.gpu_type} (${instance.hourly_cost_usd:.2f}/hr)")
+    print(f"[ready] gpu_type       : {instance.gpu_type} ({rate_label})")
     print(f"[ready] terminate cmd  : commandinfer down {instance.instance_id}")
     return 0
 
@@ -1266,6 +1454,8 @@ def _record_provider_plans(
     state: Mapping[str, Mapping[str, Any]],
     args: argparse.Namespace,
 ) -> list[tuple[str, dict[str, Any], str, Any]]:
+    from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, get_provider_class
+
     fallback_provider = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     plans: list[tuple[str, dict[str, Any], str, Any]] = []
     for pod_id in target_ids:
@@ -1280,6 +1470,8 @@ def cmd_status(
     args: argparse.Namespace,
     provider_factory: Callable[..., Any] | None,
 ) -> int:
+    from commandinfer.providers.base import ProviderError
+
     state_file = Path(args.state_file)
     state = load_state(state_file)
 
@@ -1370,6 +1562,63 @@ def cmd_down(
     return 0
 
 
+def _cmd_config_list() -> int:
+    errors: list[str] = []
+    for entry in config_module.list_model_config_entries():
+        override = "yes" if entry.overrides_bundled else "no"
+        print(
+            f"{entry.name} | source={entry.kind} | "
+            f"path={config_module.display_path(entry.path)} | override={override}"
+        )
+        try:
+            config_module.load_model_config_with_source(entry.name)
+        except (FileNotFoundError, ValueError) as exc:
+            errors.append(str(exc))
+    try:
+        config_module.load_rate_overrides()
+    except (FileNotFoundError, ValueError) as exc:
+        errors.append(str(exc))
+    for message in errors:
+        print(f"[config] ERROR: {message}", file=sys.stderr)
+    return 2 if errors else 0
+
+
+def _cmd_config_show(name: str) -> int:
+    import yaml
+
+    try:
+        cfg, source = config_module.load_model_config_with_source(name)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[config] ERROR: {exc}", file=sys.stderr)
+        return 2
+    override = "yes" if source.overrides_bundled else "no"
+    print(
+        f"source={source.kind} path={config_module.display_path(source.path)} override={override}"
+    )
+    redacted = config_module.redact_config_for_display(cfg)
+    print(yaml.safe_dump(redacted, sort_keys=False, allow_unicode=True).rstrip())
+    return 0
+
+
+def cmd_config(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="commandinfer config",
+        description="Show model configuration sources and normalized content.",
+    )
+    subparsers = parser.add_subparsers(dest="config_command", required=True)
+    subparsers.add_parser(
+        "list", help="List bundled and user model configs with their effective source."
+    )
+    show_parser = subparsers.add_parser(
+        "show", help="Show a model config's source and normalized content."
+    )
+    show_parser.add_argument("name", help="Model config name or YAML path.")
+    args = parser.parse_args(list(argv))
+    if args.config_command == "list":
+        return _cmd_config_list()
+    return _cmd_config_show(args.name)
+
+
 def _validate_bench_prefix(prefix: Sequence[str]) -> None:
     if not prefix:
         return
@@ -1416,10 +1665,15 @@ def _add_provider_arguments(
 
 
 def build_parser(
-    provider_name: str = DEFAULT_PROVIDER_NAME,
+    provider_name: str | None = None,
     *,
     provider_default: Any = _UNSET,
 ) -> argparse.ArgumentParser:
+    from commandinfer import batch
+    from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, available_providers
+
+    if provider_name is None:
+        provider_name = DEFAULT_PROVIDER_NAME
     provider_key, provider_cls = _resolve_provider(provider_name)
     default_provider_value = provider_key if provider_default is _UNSET else provider_default
     parser = argparse.ArgumentParser(
@@ -1778,6 +2032,16 @@ def build_parser(
         help="Arguments forwarded to commandinfer.benchmarks.eval_throughput.",
     )
 
+    config_parser = subparsers.add_parser(
+        "config",
+        help="List or show model configuration sources and normalized content.",
+    )
+    config_parser.add_argument(
+        "config_args",
+        nargs=argparse.REMAINDER,
+        help="Config subcommand arguments (list or show <name>).",
+    )
+
     return parser
 
 
@@ -1788,9 +2052,13 @@ def main(
 ) -> int:
     argv_list = list(sys.argv[1:] if argv is None else argv)
     subcommand, subcommand_index = _locate_command(argv_list)
+    if subcommand == "config":
+        return cmd_config(argv_list[subcommand_index + 1 :])
     if subcommand == "bench":
         _validate_bench_prefix(argv_list[:subcommand_index])
         return cmd_bench(argparse.Namespace(bench_args=argv_list[subcommand_index + 1 :]))
+
+    from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, UnknownProviderError
 
     explicit_provider: str | None = None
     provider_error: str | None = None

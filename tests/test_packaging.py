@@ -217,6 +217,7 @@ def test_wheel_contents(wheel_path: Path) -> None:
     for required in (
         "commandinfer/__init__.py",
         "commandinfer/cli.py",
+        "commandinfer/config.py",
         "commandinfer/batch.py",
         "commandinfer/vllm_proxy.py",
         "commandinfer/download_models.py",

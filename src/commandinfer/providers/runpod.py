@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from commandinfer import DEFAULT_USER_AGENT
+from commandinfer.config import load_rate_overrides
 from commandinfer.providers.base import (
     AuthenticationError,
     ComputeProvider,
@@ -31,6 +32,7 @@ from commandinfer.providers.base import (
     TerminationError,
     apply_vllm_overrides,
     build_vllm_args,
+    cap_max_runtime_for_budget,
     load_model_config,
     normalize_openai_base_url,
 )
@@ -146,6 +148,38 @@ def get_default_hourly_rate(gpu_type: str, cloud_type: str = "SECURE") -> float:
     if tier == "COMMUNITY" and resolved in DEFAULT_COMMUNITY_HOURLY_RATES_USD:
         return DEFAULT_COMMUNITY_HOURLY_RATES_USD[resolved]
     return DEFAULT_HOURLY_RATES_USD.get(resolved, 0.0)
+
+
+def _rate_tier(cloud_type: str) -> str:
+    return str(cloud_type or "SECURE").strip().upper()
+
+
+def load_runpod_rate_overrides() -> dict[str, dict[str, float]]:
+    """Return validated runpod rate overrides keyed by cloud tier and resolved GPU."""
+    return load_rate_overrides(gpu_normalizer=resolve_gpu_type_id).get("runpod", {})
+
+
+def _resolved_hourly_rate(
+    gpu_type: str,
+    cloud_type: str,
+    overrides: Mapping[str, Mapping[str, float]] | None = None,
+) -> float | None:
+    resolved = resolve_gpu_type_id(gpu_type)
+    tier = _rate_tier(cloud_type)
+    if overrides is None:
+        overrides = load_runpod_rate_overrides()
+    tier_rates = overrides.get(tier) or {}
+    if resolved in tier_rates:
+        return float(tier_rates[resolved])
+    default_rate = get_default_hourly_rate(resolved, tier)
+    if default_rate > 0:
+        return default_rate
+    return None
+
+
+def get_effective_hourly_rate(gpu_type: str, cloud_type: str = "SECURE") -> float | None:
+    """Resolve rates.yaml override, then the built-in default table, else ``None``."""
+    return _resolved_hourly_rate(gpu_type, cloud_type)
 
 
 def build_proxy_url(pod_id: str, port: int = 8000) -> str:
@@ -266,8 +300,9 @@ class RunPodProvider(ComputeProvider):
 
     @classmethod
     def hourly_rate(cls, gpu_type: str, **options: Any) -> float:
-        """Return the default RunPod hourly USD rate for a GPU type and cloud tier."""
-        return get_default_hourly_rate(gpu_type, str(options.get("cloud_type") or "SECURE"))
+        """Return the RunPod hourly USD rate for a GPU type and cloud tier."""
+        rate = get_effective_hourly_rate(gpu_type, str(options.get("cloud_type") or "SECURE"))
+        return rate if rate is not None else 0.0
 
     def __init__(
         self,
@@ -277,6 +312,8 @@ class RunPodProvider(ComputeProvider):
         auto_generate_vllm_api_key: bool = True,
         cloud_type: str = "SECURE",
         max_runtime_seconds: float | None = 3600.0,
+        max_budget_usd: float | None = None,
+        requested_max_runtime_seconds: float | None = None,
         idle_timeout_seconds: float | None = None,
         poll_interval: float = 5.0,
         terminate_on_exit: bool = True,
@@ -301,6 +338,8 @@ class RunPodProvider(ComputeProvider):
         self._auto_generate_vllm_api_key = auto_generate_vllm_api_key
         self._cloud_type = cloud_type
         self._max_runtime_seconds = max_runtime_seconds
+        self._max_budget_usd = max_budget_usd
+        self._requested_max_runtime_seconds = requested_max_runtime_seconds
         self._idle_timeout_seconds = idle_timeout_seconds
         self._poll_interval = poll_interval
         self._api_url = api_url
@@ -441,6 +480,29 @@ class RunPodProvider(ComputeProvider):
             if resolved not in candidate_gpus:
                 candidate_gpus.append(resolved)
 
+        tier = _rate_tier(self._cloud_type)
+        rate_overrides = load_runpod_rate_overrides()
+        candidate_caps: dict[str, int] | None = None
+        if self._max_budget_usd is not None and self._max_budget_usd > 0:
+            base_max_runtime = (
+                self._requested_max_runtime_seconds
+                if self._requested_max_runtime_seconds is not None
+                else self._max_runtime_seconds
+            )
+            candidate_caps = {}
+            for gpu_type_id in candidate_gpus:
+                rate = _resolved_hourly_rate(gpu_type_id, tier, rate_overrides)
+                if rate is None:
+                    raise ProviderConfigError(
+                        f"Hourly rate (hourly_rate) for GPU {gpu_type_id!r} is unknown; add it "
+                        f"to rates.yaml for {tier}. Cannot enforce --max-budget-usd."
+                    )
+                candidate_caps[gpu_type_id] = cap_max_runtime_for_budget(
+                    base_max_runtime,
+                    max_budget_usd=self._max_budget_usd,
+                    hourly_rate=rate,
+                )
+
         port = int(runtime_cfg.get("port", 8000))
         image_name = str(runtime_cfg.get("image", "ghcr.io/kewton/commandinfer-vllm:latest"))
         container_disk_gb = int(hardware_cfg.get("container_disk_gb", 20))
@@ -451,8 +513,6 @@ class RunPodProvider(ComputeProvider):
         docker_args = shlex.join(vllm_args)
 
         env_map: dict[str, str] = {str(k): str(v) for k, v in (config.get("env") or {}).items()}
-        if self._max_runtime_seconds is not None and self._max_runtime_seconds > 0:
-            env_map.setdefault("MAX_RUNTIME_SECONDS", str(int(self._max_runtime_seconds)))
         hf_token = os.environ.get("HF_TOKEN")
         if hf_token:
             env_map.setdefault("HF_TOKEN", hf_token)
@@ -470,6 +530,30 @@ class RunPodProvider(ComputeProvider):
         errors: list[str] = []
 
         for gpu_type_id in candidate_gpus:
+            candidate_max_runtime = (
+                candidate_caps[gpu_type_id]
+                if candidate_caps is not None
+                else self._max_runtime_seconds
+            )
+            candidate_env_map = dict(env_map)
+            if candidate_max_runtime is not None and candidate_max_runtime > 0:
+                if candidate_caps is not None and "MAX_RUNTIME_SECONDS" in candidate_env_map:
+                    existing_raw = candidate_env_map["MAX_RUNTIME_SECONDS"]
+                    try:
+                        existing_value = int(float(existing_raw))
+                    except (TypeError, ValueError):
+                        existing_value = None
+                    if existing_value is not None and existing_value > 0:
+                        candidate_env_map["MAX_RUNTIME_SECONDS"] = str(
+                            min(existing_value, int(candidate_max_runtime))
+                        )
+                    else:
+                        candidate_env_map["MAX_RUNTIME_SECONDS"] = str(int(candidate_max_runtime))
+                else:
+                    candidate_env_map.setdefault(
+                        "MAX_RUNTIME_SECONDS", str(int(candidate_max_runtime))
+                    )
+
             pod_input: dict[str, Any] = {
                 "cloudType": self._cloud_type,
                 "gpuCount": 1,
@@ -480,7 +564,7 @@ class RunPodProvider(ComputeProvider):
                 "containerDiskInGb": container_disk_gb,
                 "volumeMountPath": volume_mount_path,
                 "dockerArgs": docker_args,
-                "env": [{"key": k, "value": v} for k, v in env_map.items()],
+                "env": [{"key": k, "value": v} for k, v in candidate_env_map.items()],
             }
 
             if volume_id:
@@ -515,10 +599,41 @@ class RunPodProvider(ComputeProvider):
             )
 
         pod_id = str(pod["id"])
-        cost_per_hr = float(
-            pod.get("costPerHr") or get_default_hourly_rate(selected_gpu_type_id, self._cloud_type)
-        )
+        actual_cost: float | None = None
+        if pod.get("costPerHr") is not None:
+            try:
+                parsed_cost = float(pod["costPerHr"])
+            except (TypeError, ValueError):
+                parsed_cost = 0.0
+            if parsed_cost > 0:
+                actual_cost = parsed_cost
+
+        override_rate = (rate_overrides.get(tier) or {}).get(selected_gpu_type_id)
+        if override_rate is not None:
+            if actual_cost is not None and actual_cost > override_rate:
+                self._warn_actual_rate_higher(
+                    selected_gpu_type_id, actual_cost, override_rate, tier
+                )
+            cost_per_hr = float(override_rate)
+            rate_source = "rates"
+        elif actual_cost is not None:
+            cost_per_hr = actual_cost
+            rate_source = "runpod"
+        else:
+            default_rate = get_default_hourly_rate(selected_gpu_type_id, self._cloud_type)
+            if default_rate > 0:
+                cost_per_hr = float(default_rate)
+                rate_source = "default"
+            else:
+                cost_per_hr = 0.0
+                rate_source = "unknown"
+
         endpoint_url = build_proxy_url(pod_id, port=port)
+        selected_max_runtime = (
+            candidate_caps[selected_gpu_type_id]
+            if candidate_caps is not None
+            else self._max_runtime_seconds
+        )
 
         instance = InstanceInfo(
             instance_id=pod_id,
@@ -537,6 +652,9 @@ class RunPodProvider(ComputeProvider):
                 "health_check_path": str(runtime_cfg.get("health_check_path", "/v1/models")),
                 "volume_mount_path": volume_mount_path,
                 "image": image_name,
+                "hourly_rate_source": rate_source,
+                "hourly_rate_known": rate_source != "unknown",
+                "cloud_type": tier,
                 **(
                     {"vllm_overrides": {k: v for k, v in vllm_overrides.items() if v is not None}}
                     if vllm_overrides and any(v is not None for v in vllm_overrides.values())
@@ -547,9 +665,22 @@ class RunPodProvider(ComputeProvider):
 
         with self._lock:
             self._instances[pod_id] = instance
-            self._arm_deadman_timers(pod_id)
+            self._arm_deadman_timers(pod_id, max_runtime_seconds=selected_max_runtime)
 
         return instance
+
+    @staticmethod
+    def _warn_actual_rate_higher(
+        gpu_type: str,
+        actual_rate: float,
+        configured_rate: float,
+        tier: str,
+    ) -> None:
+        print(
+            f"[runpod] WARNING: RunPod reports ${actual_rate:.4f}/hr for {gpu_type} ({tier}), "
+            f"higher than rates.yaml ${configured_rate:.4f}/hr; keeping rates.yaml rate.",
+            file=sys.stderr,
+        )
 
     def wait_until_ready(
         self,
@@ -659,6 +790,12 @@ class RunPodProvider(ComputeProvider):
 
         uptime_seconds: float | None = None
         hourly_rate = instance.hourly_cost_usd if instance else 0.0
+        rate_known = (
+            bool(instance.metadata.get("hourly_rate_known", True))
+            if instance is not None
+            else False
+        )
+        tier = _rate_tier(self._cloud_type)
 
         try:
             data = self._graphql(
@@ -667,10 +804,42 @@ class RunPodProvider(ComputeProvider):
                 retry_on_429=False,
             )
             pod = data.get("pod") or {}
+            remote_cost: float | None = None
             if pod.get("costPerHr") is not None:
-                hourly_rate = float(pod["costPerHr"])
-                if instance is not None:
+                try:
+                    parsed_cost = float(pod["costPerHr"])
+                except (TypeError, ValueError):
+                    parsed_cost = 0.0
+                if parsed_cost > 0:
+                    remote_cost = parsed_cost
+            if instance is not None:
+                overrides = load_runpod_rate_overrides()
+                override_rate = (overrides.get(tier) or {}).get(
+                    resolve_gpu_type_id(instance.gpu_type)
+                )
+                if override_rate is not None:
+                    if (
+                        remote_cost is not None
+                        and remote_cost > override_rate
+                        and not instance.metadata.get("hourly_rate_warning_emitted")
+                    ):
+                        self._warn_actual_rate_higher(
+                            instance.gpu_type, remote_cost, override_rate, tier
+                        )
+                        instance.metadata["hourly_rate_warning_emitted"] = True
+                    hourly_rate = float(override_rate)
+                    rate_known = True
                     instance.hourly_cost_usd = hourly_rate
+                    instance.metadata["hourly_rate_source"] = "rates"
+                    instance.metadata["hourly_rate_known"] = True
+                elif remote_cost is not None:
+                    hourly_rate = remote_cost
+                    rate_known = True
+                    instance.hourly_cost_usd = hourly_rate
+                    instance.metadata["hourly_rate_known"] = True
+            elif remote_cost is not None:
+                hourly_rate = remote_cost
+                rate_known = True
             runtime = pod.get("runtime") or {}
             if runtime.get("uptimeInSeconds") is not None:
                 uptime_seconds = float(runtime["uptimeInSeconds"])
@@ -688,6 +857,12 @@ class RunPodProvider(ComputeProvider):
                 raise ProviderError(f"Unknown RunPod instance: {instance_id}")
             elapsed = (datetime.now(timezone.utc) - instance.created_at).total_seconds()
             uptime_seconds = max(0.0, elapsed)
+
+        if not rate_known:
+            raise ProviderError(
+                f"Hourly rate for RunPod instance {instance_id} is unknown; "
+                "add the GPU to rates.yaml."
+            )
 
         with self._lock:
             self._cost_cache[instance_id] = (time.monotonic(), uptime_seconds, hourly_rate)
@@ -879,10 +1054,18 @@ class RunPodProvider(ComputeProvider):
         if self._owns_client:
             self._client.close()
 
-    def _arm_deadman_timers(self, instance_id: str) -> None:
-        if self._max_runtime_seconds is not None and self._max_runtime_seconds > 0:
+    def _arm_deadman_timers(
+        self,
+        instance_id: str,
+        *,
+        max_runtime_seconds: float | None = None,
+    ) -> None:
+        effective_max_runtime = (
+            self._max_runtime_seconds if max_runtime_seconds is None else max_runtime_seconds
+        )
+        if effective_max_runtime is not None and effective_max_runtime > 0:
             timer = threading.Timer(
-                self._max_runtime_seconds,
+                effective_max_runtime,
                 self._force_terminate,
                 args=(instance_id, "max_runtime_seconds exceeded"),
             )

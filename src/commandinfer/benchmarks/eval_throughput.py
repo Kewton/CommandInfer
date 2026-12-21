@@ -28,7 +28,7 @@ import re
 import statistics
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -684,10 +684,46 @@ def main(argv: Sequence[str] | None = None) -> int:
             config_ref = str(getattr(provider_cls, "default_model_config", None) or "qwen3.8-27b")
         else:
             config_ref = args.config
-        cfg = load_model_config(config_ref)
+        try:
+            cfg = load_model_config(config_ref)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[bench] ERROR: {exc}", file=sys.stderr)
+            return 2
         model_name = args.model or str(
             cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"]
         )
+
+    if not is_endpoint and args.provision:
+        hardware_cfg = cfg.get("hardware") if isinstance(cfg, Mapping) else None
+        hardware_map = hardware_cfg if isinstance(hardware_cfg, Mapping) else {}
+        gpu_candidate = args.gpu or str(hardware_map.get("recommended_gpu", "NVIDIA L40S"))
+        candidates = [gpu_candidate]
+        raw_fallbacks = hardware_map.get("fallback_gpus")
+        if isinstance(raw_fallbacks, (list, tuple)):
+            for fallback in raw_fallbacks:
+                text = str(fallback)
+                if text not in candidates:
+                    candidates.append(text)
+        capabilities = getattr(provider_cls, "capabilities", None)
+        billing = not (capabilities is not None and getattr(capabilities, "billing", True) is False)
+        hourly_rate_fn = getattr(provider_cls, "hourly_rate", None)
+        if (
+            billing
+            and callable(hourly_rate_fn)
+            and "hourly_rate" in getattr(provider_cls, "__dict__", {})
+        ):
+            for candidate in candidates:
+                try:
+                    rate = float(hourly_rate_fn(candidate, cloud_type="SECURE"))
+                except ValueError as exc:
+                    print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                    return 2
+                if rate <= 0:
+                    print(
+                        f"[bench] WARNING: hourly rate for GPU {candidate!r} is unknown; "
+                        "add it to rates.yaml. Will use the provider-reported rate if available.",
+                        file=sys.stderr,
+                    )
 
     shared_prefix = build_shared_prefix(args.prefix_tokens)
     sweep_levels = parse_sweep_levels(args.sweep) if args.sweep else None

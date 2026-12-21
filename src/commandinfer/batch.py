@@ -31,7 +31,7 @@ from typing import Any
 import httpx
 
 from commandinfer import DEFAULT_USER_AGENT
-from commandinfer.providers.base import ComputeProvider
+from commandinfer.providers.base import ComputeProvider, cap_max_runtime_for_budget
 from commandinfer.providers.registry import (
     DEFAULT_PROVIDER_NAME,
     child_secret_env_names,
@@ -495,6 +495,7 @@ def compute_effective_max_runtime(
     gpu_type: str,
     cloud_type: str,
     provider: type[ComputeProvider] | ComputeProvider | str | None = None,
+    fallback_gpu_types: Sequence[str] = (),
 ) -> int | None:
     """Cap container-side MAX_RUNTIME_SECONDS using --max-budget-usd and cloud-tier hourly rate."""
     if max_budget_usd is None or max_budget_usd <= 0:
@@ -506,6 +507,9 @@ def compute_effective_max_runtime(
         rate_source = get_provider_class(provider)
     else:
         rate_source = provider
+    capabilities = getattr(rate_source, "capabilities", None)
+    if capabilities is not None and getattr(capabilities, "billing", True) is False:
+        return max_runtime
     hourly_rate_fn = getattr(rate_source, "hourly_rate", None)
     if not callable(hourly_rate_fn):
         provider_label = getattr(rate_source, "__name__", type(rate_source).__name__)
@@ -513,14 +517,29 @@ def compute_effective_max_runtime(
             f"Provider {provider_label!r} does not define hourly_rate(); "
             "cannot enforce --max-budget-usd MAX_RUNTIME_SECONDS cap."
         )
-    hourly_rate = hourly_rate_fn(gpu_type, cloud_type=cloud_type)
-    if hourly_rate <= 0:
-        return max_runtime
 
-    budget_cap = max(60, int((max_budget_usd / hourly_rate) * 3600) + 300)
-    if max_runtime is None or max_runtime <= 0:
-        return budget_cap
-    return min(max_runtime, budget_cap)
+    def _resolve_rate(candidate: str) -> float:
+        try:
+            rate = float(hourly_rate_fn(candidate, cloud_type=cloud_type))
+        except ValueError as exc:
+            raise BatchConfigError(str(exc)) from exc
+        if rate <= 0:
+            raise BatchConfigError(
+                f"Hourly rate (hourly_rate) for GPU {candidate!r} is unknown; add it to "
+                f"rates.yaml for {cloud_type}. Cannot enforce --max-budget-usd "
+                "MAX_RUNTIME_SECONDS cap."
+            )
+        return rate
+
+    primary_rate = _resolve_rate(gpu_type)
+    for fallback_gpu in fallback_gpu_types:
+        _resolve_rate(str(fallback_gpu))
+
+    return cap_max_runtime_for_budget(
+        max_runtime,
+        max_budget_usd=max_budget_usd,
+        hourly_rate=primary_rate,
+    )
 
 
 def parse_prometheus_metrics(text: str) -> dict[str, float]:
@@ -818,6 +837,7 @@ def run_batch_pool(
     provider: str | None = None,
     endpoint_url: str | None = None,
     served_model_name: str | None = None,
+    config_source: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Execute tasks in a fixed-concurrency worker pool and write artifacts.
 
@@ -1409,6 +1429,7 @@ def run_batch_pool(
         "provider": provider,
         "endpoint_url": endpoint_url,
         "served_model_name": served_model_name,
+        "config_source": dict(config_source) if config_source is not None else None,
         "concurrency": concurrency,
         "docker_concurrency": docker_concurrency,
         "isolate_network": isolate_network,
