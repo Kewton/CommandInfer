@@ -153,11 +153,88 @@ def _locate_command(argv: Sequence[str]) -> tuple[str | None, int]:
     return None, len(argv)
 
 
+def _exec_option_arity() -> dict[str, int]:
+    """Map exec option strings to the number of following argv values they consume."""
+    arity: dict[str, int] = {
+        "--provider": 1,
+        "--config": 1,
+        "--gpu": 1,
+        "--timeout": 1,
+        "--max-runtime": 1,
+        "--max-runtime-seconds": 1,
+        "--idle-timeout": 1,
+        "--vllm-api-key": 1,
+        "--max-model-len": 1,
+        "--max-num-seqs": 1,
+        "--reuse": 0,
+        "--instance-id": 1,
+        "--context-reserve": 1,
+        "-h": 0,
+        "--help": 0,
+    }
+    for name in available_providers():
+        try:
+            provider_cls = get_provider_class(name)
+            adder = getattr(provider_cls, "add_cli_arguments", None)
+            if not callable(adder):
+                continue
+            probe = argparse.ArgumentParser(add_help=False)
+            adder(probe, "exec")
+        except Exception:
+            continue
+        for action in probe._actions:
+            if not action.option_strings:
+                continue
+            nargs = action.nargs
+            if nargs == 0:
+                option_arity = 0
+            elif isinstance(nargs, int):
+                option_arity = nargs
+            else:
+                option_arity = 1
+            for option_string in action.option_strings:
+                arity.setdefault(option_string, option_arity)
+    return arity
+
+
+def _scan_exec_provider_argument(argv: Sequence[str], start: int) -> tuple[str | None, str | None]:
+    """Read exec's own --provider only before the child command or ``--``."""
+    values: list[str] = []
+    option_arity = _exec_option_arity()
+    index = start
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            break
+        if token == "-" or not token.startswith("-"):
+            break
+        if token.startswith("--provider="):
+            values.append(token.split("=", 1)[1])
+            index += 1
+            continue
+        if "=" in token:
+            index += 1
+            continue
+        if token == "--provider":
+            if index + 1 >= len(argv) or argv[index + 1] == "--" or argv[index + 1].startswith("-"):
+                return None, "argument --provider: expected one argument"
+            values.append(argv[index + 1])
+            index += 2
+            continue
+        consumed = option_arity.get(token, 0)
+        index += 1 + max(0, consumed)
+    if len(values) > 1:
+        return None, "--provider must be specified at most once"
+    return (values[0] if values else None), None
+
+
 def _scan_provider_argument(
     argv: Sequence[str], start: int, subcommand: str
 ) -> tuple[str | None, str | None]:
     """Read CommandInfer's own --provider without touching delegated/child argv."""
-    if subcommand not in ("up", "exec", "batch", "status", "down"):
+    if subcommand == "exec":
+        return _scan_exec_provider_argument(argv, start)
+    if subcommand not in ("up", "batch", "status", "down"):
         return None, None
     values: list[str] = []
     index = start
@@ -1292,7 +1369,9 @@ def main(
         print(f"[{subcommand or 'command'}] ERROR: {provider_error}", file=sys.stderr)
         return 2
 
-    requested_provider = explicit_provider or DEFAULT_PROVIDER_NAME
+    requested_provider = (
+        explicit_provider if explicit_provider is not None else DEFAULT_PROVIDER_NAME
+    )
     try:
         provider_key, provider_cls = _resolve_provider(requested_provider)
     except UnknownProviderError as exc:

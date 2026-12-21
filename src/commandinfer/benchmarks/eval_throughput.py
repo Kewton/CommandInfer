@@ -614,7 +614,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if provider_error is not None:
         print(f"[bench] ERROR: {provider_error}", file=sys.stderr)
         return 2
-    requested_provider = explicit_provider or DEFAULT_PROVIDER_NAME
+    requested_provider = (
+        explicit_provider if explicit_provider is not None else DEFAULT_PROVIDER_NAME
+    )
     try:
         provider_key, provider_cls = _resolve_provider(requested_provider)
     except UnknownProviderError as exc:

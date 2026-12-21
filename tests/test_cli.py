@@ -609,6 +609,116 @@ def test_cli_exec_does_not_consume_provider_in_child_argv(tmp_path: Path) -> Non
     assert fake.terminated_ids == ["pod_cli_123"]
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["exec", "--config", "qwen3.8-27b", "/bin/echo", "--provider", "unknown"],
+        [
+            "exec",
+            "--config",
+            "qwen3.8-27b",
+            "--provider",
+            "runpod",
+            "/bin/echo",
+            "--provider",
+            "child",
+        ],
+    ],
+)
+def test_cli_exec_without_separator_keeps_child_provider_args(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    from commandinfer.providers.runpod import RunPodProvider
+
+    captured_cmds: list[list[str]] = []
+    providers: list[Any] = []
+    real_create = cli._create_provider
+
+    def _recording_create(provider_cls, args, subcommand, provider_factory, **common):  # type: ignore[no-untyped-def]
+        providers.append(provider_cls)
+        return real_create(provider_cls, args, subcommand, provider_factory, **common)
+
+    monkeypatch.setattr(cli, "_create_provider", _recording_create)
+    monkeypatch.setattr(
+        cli, "_run_child_process", lambda cmd, env: captured_cmds.append(list(cmd)) or 0
+    )
+    fake = FakeRunPodProvider()
+    rc = cli.main(argv, provider_factory=lambda **_: fake)  # type: ignore[arg-type]
+    assert rc == 0
+    assert providers == [RunPodProvider]
+    assert captured_cmds == [["/bin/echo", "--provider", argv[-1]]]
+    assert fake.terminated_ids == ["pod_cli_123"]
+
+
+def test_cli_exec_without_separator_skips_option_values_before_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        cli, "_run_child_process", lambda cmd, env: captured_cmds.append(list(cmd)) or 0
+    )
+    fake = FakeRunPodProvider()
+    rc = cli.main(
+        [
+            "exec",
+            "--config",
+            "qwen3.8-27b",
+            "--gpu",
+            "NVIDIA L40S",
+            "--volume-id",
+            "tg8ssv0gya",
+            "--cloud-type",
+            "SECURE",
+            "--max-runtime",
+            "1200",
+            "--idle-timeout",
+            "60",
+            "--max-model-len",
+            "8192",
+            "--max-num-seqs",
+            "32",
+            "--context-reserve",
+            "1024",
+            "--vllm-api-key",
+            "test-key",
+            "--provider",
+            "runpod",
+            "/bin/echo",
+            "--provider",
+            "child",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert captured_cmds == [["/bin/echo", "--provider", "child"]]
+    assert fake.terminated_ids == ["pod_cli_123"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["up", "--provider="],
+        ["up", "--provider", ""],
+        ["exec", "--provider=", "/bin/echo"],
+        ["exec", "--provider", "", "/bin/echo"],
+        ["batch", "--provider=", "--tasks", "missing.jsonl"],
+        ["status", "--provider="],
+        ["down", "--provider="],
+    ],
+)
+def test_cli_empty_provider_exits_2_before_provider_creation(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _no_provider(**_kw: Any) -> Any:
+        raise AssertionError("provider must not be created")
+
+    rc = cli.main(argv, provider_factory=_no_provider)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Unknown provider ''" in err
+    assert "runpod" in err
+
+
 def test_cli_provider_equals_syntax_selects_provider(tmp_path: Path) -> None:
     state_file = tmp_path / "instances.json"
     fake = FakeRunPodProvider()

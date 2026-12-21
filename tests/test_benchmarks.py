@@ -177,6 +177,28 @@ def test_eval_throughput_unknown_provider_exits_2_with_candidates(
     assert "runpod" in err
 
 
+@pytest.mark.parametrize("provider_args", [["--provider="], ["--provider", ""]])
+def test_eval_throughput_empty_provider_exits_2(
+    provider_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = eval_throughput.main(provider_args)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Unknown provider ''" in err
+    assert "runpod" in err
+
+
+@pytest.mark.parametrize("provider_args", [["--provider="], ["--provider", ""]])
+def test_cli_bench_empty_provider_exits_2(
+    provider_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = cli.main(["bench", *provider_args])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Unknown provider ''" in err
+    assert "runpod" in err
+
+
 def test_eval_throughput_provision_resolves_registered_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
