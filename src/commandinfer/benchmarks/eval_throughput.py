@@ -315,6 +315,8 @@ async def run_benchmark(
     ignore_eos: bool = False,
     request_timeout_s: float = 300.0,
     http_client: httpx.AsyncClient | None = None,
+    trust_env: bool = True,
+    follow_redirects: bool = False,
 ) -> BenchmarkReport:
     """Run a concurrent OpenAI-compatible chat benchmark and compute KPIs."""
     resolved_prefix = (
@@ -327,7 +329,11 @@ async def run_benchmark(
         headers["Authorization"] = f"Bearer {api_key}"
 
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=request_timeout_s)
+    client = http_client or httpx.AsyncClient(
+        timeout=request_timeout_s,
+        trust_env=trust_env,
+        follow_redirects=follow_redirects,
+    )
 
     try:
         if warmup:
@@ -662,38 +668,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     is_endpoint = provider_key == "endpoint"
     config_ref: str | None = None
-    endpoint_api_key: str | None = None
-    endpoint_base_url: str | None = None
+    endpoint_settings = None
     if is_endpoint:
-        from commandinfer.providers.endpoint import EndpointProvider, resolve_endpoint_settings
+        from commandinfer.providers.endpoint import resolve_endpoint_settings
 
         try:
-            settings = resolve_endpoint_settings(args)
+            endpoint_settings = resolve_endpoint_settings(args)
         except ValueError as exc:
             print(f"[bench] ERROR: {exc}", file=sys.stderr)
             return 2
-        model_name = settings.served_model_name
-        endpoint_api_key = settings.api_key
-        endpoint_base_url = settings.endpoint.base_url
-        endpoint_provider = EndpointProvider(
-            endpoint_url=endpoint_base_url,
-            api_key_env=settings.api_key_env,
-            api_key=settings.api_key,
-            served_model_name=model_name,
-            context_length=settings.context_length,
-        )
-        instance = endpoint_provider.provision(
-            "endpoint", settings.model_config or settings.served_model_name
-        )
-        wait_timeout = min(10.0, float(getattr(args, "request_timeout", 10.0)))
-        try:
-            endpoint_base_url = endpoint_provider.wait_until_ready(
-                instance.instance_id, timeout=wait_timeout
-            )
-        except ProviderError as exc:
-            print(f"[bench] ERROR: {exc}", file=sys.stderr)
-            return 1
-        cfg: dict[str, Any] = settings.config
+        model_name = endpoint_settings.served_model_name
+        cfg: dict[str, Any] = endpoint_settings.config
     else:
         if args.config is None:
             config_ref = str(getattr(provider_cls, "default_model_config", None) or "qwen3.8-27b")
@@ -712,7 +697,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         api_key: str | None,
         hourly_rate: float,
         cold_start_s: float | None,
+        *,
+        http_options: dict[str, Any] | None = None,
     ) -> list[BenchmarkReport]:
+        run_kwargs = dict(http_options or {})
         if sweep_levels:
             reports: list[BenchmarkReport] = []
             for idx, level in enumerate(sweep_levels):
@@ -730,6 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     suffix_tokens=args.suffix_tokens,
                     ignore_eos=args.ignore_eos,
                     request_timeout_s=args.request_timeout,
+                    **run_kwargs,
                 )
                 reports.append(rep)
                 print(
@@ -755,19 +744,49 @@ def main(argv: Sequence[str] | None = None) -> int:
                 suffix_tokens=args.suffix_tokens,
                 ignore_eos=args.ignore_eos,
                 request_timeout_s=args.request_timeout,
+                **run_kwargs,
             )
         ]
 
     if is_endpoint:
-        assert endpoint_base_url is not None
-        reports = asyncio.run(
-            _execute(
-                base_url=endpoint_base_url,
-                api_key=endpoint_api_key,
-                hourly_rate=0.0,
-                cold_start_s=None,
-            )
-        )
+        assert endpoint_settings is not None
+        from_cli_args = getattr(provider_cls, "from_cli_args", None)
+        endpoint_http_options = {
+            "trust_env": not endpoint_settings.endpoint.is_local,
+            "follow_redirects": False,
+        }
+        entered = False
+        try:
+            if callable(from_cli_args):
+                provider = from_cli_args(args, max_runtime_seconds=1800)
+            elif callable(provider_cls):
+                provider = provider_cls(max_runtime_seconds=1800)
+            else:
+                print("[bench] ERROR: Provider cannot be instantiated.", file=sys.stderr)
+                return 2
+            wait_timeout = min(10.0, float(getattr(args, "request_timeout", 10.0)))
+            model_config_ref = endpoint_settings.model_config or endpoint_settings.served_model_name
+            with provider.managed_instance(
+                gpu_type="endpoint",
+                model_config=model_config_ref,
+                volume_id=None,
+                timeout=wait_timeout,
+            ) as instance:
+                entered = True
+                reports = asyncio.run(
+                    _execute(
+                        base_url=instance.openai_base_url,
+                        api_key=instance.api_key,
+                        hourly_rate=0.0,
+                        cold_start_s=None,
+                        http_options=endpoint_http_options,
+                    )
+                )
+        except ProviderError as exc:
+            if not entered:
+                print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                return 1
+            raise
     elif args.provision:
         assert config_ref is not None
         gpu_type = args.gpu or str(cfg.get("hardware", {}).get("recommended_gpu", "NVIDIA L40S"))

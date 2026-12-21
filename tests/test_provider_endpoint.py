@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 import sys
@@ -16,16 +17,19 @@ import httpx
 import pytest
 
 from commandinfer import batch, cli, vllm_proxy
+from commandinfer.benchmarks import eval_throughput
 from commandinfer.providers import runpod
 from commandinfer.providers.base import (
     AuthenticationError,
     InstanceInfo,
     InstanceStatus,
     ProviderCapabilities,
+    ProviderError,
 )
 from commandinfer.providers.endpoint import (
     EndpointProvider,
     endpoint_allows_local_upstream,
+    validate_endpoint_url,
 )
 
 AUTH_FAILURE_MARKER = "SERVER_AUTH_FAILURE_BODY_MARKER"
@@ -41,6 +45,8 @@ class _FakeOpenAIServer:
         chat_status: int = 200,
         metrics_enabled: bool = True,
         redirect_to: str | None = None,
+        chat_redirect_to: str | None = None,
+        metrics_redirect_to: str | None = None,
     ) -> None:
         self.models = list(models)
         self.required_api_key = required_api_key
@@ -48,6 +54,8 @@ class _FakeOpenAIServer:
         self.chat_status = chat_status
         self.metrics_enabled = metrics_enabled
         self.redirect_to = redirect_to
+        self.chat_redirect_to = chat_redirect_to
+        self.metrics_redirect_to = metrics_redirect_to
         self.requests: list[tuple[str, str, dict[str, str]]] = []
         self.models_requests = 0
         self.chat_requests = 0
@@ -123,6 +131,13 @@ class _FakeOpenAIServer:
                     return
                 if self.path == "/metrics":
                     outer.metrics_requests += 1
+                    if outer.metrics_redirect_to is not None:
+                        self._send(
+                            302,
+                            b"",
+                            extra_headers={"Location": outer.metrics_redirect_to},
+                        )
+                        return
                     if outer.metrics_enabled:
                         text = (
                             'vllm:prefix_cache_hits_total{model="test"} 500\n'
@@ -144,6 +159,13 @@ class _FakeOpenAIServer:
                         outer.chat_payloads.append(json.loads(raw.decode("utf-8")))
                     except json.JSONDecodeError:
                         outer.chat_payloads.append({})
+                    if outer.chat_redirect_to is not None:
+                        self._send(
+                            302,
+                            b"",
+                            extra_headers={"Location": outer.chat_redirect_to},
+                        )
+                        return
                     if not self._authorized():
                         self._reject_auth()
                         return
@@ -200,6 +222,89 @@ def server_factory() -> Iterator[Any]:
     yield _make
     for server in created:
         server.stop()
+
+
+class _FakeProxyServer:
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.port = 0
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> _FakeProxyServer:
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+            def _blocked(self, method: str) -> None:
+                outer.requests.append((method, self.path, dict(self.headers)))
+                body = b"proxy blocked"
+                self.send_response(502)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._blocked("GET")
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                self._blocked("POST")
+
+            def do_CONNECT(self) -> None:
+                outer.requests.append(("CONNECT", self.path, dict(self.headers)))
+                self.send_response(502)
+                self.end_headers()
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        httpd.daemon_threads = True
+        self.port = httpd.server_address[1]
+        self._httpd = httpd
+        self._thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._httpd is None:
+            return
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        self._httpd = None
+        self._thread = None
+
+
+@pytest.fixture
+def fake_proxy() -> Iterator[_FakeProxyServer]:
+    proxy = _FakeProxyServer().start()
+    try:
+        yield proxy
+    finally:
+        proxy.stop()
+
+
+def _set_proxy_env(monkeypatch: pytest.MonkeyPatch, proxy_url: str) -> None:
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.setenv(name, proxy_url)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -290,7 +395,7 @@ def _block_httpx(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     yield calls
 
 
-def _fake_managed_provider() -> Any:
+def _fake_managed_provider(*, api_key: str | None = "ci-key") -> Any:
     class _FakeBatchProvider:
         name = "runpod"
         capabilities = ProviderCapabilities(
@@ -313,7 +418,7 @@ def _fake_managed_provider() -> Any:
                 gpu_type=gpu_type,
                 model_config=model_config,
                 hourly_cost_usd=1.0,
-                api_key="ci-key",
+                api_key=api_key,
                 status=InstanceStatus.STARTING,
             )
 
@@ -1987,3 +2092,685 @@ def test_endpoint_cloud_operations_zero_on_failure_and_interrupt_direct_and_isol
             ]
         )
     assert cloud_calls == []
+
+
+def test_endpoint_local_requests_ignore_proxy_env_with_key(
+    fake_proxy: _FakeProxyServer,
+    server_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = server_factory(models=("local-model",), required_api_key="proxy-test-key")
+    monkeypatch.setenv("PROXY_TEST_ENDPOINT_KEY", "proxy-test-key")
+    _set_proxy_env(monkeypatch, fake_proxy.url())
+
+    rc_exec = cli.main(
+        [
+            "exec",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            server.url("/v1"),
+            "--served-model-name",
+            "local-model",
+            "--context-length",
+            "8192",
+            "--endpoint-api-key-env",
+            "PROXY_TEST_ENDPOINT_KEY",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    )
+    assert rc_exec == 0
+    assert server.models_requests == 1
+    assert fake_proxy.requests == []
+    assert all(
+        headers.get("Authorization") == "Bearer proxy-test-key"
+        for _method, _path, headers in server.requests
+    )
+
+    server.requests.clear()
+    real_run_batch_pool = batch.run_batch_pool
+    callback_calls = {"health": 0, "metrics": 0}
+
+    def _wrapped_batch_pool(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs["health_check_fn"]() is True
+        callback_calls["health"] += 1
+        assert kwargs["metrics_fetch_fn"]() is not None
+        callback_calls["metrics"] += 1
+        return real_run_batch_pool(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "run_batch_pool", _wrapped_batch_pool)
+    tasks_file = _write_tasks(
+        tmp_path / "proxy_tasks.jsonl",
+        [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+    )
+    rc_batch = cli.main(
+        [
+            "batch",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            server.url("/v1"),
+            "--served-model-name",
+            "local-model",
+            "--context-length",
+            "8192",
+            "--endpoint-api-key-env",
+            "PROXY_TEST_ENDPOINT_KEY",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_proxy_batch"),
+            "--concurrency",
+            "1",
+        ]
+    )
+    assert rc_batch == 0
+    assert callback_calls == {"health": 1, "metrics": 1}
+    assert server.models_requests >= 2
+    assert server.metrics_requests >= 1
+    assert fake_proxy.requests == []
+    assert all(
+        headers.get("Authorization") == "Bearer proxy-test-key"
+        for _method, _path, headers in server.requests
+    )
+
+    server.requests.clear()
+    rc_bench = cli.main(
+        [
+            "bench",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            server.url("/v1"),
+            "--served-model-name",
+            "local-model",
+            "--endpoint-api-key-env",
+            "PROXY_TEST_ENDPOINT_KEY",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    )
+    assert rc_bench == 0
+    assert server.chat_requests == 1
+    assert fake_proxy.requests == []
+    assert all(
+        headers.get("Authorization") == "Bearer proxy-test-key"
+        for _method, _path, headers in server.requests
+    )
+
+
+def test_endpoint_remote_https_keeps_trust_env_enabled(
+    fake_proxy: _FakeProxyServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_proxy_env(monkeypatch, fake_proxy.url())
+    provider = EndpointProvider(
+        endpoint_url="https://example.invalid/v1",
+        served_model_name="remote-model",
+    )
+    with pytest.raises(ProviderError):
+        provider.wait_until_ready("endpoint", timeout=5)
+    assert any(
+        method == "CONNECT" and "example.invalid:443" in path
+        for method, path, _headers in fake_proxy.requests
+    )
+
+    fake_proxy.requests.clear()
+    assert batch.check_vllm_health("https://example.invalid/v1", timeout=5) is False
+    assert fake_proxy.requests
+
+    fake_proxy.requests.clear()
+    report = asyncio.run(
+        eval_throughput.run_benchmark(
+            base_url="https://example.invalid/v1",
+            model="remote-model",
+            concurrency=1,
+            num_requests=1,
+            warmup=False,
+            request_timeout_s=3.0,
+            trust_env=True,
+            follow_redirects=False,
+        )
+    )
+    assert report.failed == 1
+    assert fake_proxy.requests
+
+
+def test_endpoint_isolate_proxy_uses_empty_key_with_only_openai_api_key_parent(
+    server_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = server_factory(models=("local-model",))
+    monkeypatch.setenv("OPENAI_API_KEY", "parent-openai-key")
+    monkeypatch.delenv("COMMANDINFER_API_KEY", raising=False)
+    started: list[dict[str, Any]] = []
+
+    def _fake_start(**kwargs: Any) -> vllm_proxy.IsolatedProxyHandle:
+        started.append(dict(kwargs))
+        return vllm_proxy.IsolatedProxyHandle(
+            network_name="ci-net-key-check",
+            container_name="ci-proxy-key-check",
+            proxy_alias="ci-vllm-proxy",
+            proxy_url="http://ci-vllm-proxy:8080/v1",
+        )
+
+    def _fake_teardown(_handle: vllm_proxy.IsolatedProxyHandle) -> dict[str, Any]:
+        return {"container_removed": True, "network_removed": True}
+
+    def _fake_cleanup(bid: str, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "batch_id": bid,
+            "swept_container_ids": [],
+            "unstopped_containers": 0,
+            "swept_network_ids": [],
+            "leftover_networks": [],
+            "error": None,
+        }
+
+    monkeypatch.setattr(batch, "start_isolated_proxy", _fake_start)
+    monkeypatch.setattr(batch, "teardown_isolated_proxy", _fake_teardown)
+    monkeypatch.setattr(batch, "cleanup_batch_docker_containers", _fake_cleanup)
+    tasks_file = _write_tasks(
+        tmp_path / "key_tasks.jsonl",
+        [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+    )
+    rc_endpoint = cli.main(
+        [
+            "batch",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            server.url("/v1"),
+            "--served-model-name",
+            "local-model",
+            "--context-length",
+            "8192",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_endpoint_key"),
+            "--isolate-network",
+            "--concurrency",
+            "1",
+        ]
+    )
+    assert rc_endpoint == 0
+    assert len(started) == 1
+    assert started[0]["api_key"] == ""
+
+    started.clear()
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    fake_provider = _fake_managed_provider(api_key=None)
+    rc_runpod = cli.main(
+        [
+            "batch",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_runpod_key"),
+            "--isolate-network",
+            "--concurrency",
+            "1",
+        ],
+        provider_factory=lambda **_: fake_provider,  # type: ignore[arg-type]
+    )
+    assert rc_runpod == 0
+    assert len(started) == 1
+    assert started[0]["api_key"] == "parent-openai-key"
+
+
+def test_endpoint_redirects_are_not_followed_with_key(
+    server_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = server_factory(models=("other-model",))
+    redirect_target = f"http://127.0.0.1:{other.port}/v1/models"
+    monkeypatch.setenv("REDIRECT_ENDPOINT_KEY", "redirect-secret-key")
+
+    wait_server = server_factory(models=("local-model",), redirect_to=redirect_target)
+    provider = EndpointProvider(
+        endpoint_url=wait_server.url("/v1"),
+        api_key_env="REDIRECT_ENDPOINT_KEY",
+        served_model_name="local-model",
+    )
+    with pytest.raises(ProviderError):
+        provider.wait_until_ready("endpoint", timeout=5)
+    assert wait_server.models_requests == 1
+    assert wait_server.requests[0][2].get("Authorization") == "Bearer redirect-secret-key"
+    assert other.requests == []
+
+    health_server = server_factory(models=("local-model",), redirect_to=redirect_target)
+    assert (
+        batch.check_vllm_health(
+            health_server.url("/v1"),
+            "redirect-secret-key",
+            trust_env=False,
+            follow_redirects=False,
+        )
+        is False
+    )
+    assert health_server.models_requests == 1
+    assert health_server.requests[0][2].get("Authorization") == "Bearer redirect-secret-key"
+    assert other.requests == []
+
+    metrics_server = server_factory(
+        models=("local-model",),
+        metrics_redirect_to=f"http://127.0.0.1:{other.port}/metrics",
+    )
+    assert (
+        batch.fetch_vllm_metrics(
+            metrics_server.url("/v1"),
+            "redirect-secret-key",
+            trust_env=False,
+            follow_redirects=False,
+            include_exception_detail=False,
+        )
+        is None
+    )
+    assert metrics_server.metrics_requests == 1
+    assert metrics_server.requests[0][2].get("Authorization") == "Bearer redirect-secret-key"
+    assert other.requests == []
+
+    chat_bench_server = server_factory(
+        models=("local-model",),
+        required_api_key="redirect-secret-key",
+        chat_redirect_to=f"http://127.0.0.1:{other.port}/v1/chat/completions",
+    )
+    rc_chat_redirect = cli.main(
+        [
+            "bench",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            chat_bench_server.url("/v1"),
+            "--served-model-name",
+            "local-model",
+            "--endpoint-api-key-env",
+            "REDIRECT_ENDPOINT_KEY",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    )
+    assert rc_chat_redirect == 1
+    assert chat_bench_server.chat_requests == 1
+    chat_requests = [r for r in chat_bench_server.requests if r[0] == "POST"]
+    assert chat_requests[0][2].get("Authorization") == "Bearer redirect-secret-key"
+    assert other.requests == []
+
+    metrics_bench_server = server_factory(
+        models=("local-model",),
+        required_api_key="redirect-secret-key",
+        metrics_redirect_to=f"http://127.0.0.1:{other.port}/metrics",
+    )
+    rc_metrics_redirect = cli.main(
+        [
+            "bench",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            metrics_bench_server.url("/v1"),
+            "--served-model-name",
+            "local-model",
+            "--endpoint-api-key-env",
+            "REDIRECT_ENDPOINT_KEY",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    )
+    assert rc_metrics_redirect == 0
+    assert metrics_bench_server.metrics_requests >= 1
+    assert other.requests == []
+
+
+def test_endpoint_model_list_sanitizes_control_chars_and_limits(
+    server_factory: Any,
+) -> None:
+    models = (
+        "A" * 150 + "\x01\x7f\x85",
+        "ctrl\x01\x7f\x85name",
+    ) + tuple(f"model-{i}" for i in range(23))
+    server = server_factory(models=models)
+    provider = EndpointProvider(
+        endpoint_url=server.url("/v1"),
+        served_model_name="missing-model",
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        provider.wait_until_ready("endpoint", timeout=5)
+    message = str(exc_info.value)
+    assert "\x01" not in message
+    assert "\x7f" not in message
+    assert "\x85" not in message
+    assert "A" * 100 in message
+    assert "A" * 101 not in message
+    assert "ctrlname" in message
+    assert "model-17" in message
+    assert "model-18" not in message
+    assert "(+5 more)" in message
+
+
+def test_endpoint_url_edge_cases_and_path_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upper = validate_endpoint_url("HTTP://LOCALHOST:8000/v1/")
+    assert upper.base_url == "http://localhost:8000/v1"
+    assert upper.host == "localhost"
+    assert upper.is_local is True
+
+    ipv6 = validate_endpoint_url("http://[::1]:8000")
+    assert ipv6.base_url == "http://[::1]:8000/v1"
+    assert ipv6.host == "::1"
+    assert ipv6.is_local is True
+
+    prefixed = validate_endpoint_url("https://example.invalid/api/v1/")
+    assert prefixed.base_url == "https://example.invalid/api/v1"
+
+    trailing_dot_https = validate_endpoint_url("https://example.invalid.:8443/v1")
+    assert trailing_dot_https.host == "example.invalid."
+    assert trailing_dot_https.is_local is False
+    assert endpoint_allows_local_upstream("http://localhost.:8000/v1") is False
+
+    bad_urls = [
+        "http://127.0.0.1:0/v1",
+        "http://127.0.0.1:65536/v1",
+        "http://127.0.0.1%2e:8000/v1",
+        "https://exa%mple.com/v1",
+        "http://127.0.0.1:8000/v1\n",
+        " http://127.0.0.1:8000/v1",
+        "http://127.0.0.1:8000/v1\x85",
+        "http://127.0.0.1:8000/v\u009f/v1",
+        "http://127.0.0.1:8000/v1;x",
+        "http://127.0.0.1:8000/v1+x",
+        "http://127.0.0.1:8000/v1%2f",
+        "http://127.0.0.1:8000/./v1",
+        "http://127.0.0.1:8000/a/../v1",
+        "http://localhost.:8000/v1",
+        "http://127.0.0.1:8000/a\\b/v1",
+    ]
+    for bad_url in bad_urls:
+        with _block_httpx(monkeypatch) as network_calls:
+            rc = cli.main(
+                [
+                    "exec",
+                    "--provider",
+                    "endpoint",
+                    "--endpoint-url",
+                    bad_url,
+                    "--served-model-name",
+                    "local-model",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "pass",
+                ]
+            )
+        assert rc == 2, bad_url
+        assert network_calls == [], bad_url
+
+
+def test_endpoint_context_budget_clamps_to_zero_when_reserve_exceeds_length(
+    server_factory: Any,
+    tmp_path: Path,
+) -> None:
+    server = server_factory(models=("local-model",))
+    dump = tmp_path / "clamped_budget.json"
+    rc = cli.main(
+        [
+            "exec",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            server.url("/v1"),
+            "--served-model-name",
+            "local-model",
+            "--context-length",
+            "1024",
+            "--context-reserve",
+            "4096",
+            "--",
+            sys.executable,
+            "-c",
+            _env_dump_script(dump),
+        ]
+    )
+    assert rc == 0
+    data = json.loads(dump.read_text(encoding="utf-8"))
+    assert data["budget"] == "0"
+
+
+def test_endpoint_invalid_url_and_ipv6_unreachable_messages_are_sanitized() -> None:
+    class _InvalidURLClient:
+        def get(self, *args: Any, **kwargs: Any) -> Any:
+            raise httpx.InvalidURL("bad URL http://127.0.0.1:8000/v1?token=SECRET")
+
+        def close(self) -> None:
+            return None
+
+    provider = EndpointProvider(
+        endpoint_url="http://127.0.0.1:8000/v1",
+        served_model_name="local-model",
+        http_client=_InvalidURLClient(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        provider.wait_until_ready("endpoint", timeout=5)
+    message = str(exc_info.value)
+    assert "SECRET" not in message
+    assert "http://" not in message
+    assert "invalid URL" in message
+
+    class _ConnectErrorClient:
+        def get(self, *args: Any, **kwargs: Any) -> Any:
+            raise httpx.ConnectError("connect failed")
+
+        def close(self) -> None:
+            return None
+
+    ipv6_provider = EndpointProvider(
+        endpoint_url="http://[::1]:8000/v1",
+        served_model_name="local-model",
+        http_client=_ConnectErrorClient(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(ProviderError) as ipv6_exc:
+        ipv6_provider.wait_until_ready("endpoint", timeout=5)
+    assert "[::1]:8000" in str(ipv6_exc.value)
+
+
+@pytest.mark.parametrize(
+    "bad_url,leaked",
+    [
+        ("http://127.0.0.1:notaport/v1", "notaport"),
+        ("http://127.0.0.1:99999/v1", "99999"),
+        ("http://127.0.0.1:0/v1", "Invalid upstream port: 0"),
+        ("http://127.0.0.1:8000/v1\n", "\n"),
+        ("http://127.0.0.1:8000/v1\x85", "\x85"),
+    ],
+)
+def test_proxy_rejects_invalid_port_and_control_chars_without_raw_values(
+    bad_url: str,
+    leaked: str,
+) -> None:
+    with pytest.raises(ValueError) as parse_exc:
+        vllm_proxy.parse_upstream_url(bad_url, allow_local_http=True)
+    assert leaked not in str(parse_exc.value)
+    with pytest.raises(ValueError) as rewrite_exc:
+        vllm_proxy.rewrite_upstream_for_container(bad_url, allow_local_upstream=True)
+    assert leaked not in str(rewrite_exc.value)
+
+
+def test_endpoint_metrics_exception_detail_is_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _BoomClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("raw failure http://secret-host/path?token=SECRET")
+
+    monkeypatch.setattr(batch.httpx, "Client", _BoomClient)
+    assert (
+        batch.fetch_vllm_metrics(
+            "http://127.0.0.1:8000/v1",
+            include_exception_detail=False,
+        )
+        is None
+    )
+    err = capsys.readouterr().err
+    assert "RuntimeError" in err
+    assert "SECRET" not in err
+    assert "secret-host" not in err
+
+
+def test_safe_url_for_output_handles_invalid_ports_and_ipv6() -> None:
+    assert cli._safe_url_for_output("http://127.0.0.1:bad/path") == ""
+    assert cli._safe_url_for_output("http://[::1]:8000/v1") == "http://[::1]:8000/v1"
+    assert (
+        cli._safe_url_for_output("http://user:pass@127.0.0.1:8000/v1?token=x")
+        == "http://127.0.0.1:8000/v1"
+    )
+
+
+def test_endpoint_bench_validates_sweep_and_uses_from_cli_args_and_managed_instance(
+    server_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    server = server_factory(models=("bench-model",))
+    rc_bad = cli.main(
+        [
+            "bench",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            server.url("/v1"),
+            "--served-model-name",
+            "bench-model",
+            "--sweep",
+            "0,-5",
+        ]
+    )
+    assert rc_bad == 2
+    assert server.requests == []
+    assert "Invalid --sweep" in capsys.readouterr().err
+
+    calls = {"from": 0, "managed": 0}
+    real_from = EndpointProvider.from_cli_args
+
+    def _from(cls: Any, args: Any, **common: Any) -> Any:
+        calls["from"] += 1
+        return real_from(args, **common)
+
+    monkeypatch.setattr(EndpointProvider, "from_cli_args", classmethod(_from))
+    real_managed = EndpointProvider.managed_instance
+
+    @contextmanager
+    def _managed(
+        self: Any,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+        timeout: int = 180,
+        vllm_overrides: dict[str, Any] | None = None,
+    ) -> Iterator[InstanceInfo]:
+        calls["managed"] += 1
+        with real_managed(
+            self, gpu_type, model_config, volume_id, timeout, vllm_overrides
+        ) as instance:
+            yield instance
+
+    monkeypatch.setattr(EndpointProvider, "managed_instance", _managed)
+    rc_ok = cli.main(
+        [
+            "bench",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            server.url("/v1"),
+            "--served-model-name",
+            "bench-model",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+            "--sweep",
+            "1",
+        ]
+    )
+    assert rc_ok == 0
+    assert calls == {"from": 1, "managed": 1}
+
+
+def test_endpoint_bench_body_provider_error_is_not_remapped(
+    server_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = server_factory(models=("bench-model",))
+
+    async def _boom(**kwargs: Any) -> Any:
+        raise ProviderError("body failure")
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _boom)
+    with pytest.raises(ProviderError, match="body failure"):
+        cli.main(
+            [
+                "bench",
+                "--provider",
+                "endpoint",
+                "--endpoint-url",
+                server.url("/v1"),
+                "--served-model-name",
+                "bench-model",
+                "--concurrency",
+                "1",
+                "--num-requests",
+                "1",
+                "--no-warmup",
+            ]
+        )
+
+
+def test_endpoint_bench_pre_body_provider_error_returns_1(
+    server_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    server = server_factory(models=("bench-model",))
+
+    def _raise(cls: Any, args: Any, **common: Any) -> Any:
+        raise ProviderError("before body")
+
+    monkeypatch.setattr(EndpointProvider, "from_cli_args", classmethod(_raise))
+    rc = cli.main(
+        [
+            "bench",
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            server.url("/v1"),
+            "--served-model-name",
+            "bench-model",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    )
+    assert rc == 1
+    assert "before body" in capsys.readouterr().err
+    assert server.requests == []

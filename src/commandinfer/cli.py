@@ -406,13 +406,14 @@ def _resolve_batch_concurrency(args: argparse.Namespace, provider_cls: Any) -> i
 def _safe_url_for_output(url: str) -> str:
     try:
         parsed = urlsplit(str(url).strip())
+        host = parsed.hostname or ""
+        if not host:
+            return ""
+        port = parsed.port
     except ValueError:
         return ""
-    host = parsed.hostname or ""
-    if not host:
-        return ""
     host_fmt = f"[{host}]" if ":" in host else host
-    netloc = host_fmt if parsed.port is None else f"{host_fmt}:{parsed.port}"
+    netloc = host_fmt if port is None else f"{host_fmt}:{port}"
     path = parsed.path or ""
     return f"{parsed.scheme}://{netloc}{path}"
 
@@ -1066,9 +1067,19 @@ def cmd_batch(
                 extra_secret_envs=extra_secret_envs,
             )
             allow_local_upstream = args.allow_local_upstream
+            endpoint_http_options: dict[str, Any] = {}
+            endpoint_metrics_options: dict[str, Any] = {}
             if is_endpoint:
                 from commandinfer.providers.endpoint import endpoint_allows_local_upstream
 
+                endpoint_http_options = {
+                    "trust_env": not endpoint_allows_local_upstream(instance.openai_base_url),
+                    "follow_redirects": False,
+                }
+                endpoint_metrics_options = {
+                    **endpoint_http_options,
+                    "include_exception_detail": False,
+                }
                 allow_local_upstream = allow_local_upstream or endpoint_allows_local_upstream(
                     instance.openai_base_url
                 )
@@ -1088,10 +1099,10 @@ def cmd_batch(
                 progress_interval=args.progress_interval,
                 cost_fn=lambda: provider.get_cost_estimate(instance.instance_id),
                 health_check_fn=lambda: batch.check_vllm_health(
-                    instance.openai_base_url, instance.api_key
+                    instance.openai_base_url, instance.api_key, **endpoint_http_options
                 ),
                 metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(
-                    instance.openai_base_url, instance.api_key
+                    instance.openai_base_url, instance.api_key, **endpoint_metrics_options
                 ),
                 isolate_network=args.isolate_network,
                 proxy_image=args.proxy_image,
@@ -1105,9 +1116,9 @@ def cmd_batch(
                 endpoint_url=_safe_url_for_output(instance.openai_base_url),
                 served_model_name=_served_model_name_from_config(cfg),
             )
-            if is_endpoint:
+            if _provider_is_unmanaged(provider):
                 print(
-                    "[batch] Endpoint batch finished (external server is not terminated).",
+                    f"[batch] {provider_name} batch finished (external server is not terminated).",
                     file=sys.stderr,
                 )
             else:

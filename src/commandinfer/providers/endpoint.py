@@ -80,30 +80,33 @@ class EndpointSettings:
     config: dict[str, Any]
 
 
-def sanitize_url_for_output(url: str) -> str:
-    """Return ``url`` with any userinfo, query string, and fragment removed."""
-    try:
-        parsed = urlsplit(url.strip())
-    except ValueError:
-        return ""
-    host = parsed.hostname or ""
-    if not host:
-        return ""
+def _is_control_char(ch: str) -> bool:
+    return ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F
+
+
+def _contains_control_or_whitespace(value: str) -> bool:
+    return any(ch.isspace() or _is_control_char(ch) for ch in value)
+
+
+def _format_host_port(host: str, port: int) -> str:
     host_fmt = f"[{host}]" if ":" in host else host
-    netloc = host_fmt if parsed.port is None else f"{host_fmt}:{parsed.port}"
-    path = parsed.path or ""
-    return f"{parsed.scheme}://{netloc}{path}"
+    return f"{host_fmt}:{port}"
+
+
+_PATH_ALLOWED_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~-/"
+)
 
 
 def validate_endpoint_url(raw_url: str | None) -> EndpointURL:
     """Validate ``--endpoint-url`` and normalize its trailing ``/v1``."""
-    if raw_url is None or not isinstance(raw_url, str) or not raw_url.strip():
+    if raw_url is None or not isinstance(raw_url, str) or not raw_url:
         raise ProviderConfigError("--endpoint-url is required for the endpoint provider.")
-    url = raw_url.strip()
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url):
+    if _contains_control_or_whitespace(raw_url):
         raise ProviderConfigError(
             "--endpoint-url contains invalid whitespace or control characters."
         )
+    url = raw_url.strip()
     try:
         parsed = urlsplit(url)
     except ValueError:
@@ -115,12 +118,21 @@ def validate_endpoint_url(raw_url: str | None) -> EndpointURL:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise ProviderConfigError("--endpoint-url is missing a valid hostname.")
-    if any(ch in host for ch in "/\\@?#") or any(ord(ch) < 0x20 for ch in host):
+    if (
+        any(ch in host for ch in "/\\@?#%")
+        or any(_is_control_char(ch) for ch in host)
+        or host.isspace()
+    ):
         raise ProviderConfigError("--endpoint-url is missing a valid hostname.")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ProviderConfigError("--endpoint-url must not embed credentials.")
     if parsed.query or parsed.fragment or "?" in url or "#" in url:
         raise ProviderConfigError("--endpoint-url must not include query parameters or fragments.")
+    raw_path = parsed.path
+    if any(ch not in _PATH_ALLOWED_CHARS for ch in raw_path):
+        raise ProviderConfigError("--endpoint-url path contains disallowed characters.")
+    if any(segment in (".", "..") for segment in raw_path.split("/")):
+        raise ProviderConfigError("--endpoint-url path must not contain . or .. segments.")
     if parsed.netloc.endswith(":"):
         raise ProviderConfigError("--endpoint-url has an invalid port.")
     try:
@@ -139,7 +151,7 @@ def validate_endpoint_url(raw_url: str | None) -> EndpointURL:
             "or host.docker.internal; use https for other hosts."
         )
 
-    path = parsed.path.rstrip("/")
+    path = raw_path.rstrip("/")
     if path.endswith("/v1"):
         path = path[:-3].rstrip("/")
     if path and not path.startswith("/"):
@@ -160,6 +172,8 @@ def validate_endpoint_url(raw_url: str | None) -> EndpointURL:
 
 def endpoint_allows_local_upstream(endpoint_url: str) -> bool:
     """Return True only when the endpoint hostname exactly matches a local host."""
+    if not isinstance(endpoint_url, str) or _contains_control_or_whitespace(endpoint_url):
+        return False
     try:
         parsed = urlsplit(endpoint_url.strip())
     except ValueError:
@@ -169,7 +183,7 @@ def endpoint_allows_local_upstream(endpoint_url: str) -> bool:
 
 
 def _sanitize_display(text: str, max_len: int = MAX_MODEL_ID_DISPLAY_LENGTH) -> str:
-    cleaned = "".join(ch for ch in str(text) if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    cleaned = "".join(ch for ch in str(text) if not _is_control_char(ch))
     if len(cleaned) > max_len:
         return cleaned[:max_len] + "..."
     return cleaned
@@ -312,6 +326,16 @@ def validate_endpoint_cli_args(args: argparse.Namespace, subcommand: str) -> Non
                 "--provision cannot be used with --provider endpoint; "
                 "endpoint connects to an already running server."
             )
+        sweep_raw = getattr(args, "sweep", None)
+        if sweep_raw is not None:
+            if not isinstance(sweep_raw, str):
+                raise ProviderConfigError("Invalid --sweep specification.")
+            try:
+                sweep_levels = [int(part.strip()) for part in sweep_raw.split(",") if part.strip()]
+            except ValueError:
+                raise ProviderConfigError("Invalid --sweep specification.") from None
+            if not sweep_levels or any(level <= 0 for level in sweep_levels):
+                raise ProviderConfigError("Invalid --sweep specification.")
 
     for attr, option, alternative in _SERVING_ONLY_OPTIONS:
         if getattr(args, attr, None) is not None:
@@ -501,10 +525,10 @@ class EndpointProvider(ComputeProvider):
         return f" Start example: {LOCAL_START_HINT.format(port=self._endpoint.port)}"
 
     def _unreachable_message(self, reason: str) -> str:
+        location = _format_host_port(self._endpoint.host, self._endpoint.port)
         return (
-            f"Cannot reach the endpoint server at {self._endpoint.host}:"
-            f"{self._endpoint.port} ({reason}). Make sure the server is running."
-            f"{self._start_hint()}"
+            f"Cannot reach the endpoint server at {location} ({reason}). "
+            f"Make sure the server is running.{self._start_hint()}"
         )
 
     def provision(
@@ -539,7 +563,13 @@ class EndpointProvider(ComputeProvider):
             headers["Authorization"] = f"Bearer {self._api_key}"
         request_timeout = max(0.001, min(float(timeout), self._models_timeout))
         owns_client = self._http_client is None
-        client = self._http_client or httpx.Client(timeout=request_timeout, follow_redirects=False)
+        client_kwargs: dict[str, Any] = {
+            "timeout": request_timeout,
+            "follow_redirects": False,
+        }
+        if self._endpoint.is_local:
+            client_kwargs["trust_env"] = False
+        client = self._http_client or httpx.Client(**client_kwargs)
         try:
             response = client.get(
                 models_url,
@@ -547,6 +577,8 @@ class EndpointProvider(ComputeProvider):
                 timeout=request_timeout,
                 follow_redirects=False,
             )
+        except httpx.InvalidURL:
+            raise ProviderError(self._unreachable_message("invalid URL")) from None
         except httpx.TimeoutException:
             raise HealthCheckTimeoutError(self._unreachable_message("no response")) from None
         except httpx.HTTPError:
