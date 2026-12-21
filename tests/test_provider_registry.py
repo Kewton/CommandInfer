@@ -181,6 +181,13 @@ def test_registry_unknown_provider_error_lists_candidates(bad_name: str) -> None
     assert "runpod" in message
 
 
+def test_registry_unknown_provider_error_quotes_representations_once() -> None:
+    assert str(UnknownProviderError("missing")).startswith("Unknown provider 'missing'.")
+    message = str(UnknownProviderError(None))
+    assert message.startswith("Unknown provider None.")
+    assert "\"'None'\"" not in message
+
+
 def test_cli_cli_and_batch_modules_do_not_import_runpod() -> None:
     root = Path(__file__).resolve().parent.parent
     targets = [

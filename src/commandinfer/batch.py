@@ -501,7 +501,14 @@ def compute_effective_max_runtime(
         rate_source = get_provider_class(provider)
     else:
         rate_source = provider
-    hourly_rate = rate_source.hourly_rate(gpu_type, cloud_type=cloud_type)
+    hourly_rate_fn = getattr(rate_source, "hourly_rate", None)
+    if not callable(hourly_rate_fn):
+        provider_label = getattr(rate_source, "__name__", type(rate_source).__name__)
+        raise BatchConfigError(
+            f"Provider {provider_label!r} does not define hourly_rate(); "
+            "cannot enforce --max-budget-usd MAX_RUNTIME_SECONDS cap."
+        )
+    hourly_rate = hourly_rate_fn(gpu_type, cloud_type=cloud_type)
     if hourly_rate <= 0:
         return max_runtime
 

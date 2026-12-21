@@ -25,9 +25,9 @@ class UnknownProviderError(ProviderError, ValueError):
     def __init__(self, name: Any) -> None:
         self.provider_name = name
         self.available = available_providers()
-        display = name if isinstance(name, str) else repr(name)
+        display = repr(name)
         candidates = ", ".join(self.available)
-        super().__init__(f"Unknown provider {display!r}. Available providers: {candidates}")
+        super().__init__(f"Unknown provider {display}. Available providers: {candidates}")
 
 
 def register_provider(name: str, provider: ProviderEntry) -> None:

@@ -719,6 +719,170 @@ def test_cli_empty_provider_exits_2_before_provider_creation(
     assert "runpod" in err
 
 
+def test_cli_up_terminates_pod_if_state_save_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeRunPodProvider()
+
+    def _boom(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "save_state", _boom)
+    with pytest.raises(OSError, match="disk full"):
+        cli.main(
+            [
+                "--state-file",
+                str(tmp_path / "instances.json"),
+                "up",
+                "--config",
+                "qwen3.8-27b",
+            ],
+            provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+        )
+    assert fake.terminated_ids == ["pod_cli_123"]
+
+
+def test_cli_up_terminates_pod_if_state_load_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeRunPodProvider()
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("state unreadable")
+
+    monkeypatch.setattr(cli, "load_state", _boom)
+    with pytest.raises(OSError, match="state unreadable"):
+        cli.main(
+            [
+                "--state-file",
+                str(tmp_path / "instances.json"),
+                "up",
+                "--config",
+                "qwen3.8-27b",
+            ],
+            provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+        )
+    assert fake.terminated_ids == ["pod_cli_123"]
+
+
+def test_cli_up_terminates_pod_if_collision_lookup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_file = tmp_path / "instances.json"
+    cli.save_state(
+        state_file,
+        {"pod_cli_123": {"instance_id": "pod_cli_123", "provider": "runpod"}},
+    )
+    fake = FakeRunPodProvider()
+
+    def _boom(_record: Any) -> str:
+        raise RuntimeError("corrupt record")
+
+    monkeypatch.setattr(cli, "_record_provider_name", _boom)
+    with pytest.raises(RuntimeError, match="corrupt record"):
+        cli.main(
+            ["--state-file", str(state_file), "up", "--config", "qwen3.8-27b"],
+            provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+        )
+    assert fake.terminated_ids == ["pod_cli_123"]
+
+
+def test_cli_up_status_down_disable_provider_atexit_termination(
+    tmp_path: Path,
+) -> None:
+    state_file = tmp_path / "instances.json"
+    fake = FakeRunPodProvider()
+    captured: list[dict[str, Any]] = []
+
+    def factory(**kwargs: Any) -> FakeRunPodProvider:
+        captured.append(dict(kwargs))
+        return fake
+
+    assert (
+        cli.main(
+            ["--state-file", str(state_file), "up", "--config", "qwen3.8-27b"],
+            provider_factory=factory,  # type: ignore[arg-type]
+        )
+        == 0
+    )
+    assert (
+        cli.main(
+            ["--state-file", str(state_file), "status"],
+            provider_factory=factory,  # type: ignore[arg-type]
+        )
+        == 0
+    )
+    assert (
+        cli.main(
+            ["--state-file", str(state_file), "down"],
+            provider_factory=factory,  # type: ignore[arg-type]
+        )
+        == 0
+    )
+    assert len(captured) == 3
+    assert all(kwargs.get("terminate_on_exit") is False for kwargs in captured)
+
+
+def test_cli_up_from_cli_args_does_not_register_atexit_termination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import httpx
+
+    from commandinfer.providers import runpod as runpod_module
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "test-key")
+    registered: list[Any] = []
+    monkeypatch.setattr(
+        runpod_module.atexit,
+        "register",
+        lambda func, *_args, **_kwargs: registered.append(func),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.runpod.io":
+            body = json.loads(request.content.decode("utf-8"))
+            assert "podFindAndDeployOnDemand" in body["query"]
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "podFindAndDeployOnDemand": {
+                            "id": "pod_up_atexit",
+                            "name": body["variables"]["input"]["name"],
+                            "desiredStatus": "RUNNING",
+                            "costPerHr": 2.69,
+                        }
+                    }
+                },
+            )
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen3.8-27b"}]})
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        runpod_module.httpx,
+        "Client",
+        lambda *_args, **_kwargs: real_client(transport=httpx.MockTransport(handler)),
+    )
+
+    state_file = tmp_path / "instances.json"
+    rc = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "up",
+            "--config",
+            "qwen3.8-27b",
+        ]
+    )
+    assert rc == 0
+    assert registered == []
+    assert "pod_up_atexit" in cli.load_state(state_file)
+
+
 def test_cli_provider_equals_syntax_selects_provider(tmp_path: Path) -> None:
     state_file = tmp_path / "instances.json"
     fake = FakeRunPodProvider()
@@ -733,6 +897,80 @@ def test_cli_provider_equals_syntax_selects_provider(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert cli.load_state(state_file)["pod_cli_123"]["provider"] == "runpod"
+
+
+def test_cli_provider_abbreviation_mismatch_exits_2_without_provider_creation(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def _no_provider(**_kwargs: Any) -> Any:
+        raise AssertionError("provider must not be created")
+
+    rc = cli.main(["up", "--prov", "nonexistent"], provider_factory=_no_provider)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "does not match" in err
+    assert "runpod" in err
+
+
+def test_cli_provider_abbreviation_to_default_still_works(tmp_path: Path) -> None:
+    state_file = tmp_path / "instances.json"
+    fake = FakeRunPodProvider()
+    rc = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "up",
+            "--prov",
+            "runpod",
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert cli.load_state(state_file)["pod_cli_123"]["provider"] == "runpod"
+
+
+def test_cli_global_option_abbreviation_still_runs_batch_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("RUNPOD_VOLUME_ID", raising=False)
+    tasks_file = tmp_path / "tasks.jsonl"
+    tasks_file.write_text(
+        '{"id": "t1", "cmd": ["/bin/true"]}\n',
+        encoding="utf-8",
+    )
+
+    def _no_provider(**_kwargs: Any) -> Any:
+        raise AssertionError("provider must not be created")
+
+    rc = cli.main(
+        [
+            "--state-f",
+            str(tmp_path / "instances.json"),
+            "batch",
+            "--tasks",
+            str(tasks_file),
+            "--cloud",
+            "community",
+            "--volume-id",
+            "vol_123",
+        ],
+        provider_factory=_no_provider,
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "COMMUNITY" in err
+    assert "Network Volume" in err
+
+
+def test_cli_exec_double_dash_after_value_option_is_not_skipped(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["exec", "--config", "--", "--provider", "unknown", "echo", "hi"])
+    assert exc_info.value.code == 2
+    assert "expected one argument" in capsys.readouterr().err
 
 
 def test_cli_accepts_max_runtime_seconds_alias_on_up_and_exec() -> None:

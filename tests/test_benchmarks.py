@@ -177,6 +177,27 @@ def test_eval_throughput_unknown_provider_exits_2_with_candidates(
     assert "runpod" in err
 
 
+def test_eval_throughput_provider_abbreviation_mismatch_exits_2(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = eval_throughput.main(
+        ["--provid", "nonexistent", "--base-url", "https://example.invalid/v1"]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "does not match" in err
+    assert "runpod" in err
+
+
+def test_cli_bench_rejects_unknown_global_option_before_subcommand(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--bogus-flag", "bench", "--help"])
+    assert exc_info.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("provider_args", [["--provider="], ["--provider", ""]])
 def test_eval_throughput_empty_provider_exits_2(
     provider_args: list[str], capsys: pytest.CaptureFixture[str]

@@ -44,6 +44,7 @@ DEFAULT_STATE_FILE = Path(".commandinfer") / "instances.json"
 DEFAULT_CONTEXT_RESERVE = 4096
 REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
 _COMMANDS = ("up", "exec", "batch", "status", "down", "bench")
+_UNSET = object()
 
 
 def _positive_int(value: str) -> int:
@@ -132,18 +133,20 @@ def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
     return record
 
 
+def _matches_long_option(token: str, option: str) -> bool:
+    option_part = token.split("=", 1)[0]
+    return option_part.startswith("--") and len(option_part) > 2 and option.startswith(option_part)
+
+
 def _locate_command(argv: Sequence[str]) -> tuple[str | None, int]:
     index = 0
     while index < len(argv):
         token = argv[index]
-        if token == "--state-file":
-            index += 2
-            continue
-        if token.startswith("--state-file="):
-            index += 1
-            continue
-        if token in ("-h", "--help"):
+        if token in ("-h", "--help") or _matches_long_option(token, "--help"):
             return None, index
+        if _matches_long_option(token, "--state-file"):
+            index += 1 if "=" in token else 2
+            continue
         if token.startswith("-"):
             index += 1
             continue
@@ -222,7 +225,13 @@ def _scan_exec_provider_argument(argv: Sequence[str], start: int) -> tuple[str |
             index += 2
             continue
         consumed = option_arity.get(token, 0)
-        index += 1 + max(0, consumed)
+        if consumed <= 0:
+            index += 1
+            continue
+        end_index = index + 1 + consumed
+        if any(value == "--" for value in argv[index + 1 : end_index]):
+            break
+        index = end_index
     if len(values) > 1:
         return None, "--provider must be specified at most once"
     return (values[0] if values else None), None
@@ -687,13 +696,17 @@ def cmd_batch(
         else int(runtime_cfg.get("startup_timeout_seconds", 240))
     )
 
-    effective_max_runtime = batch.compute_effective_max_runtime(
-        args.max_runtime,
-        max_budget_usd=args.max_budget_usd,
-        gpu_type=gpu_type,
-        cloud_type=str(cloud_type or "SECURE"),
-        provider=provider_cls,
-    )
+    try:
+        effective_max_runtime = batch.compute_effective_max_runtime(
+            args.max_runtime,
+            max_budget_usd=args.max_budget_usd,
+            gpu_type=gpu_type,
+            cloud_type=str(cloud_type or "SECURE"),
+            provider=provider_cls,
+        )
+    except batch.BatchConfigError as exc:
+        print(f"[batch] ERROR: {exc}", file=sys.stderr)
+        return 2
 
     provider = _create_provider(
         provider_cls,
@@ -783,6 +796,7 @@ def cmd_up(
         provider_factory,
         max_runtime_seconds=args.max_runtime,
         vllm_api_key=args.vllm_api_key,
+        terminate_on_exit=False,
     )
 
     provision_kwargs: dict[str, Any] = {
@@ -817,35 +831,49 @@ def cmd_up(
             )
         raise
 
-    state_file = Path(args.state_file)
-    state = load_state(state_file)
-    existing = state.get(instance.instance_id)
-    if existing is not None:
-        try:
-            existing_provider = _record_provider_name(existing)
-        except UnknownProviderError:
-            existing_provider = None
-        if existing_provider != provider_name:
+    try:
+        state_file = Path(args.state_file)
+        state = load_state(state_file)
+        existing = state.get(instance.instance_id)
+        if existing is not None:
             try:
-                provider.terminate(instance.instance_id)
-            except Exception as term_exc:
+                existing_provider = _record_provider_name(existing)
+            except UnknownProviderError:
+                existing_provider = None
+            if existing_provider != provider_name:
+                try:
+                    provider.terminate(instance.instance_id)
+                except Exception as term_exc:
+                    print(
+                        f"[up] WARNING: Failed to terminate {instance.instance_id}: {term_exc}",
+                        file=sys.stderr,
+                    )
                 print(
-                    f"[up] WARNING: Failed to terminate {instance.instance_id}: {term_exc}",
+                    f"[up] ERROR: Instance '{instance.instance_id}' is already tracked for provider "
+                    f"{existing_provider!r}; refusing to overwrite with {provider_name!r}.",
                     file=sys.stderr,
                 )
+                return 2
+
+        record = instance_to_record(instance)
+        record["provider"] = provider_name
+        if vllm_overrides:
+            record["vllm_overrides"] = dict(vllm_overrides)
+        state[instance.instance_id] = record
+        save_state(state_file, state)
+    except BaseException:
+        print(
+            f"[up] Failed to record pod {instance.instance_id}; terminating pod to prevent idle billing...",
+            file=sys.stderr,
+        )
+        try:
+            provider.terminate(instance.instance_id)
+        except Exception as term_exc:
             print(
-                f"[up] ERROR: Instance '{instance.instance_id}' is already tracked for provider "
-                f"{existing_provider!r}; refusing to overwrite with {provider_name!r}.",
+                f"[up] WARNING: Failed to terminate {instance.instance_id}: {term_exc}",
                 file=sys.stderr,
             )
-            return 2
-
-    record = instance_to_record(instance)
-    record["provider"] = provider_name
-    if vllm_overrides:
-        record["vllm_overrides"] = dict(vllm_overrides)
-    state[instance.instance_id] = record
-    save_state(state_file, state)
+        raise
 
     print(f"[ready] instance_id    : {instance.instance_id}")
     print(f"[ready] openai_base_url: {instance.openai_base_url}")
@@ -900,6 +928,7 @@ def cmd_status(
                 provider_factory,
                 max_runtime_seconds=None,
                 vllm_api_key=None,
+                terminate_on_exit=False,
             )
             providers[provider_name] = provider
         try:
@@ -953,6 +982,7 @@ def cmd_down(
                 provider_factory,
                 max_runtime_seconds=None,
                 vllm_api_key=None,
+                terminate_on_exit=False,
             )
             providers[provider_name] = provider
         provider.terminate(pod_id)
@@ -961,6 +991,23 @@ def cmd_down(
 
     save_state(state_file, state)
     return 0
+
+
+def _validate_bench_prefix(prefix: Sequence[str]) -> None:
+    if not prefix:
+        return
+    parser = argparse.ArgumentParser(
+        prog="commandinfer",
+        description="CommandInfer CLI for on-demand cloud GPU inference pods.",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=str(DEFAULT_STATE_FILE),
+        help=f"Path to local tracked instances state file (default: {DEFAULT_STATE_FILE}).",
+    )
+    _args, unknown = parser.parse_known_args(list(prefix))
+    if unknown:
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
@@ -991,8 +1038,13 @@ def _add_provider_arguments(
         adder(parser, subcommand)
 
 
-def build_parser(provider_name: str = DEFAULT_PROVIDER_NAME) -> argparse.ArgumentParser:
+def build_parser(
+    provider_name: str = DEFAULT_PROVIDER_NAME,
+    *,
+    provider_default: Any = _UNSET,
+) -> argparse.ArgumentParser:
     provider_key, provider_cls = _resolve_provider(provider_name)
+    default_provider_value = provider_key if provider_default is _UNSET else provider_default
     parser = argparse.ArgumentParser(
         prog="commandinfer",
         description="CommandInfer CLI for on-demand cloud GPU inference pods.",
@@ -1012,7 +1064,7 @@ def build_parser(provider_name: str = DEFAULT_PROVIDER_NAME) -> argparse.Argumen
     up_parser = subparsers.add_parser(
         "up", help="Provision a GPU pod and wait until /v1/models is ready."
     )
-    up_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    up_parser.add_argument("--provider", default=default_provider_value, help=provider_help)
     _add_provider_arguments(provider_cls, up_parser, "up")
     up_parser.add_argument(
         "--config",
@@ -1060,7 +1112,7 @@ def build_parser(provider_name: str = DEFAULT_PROVIDER_NAME) -> argparse.Argumen
         "exec",
         help="Provision (or reuse) a pod, inject COMMANDINFER_* env vars, run a command, and terminate.",
     )
-    exec_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    exec_parser.add_argument("--provider", default=default_provider_value, help=provider_help)
     _add_provider_arguments(provider_cls, exec_parser, "exec")
     exec_parser.add_argument(
         "--config",
@@ -1136,7 +1188,7 @@ def build_parser(provider_name: str = DEFAULT_PROVIDER_NAME) -> argparse.Argumen
         "batch",
         help="Run a fixed-concurrency worker pool of JSONL tasks with budget/circuit-breaker guards.",
     )
-    batch_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    batch_parser.add_argument("--provider", default=default_provider_value, help=provider_help)
     _add_provider_arguments(provider_cls, batch_parser, "batch")
     batch_parser.add_argument(
         "--tasks",
@@ -1309,7 +1361,7 @@ def build_parser(provider_name: str = DEFAULT_PROVIDER_NAME) -> argparse.Argumen
     status_parser = subparsers.add_parser(
         "status", help="Show tracked instances and estimated cumulative USD cost."
     )
-    status_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    status_parser.add_argument("--provider", default=default_provider_value, help=provider_help)
     _add_provider_arguments(provider_cls, status_parser, "status")
     status_parser.add_argument(
         "instance_id",
@@ -1321,7 +1373,7 @@ def build_parser(provider_name: str = DEFAULT_PROVIDER_NAME) -> argparse.Argumen
     down_parser = subparsers.add_parser(
         "down", help="Permanently terminate a pod (never stops/pauses)."
     )
-    down_parser.add_argument("--provider", default=provider_key, help=provider_help)
+    down_parser.add_argument("--provider", default=default_provider_value, help=provider_help)
     _add_provider_arguments(provider_cls, down_parser, "down")
     down_parser.add_argument(
         "instance_id",
@@ -1357,6 +1409,7 @@ def main(
     argv_list = list(sys.argv[1:] if argv is None else argv)
     subcommand, subcommand_index = _locate_command(argv_list)
     if subcommand == "bench":
+        _validate_bench_prefix(argv_list[:subcommand_index])
         return cmd_bench(argparse.Namespace(bench_args=argv_list[subcommand_index + 1 :]))
 
     explicit_provider: str | None = None
@@ -1378,39 +1431,68 @@ def main(
         print(f"[{subcommand or 'command'}] ERROR: {exc}", file=sys.stderr)
         return 2
 
-    parser = build_parser(provider_key)
+    parser = build_parser(provider_key, provider_default=None)
     args, unknown = parser.parse_known_args(argv_list)
 
     if unknown:
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
 
-    if subcommand in ("up", "exec", "batch", "status", "down"):
-        args.provider = provider_key
-        args.provider_explicit = provider_key if explicit_provider is not None else None
+    command = args.command
+    if subcommand is not None and command != subcommand:
+        print(
+            f"[{command or 'command'}] ERROR: parsed command {command!r} does not match "
+            f"pre-resolved command {subcommand!r}.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if command in ("up", "exec", "batch", "status", "down"):
+        parsed_provider = args.provider
+        if parsed_provider is None:
+            if explicit_provider is not None:
+                print(
+                    f"[{command}] ERROR: --provider could not be resolved consistently.",
+                    file=sys.stderr,
+                )
+                return 2
+            resolved_provider = provider_key
+            provider_explicit = None
+        else:
+            resolved_provider = parsed_provider.strip()
+            if resolved_provider != provider_key:
+                print(
+                    f"[{command}] ERROR: --provider {parsed_provider!r} does not match "
+                    f"the pre-resolved provider {provider_key!r}.",
+                    file=sys.stderr,
+                )
+                return 2
+            provider_explicit = resolved_provider
+        args.provider = resolved_provider
+        args.provider_explicit = provider_explicit
         validator = getattr(provider_cls, "validate_cli_args", None)
         if callable(validator):
             try:
-                validator(args, args.command)
+                validator(args, command)
             except ValueError as exc:
-                print(f"[{args.command}] ERROR: {exc}", file=sys.stderr)
+                print(f"[{command}] ERROR: {exc}", file=sys.stderr)
                 return 2
 
     try:
-        if args.command == "up":
+        if command == "up":
             return cmd_up(args, provider_factory)
-        if args.command == "exec":
+        if command == "exec":
             return cmd_exec(args, provider_factory)
-        if args.command == "batch":
+        if command == "batch":
             return cmd_batch(args, provider_factory)
-        if args.command == "status":
+        if command == "status":
             return cmd_status(args, provider_factory)
-        if args.command == "down":
+        if command == "down":
             return cmd_down(args, provider_factory)
     except UnknownProviderError as exc:
-        print(f"[{args.command}] ERROR: {exc}", file=sys.stderr)
+        print(f"[{command or 'command'}] ERROR: {exc}", file=sys.stderr)
         return 2
 
-    parser.error(f"Unknown command: {args.command}")
+    parser.error(f"Unknown command: {command}")
     return 2
 
 

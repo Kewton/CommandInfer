@@ -500,14 +500,22 @@ def _scan_provider_argument(argv: Sequence[str]) -> tuple[str | None, str | None
     return (values[0] if values else None), None
 
 
-def build_parser(provider_name: str = DEFAULT_PROVIDER_NAME) -> argparse.ArgumentParser:
+_UNSET = object()
+
+
+def build_parser(
+    provider_name: str = DEFAULT_PROVIDER_NAME,
+    *,
+    provider_default: Any = _UNSET,
+) -> argparse.ArgumentParser:
     provider_key, provider_cls = _resolve_provider(provider_name)
+    default_provider_value = provider_key if provider_default is _UNSET else provider_default
     parser = argparse.ArgumentParser(
         description="Run a 20-way concurrency throughput & APC benchmark against vLLM."
     )
     parser.add_argument(
         "--provider",
-        default=provider_key,
+        default=default_provider_value,
         help="Compute provider name for --provision (default: runpod).",
     )
     parser.add_argument(
@@ -623,9 +631,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[bench] ERROR: {exc}", file=sys.stderr)
         return 2
 
-    parser = build_parser(provider_key)
+    parser = build_parser(provider_key, provider_default=None)
     args = parser.parse_args(argv_list)
-    args.provider = provider_key
+    if args.provider is None:
+        if explicit_provider is not None:
+            print(
+                "[bench] ERROR: --provider could not be resolved consistently.",
+                file=sys.stderr,
+            )
+            return 2
+        resolved_provider = provider_key
+    else:
+        resolved_provider = args.provider.strip()
+        if resolved_provider != provider_key:
+            print(
+                f"[bench] ERROR: --provider {args.provider!r} does not match "
+                f"the pre-resolved provider {provider_key!r}.",
+                file=sys.stderr,
+            )
+            return 2
+    args.provider = resolved_provider
 
     validator = getattr(provider_cls, "validate_cli_args", None)
     if callable(validator):
