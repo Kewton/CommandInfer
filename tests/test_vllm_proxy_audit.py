@@ -2967,7 +2967,6 @@ def test_auth_raw_socket_malformed_bodies_are_rejected_and_closed(
             assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 400"), (case_id, raw[:200])
             assert b"connection: close" in raw.lower(), case_id
             assert len(upstream.hits) == 0, case_id
-            assert len(upstream.hits) == 0
         finally:
             _stop_proxy(server)
     finally:
@@ -5365,6 +5364,389 @@ def test_auth_oversized_content_length_digits_returns_413(
             assert attempt["allowed_requests"] == 0
             assert attempt["upstream_error"] == 0
         finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_auth_content_length_leading_zeros_are_normalized(tmp_path: Path) -> None:
+    upstream = MockUpstream()
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            cases = [
+                (b"000000005", b"hello", "hello"),
+                (b"0000000000", b"", ""),
+                (b"0" * 5000 + b"5", b"hello", "hello"),
+            ]
+            for index, (length_value, body, expected_body) in enumerate(cases):
+                request = _raw_post_request(
+                    TOKEN_A,
+                    [b"Content-Length: " + length_value],
+                    body=body,
+                    connection=b"close",
+                )
+                raw = _raw_http_until_close(proxy_port, request)
+                assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200"), raw[:200]
+                assert len(upstream.hits) == index + 1
+                assert upstream.hits[-1]["body"] == expected_body
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_expired_revocation_deadline_before_send_blocks_upstream_without_monitor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream = MockUpstream()
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            revoke_grace_seconds=0.0,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        entered = threading.Event()
+        proceed = threading.Event()
+        original_forward = vllm_proxy.VLLMProxyRequestHandler._forward_request
+
+        def _paused_forward(self_handler: Any, *, body: bytes, is_kev: bool, lease: Any) -> None:
+            entered.set()
+            assert proceed.wait(timeout=3.0)
+            original_forward(
+                self_handler,
+                body=body,
+                is_kev=is_kev,
+                lease=lease,
+            )
+
+        monkeypatch.setattr(
+            vllm_proxy.VLLMProxyRequestHandler,
+            "_forward_request",
+            _paused_forward,
+        )
+        result: dict[str, Any] = {}
+
+        def _request() -> None:
+            try:
+                status, _, _, _ = _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    body=b'{"model":"m"}',
+                    timeout=3.0,
+                )
+                result["status"] = status
+            except Exception as exc:  # noqa: BLE001 - cut connection is expected
+                result["error"] = type(exc).__name__
+
+        thread = threading.Thread(target=_request, daemon=True)
+        try:
+            thread.start()
+            assert entered.wait(timeout=3.0)
+            _write_tokens_atomic(tokens_file, _table_payload(2, {}))
+            server.audit.refresh_table()
+            proceed.set()
+            thread.join(timeout=2.0)
+            assert not thread.is_alive()
+            assert len(upstream.hits) == 0
+            data = vllm_proxy.wait_for_finalized_proxy_stats(
+                stats_dir / "stats.json",
+                token_id="tid-a-0001",
+                expected_generation=2,
+                timeout=2.0,
+                poll_interval=0.01,
+            )
+            assert data is not None
+            attempt = data["attempts"]["tid-a-0001"]
+            assert attempt["allowed_requests"] == 0
+            assert attempt["inference_requests"] == 0
+            assert attempt["upstream_error"] == 0
+            assert attempt["upstream_timeout"] == 0
+            assert attempt["client_disconnect"] == 0
+        finally:
+            proceed.set()
+            thread.join(timeout=2.0)
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_expired_revocation_grace_after_connect_blocks_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream = MockUpstream()
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            revoke_grace_seconds=0.0,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        original_open = vllm_proxy.VLLMProxyRequestHandler._open_upstream
+        revoked = {"done": False}
+
+        def _open_then_revoke(self_handler: Any, *args: Any, **kwargs: Any) -> Any:
+            conn = original_open(self_handler, *args, **kwargs)
+            if not revoked["done"]:
+                revoked["done"] = True
+                _write_tokens_atomic(tokens_file, _table_payload(2, {}))
+                self_handler.server.audit.refresh_table()
+            return conn
+
+        monkeypatch.setattr(
+            vllm_proxy.VLLMProxyRequestHandler,
+            "_open_upstream",
+            _open_then_revoke,
+        )
+        try:
+            with pytest.raises(
+                (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)
+            ):
+                _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    body=b'{"model":"m"}',
+                    timeout=3.0,
+                )
+            assert len(upstream.hits) == 0
+            data = vllm_proxy.wait_for_finalized_proxy_stats(
+                stats_dir / "stats.json",
+                token_id="tid-a-0001",
+                expected_generation=2,
+                timeout=2.0,
+                poll_interval=0.01,
+            )
+            assert data is not None
+            attempt = data["attempts"]["tid-a-0001"]
+            assert attempt["allowed_requests"] == 0
+            assert attempt["inference_requests"] == 0
+            assert attempt["upstream_error"] == 0
+            assert attempt["upstream_timeout"] == 0
+            assert attempt["client_disconnect"] == 0
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_expired_revocation_grace_before_kev_pool_reuse_blocks_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vllm_upstream = MockUpstream()
+    kev_upstream = MockUpstream()
+    kev_upstream.responder = _kev_keepalive_responder
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        vllm_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{vllm_upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        kev_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{kev_upstream.port}",
+            api_key="",
+            timeout=vllm_proxy.DEFAULT_KEV_UPSTREAM_TIMEOUT,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            revoke_grace_seconds=0.0,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{vllm_upstream.port}"],
+            approved_kev_upstream_addrs=[f"127.0.0.1:{kev_upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(vllm_cfg, kev_upstream=kev_cfg, audit=audit)
+        try:
+            assert _send(proxy_port, token=TOKEN_A, method="GET", path="/v1/kev/health")[0] == 200
+            health_state = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["allowed_requests"] == 1 and att["kev_requests"] == 1,
+                timeout=2.0,
+            )
+            assert health_state is not None
+
+            original_register = vllm_proxy._ActiveRequest.register_connect_socket
+            fired = {"done": False}
+
+            def _register_then_revoke(self_lease: Any, sock: Any) -> bool:
+                registered = original_register(self_lease, sock)
+                if registered and not fired["done"]:
+                    fired["done"] = True
+                    _write_tokens_atomic(tokens_file, _table_payload(2, {}))
+                    self_lease.audit.refresh_table()
+                return registered
+
+            monkeypatch.setattr(
+                vllm_proxy._ActiveRequest,
+                "register_connect_socket",
+                _register_then_revoke,
+            )
+            with pytest.raises(
+                (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)
+            ):
+                _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/kev/guard",
+                    body=b"{}",
+                    timeout=3.0,
+                )
+            assert len(kev_upstream.hits) == 1
+            data = vllm_proxy.wait_for_finalized_proxy_stats(
+                stats_dir / "stats.json",
+                token_id="tid-a-0001",
+                expected_generation=2,
+                timeout=2.0,
+                poll_interval=0.01,
+            )
+            assert data is not None
+            attempt = data["attempts"]["tid-a-0001"]
+            assert attempt["allowed_requests"] == 1
+            assert attempt["kev_requests"] == 1
+            assert attempt["inference_requests"] == 0
+            assert attempt["upstream_error"] == 0
+            assert attempt["client_disconnect"] == 0
+        finally:
+            _stop_proxy(server)
+    finally:
+        vllm_upstream.close()
+        kev_upstream.close()
+
+
+def test_revocation_before_grace_deadline_still_sends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream = MockUpstream()
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            revoke_grace_seconds=60.0,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        entered = threading.Event()
+        proceed = threading.Event()
+        original_forward = vllm_proxy.VLLMProxyRequestHandler._forward_request
+
+        def _paused_forward(self_handler: Any, *, body: bytes, is_kev: bool, lease: Any) -> None:
+            entered.set()
+            assert proceed.wait(timeout=3.0)
+            original_forward(
+                self_handler,
+                body=body,
+                is_kev=is_kev,
+                lease=lease,
+            )
+
+        monkeypatch.setattr(
+            vllm_proxy.VLLMProxyRequestHandler,
+            "_forward_request",
+            _paused_forward,
+        )
+        result: dict[str, Any] = {}
+
+        def _request() -> None:
+            try:
+                status, _, _, _ = _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    body=b'{"model":"m"}',
+                    timeout=3.0,
+                )
+                result["status"] = status
+            except Exception as exc:  # noqa: BLE001 - unexpected
+                result["error"] = type(exc).__name__
+
+        thread = threading.Thread(target=_request, daemon=True)
+        try:
+            thread.start()
+            assert entered.wait(timeout=3.0)
+            _write_tokens_atomic(tokens_file, _table_payload(2, {}))
+            server.audit.refresh_table()
+            proceed.set()
+            thread.join(timeout=2.0)
+            assert not thread.is_alive()
+            assert result.get("status") == 200
+            assert len(upstream.hits) == 1
+        finally:
+            proceed.set()
+            thread.join(timeout=2.0)
             _stop_proxy(server)
     finally:
         upstream.close()

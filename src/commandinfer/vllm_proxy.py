@@ -1424,9 +1424,12 @@ class _ActiveRequest:
             return
         self.audit._lease_increment(self, field_name, int(amount))
 
-    def is_active(self) -> bool:
+    def is_cancelled_or_cut(self) -> bool:
         with self._socket_lock:
-            return not self.cancelled and not self._cut_done
+            return self.cancelled or self._cut_done
+
+    def is_active(self) -> bool:
+        return self.audit.lease_is_active(self)
 
     def register_connect_socket(self, sock: socket.socket) -> bool:
         with self._socket_lock:
@@ -1801,6 +1804,22 @@ class ProxyAuditController:
     def is_shutting_down(self) -> bool:
         with self._lock:
             return self._shutting_down
+
+    def lease_is_active(self, lease: _ActiveRequest) -> bool:
+        with self._lock:
+            if lease.is_cancelled_or_cut():
+                return False
+            record = lease.record
+            if (
+                record.revoked
+                and record.revoke_deadline is not None
+                and time.monotonic() >= record.revoke_deadline
+            ):
+                record.cut_done = True
+                lease.cut()
+                self._dirty = True
+                return False
+            return True
 
     def _authenticate_locked(
         self,
@@ -2286,12 +2305,14 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             raw_length = cl_headers[0].strip()
             if not raw_length or not re.fullmatch(r"[0-9]+", raw_length):
                 return None, 400, "invalid content-length"
+            normalized_length = raw_length.lstrip("0") or "0"
             max_length_text = str(max_bytes)
-            if len(raw_length) > len(max_length_text) or (
-                len(raw_length) == len(max_length_text) and raw_length > max_length_text
+            if len(normalized_length) > len(max_length_text) or (
+                len(normalized_length) == len(max_length_text)
+                and normalized_length > max_length_text
             ):
                 return None, 413, "request body too large"
-            length = int(raw_length)
+            length = int(normalized_length)
             if length > max_bytes:
                 return None, 413, "request body too large"
             if length == 0:
