@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 
-from commandinfer import batch, cli
+from commandinfer import batch, cli, vllm_proxy
 from commandinfer.providers import contract, registry
 from commandinfer.providers.base import (
     ComputeProvider,
@@ -25,6 +26,7 @@ from commandinfer.providers.base import (
     TerminationError,
     validate_inference_key_env_name,
     validate_inference_key_value,
+    validate_provider_capabilities,
 )
 from commandinfer.providers.registry import (
     builtin_provider_names,
@@ -52,9 +54,6 @@ class _DummyBackend:
         self.terminate_requests = 0
         self.destructive_operations = 0
 
-    def create(self, instance_id: str) -> None:
-        return None
-
     def terminate(self, instance_id: str) -> None:
         self.terminate_requests += 1
         if self.fail_terminate:
@@ -80,10 +79,6 @@ class _DummyProvider(ComputeProvider):
         secret_env: tuple[str, ...] = ("DUMMY_CLASS_SECRET",),
         instance_secret_env: tuple[str, ...] = ("DUMMY_INSTANCE_SECRET",),
         backend: _DummyBackend | None = None,
-        wait_error: BaseException | None = None,
-        provider_remote_delete: bool = True,
-        raising_second_terminate: bool = False,
-        cost_mode: str = "good",
     ) -> None:
         self.capabilities = ProviderCapabilities(
             billing=billing,
@@ -92,11 +87,6 @@ class _DummyProvider(ComputeProvider):
         )
         self.backend = backend or _DummyBackend()
         self.instance_secret_env = tuple(instance_secret_env)
-        self.wait_error = wait_error
-        self.provider_remote_delete = provider_remote_delete
-        self.raising_second_terminate = raising_second_terminate
-        self.cost_mode = cost_mode
-        self.provider_terminate_calls = 0
         self.provision_calls: list[dict[str, Any]] = []
         self._seq = 0
         self._elapsed = 0.0
@@ -120,7 +110,6 @@ class _DummyProvider(ComputeProvider):
                 "volume_id": volume_id,
             }
         )
-        self.backend.create(instance_id)
         return InstanceInfo(
             instance_id=instance_id,
             endpoint_url=f"https://{instance_id}.invalid",
@@ -134,30 +123,28 @@ class _DummyProvider(ComputeProvider):
         )
 
     def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
-        if self.wait_error is not None:
-            raise self.wait_error
         return f"https://{instance_id}.invalid"
 
     def get_cost_estimate(self, instance_id: str) -> float:
-        if self.cost_mode == "decreasing":
-            if self._elapsed >= 1.0:
-                self._elapsed -= 1.0
-            else:
-                self._elapsed = 2.0
-            return self._elapsed
-        if self.cost_mode == "nonzero_when_free":
-            return 1.25
         if not self.capabilities.billing:
             return 0.0
         self._elapsed += 1.0
         return round(self._elapsed * 1.5, 6)
 
     def terminate(self, instance_id: str) -> None:
-        self.provider_terminate_calls += 1
-        if self.raising_second_terminate and self.provider_terminate_calls >= 2:
-            raise TerminationError("second terminate failed")
-        if self.provider_remote_delete and self.capabilities.managed_lifecycle:
-            self.backend.terminate(instance_id)
+        if not self.capabilities.managed_lifecycle:
+            return None
+        self.backend.terminate(instance_id)
+
+
+class _RecordingDummyProvider(_DummyProvider):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.terminate_calls = 0
+
+    def terminate(self, instance_id: str) -> None:
+        self.terminate_calls += 1
+        self.backend.terminate(instance_id)
 
 
 class _NeverTerminateProvider(_DummyProvider):
@@ -178,6 +165,11 @@ class _NeverTerminateProvider(_DummyProvider):
         instance.endpoint_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
         instance.status = InstanceStatus.READY
         yield instance
+
+
+class _NoMockDeleteProvider(_DummyProvider):
+    def terminate(self, instance_id: str) -> None:
+        return None
 
 
 class _WaitTimeoutNoTerminateProvider(_DummyProvider):
@@ -209,6 +201,42 @@ class _WaitTimeoutNoTerminateProvider(_DummyProvider):
             self.terminate(instance.instance_id)
 
 
+class _NonIdempotentProvider(_DummyProvider):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._terminated = False
+
+    def terminate(self, instance_id: str) -> None:
+        if self._terminated:
+            raise TerminationError("already terminated")
+        self._terminated = True
+        super().terminate(instance_id)
+
+
+class _DecreasingCostProvider(_DummyProvider):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._cost_calls = 0
+
+    def get_cost_estimate(self, instance_id: str) -> float:
+        self._cost_calls += 1
+        return float(max(0, 4 - self._cost_calls))
+
+
+class _ConstantCostProvider(_DummyProvider):
+    def __init__(self, value: float, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._value = value
+
+    def get_cost_estimate(self, instance_id: str) -> float:
+        return self._value
+
+
+class _FreeNonZeroCostProvider(_DummyProvider):
+    def get_cost_estimate(self, instance_id: str) -> float:
+        return 1.25
+
+
 class _SwallowTerminateProvider(_DummyProvider):
     @contextmanager
     def managed_instance(
@@ -235,149 +263,78 @@ class _SwallowTerminateProvider(_DummyProvider):
                 pass
 
 
-class _DummyScenarioRunner:
-    def __init__(self, provider_factory: Any, *, leak_secret_envs: bool = False) -> None:
-        self.provider_factory = provider_factory
-        self.leak_secret_envs = leak_secret_envs
+class _LocalTerminateFailureProvider(_DummyProvider):
+    def terminate(self, instance_id: str) -> None:
+        raise TerminationError("failed locally without contacting the backend")
 
-    def _observation(
+
+class _UnmanagedDestructiveProvider(_DummyProvider):
+    @contextmanager
+    def managed_instance(
         self,
-        provider: _DummyProvider,
-        *,
-        error: BaseException | None = None,
-        cost_estimates: tuple[float, ...] = (),
-        env_snapshots: dict[str, dict[str, str]] | None = None,
-    ) -> contract.ContractObservation:
-        backend = provider.backend
-        return contract.ContractObservation(
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None = None,
+        timeout: int = 180,
+        vllm_overrides: dict[str, Any] | None = None,
+    ):
+        instance = self.provision(
+            gpu_type=gpu_type,
+            model_config=model_config,
+            volume_id=volume_id,
+        )
+        try:
+            instance.endpoint_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
+            instance.status = InstanceStatus.READY
+            yield instance
+        finally:
+            self.backend.terminate(instance.instance_id)
+
+
+class _ReservedSecretProvider(_DummyProvider):
+    def secret_env_names(self) -> tuple[str, ...]:
+        return ("COMMANDINFER_API_KEY",)
+
+
+class _WaitInterruptProvider(_RecordingDummyProvider):
+    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+        raise KeyboardInterrupt()
+
+
+class _FlakyCapabilitiesProvider(_RecordingDummyProvider):
+    def __init__(self) -> None:
+        self._caps: ProviderCapabilities | None = None
+        self._caps_reads = 0
+        super().__init__(billing=False, managed_lifecycle=False)
+
+    @property
+    def capabilities(self) -> ProviderCapabilities:  # type: ignore[override]
+        self._caps_reads += 1
+        if self._caps_reads > 1:
+            raise RuntimeError("capabilities unreadable")
+        assert self._caps is not None
+        return self._caps
+
+    @capabilities.setter
+    def capabilities(self, value: ProviderCapabilities) -> None:
+        self._caps = value
+
+
+def _scenario_harness_factory(provider_cls: Any, **kwargs: Any) -> Any:
+    def factory(scenario: str) -> contract.ScenarioHarness:
+        backend = _DummyBackend(fail_terminate=(scenario == contract.SCENARIO_TERMINATE_FAILURE))
+        provider = provider_cls(backend=backend, **kwargs)
+        return contract.ScenarioHarness(
             provider=provider,
-            provider_terminate_calls=provider.provider_terminate_calls,
-            mock_terminate_calls=backend.terminate_requests,
-            destructive_operations=backend.destructive_operations,
-            error=error,
-            cost_estimates=cost_estimates,
-            env_snapshots=env_snapshots or {},
+            mock_terminate_calls=lambda: backend.terminate_requests,
+            destructive_operations=lambda: backend.destructive_operations,
         )
 
-    def __call__(self, scenario: str) -> contract.ContractObservation:
-        provider = self.provider_factory()
-        if scenario == contract.SCENARIO_BODY_EXCEPTION:
-            error: BaseException | None = None
-            try:
-                with provider.managed_instance("gpu", "qwen3.8-27b", timeout=5):
-                    raise RuntimeError("contract boom")
-            except ProviderConfigError as exc:
-                error = exc
-            except RuntimeError as exc:
-                error = exc
-            return self._observation(provider, error=error)
-
-        if scenario == contract.SCENARIO_BODY_KEYBOARD_INTERRUPT:
-            error = None
-            try:
-                with provider.managed_instance("gpu", "qwen3.8-27b", timeout=5):
-                    raise KeyboardInterrupt()
-            except ProviderConfigError as exc:
-                error = exc
-            except KeyboardInterrupt as exc:
-                error = exc
-            return self._observation(provider, error=error)
-
-        if scenario == contract.SCENARIO_WAIT_INTERRUPT:
-            provider.wait_error = KeyboardInterrupt()
-            error = None
-            try:
-                with provider.managed_instance("gpu", "qwen3.8-27b", timeout=5):
-                    pass
-            except ProviderConfigError as exc:
-                error = exc
-            except KeyboardInterrupt as exc:
-                error = exc
-            return self._observation(provider, error=error)
-
-        if scenario == contract.SCENARIO_WAIT_TIMEOUT:
-            provider.wait_error = HealthCheckTimeoutError("wait timed out")
-            error = None
-            try:
-                with provider.managed_instance("gpu", "qwen3.8-27b", timeout=1):
-                    pass
-            except ProviderConfigError as exc:
-                error = exc
-            except ProviderError as exc:
-                error = exc
-            return self._observation(provider, error=error)
-
-        if scenario == contract.SCENARIO_TERMINATE_IDEMPOTENT:
-            instance = provider.provision("gpu", "qwen3.8-27b")
-            error = None
-            try:
-                provider.terminate(instance.instance_id)
-                provider.terminate(instance.instance_id)
-            except Exception as exc:
-                error = exc
-            return self._observation(provider, error=error)
-
-        if scenario == contract.SCENARIO_TERMINATE_FAILURE:
-            provider.backend.fail_terminate = True
-            error = None
-            try:
-                with provider.managed_instance("gpu", "qwen3.8-27b", timeout=5):
-                    pass
-            except ProviderConfigError as exc:
-                error = exc
-            except ProviderError as exc:
-                error = exc
-            return self._observation(provider, error=error)
-
-        if scenario == contract.SCENARIO_COST_ESTIMATE:
-            instance = provider.provision("gpu", "qwen3.8-27b")
-            error = None
-            estimates: tuple[float, ...] = ()
-            try:
-                estimates = tuple(
-                    float(provider.get_cost_estimate(instance.instance_id)) for _ in range(3)
-                )
-            except Exception as exc:
-                error = exc
-            return self._observation(provider, error=error, cost_estimates=estimates)
-
-        if scenario == contract.SCENARIO_SECRET_ENV:
-            secret_names = tuple(
-                dict.fromkeys(
-                    [
-                        "RUNPOD_API_KEY",
-                        "HF_TOKEN",
-                        *provider.capabilities.secret_env,
-                        *provider.secret_env_names(),
-                    ]
-                )
-            )
-            synthetic = {name: f"synthetic-{name.lower()}-value" for name in secret_names}
-            base_env = {"KEEP_ME": "kept", **synthetic}
-            extra = () if self.leak_secret_envs else provider.secret_env_names()
-            exec_env = cli.build_exec_env(
-                _minimal_config(),
-                openai_base_url="https://dummy.invalid/v1",
-                api_key="ci-contract-key",
-                base_env=base_env,
-                extra_secret_envs=extra,
-            )
-            task_env = batch.build_task_env(
-                base_env,
-                {**synthetic, "KEEP_ME": "from-task"},
-                extra_secret_envs=extra,
-            )
-            return self._observation(
-                provider,
-                env_snapshots={"build_exec_env": exec_env, "build_task_env": task_env},
-            )
-
-        raise AssertionError(f"unexpected scenario: {scenario}")
+    return factory
 
 
 class _RunPodMock:
-    def __init__(self, *, health: str = "ready", fail_terminate: bool = False) -> None:
-        self.health = health
+    def __init__(self, *, fail_terminate: bool = False) -> None:
         self.fail_terminate = fail_terminate
         self.mock_terminate_calls = 0
         self.destructive_operations = 0
@@ -429,36 +386,18 @@ class _RunPodMock:
             return httpx.Response(204)
 
         if request.url.path == "/v1/models":
-            if self.health == "interrupt":
-                raise KeyboardInterrupt()
-            if self.health == "timeout":
-                return httpx.Response(503, text="starting")
             return httpx.Response(200, json={"data": []})
 
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
 
-class _CountingRunPodProvider(RunPodProvider):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.provider_terminate_calls = 0
-
-    def terminate(self, instance_id: str) -> None:
-        self.provider_terminate_calls += 1
-        return super().terminate(instance_id)
-
-
 class _RunPodScenarioRunner:
-    def _make_provider(
-        self,
-        mock: _RunPodMock,
-        *,
-        poll_interval: float = 0.001,
-    ) -> _CountingRunPodProvider:
+    def __call__(self, scenario: str) -> contract.ScenarioHarness:
+        mock = _RunPodMock(fail_terminate=(scenario == contract.SCENARIO_TERMINATE_FAILURE))
         client = httpx.Client(transport=httpx.MockTransport(mock.handler))
-        return _CountingRunPodProvider(
+        provider = RunPodProvider(
             api_key="test-key",
-            poll_interval=poll_interval,
+            poll_interval=0.001,
             max_runtime_seconds=None,
             terminate_on_exit=False,
             http_client=client,
@@ -467,142 +406,24 @@ class _RunPodScenarioRunner:
             rest_terminate_attempts=1,
             rest_retry_backoff_seconds=0.0,
         )
-
-    def _observation(
-        self,
-        provider: _CountingRunPodProvider,
-        mock: _RunPodMock,
-        *,
-        error: BaseException | None = None,
-        cost_estimates: tuple[float, ...] = (),
-        env_snapshots: dict[str, dict[str, str]] | None = None,
-    ) -> contract.ContractObservation:
-        return contract.ContractObservation(
+        return contract.ScenarioHarness(
             provider=provider,
-            provider_terminate_calls=provider.provider_terminate_calls,
-            mock_terminate_calls=mock.mock_terminate_calls,
-            destructive_operations=mock.destructive_operations,
-            error=error,
-            cost_estimates=cost_estimates,
-            env_snapshots=env_snapshots or {},
+            mock_terminate_calls=lambda: mock.mock_terminate_calls,
+            destructive_operations=lambda: mock.destructive_operations,
+            cleanup=client.close,
         )
 
-    def __call__(self, scenario: str) -> contract.ContractObservation:
-        if scenario == contract.SCENARIO_BODY_EXCEPTION:
-            mock = _RunPodMock()
-            provider = self._make_provider(mock)
-            error: BaseException | None = None
-            try:
-                with provider.managed_instance("L40S", "qwen3.8-27b", timeout=5):
-                    raise RuntimeError("contract boom")
-            except RuntimeError as exc:
-                error = exc
-            return self._observation(provider, mock, error=error)
 
-        if scenario == contract.SCENARIO_BODY_KEYBOARD_INTERRUPT:
-            mock = _RunPodMock()
-            provider = self._make_provider(mock)
-            error = None
-            try:
-                with provider.managed_instance("L40S", "qwen3.8-27b", timeout=5):
-                    raise KeyboardInterrupt()
-            except KeyboardInterrupt as exc:
-                error = exc
-            return self._observation(provider, mock, error=error)
-
-        if scenario == contract.SCENARIO_WAIT_INTERRUPT:
-            mock = _RunPodMock(health="interrupt")
-            provider = self._make_provider(mock)
-            error = None
-            try:
-                with provider.managed_instance("L40S", "qwen3.8-27b", timeout=5):
-                    pass
-            except KeyboardInterrupt as exc:
-                error = exc
-            return self._observation(provider, mock, error=error)
-
-        if scenario == contract.SCENARIO_WAIT_TIMEOUT:
-            mock = _RunPodMock(health="timeout")
-            provider = self._make_provider(mock)
-            error = None
-            try:
-                with provider.managed_instance("L40S", "qwen3.8-27b", timeout=0.01):
-                    pass
-            except ProviderError as exc:
-                error = exc
-            return self._observation(provider, mock, error=error)
-
-        if scenario == contract.SCENARIO_TERMINATE_IDEMPOTENT:
-            mock = _RunPodMock()
-            provider = self._make_provider(mock)
-            instance = provider.provision("L40S", "qwen3.8-27b")
-            error = None
-            try:
-                provider.terminate(instance.instance_id)
-                provider.terminate(instance.instance_id)
-            except Exception as exc:
-                error = exc
-            return self._observation(provider, mock, error=error)
-
-        if scenario == contract.SCENARIO_TERMINATE_FAILURE:
-            mock = _RunPodMock(fail_terminate=True)
-            provider = self._make_provider(mock)
-            error = None
-            try:
-                with provider.managed_instance("L40S", "qwen3.8-27b", timeout=5):
-                    pass
-            except ProviderError as exc:
-                error = exc
-            return self._observation(provider, mock, error=error)
-
-        if scenario == contract.SCENARIO_COST_ESTIMATE:
-            mock = _RunPodMock()
-            provider = self._make_provider(mock)
-            instance = provider.provision("L40S", "qwen3.8-27b")
-            estimates = tuple(
-                float(provider.get_cost_estimate(instance.instance_id)) for _ in range(3)
-            )
-            return self._observation(provider, mock, cost_estimates=estimates)
-
-        if scenario == contract.SCENARIO_SECRET_ENV:
-            mock = _RunPodMock()
-            provider = self._make_provider(mock)
-            secret_names = tuple(
-                dict.fromkeys(
-                    [
-                        "RUNPOD_API_KEY",
-                        "HF_TOKEN",
-                        *provider.capabilities.secret_env,
-                        *provider.secret_env_names(),
-                    ]
-                )
-            )
-            synthetic = {name: f"synthetic-{name.lower()}-value" for name in secret_names}
-            base_env = {"KEEP_ME": "kept", **synthetic}
-            extra = provider.secret_env_names()
-            exec_env = cli.build_exec_env(
-                _minimal_config(),
-                openai_base_url="https://dummy.invalid/v1",
-                api_key="ci-contract-key",
-                base_env=base_env,
-                extra_secret_envs=extra,
-            )
-            task_env = batch.build_task_env(
-                base_env,
-                {**synthetic, "KEEP_ME": "from-task"},
-                extra_secret_envs=extra,
-            )
-            return self._observation(
-                provider,
-                mock,
-                env_snapshots={"build_exec_env": exec_env, "build_task_env": task_env},
-            )
-
-        raise AssertionError(f"unexpected scenario: {scenario}")
+BUILTIN_CONTRACT_RUNNERS: dict[str, type] = {"runpod": _RunPodScenarioRunner}
 
 
-def test_provider_contract_passes_on_runpod() -> None:
-    contract.run_provider_contract(_RunPodScenarioRunner())
+@pytest.mark.parametrize("provider_name", sorted(BUILTIN_CONTRACT_RUNNERS))
+def test_provider_contract_passes_on_builtin_provider(provider_name: str) -> None:
+    contract.run_provider_contract(BUILTIN_CONTRACT_RUNNERS[provider_name]())
+
+
+def test_contract_test_targets_match_builtin_providers() -> None:
+    assert set(BUILTIN_CONTRACT_RUNNERS) == set(builtin_provider_names())
 
 
 @pytest.mark.parametrize(
@@ -613,72 +434,137 @@ def test_provider_contract_passes_on_canonical_dummy_providers(
     billing: bool,
     managed_lifecycle: bool,
 ) -> None:
-    runner = _DummyScenarioRunner(
-        lambda: _DummyProvider(
-            billing=billing,
-            managed_lifecycle=managed_lifecycle,
-        )
+    runner = _scenario_harness_factory(
+        _DummyProvider,
+        billing=billing,
+        managed_lifecycle=managed_lifecycle,
     )
     contract.run_provider_contract(runner)
 
 
 def test_provider_contract_rejects_billing_without_managed_lifecycle() -> None:
-    runner = _DummyScenarioRunner(lambda: _DummyProvider(billing=True, managed_lifecycle=False))
+    runner = _scenario_harness_factory(
+        _DummyProvider,
+        billing=True,
+        managed_lifecycle=False,
+    )
     with pytest.raises(contract.ProviderContractViolation, match="managed_lifecycle"):
         contract.run_provider_contract(runner)
 
 
 def test_provider_contract_rejects_provider_that_never_terminates() -> None:
-    runner = _DummyScenarioRunner(lambda: _NeverTerminateProvider())
+    runner = _scenario_harness_factory(_NeverTerminateProvider)
     with pytest.raises(contract.ProviderContractViolation, match="body_exception"):
         contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_BODY_EXCEPTION])
 
 
 def test_provider_contract_counts_both_provider_and_mock_terminations() -> None:
-    runner = _DummyScenarioRunner(lambda: _DummyProvider(provider_remote_delete=False))
+    runner = _scenario_harness_factory(_NoMockDeleteProvider)
     with pytest.raises(contract.ProviderContractViolation, match="mock backend"):
         contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_BODY_EXCEPTION])
 
 
 def test_provider_contract_rejects_wait_timeout_without_termination() -> None:
-    runner = _DummyScenarioRunner(lambda: _WaitTimeoutNoTerminateProvider())
+    runner = _scenario_harness_factory(_WaitTimeoutNoTerminateProvider)
     with pytest.raises(contract.ProviderContractViolation, match="wait_timeout"):
         contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_WAIT_TIMEOUT])
 
 
 def test_provider_contract_rejects_non_idempotent_terminate() -> None:
-    runner = _DummyScenarioRunner(lambda: _DummyProvider(raising_second_terminate=True))
+    runner = _scenario_harness_factory(_NonIdempotentProvider)
     with pytest.raises(contract.ProviderContractViolation, match="terminate_idempotent"):
         contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_TERMINATE_IDEMPOTENT])
 
 
 def test_provider_contract_rejects_decreasing_cost_when_billing() -> None:
-    runner = _DummyScenarioRunner(lambda: _DummyProvider(cost_mode="decreasing"))
+    runner = _scenario_harness_factory(_DecreasingCostProvider)
     with pytest.raises(contract.ProviderContractViolation, match="cost_estimate"):
         contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_COST_ESTIMATE])
 
 
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_provider_contract_rejects_non_finite_cost(value: float) -> None:
+    runner = _scenario_harness_factory(_ConstantCostProvider, value=value)
+    with pytest.raises(contract.ProviderContractViolation, match="finite"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_COST_ESTIMATE])
+
+
 def test_provider_contract_rejects_nonzero_cost_without_billing() -> None:
-    runner = _DummyScenarioRunner(
-        lambda: _DummyProvider(billing=False, cost_mode="nonzero_when_free")
+    runner = _scenario_harness_factory(
+        _FreeNonZeroCostProvider,
+        billing=False,
+        managed_lifecycle=True,
     )
     with pytest.raises(contract.ProviderContractViolation, match="zero cost"):
         contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_COST_ESTIMATE])
 
 
 def test_provider_contract_rejects_swallowed_termination_failure() -> None:
-    runner = _DummyScenarioRunner(lambda: _SwallowTerminateProvider())
+    runner = _scenario_harness_factory(_SwallowTerminateProvider)
     with pytest.raises(contract.ProviderContractViolation, match="terminate_failure"):
         contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_TERMINATE_FAILURE])
 
 
-def test_provider_contract_rejects_leaked_instance_secret_env() -> None:
-    runner = _DummyScenarioRunner(
-        lambda: _DummyProvider(secret_env=()),
-        leak_secret_envs=True,
+def test_provider_contract_requires_mock_termination_request_on_failure() -> None:
+    runner = _scenario_harness_factory(_LocalTerminateFailureProvider)
+    with pytest.raises(contract.ProviderContractViolation, match="mock backend"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_TERMINATE_FAILURE])
+
+
+def test_provider_contract_rejects_unmanaged_destructive_operations() -> None:
+    runner = _scenario_harness_factory(
+        _UnmanagedDestructiveProvider,
+        billing=False,
+        managed_lifecycle=False,
     )
-    with pytest.raises(contract.ProviderContractViolation, match="DUMMY_INSTANCE_SECRET"):
+    with pytest.raises(contract.ProviderContractViolation, match="unmanaged"):
+        contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_BODY_EXCEPTION])
+
+
+def test_provider_contract_rejects_leaked_instance_secret_env() -> None:
+    runner = _scenario_harness_factory(
+        _ReservedSecretProvider,
+        billing=True,
+        managed_lifecycle=True,
+        secret_env=(),
+        instance_secret_env=(),
+    )
+    with pytest.raises(contract.ProviderContractViolation, match="COMMANDINFER_API_KEY"):
         contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_SECRET_ENV])
+
+
+def test_contract_secret_env_checks_management_defaults_with_empty_declarations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_parent: list[dict[str, str]] = []
+    seen_task: list[dict[str, str]] = []
+    real_exec = cli.build_exec_env
+    real_task = batch.build_task_env
+
+    def _exec_spy(*args: Any, **kwargs: Any) -> dict[str, str]:
+        seen_parent.append(dict(kwargs.get("base_env") or {}))
+        return real_exec(*args, **kwargs)
+
+    def _task_spy(
+        base_env: Any, task_env: Any = None, extra_secret_envs: Any = ()
+    ) -> dict[str, str]:
+        seen_task.append(dict(task_env or {}))
+        return real_task(base_env, task_env, extra_secret_envs=extra_secret_envs)
+
+    monkeypatch.setattr(cli, "build_exec_env", _exec_spy)
+    monkeypatch.setattr(batch, "build_task_env", _task_spy)
+    runner = _scenario_harness_factory(
+        _DummyProvider,
+        billing=True,
+        managed_lifecycle=True,
+        secret_env=(),
+        instance_secret_env=(),
+    )
+    contract.run_provider_contract(runner, scenarios=[contract.SCENARIO_SECRET_ENV])
+    assert seen_parent and "RUNPOD_API_KEY" in seen_parent[0]
+    assert "HF_TOKEN" in seen_parent[0]
+    assert seen_task and "RUNPOD_API_KEY" in seen_task[0]
+    assert "HF_TOKEN" in seen_task[0]
 
 
 def test_contract_module_does_not_import_pytest() -> None:
@@ -695,8 +581,15 @@ def test_contract_module_does_not_import_pytest() -> None:
             assert not (node.module or "").startswith("pytest.")
 
 
-def test_register_provider_rejects_billing_without_managed_lifecycle() -> None:
-    class InvalidProvider(ComputeProvider):
+def test_validate_provider_capabilities_rejects_non_capabilities() -> None:
+    with pytest.raises(ProviderConfigError, match="ProviderCapabilities"):
+        validate_provider_capabilities(object(), provider_name="invalid")
+    caps = ProviderCapabilities(billing=False, managed_lifecycle=False)
+    assert validate_provider_capabilities(caps, provider_name="ok") is caps
+
+
+def test_register_provider_rejects_invalid_capabilities_and_allows_stubs() -> None:
+    class InvalidBillingProvider(ComputeProvider):
         name = "invalid-billing-provider"
         capabilities = ProviderCapabilities(billing=True, managed_lifecycle=False)
 
@@ -712,9 +605,15 @@ def test_register_provider_rejects_billing_without_managed_lifecycle() -> None:
         def terminate(self, instance_id):
             return None
 
+    class WrongCapabilitiesProvider:
+        capabilities = {"billing": True}
+
     with pytest.raises(ProviderConfigError, match="managed_lifecycle"):
-        register_provider("invalid-billing-provider", InvalidProvider)
+        register_provider("invalid-billing-provider", InvalidBillingProvider)
     assert "invalid-billing-provider" not in registry.available_providers()
+    with pytest.raises(ProviderConfigError, match="ProviderCapabilities"):
+        register_provider("wrong-capabilities-provider", WrongCapabilitiesProvider)
+    assert "wrong-capabilities-provider" not in registry.available_providers()
 
     def _factory(**_kwargs: Any) -> Any:
         raise AssertionError("must not create")
@@ -734,6 +633,117 @@ def test_managed_instance_rejects_billing_without_managed_lifecycle_before_provi
     assert provider.provision_calls == []
     assert provider.backend.terminate_requests == 0
     assert provider.backend.destructive_operations == 0
+
+
+@pytest.mark.parametrize(
+    "entry_managed,final_managed,expected_terminate_calls",
+    [
+        (False, False, 0),
+        (False, True, 1),
+        (True, False, 1),
+        (True, True, 1),
+    ],
+)
+def test_managed_instance_rereads_capabilities_in_finally(
+    entry_managed: bool,
+    final_managed: bool,
+    expected_terminate_calls: int,
+) -> None:
+    provider = _RecordingDummyProvider(
+        billing=entry_managed,
+        managed_lifecycle=entry_managed,
+    )
+    with provider.managed_instance("gpu", "qwen3.8-27b", timeout=5):
+        if final_managed != entry_managed:
+            provider.capabilities = ProviderCapabilities(
+                billing=False,
+                managed_lifecycle=final_managed,
+            )
+    assert provider.terminate_calls == expected_terminate_calls
+    assert provider.backend.destructive_operations == expected_terminate_calls
+
+
+def test_managed_instance_terminates_when_final_capabilities_unreadable() -> None:
+    provider = _FlakyCapabilitiesProvider()
+    with provider.managed_instance("gpu", "qwen3.8-27b", timeout=5):
+        pass
+    assert provider.terminate_calls == 1
+    assert provider.backend.destructive_operations == 1
+
+
+def test_reject_invalid_provider_capabilities_marks_up_exec_batch_exit_2(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tasks_file = tmp_path / "tasks.jsonl"
+    tasks_file.write_text(
+        json.dumps({"id": "t1", "cmd": [sys.executable, "-c", "pass"]}) + "\n",
+        encoding="utf-8",
+    )
+    provider = _DummyProvider(billing=True, managed_lifecycle=False)
+    factory = lambda **_: provider  # noqa: E731
+    cases = [
+        (["up", "--config", "qwen3.8-27b"], "up"),
+        (["exec", "--config", "qwen3.8-27b", "--", sys.executable, "-c", "pass"], "exec"),
+        (
+            [
+                "batch",
+                "--tasks",
+                str(tasks_file),
+                "--output-dir",
+                str(tmp_path / "out"),
+            ],
+            "batch",
+        ),
+    ]
+    for argv, command in cases:
+        rc = cli.main(argv, provider_factory=factory)
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert command in err
+        assert "managed_lifecycle" in err
+    assert provider.provision_calls == []
+    assert provider.backend.terminate_requests == 0
+
+
+def test_legacy_stub_without_capabilities_still_runs_up(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class LegacyStub:
+        def provision(self, gpu_type, model_config, volume_id=None):
+            return InstanceInfo(
+                instance_id="pod_legacy_up",
+                endpoint_url="https://pod_legacy_up.invalid",
+                provider="legacy",
+                gpu_type=gpu_type,
+                model_config=model_config,
+                hourly_cost_usd=1.0,
+                api_key="ci-legacy",
+                status=InstanceStatus.STARTING,
+            )
+
+        def wait_until_ready(self, instance_id, timeout=180):
+            return f"https://{instance_id}.invalid"
+
+        def terminate(self, instance_id):
+            return None
+
+    state_file = tmp_path / "instances.json"
+    rc = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "up",
+            "--config",
+            "qwen3.8-27b",
+        ],
+        provider_factory=lambda **_: LegacyStub(),
+    )
+    assert rc == 0
+    assert "pod_legacy_up" in capsys.readouterr().out
+    saved = cli.load_state(state_file)
+    assert "pod_legacy_up" in saved
 
 
 def test_validate_inference_key_env_name_rejects_management_credentials() -> None:
@@ -759,14 +769,26 @@ def test_validate_inference_key_value_rejects_management_credential_collision() 
     validate_inference_key_value("", {"RUNPOD_API_KEY": secret})
 
 
-def test_cli_rejects_inference_key_equal_to_management_credential_before_provider(
+def _write_tasks(path: Path, entries: list[dict[str, Any]]) -> Path:
+    path.write_text("\n".join(json.dumps(entry) for entry in entries) + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    "key_source",
+    ["argument", "config", "environment"],
+)
+@pytest.mark.parametrize("command", ["up", "exec", "batch"])
+def test_cli_rejects_used_inference_key_equal_to_management_credential(
+    command: str,
+    key_source: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     secret = "synthetic-management-secret-value"
     monkeypatch.setenv("RUNPOD_API_KEY", secret)
-    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setenv("HF_TOKEN", "synthetic-other-hf-value")
     monkeypatch.delenv("VLLM_API_KEY", raising=False)
     created: list[dict[str, Any]] = []
 
@@ -774,46 +796,267 @@ def test_cli_rejects_inference_key_equal_to_management_credential_before_provide
         created.append(kwargs)
         raise AssertionError("provider must not be created")
 
-    tasks_file = tmp_path / "tasks.jsonl"
-    tasks_file.write_text(
-        json.dumps({"id": "t1", "cmd": [sys.executable, "-c", "pass"]}) + "\n",
-        encoding="utf-8",
+    config_arg = "qwen3.8-27b"
+    extra_args: list[str] = []
+    if key_source == "argument":
+        extra_args = ["--vllm-api-key", secret]
+    elif key_source == "config":
+        monkeypatch.setenv("RUNPOD_API_KEY", "12345")
+        secret = "12345"
+        config_path = tmp_path / "model.yaml"
+        config_path.write_text(
+            "model:\n  id: Qwen/Qwen3.8-27B-FP8\n"
+            "runtime:\n  port: 8000\n"
+            "env:\n  VLLM_API_KEY: 12345\n",
+            encoding="utf-8",
+        )
+        config_arg = str(config_path)
+    else:
+        monkeypatch.setenv("VLLM_API_KEY", secret)
+
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
     )
-    cases = [
-        (["exec", "--vllm-api-key", secret, "--", sys.executable, "-c", "pass"], "exec"),
-        (["up", "--vllm-api-key", secret], "up"),
-        (
+    if command == "up":
+        argv = ["up", "--config", config_arg, *extra_args]
+    elif command == "exec":
+        argv = [
+            "exec",
+            "--config",
+            config_arg,
+            *extra_args,
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    else:
+        argv = [
+            "batch",
+            "--config",
+            config_arg,
+            *extra_args,
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out"),
+        ]
+    rc = cli.main(argv, provider_factory=_no_provider)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert command in err
+    assert "RUNPOD_API_KEY" in err
+    assert secret not in err
+    assert created == []
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch"])
+def test_cli_allows_unused_keys_equal_to_management_credential(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "synthetic-management-secret-value"
+    monkeypatch.setenv("RUNPOD_API_KEY", secret)
+    monkeypatch.setenv("HF_TOKEN", secret)
+    monkeypatch.setenv("VLLM_API_KEY", secret)
+    provider = _DummyProvider(billing=False, managed_lifecycle=True)
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+    )
+    if command == "up":
+        rc = cli.main(
+            ["up", "--config", "qwen3.8-27b", "--vllm-api-key", "safe-explicit-key"],
+            provider_factory=lambda **_: provider,
+        )
+    elif command == "exec":
+        monkeypatch.setattr(cli, "_run_child_process", lambda *a, **kw: 0)
+        rc = cli.main(
+            [
+                "exec",
+                "--config",
+                "qwen3.8-27b",
+                "--vllm-api-key",
+                "safe-explicit-key",
+                "--",
+                sys.executable,
+                "-c",
+                "pass",
+            ],
+            provider_factory=lambda **_: provider,
+        )
+    else:
+        monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+        monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+        rc = cli.main(
             [
                 "batch",
+                "--config",
+                "qwen3.8-27b",
+                "--vllm-api-key",
+                "safe-explicit-key",
+                "--tasks",
+                str(tasks_file),
+                "--output-dir",
+                str(tmp_path / "out"),
+            ],
+            provider_factory=lambda **_: provider,
+        )
+    assert rc == 0
+
+
+def test_cli_config_key_beats_unused_environment_credential_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "synthetic-management-secret-value"
+    monkeypatch.setenv("RUNPOD_API_KEY", secret)
+    monkeypatch.setenv("VLLM_API_KEY", secret)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    config_path = tmp_path / "model.yaml"
+    config_path.write_text(
+        "model:\n  id: Qwen/Qwen3.8-27B-FP8\n"
+        "runtime:\n  port: 8000\n"
+        "env:\n  VLLM_API_KEY: safe-config-key\n",
+        encoding="utf-8",
+    )
+    provider = _DummyProvider(billing=False, managed_lifecycle=True)
+    rc = cli.main(
+        ["up", "--config", str(config_path)],
+        provider_factory=lambda **_: provider,
+    )
+    assert rc == 0
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+@pytest.mark.parametrize("use_instance_id", [False, True])
+def test_cli_reuse_rejects_recorded_inference_key_equal_to_management_credential(
+    command: str,
+    use_instance_id: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret = "synthetic-management-secret-value"
+    monkeypatch.setenv("HF_TOKEN", secret)
+    monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    state_file = tmp_path / "instances.json"
+    cli.save_state(
+        state_file,
+        {
+            "pod_reuse_bad": {
+                "instance_id": "pod_reuse_bad",
+                "provider": "runpod",
+                "openai_base_url": "https://pod_reuse_bad.invalid/v1",
+                "api_key": secret,
+                "model_config": "qwen3.8-27b",
+                "hourly_cost_usd": 1.0,
+            }
+        },
+    )
+    reuse_args = ["--instance-id", "pod_reuse_bad"] if use_instance_id else ["--reuse"]
+    if command == "exec":
+        argv = [
+            "--state-file",
+            str(state_file),
+            "exec",
+            *reuse_args,
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    else:
+        tasks_file = _write_tasks(
+            tmp_path / "tasks.jsonl",
+            [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+        )
+        argv = [
+            "--state-file",
+            str(state_file),
+            "batch",
+            *reuse_args,
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out"),
+        ]
+    rc = cli.main(argv)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert command in err
+    assert "HF_TOKEN" in err
+    assert secret not in err
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+@pytest.mark.parametrize("use_instance_id", [False, True])
+def test_cli_reuse_ignores_unused_credential_collisions(
+    command: str,
+    use_instance_id: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "synthetic-management-secret-value"
+    monkeypatch.setenv("RUNPOD_API_KEY", secret)
+    monkeypatch.setenv("HF_TOKEN", secret)
+    monkeypatch.setenv("VLLM_API_KEY", secret)
+    state_file = tmp_path / "instances.json"
+    cli.save_state(
+        state_file,
+        {
+            "pod_reuse_ok": {
+                "instance_id": "pod_reuse_ok",
+                "provider": "runpod",
+                "openai_base_url": "https://pod_reuse_ok.invalid/v1",
+                "api_key": "ci-safe-reused-key",
+                "model_config": "qwen3.8-27b",
+                "hourly_cost_usd": 1.0,
+            }
+        },
+    )
+    reuse_args = ["--instance-id", "pod_reuse_ok"] if use_instance_id else ["--reuse"]
+    if command == "exec":
+        monkeypatch.setattr(cli, "_run_child_process", lambda *a, **kw: 0)
+        rc = cli.main(
+            [
+                "--state-file",
+                str(state_file),
+                "exec",
+                *reuse_args,
+                "--vllm-api-key",
+                secret,
+                "--",
+                sys.executable,
+                "-c",
+                "pass",
+            ]
+        )
+    else:
+        monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+        monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+        tasks_file = _write_tasks(
+            tmp_path / "tasks.jsonl",
+            [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+        )
+        rc = cli.main(
+            [
+                "--state-file",
+                str(state_file),
+                "batch",
+                *reuse_args,
                 "--vllm-api-key",
                 secret,
                 "--tasks",
                 str(tasks_file),
                 "--output-dir",
                 str(tmp_path / "out"),
-            ],
-            "batch",
-        ),
-    ]
-    for argv, command in cases:
-        rc = cli.main(argv, provider_factory=_no_provider)
-        assert rc == 2
-        err = capsys.readouterr().err
-        assert command in err
-        assert "RUNPOD_API_KEY" in err
-        assert secret not in err
-    assert created == []
-
-    other_secret = "synthetic-hf-secret-value"
-    monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
-    monkeypatch.setenv("HF_TOKEN", other_secret)
-    monkeypatch.setenv("VLLM_API_KEY", other_secret)
-    rc_env = cli.main(["up", "--config", "qwen3.8-27b"], provider_factory=_no_provider)
-    assert rc_env == 2
-    err_env = capsys.readouterr().err
-    assert "HF_TOKEN" in err_env
-    assert other_secret not in err_env
-    assert created == []
+            ]
+        )
+    assert rc == 0
 
 
 def test_build_exec_env_and_task_env_backward_compatible_defaults() -> None:
@@ -1064,13 +1307,33 @@ class _SyntheticSecretProvider(_DummyProvider):
     )
 
 
-def _synthetic_provider_factory(**_kwargs: Any) -> _SyntheticSecretProvider:
+def _synthetic_provider_factory(**kwargs: Any) -> _SyntheticSecretProvider:
     return _SyntheticSecretProvider(
         billing=False,
         managed_lifecycle=True,
         secret_env=("SYNTHETIC_CLASS_SECRET",),
         instance_secret_env=("SYNTHETIC_INSTANCE_SECRET",),
     )
+
+
+class _CapabilityDroppingSecretProvider(_DummyProvider):
+    name = "capability-dropping-provider"
+    capabilities = ProviderCapabilities(
+        billing=False,
+        managed_lifecycle=True,
+        secret_env=("CAPABILITY_ONLY_SECRET",),
+    )
+
+    def __init__(self) -> None:
+        super().__init__(
+            billing=False,
+            managed_lifecycle=True,
+            secret_env=("CAPABILITY_ONLY_SECRET",),
+            instance_secret_env=(),
+        )
+
+    def secret_env_names(self) -> tuple[str, ...]:
+        return ("OVERRIDE_ONLY_SECRET",)
 
 
 def _env_probe_script(dump: Path, names: tuple[str, ...]) -> str:
@@ -1132,15 +1395,17 @@ def test_cli_child_env_strips_synthetic_secrets_across_trials(
         tasks_lines = []
         for i, dump in enumerate(dumps):
             script = _env_probe_script(dump, secret_names)
-            task_entry = {
-                "id": f"t{i}",
-                "cmd": [sys.executable, "-c", script],
-                "env": {**task_secrets, "SYNTHETIC_KEEP": "keep-task"},
-            }
-            tasks_lines.append(json.dumps(task_entry))
+            tasks_lines.append(
+                json.dumps(
+                    {
+                        "id": f"t{i}",
+                        "cmd": [sys.executable, "-c", script],
+                        "env": {**task_secrets, "SYNTHETIC_KEEP": "keep-task"},
+                    }
+                )
+            )
         tasks_file = tmp_path / f"tasks_{trial}.jsonl"
         tasks_file.write_text("\n".join(tasks_lines) + "\n", encoding="utf-8")
-        out_dir = tmp_path / f"batch_out_{trial}"
         rc = cli.main(
             [
                 "batch",
@@ -1149,7 +1414,7 @@ def test_cli_child_env_strips_synthetic_secrets_across_trials(
                 "--tasks",
                 str(tasks_file),
                 "--output-dir",
-                str(out_dir),
+                str(tmp_path / f"batch_out_{trial}"),
                 "--concurrency",
                 "2",
             ],
@@ -1162,34 +1427,284 @@ def test_cli_child_env_strips_synthetic_secrets_across_trials(
             assert data["keep"] == "keep-task"
 
 
-def test_managed_instance_terminates_on_wait_interrupt_and_user_exception(
+def test_cli_combines_capability_and_overridden_instance_secret_names(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    interrupting = _DummyProvider(wait_error=KeyboardInterrupt())
-    with pytest.raises(KeyboardInterrupt):
-        with interrupting.managed_instance("gpu", "qwen3.8-27b", timeout=5):
-            pass
-    assert interrupting.provider_terminate_calls == 1
-    assert interrupting.backend.destructive_operations == 1
+    names = ("CAPABILITY_ONLY_SECRET", "OVERRIDE_ONLY_SECRET")
+    monkeypatch.setenv("CAPABILITY_ONLY_SECRET", "synthetic-capability-secret")
+    monkeypatch.setenv("OVERRIDE_ONLY_SECRET", "synthetic-override-secret")
+    monkeypatch.setenv("SYNTHETIC_KEEP", "keep")
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    dump = tmp_path / "combined.json"
+    script = _env_probe_script(dump, names)
+    rc = cli.main(
+        [
+            "exec",
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        ],
+        provider_factory=lambda **_: _CapabilityDroppingSecretProvider(),
+    )
+    assert rc == 0
+    data = json.loads(dump.read_text(encoding="utf-8"))
+    assert data["present"] == {name: False for name in names}
+    assert data["keep"] == "keep"
 
-    failing = _DummyProvider()
-    with pytest.raises(RuntimeError, match="user failure"):
-        with failing.managed_instance("gpu", "qwen3.8-27b", timeout=5):
-            raise RuntimeError("user failure")
-    assert failing.provider_terminate_calls == 1
-    assert failing.backend.destructive_operations == 1
 
-    cli_provider = _DummyProvider()
+def test_up_records_only_unstripped_instance_secrets_and_reuse_strips_them(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    register_cleanup: Any,
+) -> None:
+    register_cleanup("synthetic-secret-provider", _SyntheticSecretProvider)
+    state_file = tmp_path / "instances.json"
+    monkeypatch.setenv("SYNTHETIC_CLASS_SECRET", "synthetic-class-secret")
+    monkeypatch.setenv("SYNTHETIC_INSTANCE_SECRET", "synthetic-instance-secret")
+    monkeypatch.setenv("SYNTHETIC_KEEP", "keep")
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    rc_up = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "up",
+            "--provider",
+            "synthetic-secret-provider",
+            "--config",
+            "qwen3.8-27b",
+        ],
+        provider_factory=_synthetic_provider_factory,
+    )
+    assert rc_up == 0
+    state = cli.load_state(state_file)
+    record = next(iter(state.values()))
+    assert record["secret_env_names"] == ["SYNTHETIC_INSTANCE_SECRET"]
+    assert "SYNTHETIC_CLASS_SECRET" not in record["secret_env_names"]
+    assert "synthetic-instance-secret" not in json.dumps(record)
+
+    names = ("SYNTHETIC_CLASS_SECRET", "SYNTHETIC_INSTANCE_SECRET")
+    dump = tmp_path / "reuse_exec.json"
+    script = _env_probe_script(dump, names)
+    rc_exec = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "exec",
+            "--reuse",
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        ]
+    )
+    assert rc_exec == 0
+    exec_data = json.loads(dump.read_text(encoding="utf-8"))
+    assert exec_data["present"] == {name: False for name in names}
+    assert exec_data["keep"] == "keep"
+
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    batch_dump = tmp_path / "reuse_batch.json"
+    batch_script = _env_probe_script(batch_dump, names)
+    tasks_file = _write_tasks(
+        tmp_path / "tasks.jsonl",
+        [
+            {
+                "id": "t1",
+                "cmd": [sys.executable, "-c", batch_script],
+                "env": {
+                    "SYNTHETIC_CLASS_SECRET": "task-class",
+                    "SYNTHETIC_INSTANCE_SECRET": "task-instance",
+                },
+            }
+        ],
+    )
+    rc_batch = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "batch",
+            "--reuse",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "batch_out"),
+        ]
+    )
+    assert rc_batch == 0
+    batch_data = json.loads(batch_dump.read_text(encoding="utf-8"))
+    assert batch_data["present"] == {name: False for name in names}
+
+
+def test_up_record_shape_unchanged_when_no_extra_instance_secrets(
+    tmp_path: Path,
+) -> None:
+    state_file = tmp_path / "instances.json"
+    provider = _DummyProvider(
+        billing=False,
+        managed_lifecycle=True,
+        secret_env=("RUNPOD_API_KEY", "HF_TOKEN"),
+        instance_secret_env=(),
+    )
+    rc = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "up",
+            "--config",
+            "qwen3.8-27b",
+        ],
+        provider_factory=lambda **_: provider,
+    )
+    assert rc == 0
+    record = next(iter(cli.load_state(state_file).values()))
+    assert "secret_env_names" not in record
+    assert record["provider"] == "runpod"
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    [
+        ["SYNTHETIC_RECORDED_SECRET", 123, None, ""],
+        "not-a-list",
+        {"bad": 1},
+        42,
+    ],
+)
+def test_reuse_tolerates_invalid_record_secret_env_names(
+    raw_value: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SYNTHETIC_RECORDED_SECRET", "synthetic-recorded-secret")
     monkeypatch.setattr(cli, "_run_child_process", lambda *a, **kw: 0)
-    with pytest.raises(TerminationError):
-        with cli_provider.managed_instance("gpu", "qwen3.8-27b", timeout=5):
-            raise TerminationError("expected terminate failure")
+    state_file = tmp_path / "instances.json"
+    cli.save_state(
+        state_file,
+        {
+            "pod_reuse_shape": {
+                "instance_id": "pod_reuse_shape",
+                "provider": "runpod",
+                "openai_base_url": "https://pod_reuse_shape.invalid/v1",
+                "api_key": "ci-safe-key",
+                "model_config": "qwen3.8-27b",
+                "hourly_cost_usd": 1.0,
+                "secret_env_names": raw_value,
+            }
+        },
+    )
+    rc = cli.main(
+        [
+            "--state-file",
+            str(state_file),
+            "exec",
+            "--reuse",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    )
+    assert rc == 0
 
 
-def test_cli_managed_lifecycle_bounds_and_failure_propagation(
+def test_cli_isolate_network_strips_instance_secret_and_keeps_proxy_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    register_cleanup: Any,
+) -> None:
+    register_cleanup("synthetic-secret-provider", _SyntheticSecretProvider)
+    monkeypatch.setenv("SYNTHETIC_CLASS_SECRET", "synthetic-class-secret")
+    monkeypatch.setenv("SYNTHETIC_INSTANCE_SECRET", "synthetic-instance-secret")
+    monkeypatch.setenv("SYNTHETIC_KEEP", "keep")
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+
+    def _fake_start_proxy(**_kwargs: Any) -> vllm_proxy.IsolatedProxyHandle:
+        return vllm_proxy.IsolatedProxyHandle(
+            network_name="ci-net-secret-test",
+            container_name="ci-proxy-secret-test",
+            proxy_alias="ci-vllm-proxy",
+            proxy_url="http://ci-vllm-proxy:8080/v1",
+        )
+
+    def _fake_teardown_proxy(_handle: vllm_proxy.IsolatedProxyHandle) -> dict[str, Any]:
+        return {"container_removed": True, "network_removed": True}
+
+    def _fake_cleanup(bid: str, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "batch_id": bid,
+            "swept_container_ids": [],
+            "unstopped_containers": 0,
+            "swept_network_ids": [],
+            "leftover_networks": [],
+            "error": None,
+        }
+
+    monkeypatch.setattr(batch, "start_isolated_proxy", _fake_start_proxy)
+    monkeypatch.setattr(batch, "teardown_isolated_proxy", _fake_teardown_proxy)
+    monkeypatch.setattr(batch, "cleanup_batch_docker_containers", _fake_cleanup)
+
+    dump = tmp_path / "isolated_env.json"
+    names = (
+        "SYNTHETIC_CLASS_SECRET",
+        "SYNTHETIC_INSTANCE_SECRET",
+    )
+    script = (
+        "import json, os; "
+        f"open({str(dump)!r}, 'w').write(json.dumps({{"
+        f"'present': {{name: name in os.environ for name in {list(names)!r}}}, "
+        "'api_key': os.environ.get('COMMANDINFER_API_KEY'), "
+        "'proxy_url': os.environ.get('COMMANDINFER_PROXY_URL'), "
+        "'base_url': os.environ.get('COMMANDINFER_BASE_URL')\n"
+        "}))"
+    )
+    tasks_file = _write_tasks(
+        tmp_path / "iso_tasks.jsonl",
+        [
+            {
+                "id": "iso_t1",
+                "cmd": [sys.executable, "-c", script],
+                "env": {
+                    "SYNTHETIC_CLASS_SECRET": "task-class",
+                    "SYNTHETIC_INSTANCE_SECRET": "task-instance",
+                },
+            }
+        ],
+    )
+    rc = cli.main(
+        [
+            "batch",
+            "--provider",
+            "synthetic-secret-provider",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_iso"),
+            "--isolate-network",
+            "--allow-local-upstream",
+            "--concurrency",
+            "1",
+        ],
+        provider_factory=_synthetic_provider_factory,
+    )
+    assert rc == 0
+    data = json.loads(dump.read_text(encoding="utf-8"))
+    assert data["present"] == {name: False for name in names}
+    assert data["api_key"] == vllm_proxy.PROXY_PLACEHOLDER_API_KEY
+    assert data["proxy_url"] == "http://ci-vllm-proxy:8080/v1"
+    assert data["base_url"] == "http://ci-vllm-proxy:8080/v1"
+
+
+def test_cli_exec_terminates_on_wait_interrupt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    interrupting_provider = _DummyProvider(wait_error=KeyboardInterrupt())
+    provider = _WaitInterruptProvider()
 
     def _no_child(*_args: Any, **_kwargs: Any) -> int:
         raise AssertionError("child must not run when waiting is interrupted")
@@ -1198,12 +1713,16 @@ def test_cli_managed_lifecycle_bounds_and_failure_propagation(
     with pytest.raises(KeyboardInterrupt):
         cli.main(
             ["exec", "--config", "qwen3.8-27b", "--", sys.executable, "-c", "pass"],
-            provider_factory=lambda **_: interrupting_provider,
+            provider_factory=lambda **_: provider,
         )
-    assert interrupting_provider.provider_terminate_calls == 1
-    assert interrupting_provider.backend.destructive_operations == 1
+    assert provider.backend.terminate_requests == 1
+    assert provider.backend.destructive_operations == 1
 
-    user_exception_provider = _DummyProvider()
+
+def test_cli_exec_terminates_on_user_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _RecordingDummyProvider()
 
     def _user_exception(*_args: Any, **_kwargs: Any) -> int:
         raise RuntimeError("user code failed")
@@ -1212,28 +1731,51 @@ def test_cli_managed_lifecycle_bounds_and_failure_propagation(
     with pytest.raises(RuntimeError, match="user code failed"):
         cli.main(
             ["exec", "--config", "qwen3.8-27b", "--", sys.executable, "-c", "pass"],
-            provider_factory=lambda **_: user_exception_provider,
+            provider_factory=lambda **_: provider,
         )
-    assert user_exception_provider.provider_terminate_calls == 1
-    assert user_exception_provider.backend.destructive_operations == 1
+    assert provider.terminate_calls == 1
+    assert provider.backend.destructive_operations == 1
 
-    terminate_failure_provider = _DummyProvider()
-    terminate_failure_provider.backend.fail_terminate = True
+
+def test_cli_exec_propagates_termination_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _RecordingDummyProvider()
+    provider.backend.fail_terminate = True
     monkeypatch.setattr(cli, "_run_child_process", lambda *a, **kw: 0)
     with pytest.raises(TerminationError):
         cli.main(
             ["exec", "--config", "qwen3.8-27b", "--", sys.executable, "-c", "pass"],
-            provider_factory=lambda **_: terminate_failure_provider,
+            provider_factory=lambda **_: provider,
         )
-    assert terminate_failure_provider.provider_terminate_calls == 1
+    assert provider.terminate_calls == 1
 
-    unmanaged_provider = _DummyProvider(billing=False, managed_lifecycle=False)
+
+def test_cli_unmanaged_provider_performs_zero_destructive_operations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _DummyProvider(billing=False, managed_lifecycle=False)
     monkeypatch.setattr(cli, "_run_child_process", lambda *a, **kw: 0)
     rc = cli.main(
         ["exec", "--config", "qwen3.8-27b", "--", sys.executable, "-c", "pass"],
-        provider_factory=lambda **_: unmanaged_provider,
+        provider_factory=lambda **_: provider,
     )
     assert rc == 0
-    assert unmanaged_provider.provider_terminate_calls == 0
-    assert unmanaged_provider.backend.terminate_requests == 0
-    assert unmanaged_provider.backend.destructive_operations == 0
+    assert provider.backend.terminate_requests == 0
+    assert provider.backend.destructive_operations == 0
+
+
+def test_managed_instance_terminates_on_wait_interrupt_and_user_exception() -> None:
+    interrupting = _WaitInterruptProvider()
+    with pytest.raises(KeyboardInterrupt):
+        with interrupting.managed_instance("gpu", "qwen3.8-27b", timeout=5):
+            pass
+    assert interrupting.terminate_calls == 1
+    assert interrupting.backend.destructive_operations == 1
+
+    failing = _RecordingDummyProvider()
+    with pytest.raises(RuntimeError, match="user failure"):
+        with failing.managed_instance("gpu", "qwen3.8-27b", timeout=5):
+            raise RuntimeError("user failure")
+    assert failing.terminate_calls == 1
+    assert failing.backend.destructive_operations == 1

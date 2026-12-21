@@ -50,8 +50,9 @@ def register_provider(name: str, provider: ProviderEntry) -> None:
     key = name.strip()
     if not key:
         raise ValueError("Provider name must be a non-empty string.")
-    capabilities = _provider_capabilities(provider)
-    if capabilities is not None:
+    missing = object()
+    capabilities = getattr(provider, "capabilities", missing)
+    if capabilities is not missing:
         validate_provider_capabilities(capabilities, provider_name=key)
     _REGISTERED_PROVIDERS[key] = provider
 

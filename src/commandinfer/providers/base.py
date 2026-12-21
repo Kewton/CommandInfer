@@ -41,17 +41,20 @@ class ProviderCapabilities:
 
 
 def validate_provider_capabilities(
-    capabilities: ProviderCapabilities,
+    capabilities: Any,
     *,
     provider_name: str | None = None,
-) -> None:
-    """Reject capability combinations that cannot stop spending."""
+) -> ProviderCapabilities:
+    """Reject missing capabilities and capability combinations that cannot stop spending."""
+    label = f"Provider {provider_name!r} " if provider_name else "Provider "
+    if not isinstance(capabilities, ProviderCapabilities):
+        raise ProviderConfigError(f"{label}does not declare ProviderCapabilities.")
     if capabilities.billing and not capabilities.managed_lifecycle:
-        label = f"Provider {provider_name!r} " if provider_name else "Provider "
         raise ProviderConfigError(
             f"{label}declares capabilities.billing=True with managed_lifecycle=False; "
             "a billing provider must guarantee instance termination."
         )
+    return capabilities
 
 
 def validate_inference_key_env_name(env_name: str) -> str:
@@ -356,11 +359,16 @@ class ComputeProvider(ABC):
         vllm_overrides: Mapping[str, Any] | None = None,
     ) -> Iterator[InstanceInfo]:
         """Provision, wait for readiness, and guarantee termination on exit."""
-        capabilities = self.capabilities
+        try:
+            entry_capabilities = self.capabilities
+        except Exception:
+            entry_capabilities = None
         validate_provider_capabilities(
-            capabilities,
+            entry_capabilities,
             provider_name=self.name or type(self).__name__,
         )
+        assert isinstance(entry_capabilities, ProviderCapabilities)
+        entry_managed_lifecycle = entry_capabilities.managed_lifecycle
         provision_kwargs: dict[str, Any] = {
             "gpu_type": gpu_type,
             "model_config": model_config,
@@ -375,5 +383,15 @@ class ComputeProvider(ABC):
             instance.status = InstanceStatus.READY
             yield instance
         finally:
-            if capabilities.managed_lifecycle:
+            final_managed_lifecycle: bool | None = None
+            try:
+                final_capabilities = self.capabilities
+            except Exception:
+                final_capabilities = None
+            if isinstance(final_capabilities, ProviderCapabilities):
+                flag = final_capabilities.managed_lifecycle
+                if isinstance(flag, bool):
+                    final_managed_lifecycle = flag
+            skip_termination = entry_managed_lifecycle is False and final_managed_lifecycle is False
+            if not skip_termination:
                 self.terminate(instance.instance_id)
