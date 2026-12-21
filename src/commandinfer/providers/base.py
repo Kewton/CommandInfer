@@ -363,3 +363,13 @@ class ComputeProvider(ABC):
             )
             if not skip_termination:
                 self.terminate(instance.instance_id)
+
+
+def has_custom_hourly_rate(provider_target: Any) -> bool:
+    """Return True when ``provider_target`` overrides ComputeProvider.hourly_rate."""
+    hourly_rate_fn = getattr(provider_target, "hourly_rate", None)
+    if not callable(hourly_rate_fn):
+        return False
+    hourly_func = getattr(hourly_rate_fn, "__func__", hourly_rate_fn)
+    base_func = getattr(ComputeProvider.hourly_rate, "__func__", ComputeProvider.hourly_rate)
+    return hourly_func is not base_func

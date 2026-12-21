@@ -626,13 +626,15 @@ def _preflight_hourly_rates(
     *,
     budget_usd: float | None,
 ) -> int | None:
+    from commandinfer.providers.base import has_custom_hourly_rate
+
     capabilities = getattr(provider_cls, "capabilities", None)
     if capabilities is not None and getattr(capabilities, "billing", True) is False:
         return None
     hourly_rate_fn = getattr(provider_cls, "hourly_rate", None)
     if not callable(hourly_rate_fn):
         return None
-    if "hourly_rate" not in getattr(provider_cls, "__dict__", {}):
+    if not has_custom_hourly_rate(provider_cls):
         return None
 
     checked: list[str] = []
@@ -1571,7 +1573,7 @@ def _cmd_config_list() -> int:
             f"path={config_module.display_path(entry.path)} | override={override}"
         )
         try:
-            config_module.load_model_config_with_source(entry.name)
+            config_module.load_model_config_entry(entry)
         except (FileNotFoundError, ValueError) as exc:
             errors.append(str(exc))
     try:
@@ -2053,6 +2055,7 @@ def main(
     argv_list = list(sys.argv[1:] if argv is None else argv)
     subcommand, subcommand_index = _locate_command(argv_list)
     if subcommand == "config":
+        _validate_bench_prefix(argv_list[:subcommand_index])
         return cmd_config(argv_list[subcommand_index + 1 :])
     if subcommand == "bench":
         _validate_bench_prefix(argv_list[:subcommand_index])

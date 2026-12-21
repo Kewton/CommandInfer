@@ -114,7 +114,7 @@ def display_path(path: str | Path | Traversable) -> str:
     return text
 
 
-def _read_yaml_mapping(path: Any, *, label: str) -> dict[str, Any]:
+def _read_yaml_mapping(path: Any, *, label: str, allow_empty: bool = True) -> dict[str, Any]:
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = yaml.safe_load(handle)
@@ -134,9 +134,13 @@ def _read_yaml_mapping(path: Any, *, label: str) -> dict[str, Any]:
         raise ConfigError(f"{label}: cannot read file: {reason}") from None
 
     if data is None:
-        return {}
+        if allow_empty:
+            return {}
+        raise ConfigError(f"{label}: model config must not be empty")
     if not isinstance(data, dict):
         raise ConfigError(f"{label}: must be a YAML mapping")
+    if not allow_empty and not data:
+        raise ConfigError(f"{label}: model config must not be empty")
     return data
 
 
@@ -217,67 +221,67 @@ def normalize_model_config(
     else:
         raise ConfigError(f"{label}: 'serving.vllm' must be a mapping")
 
-    serving_vllm: dict[str, Any] = {}
-    for key, value in runtime.items():
-        if key == "engine":
-            continue
-        _merge_field(
-            serving_vllm,
-            key,
-            value,
-            label=label,
-            field_name=f"serving.vllm.{key}",
-        )
-    for key, value in legacy_vllm.items():
-        _merge_field(
-            serving_vllm,
-            key,
-            value,
-            label=label,
-            field_name=f"serving.vllm.{key}",
+    non_vllm_engine = "engine" in runtime and runtime["engine"] != "vllm"
+    if non_vllm_engine and (has_new_serving_vllm or bool(legacy_vllm)):
+        raise ConfigError(
+            f"{label}: 'runtime.engine' other than 'vllm' conflicts with 'serving.vllm'"
         )
 
+    serving_vllm: dict[str, Any] = {}
     env_merged: dict[str, Any] = copy.deepcopy(legacy_env)
     had_env = bool(legacy_env) or "env" in serving_vllm_raw
-    if "env" in serving_vllm_raw:
-        raw_env = serving_vllm_raw.get("env")
-        if raw_env is None:
-            raw_env = {}
-        if not isinstance(raw_env, Mapping):
-            raise ConfigError(f"{label}: 'serving.vllm.env' must be a mapping")
-        for key, value in raw_env.items():
-            env_key = str(key)
-            if env_key in env_merged and not _typed_equal(env_merged[env_key], value):
-                raise ConfigError(
-                    f"{label}: conflicting values between legacy and new config formats "
-                    f"for 'env.{env_key}'"
-                )
-            if env_key not in env_merged:
-                env_merged[env_key] = copy.deepcopy(value)
+    if not non_vllm_engine:
+        for key, value in runtime.items():
+            if key == "engine":
+                continue
+            _merge_field(
+                serving_vllm,
+                key,
+                value,
+                label=label,
+                field_name=f"serving.vllm.{key}",
+            )
+        for key, value in legacy_vllm.items():
+            _merge_field(
+                serving_vllm,
+                key,
+                value,
+                label=label,
+                field_name=f"serving.vllm.{key}",
+            )
 
-    for key, value in serving_vllm_raw.items():
-        if key == "env":
-            continue
-        _merge_field(
-            serving_vllm,
-            key,
-            value,
-            label=label,
-            field_name=f"serving.vllm.{key}",
-        )
-    if had_env:
-        serving_vllm["env"] = copy.deepcopy(env_merged)
+        if "env" in serving_vllm_raw:
+            raw_env = serving_vllm_raw.get("env")
+            if raw_env is None:
+                raw_env = {}
+            if not isinstance(raw_env, Mapping):
+                raise ConfigError(f"{label}: 'serving.vllm.env' must be a mapping")
+            for key, value in raw_env.items():
+                env_key = str(key)
+                if env_key in env_merged and not _typed_equal(env_merged[env_key], value):
+                    raise ConfigError(
+                        f"{label}: conflicting values between legacy and new config formats "
+                        f"for 'env.{env_key}'"
+                    )
+                if env_key not in env_merged:
+                    env_merged[env_key] = copy.deepcopy(value)
+
+        for key, value in serving_vllm_raw.items():
+            if key == "env":
+                continue
+            _merge_field(
+                serving_vllm,
+                key,
+                value,
+                label=label,
+                field_name=f"serving.vllm.{key}",
+            )
+        if had_env:
+            serving_vllm["env"] = copy.deepcopy(env_merged)
 
     runtime_view = copy.deepcopy(runtime)
     has_serving_runtime = any(key in serving_vllm for key in SERVING_KEYS)
-    if "engine" in runtime_view:
-        if runtime_view["engine"] != "vllm" and (
-            has_new_serving_vllm or bool(legacy_vllm) or has_serving_runtime
-        ):
-            raise ConfigError(
-                f"{label}: 'runtime.engine' other than 'vllm' conflicts with 'serving.vllm'"
-            )
-    elif has_new_serving_vllm or has_serving_runtime:
+    if "engine" not in runtime_view and (has_new_serving_vllm or has_serving_runtime):
         runtime_view["engine"] = "vllm"
     for key in SERVING_KEYS:
         if key in serving_vllm and key not in runtime_view:
@@ -316,7 +320,10 @@ def normalize_model_config(
         )
 
     serving = copy.deepcopy(serving_raw)
-    serving["vllm"] = copy.deepcopy(serving_vllm)
+    if non_vllm_engine:
+        serving.pop("vllm", None)
+    else:
+        serving["vllm"] = copy.deepcopy(serving_vllm)
     providers = copy.deepcopy(providers_raw)
     providers["runpod"] = copy.deepcopy(providers_runpod)
 
@@ -395,9 +402,61 @@ def _candidate_names(spec: str | Path) -> list[str]:
     return [f"{candidate.name}.yaml", f"{candidate.name}.yml"]
 
 
+def _is_broken_symlink(path: Any) -> bool:
+    try:
+        is_symlink = getattr(path, "is_symlink", None)
+        if callable(is_symlink) and is_symlink():
+            return not bool(path.exists())
+    except OSError:
+        return False
+    return False
+
+
+def _path_present(path: Any) -> bool:
+    try:
+        if path.exists():
+            return True
+    except OSError:
+        return True
+    try:
+        is_symlink = getattr(path, "is_symlink", None)
+        return bool(callable(is_symlink) and is_symlink())
+    except OSError:
+        return False
+
+
+def _validate_model_config_path(path: Any) -> None:
+    label = display_path(path)
+    if _is_broken_symlink(path):
+        raise ConfigError(f"{label}: broken symbolic link")
+    if not path.is_file():
+        raise ConfigError(f"{label}: model config is not a file")
+
+
 def _bundled_exists(names: list[str]) -> bool:
     bundled = bundled_configs_dir()
-    return any((bundled / name).is_file() for name in names)
+    return any(_path_present(bundled / name) for name in names)
+
+
+def _find_model_config_by_name(
+    spec: str | Path,
+    *,
+    include_user: bool,
+) -> tuple[str, Path | Traversable, bool]:
+    names = _candidate_names(spec)
+    if include_user:
+        user_dir = get_user_configs_dir()
+        for name in names:
+            user_path = user_dir / name
+            if _path_present(user_path):
+                return "user", user_path, _bundled_exists(names)
+
+    bundled = bundled_configs_dir()
+    for name in names:
+        bundled_path = bundled / name
+        if _path_present(bundled_path):
+            return "bundled", bundled_path, False
+    raise FileNotFoundError(f"Model config file not found: {spec}")
 
 
 def _locate_model_config(
@@ -406,28 +465,16 @@ def _locate_model_config(
     include_user: bool,
 ) -> tuple[str, Path | Traversable, bool]:
     candidate = Path(spec).expanduser()
+    if _is_broken_symlink(candidate):
+        raise ConfigError(f"{display_path(candidate)}: broken symbolic link")
     if candidate.exists():
         if not candidate.is_file():
             raise FileNotFoundError(f"Model config file not found: {spec}")
         return "explicit", candidate, False
 
-    names = _candidate_names(spec)
-    if include_user:
-        user_dir = get_user_configs_dir()
-        for name in names:
-            user_path = user_dir / name
-            if user_path.exists():
-                if not user_path.is_file():
-                    raise ConfigError(f"{display_path(user_path)}: model config is not a file")
-                return "user", user_path, _bundled_exists(names)
-
-    bundled = bundled_configs_dir()
-    for name in names:
-        bundled_path = bundled / name
-        if bundled_path.is_file():
-            return "bundled", bundled_path, False
-
-    raise FileNotFoundError(f"Model config file not found: {spec}")
+    kind, path, overrides_bundled = _find_model_config_by_name(spec, include_user=include_user)
+    _validate_model_config_path(path)
+    return kind, path, overrides_bundled
 
 
 def load_model_config_with_source(
@@ -438,7 +485,7 @@ def load_model_config_with_source(
     """Load and normalize a model config, returning its source alongside the config."""
     kind, path, overrides_bundled = _locate_model_config(model_config, include_user=include_user)
     label = display_path(path)
-    data = _read_yaml_mapping(path, label=label)
+    data = _read_yaml_mapping(path, label=label, allow_empty=False)
     normalized = normalize_model_config(data, source=label)
     source = ModelConfigSource(
         kind=kind,
@@ -468,22 +515,26 @@ def load_bundled_model_config(model_config: str | Path) -> dict[str, Any]:
     return load_model_config(model_config, include_user=False)
 
 
-def _names_in_dir(root: Traversable | Path) -> set[str]:
+def _names_in_dir(root: Traversable | Path, *, include_non_files: bool = False) -> set[str]:
     if not root.is_dir():
         return set()
     names: set[str] = set()
     for entry in root.iterdir():
-        if entry.is_file() and entry.name.lower().endswith(YAML_SUFFIXES):
+        if not entry.name.lower().endswith(YAML_SUFFIXES):
+            continue
+        if include_non_files or entry.is_file():
             names.add(entry.name.rsplit(".", 1)[0])
     return names
 
 
 def list_model_config_entries() -> list[ModelConfigEntry]:
     """Return bundled and user model configs with their effective source."""
-    names = _names_in_dir(bundled_configs_dir()) | _names_in_dir(get_user_configs_dir())
+    names = _names_in_dir(bundled_configs_dir()) | _names_in_dir(
+        get_user_configs_dir(), include_non_files=True
+    )
     entries: list[ModelConfigEntry] = []
     for name in sorted(names):
-        kind, path, overrides_bundled = _locate_model_config(name, include_user=True)
+        kind, path, overrides_bundled = _find_model_config_by_name(name, include_user=True)
         entries.append(
             ModelConfigEntry(
                 name=name,
@@ -495,6 +546,18 @@ def list_model_config_entries() -> list[ModelConfigEntry]:
     return entries
 
 
+def load_model_config_entry(entry: ModelConfigEntry) -> dict[str, Any]:
+    """Load and normalize a listed entry without consulting the current directory."""
+    if entry.kind == "bundled":
+        path: Path | Traversable = bundled_configs_dir() / Path(entry.path).name
+    else:
+        path = Path(entry.path)
+    _validate_model_config_path(path)
+    label = display_path(path)
+    data = _read_yaml_mapping(path, label=label, allow_empty=False)
+    return normalize_model_config(data, source=label)
+
+
 def load_rate_overrides(
     *,
     gpu_normalizer: Callable[[str], str] | None = None,
@@ -502,6 +565,8 @@ def load_rate_overrides(
     """Load and validate ``rates.yaml`` from the user's configuration directory."""
     path = get_user_rates_path()
     label = display_path(path)
+    if _is_broken_symlink(path):
+        raise ConfigError(f"{label}: broken symbolic link")
     if not path.exists():
         return {}
     if not path.is_file():
@@ -565,7 +630,7 @@ def load_rate_overrides(
 
 
 def _is_secret_key(key: str) -> bool:
-    name = key.strip().lower().replace("-", "_")
+    name = key.strip().lower().replace("-", "_").replace(".", "_")
     tokens = [token for token in name.split("_") if token]
     secret_tokens = {
         "secret",

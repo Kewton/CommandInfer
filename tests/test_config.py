@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib.resources import files
@@ -17,6 +19,7 @@ import pytest
 import yaml
 
 from commandinfer import batch, cli, config
+from commandinfer.benchmarks import eval_throughput
 from commandinfer.config import (
     ConfigError,
     ModelConfigSource,
@@ -30,14 +33,17 @@ from commandinfer.config import (
 from commandinfer.download_models import resolve_targets
 from commandinfer.providers import runpod as runpod_module
 from commandinfer.providers.base import (
+    ComputeProvider,
     InstanceInfo,
     InstanceStatus,
+    ProviderCapabilities,
     ProviderConfigError,
     ProviderError,
     apply_vllm_overrides,
     build_vllm_args,
 )
 from commandinfer.providers.endpoint import EndpointProvider
+from commandinfer.providers.registry import register_provider, unregister_provider
 from commandinfer.providers.runpod import (
     RunPodProvider,
     get_default_hourly_rate,
@@ -1682,3 +1688,819 @@ def test_config_list_rejects_duplicate_gpu_aliases_without_provider_import(
     assert "PROVIDER_IMPORTED=False" in result.stdout
     assert "qwen3.8-27b | source=bundled" in result.stdout
     assert "duplicate GPU" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "gpu_type, provision_cost, expected_source",
+    [
+        ("L40S", 1.0, "runpod"),
+        ("L40S", None, "default"),
+        ("Unknown GPU Remote Cost", None, "unknown"),
+    ],
+)
+def test_cost_estimate_adopts_remote_cost_without_rates_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gpu_type: str,
+    provision_cost: float | None,
+    expected_source: str,
+) -> None:
+    cfg_dir = tmp_path / "cfg-remote-cost"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        query = body["query"]
+        if "podFindAndDeployOnDemand" in query:
+            pod_input = body["variables"]["input"]
+            pod_payload: dict[str, Any] = {
+                "id": "pod_remote_cost",
+                "name": pod_input["name"],
+                "desiredStatus": "RUNNING",
+            }
+            if provision_cost is not None:
+                pod_payload["costPerHr"] = provision_cost
+            return httpx.Response(
+                200,
+                json={"data": {"podFindAndDeployOnDemand": pod_payload}},
+            )
+        if "GetPod" in query:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "pod": {
+                            "id": "pod_remote_cost",
+                            "costPerHr": 3.0,
+                            "runtime": {"uptimeInSeconds": 3600},
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected query: {query}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        cloud_type="SECURE",
+        max_runtime_seconds=None,
+        terminate_on_exit=False,
+        http_client=client,
+        cost_cache_ttl_seconds=0.0,
+    )
+    instance = provider.provision(gpu_type, "qwen3.8-27b")
+    assert instance.metadata["hourly_rate_source"] == expected_source
+    assert provider.get_cost_estimate(instance.instance_id) == pytest.approx(3.0)
+    assert instance.hourly_cost_usd == pytest.approx(3.0)
+    assert instance.metadata["hourly_rate_known"] is True
+
+
+def test_cost_estimate_concurrent_unknown_does_not_overwrite_known_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg-concurrent-cost"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    first_started = threading.Event()
+    release_first = threading.Event()
+    call_lock = threading.Lock()
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        query = body["query"]
+        if "podFindAndDeployOnDemand" in query:
+            pod_input = body["variables"]["input"]
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "podFindAndDeployOnDemand": {
+                            "id": "pod_race_cost",
+                            "name": pod_input["name"],
+                            "desiredStatus": "RUNNING",
+                        }
+                    }
+                },
+            )
+        if "GetPod" in query:
+            with call_lock:
+                calls["n"] += 1
+                index = calls["n"]
+            if index == 1:
+                first_started.set()
+                if not release_first.wait(timeout=5.0):
+                    raise AssertionError("first GetPod request was not released")
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "pod": {
+                                "id": "pod_race_cost",
+                                "runtime": {"uptimeInSeconds": 100},
+                            }
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "pod": {
+                            "id": "pod_race_cost",
+                            "costPerHr": 2.0,
+                            "runtime": {"uptimeInSeconds": 3600},
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected query: {query}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        cloud_type="SECURE",
+        max_runtime_seconds=None,
+        terminate_on_exit=False,
+        http_client=client,
+        cost_cache_ttl_seconds=60.0,
+    )
+    instance = provider.provision("Unknown GPU Race", "qwen3.8-27b")
+    assert instance.metadata["hourly_rate_known"] is False
+    results: dict[str, Any] = {}
+
+    def call_cost(name: str) -> None:
+        try:
+            results[name] = provider.get_cost_estimate(instance.instance_id)
+        except Exception as exc:
+            results[name] = exc
+
+    slow_thread = threading.Thread(target=call_cost, args=("slow_unknown",), daemon=True)
+    fast_thread = threading.Thread(target=call_cost, args=("fast_known",), daemon=True)
+    try:
+        slow_thread.start()
+        assert first_started.wait(timeout=5.0)
+        fast_thread.start()
+        fast_thread.join(timeout=5.0)
+        assert not fast_thread.is_alive()
+        assert isinstance(results.get("fast_known"), float)
+        assert results["fast_known"] == pytest.approx(2.0)
+        release_first.set()
+        slow_thread.join(timeout=5.0)
+        assert not slow_thread.is_alive()
+    finally:
+        release_first.set()
+    slow_result = results.get("slow_unknown")
+    assert isinstance(slow_result, float)
+    assert slow_result == pytest.approx(round((100.0 / 3600.0) * 2.0, 6))
+    assert instance.hourly_cost_usd == pytest.approx(2.0)
+    assert instance.metadata["hourly_rate_known"] is True
+    assert isinstance(provider.get_cost_estimate(instance.instance_id), float)
+    assert calls["n"] == 2
+
+
+def test_empty_model_config_rejected_and_empty_rates_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-empty"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    empty_file = tmp_path / "empty.yaml"
+    empty_file.write_text("", encoding="utf-8")
+    empty_mapping = tmp_path / "empty-map.yaml"
+    empty_mapping.write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="empty"):
+        load_model_config(empty_file)
+    with pytest.raises(ConfigError, match="empty"):
+        load_model_config(empty_mapping)
+
+    factory_calls: list[Any] = []
+    fake = _FakeProvider()
+
+    def factory(**_kwargs: Any) -> _FakeProvider:
+        factory_calls.append(True)
+        return fake
+
+    rc = cli.main(["up", "--config", str(empty_file)], provider_factory=factory)
+    out = capsys.readouterr()
+    assert rc == 2
+    assert factory_calls == []
+    assert fake.provision_calls == []
+    assert "empty" in out.err
+
+    _write(cfg_dir / "rates.yaml", "")
+    assert load_rate_overrides() == {}
+    assert RunPodProvider.hourly_rate("L40S", cloud_type="SECURE") == pytest.approx(1.09)
+    rc_list = cli.main(["config", "list"])
+    assert rc_list == 0
+
+
+def test_config_list_ignores_current_directory_named_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-cwd"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qwen3.8-27b").mkdir()
+
+    rc_dir = cli.main(["config", "list"])
+    out_dir = capsys.readouterr()
+    assert rc_dir == 0
+    assert "qwen3.8-27b | source=bundled" in out_dir.out
+    assert "source=explicit" not in out_dir.out
+
+    (tmp_path / "qwen3.8-27b").rmdir()
+    (tmp_path / "qwen3.8-27b").write_text("model:\n  id: cwd/model\n", encoding="utf-8")
+    rc_file = cli.main(["config", "list"])
+    out_file = capsys.readouterr()
+    assert rc_file == 0
+    assert "qwen3.8-27b | source=bundled" in out_file.out
+    assert "source=explicit" not in out_file.out
+
+
+def test_config_list_reports_user_config_directory_as_broken(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-dir-entry"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    (cfg_dir / "configs" / "qwen3.8-27b.yaml").mkdir(parents=True)
+
+    rc = cli.main(["config", "list"])
+    out = capsys.readouterr()
+    assert rc == 2
+    assert "qwen3.8-27b | source=user" in out.out
+    assert "not a file" in out.err
+    assert "Traceback" not in out.err
+
+
+def test_broken_symlinks_rejected_for_model_config_and_rates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-symlink"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    missing_target = tmp_path / "missing-target.yaml"
+    model_link = cfg_dir / "configs" / "qwen3.8-27b.yaml"
+    model_link.parent.mkdir(parents=True)
+    model_link.symlink_to(missing_target)
+
+    explicit_link = tmp_path / "explicit-link.yaml"
+    explicit_link.symlink_to(missing_target)
+    with pytest.raises(ConfigError, match="broken symbolic link"):
+        load_model_config(explicit_link)
+    with pytest.raises(ConfigError, match="broken symbolic link"):
+        load_model_config_with_source("qwen3.8-27b")
+
+    rc_show = cli.main(["config", "show", "qwen3.8-27b"])
+    out_show = capsys.readouterr()
+    assert rc_show == 2
+    assert "broken symbolic link" in out_show.err
+
+    rc_list = cli.main(["config", "list"])
+    out_list = capsys.readouterr()
+    assert rc_list == 2
+    assert "qwen3.8-27b | source=user" in out_list.out
+    assert "broken symbolic link" in out_list.err
+
+    model_link.unlink()
+    rates_link = cfg_dir / "rates.yaml"
+    rates_link.symlink_to(tmp_path / "missing-rates.yaml")
+    with pytest.raises(ConfigError, match="broken symbolic link"):
+        load_rate_overrides()
+
+    def factory(**_kwargs: Any) -> _FakeProvider:
+        raise AssertionError("provider must not be created")
+
+    rc_up = cli.main(["up", "--config", "qwen3.8-27b"], provider_factory=factory)
+    out_up = capsys.readouterr()
+    assert rc_up == 2
+    assert "broken symbolic link" in out_up.err
+
+    rc_list_broken_rates = cli.main(["config", "list"])
+    assert rc_list_broken_rates == 2
+
+
+def test_non_vllm_engine_keeps_runtime_and_omits_serving_vllm() -> None:
+    cfg = normalize_model_config(
+        {
+            "model": {"id": "m"},
+            "runtime": {
+                "engine": "sglang",
+                "image": "example/image:latest",
+                "port": 9000,
+                "startup_timeout_seconds": 120,
+            },
+            "hardware": {"recommended_gpu": "NVIDIA L40S"},
+            "env": {"A": "1"},
+        }
+    )
+    assert cfg["runtime"]["engine"] == "sglang"
+    assert cfg["runtime"]["image"] == "example/image:latest"
+    assert cfg["runtime"]["port"] == 9000
+    assert "vllm" not in cfg.get("serving", {})
+    assert cfg.get("vllm", {}) == {}
+    assert cfg["env"] == {"A": "1"}
+    normalize_model_config(cfg)
+
+    with pytest.raises(ConfigError):
+        normalize_model_config(
+            {
+                "model": {"id": "m"},
+                "runtime": {"engine": "sglang", "port": 9000},
+                "vllm": {"max_model_len": 4096},
+            }
+        )
+    with pytest.raises(ConfigError):
+        normalize_model_config(
+            {
+                "model": {"id": "m"},
+                "runtime": {"engine": "sglang"},
+                "serving": {"vllm": {"port": 8000}},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "raw_env_value",
+    ["inf", "NaN", "not-a-number", "1e999", "9" * 400, "1000000000"],
+)
+def test_budget_cap_handles_unusable_env_max_runtime_seconds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_env_value: str,
+) -> None:
+    cfg_dir = tmp_path / "cfg-env-max-runtime"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    _write(cfg_dir / "rates.yaml", {"runpod": {"SECURE": {"L40S": 3.5}}})
+    _capture_timer_intervals(monkeypatch)
+    config_path = _write(
+        tmp_path / "env-max-runtime.yaml",
+        {
+            "model": {"id": "m"},
+            "serving": {
+                "vllm": {
+                    "port": 8000,
+                    "env": {"MAX_RUNTIME_SECONDS": raw_env_value},
+                }
+            },
+            "providers": {"runpod": {"recommended_gpu": "NVIDIA L40S"}},
+        },
+    )
+    captured_inputs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        pod_input = body["variables"]["input"]
+        captured_inputs.append(pod_input)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "podFindAndDeployOnDemand": {
+                        "id": "pod_env_max",
+                        "name": pod_input["name"],
+                        "desiredStatus": "RUNNING",
+                        "costPerHr": 3.5,
+                    }
+                }
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        cloud_type="SECURE",
+        max_runtime_seconds=int(1.0 / 3.5 * 3600) + 300,
+        max_budget_usd=1.0,
+        requested_max_runtime_seconds=3600,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+    provider.provision("L40S", config_path)
+    env_map = {item["key"]: item["value"] for item in captured_inputs[0]["env"]}
+    assert env_map["MAX_RUNTIME_SECONDS"] == str(int(1.0 / 3.5 * 3600) + 300)
+
+
+def test_bench_provision_unknown_rate_reports_unknown_and_json_null(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-bench-unknown"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    calls: dict[str, Any] = {"run": None}
+
+    class UnknownRateBenchProvider(ComputeProvider):
+        name = "unknown-rate-bench"
+        capabilities = ProviderCapabilities(billing=True, managed_lifecycle=True)
+
+        @classmethod
+        def from_cli_args(cls, args: Any, **common: Any) -> UnknownRateBenchProvider:
+            return cls()
+
+        def provision(self, gpu_type: str, model_config: str, volume_id: str | None = None):
+            raise AssertionError("managed_instance must be used")
+
+        def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+            return "https://bench.invalid"
+
+        def get_cost_estimate(self, instance_id: str) -> float:
+            return 0.0
+
+        def terminate(self, instance_id: str) -> None:
+            return None
+
+        @contextmanager
+        def managed_instance(
+            self,
+            gpu_type: str,
+            model_config: str,
+            volume_id: str | None = None,
+            timeout: int = 180,
+            vllm_overrides: Any = None,
+        ):
+            try:
+                yield InstanceInfo(
+                    instance_id="pod_bench_unknown",
+                    endpoint_url="https://bench.invalid",
+                    provider="unknown-rate-bench",
+                    gpu_type=gpu_type,
+                    model_config=model_config,
+                    hourly_cost_usd=0.0,
+                    api_key="bench-key",
+                    status=InstanceStatus.READY,
+                    metadata={"hourly_rate_known": False},
+                )
+            finally:
+                self.terminate("pod_bench_unknown")
+
+    async def fake_run_benchmark(**kwargs: Any) -> Any:
+        calls["run"] = kwargs
+        rate = kwargs["hourly_rate_usd"]
+        return eval_throughput.BenchmarkReport(
+            model=kwargs["model"],
+            base_url=kwargs["base_url"],
+            concurrency=kwargs["concurrency"],
+            num_requests=kwargs["num_requests"],
+            succeeded=kwargs["num_requests"],
+            failed=0,
+            wall_time_s=0.1,
+            cold_start_s=None,
+            total_prompt_tokens=10,
+            total_completion_tokens=5,
+            completion_tps=50.0,
+            total_tps=150.0,
+            latency_p50_s=0.1,
+            latency_p95_s=0.1,
+            latency_max_s=0.1,
+            apc_hit_rate=None,
+            apc_cache_hit_tokens=None,
+            hourly_rate_usd=rate,
+            batch_cost_usd=None if rate is None else 0.0,
+            cost_per_completed_task_usd=None if rate is None else 0.0,
+        )
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", fake_run_benchmark)
+    json_path = tmp_path / "bench.json"
+    register_provider("unknown-rate-bench", UnknownRateBenchProvider)
+    try:
+        rc = eval_throughput.main(
+            [
+                "--provision",
+                "--provider",
+                "unknown-rate-bench",
+                "--config",
+                "qwen3.8-27b",
+                "--concurrency",
+                "1",
+                "--num-requests",
+                "1",
+                "--json-out",
+                str(json_path),
+            ]
+        )
+    finally:
+        unregister_provider("unknown-rate-bench")
+    out = capsys.readouterr()
+    assert rc == 0
+    assert calls["run"]["hourly_rate_usd"] is None
+    assert "unknown" in out.out.lower()
+    assert "1.09" not in out.out
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["hourly_rate_usd"] is None
+    assert payload["batch_cost_usd"] is None
+    assert payload["cost_per_completed_task_usd"] is None
+
+
+def test_run_benchmark_with_unknown_rate_keeps_cost_fields_null() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmpl",
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                },
+            )
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text="")
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    async def _run() -> Any:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await eval_throughput.run_benchmark(
+                base_url="https://bench.invalid/v1",
+                model="m",
+                concurrency=1,
+                num_requests=1,
+                warmup=False,
+                hourly_rate_usd=None,
+                http_client=client,
+            )
+
+    report = asyncio.run(_run())
+    assert report.hourly_rate_usd is None
+    assert report.batch_cost_usd is None
+    assert report.cost_per_completed_task_usd is None
+
+
+@pytest.mark.parametrize(
+    "actual_cost, expected_timer",
+    [(2.69, 1638), (0.5, 3600)],
+)
+def test_timer_shortens_to_actual_cost_cap_without_rates_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    actual_cost: float,
+    expected_timer: int,
+) -> None:
+    cfg_dir = tmp_path / "cfg-timer-actual"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    intervals = _capture_timer_intervals(monkeypatch)
+    captured_inputs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        pod_input = body["variables"]["input"]
+        captured_inputs.append(pod_input)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "podFindAndDeployOnDemand": {
+                        "id": "pod_timer_actual",
+                        "name": pod_input["name"],
+                        "desiredStatus": "RUNNING",
+                        "costPerHr": actual_cost,
+                    }
+                }
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = RunPodProvider(
+        api_key="test-key",
+        cloud_type="SECURE",
+        max_runtime_seconds=3600,
+        max_budget_usd=1.0,
+        requested_max_runtime_seconds=3600,
+        terminate_on_exit=False,
+        http_client=client,
+    )
+    provider.provision("L40S", "qwen3.8-27b")
+    env_map = {item["key"]: item["value"] for item in captured_inputs[0]["env"]}
+    assert env_map["MAX_RUNTIME_SECONDS"] == "3600"
+    assert intervals == [expected_timer]
+
+
+def test_preflight_rate_check_runs_for_inherited_hourly_rate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_dir = tmp_path / "cfg-inherited-rate"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+
+    class ParentInheritedRateProvider(ComputeProvider):
+        name = "inherited-rate"
+        capabilities = ProviderCapabilities(billing=True, managed_lifecycle=True)
+
+        @classmethod
+        def hourly_rate(cls, gpu_type: str, **options: Any) -> float:
+            raise ConfigError("inherited hourly_rate failure")
+
+        @classmethod
+        def from_cli_args(cls, args: Any, **common: Any) -> Any:
+            raise AssertionError("provider must not be created")
+
+        def provision(self, gpu_type: str, model_config: str, volume_id: str | None = None):
+            raise AssertionError("provider must not be created")
+
+        def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+            return ""
+
+        def get_cost_estimate(self, instance_id: str) -> float:
+            return 0.0
+
+        def terminate(self, instance_id: str) -> None:
+            return None
+
+    class InheritedRateProvider(ParentInheritedRateProvider):
+        pass
+
+    register_provider("inherited-rate", InheritedRateProvider)
+    try:
+
+        def factory(**_kwargs: Any) -> Any:
+            raise AssertionError("provider factory must not be created")
+
+        rc_cli = cli.main(
+            ["up", "--provider", "inherited-rate", "--config", "qwen3.8-27b"],
+            provider_factory=factory,
+        )
+        out_cli = capsys.readouterr()
+        assert rc_cli == 2
+        assert "inherited hourly_rate failure" in out_cli.err
+
+        rc_bench = eval_throughput.main(
+            ["--provision", "--provider", "inherited-rate", "--config", "qwen3.8-27b"]
+        )
+        out_bench = capsys.readouterr()
+        assert rc_bench == 2
+        assert "inherited hourly_rate failure" in out_bench.err
+    finally:
+        unregister_provider("inherited-rate")
+
+
+def test_load_runpod_rate_overrides_normalizes_only_runpod_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg-runpod-only-aliases"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    _write(
+        cfg_dir / "rates.yaml",
+        {
+            "runpod": {"SECURE": {"L40S": 3.5}},
+            "other": {"SECURE": {"L40S": 1.0, "NVIDIA L40S": 2.0}},
+        },
+    )
+    assert load_runpod_rate_overrides() == {
+        "SECURE": {resolve_gpu_type_id("L40S"): 3.5},
+    }
+    all_rates = load_rate_overrides()
+    assert set(all_rates["other"]["SECURE"]) == {"L40S", "NVIDIA L40S"}
+
+
+def test_cli_config_rejects_unknown_global_option_before_subcommand(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--bogus-flag", "config", "list"])
+    assert exc_info.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+
+def test_secret_key_detection_treats_dots_as_separators() -> None:
+    redacted = redact_config_for_display(
+        {
+            "model": {
+                "id": "m",
+                "hf.token": "dot_secret_one",
+                "api.key": "dot_secret_two",
+            },
+            "serving": {
+                "vllm": {
+                    "env": {"safe.name": "env_secret"},
+                    "extra_args": ["--api.key", "arg_secret", "--max-model-len", "4096"],
+                }
+            },
+            "nested": {"a.b.secret": "dot_secret_three"},
+            "plain.name": "ok",
+        }
+    )
+    assert redacted["model"]["hf.token"] == "***"
+    assert redacted["model"]["api.key"] == "***"
+    assert redacted["serving"]["vllm"]["env"]["safe.name"] == "***"
+    assert redacted["serving"]["vllm"]["extra_args"] == [
+        "--api.key",
+        "***",
+        "--max-model-len",
+        "4096",
+    ]
+    assert redacted["nested"]["a.b.secret"] == "***"
+    assert redacted["plain.name"] == "ok"
+
+
+def test_config_show_does_not_import_provider_modules(tmp_path: Path) -> None:
+    repo_src = Path(__file__).resolve().parent.parent / "src"
+    env = {
+        **os.environ,
+        "COMMANDINFER_CONFIG_DIR": str(tmp_path / "cfg-show"),
+        "PYTHONPATH": str(repo_src),
+    }
+    code = (
+        "import sys\n"
+        "from commandinfer import cli\n"
+        "rc = cli.main(['config', 'show', 'qwen3.8-27b'])\n"
+        "imported = any(\n"
+        "    name == 'commandinfer.providers' or name.startswith('commandinfer.providers.')\n"
+        "    for name in sys.modules\n"
+        ")\n"
+        "print('PROVIDER_IMPORTED=' + str(imported))\n"
+        "raise SystemExit(rc)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "PROVIDER_IMPORTED=False" in result.stdout
+    assert "source=bundled" in result.stdout
+
+
+def test_home_config_paths_are_displayed_with_tilde(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("COMMANDINFER_CONFIG_DIR", raising=False)
+    home_configs = Path.home() / ".config" / "commandinfer" / "configs"
+    _write(
+        home_configs / "qwen3.8-27b.yaml",
+        _new_format_from_raw(_bundled_raw("qwen3.8-27b")),
+    )
+    expected_path = "~/.config/commandinfer/configs/qwen3.8-27b.yaml"
+    home_abs = str(Path.home())
+
+    rc_list = cli.main(["config", "list"])
+    out_list = capsys.readouterr()
+    assert rc_list == 0
+    assert "qwen3.8-27b | source=user" in out_list.out
+    assert expected_path in out_list.out
+    assert home_abs not in out_list.out
+
+    rc_show = cli.main(["config", "show", "qwen3.8-27b"])
+    out_show = capsys.readouterr()
+    assert rc_show == 0
+    assert expected_path in out_show.out
+    assert home_abs not in out_show.out
+
+    _patch_batch_no_network(monkeypatch)
+    fake = _FakeProvider()
+    rc_exec = cli.main(
+        ["exec", "--config", "qwen3.8-27b", "--", sys.executable, "-c", "pass"],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    out_exec = capsys.readouterr()
+    assert rc_exec == 0
+    assert expected_path in out_exec.err
+    assert home_abs not in out_exec.err
+
+    tasks_file = _write_tasks(tmp_path / "tasks.jsonl")
+    out_dir = tmp_path / "out_tilde"
+    rc_batch = cli.main(
+        [
+            "batch",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(out_dir),
+        ],
+        provider_factory=lambda **_: fake,  # type: ignore[arg-type]
+    )
+    out_batch = capsys.readouterr()
+    assert rc_batch == 0
+    assert expected_path in out_batch.err
+    assert home_abs not in out_batch.err
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["config_source"]["path"] == expected_path
+
+
+def test_missing_dir_spec_prefers_user_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg-missing-dir"
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.chdir(tmp_path)
+    _write(
+        cfg_dir / "configs" / "qwen3.8-27b.yaml",
+        {"model": {"id": "user/missing-dir"}},
+    )
+    cfg, source = load_model_config_with_source("missing-dir/qwen3.8-27b.yaml")
+    assert source.kind == "user"
+    assert source.overrides_bundled is True
+    assert cfg["model"]["id"] == "user/missing-dir"
