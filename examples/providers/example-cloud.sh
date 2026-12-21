@@ -41,6 +41,14 @@ def read_state(instance_id):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def validate_instance_id(instance_id):
+    if not instance_id or instance_id.startswith("-"):
+        return False
+    if "/" in instance_id or "\\" in instance_id or ".." in instance_id:
+        return False
+    return not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in instance_id)
+
+
 def write_state(instance_id, data):
     (state_dir() / f"{instance_id}.json").write_text(
         json.dumps(data), encoding="utf-8"
@@ -154,6 +162,9 @@ def provision(argv):
 
 def status(argv):
     instance_id = argv[0] if argv else ""
+    if not validate_instance_id(instance_id):
+        print("invalid instance id", file=sys.stderr)
+        return 2
     state = read_state(instance_id)
     print(json.dumps({"status": state.get("status", "running") if state else "not_found"}))
     return 0
@@ -161,6 +172,9 @@ def status(argv):
 
 def terminate(argv):
     instance_id = argv[0] if argv else ""
+    if not validate_instance_id(instance_id):
+        print("invalid instance id", file=sys.stderr)
+        return 2
     state = read_state(instance_id)
     if state is not None:
         stop_server(state)

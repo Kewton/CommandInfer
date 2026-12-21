@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import re
 import sys
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,28 @@ _BUILTIN_PROVIDER_SECRET_ENVS: dict[str, tuple[str, ...]] = {
     "runpod": ("RUNPOD_API_KEY", "HF_TOKEN"),
 }
 _REGISTERED_PROVIDERS: dict[str, ProviderEntry] = {}
+_WARNED_DEFINITIONS: set[tuple[str, int, int]] = set()
+_WARN_LOCK = threading.Lock()
+
+
+def _warn_definition_once(
+    entry: Path | Any,
+    stem: str,
+    message: str,
+) -> None:
+    try:
+        stat = entry.stat()
+        key = (str(entry), int(stat.st_mtime_ns), int(stat.st_size))
+    except OSError:
+        key = (str(entry), 0, 0)
+    with _WARN_LOCK:
+        if key in _WARNED_DEFINITIONS:
+            return
+        _WARNED_DEFINITIONS.add(key)
+        print(
+            f"[providers] WARNING: provider definition '{stem}' {message}",
+            file=sys.stderr,
+        )
 
 
 class UnknownProviderError(ProviderError, ValueError):
@@ -68,6 +91,11 @@ class ProviderDefinitionError(UnknownProviderError):
         if candidates:
             guidance = f"{guidance} Available providers: {candidates}"
         ProviderError.__init__(self, guidance)
+
+
+def reset_definition_warnings() -> None:
+    with _WARN_LOCK:
+        _WARNED_DEFINITIONS.clear()
 
 
 def _provider_capabilities(provider: Any) -> ProviderCapabilities | None:
@@ -169,21 +197,21 @@ def command_definition_secret_env_names(*, warn: bool = True) -> tuple[str, ...]
                 data = yaml.safe_load(handle)
         except Exception:
             if warn:
-                print(
-                    f"[providers] WARNING: provider definition '{stem}' could not be read; "
-                    "its secret_env variables cannot be applied.",
-                    file=sys.stderr,
+                _warn_definition_once(
+                    entry,
+                    stem,
+                    "could not be read; its secret_env variables cannot be applied.",
                 )
             continue
         if not isinstance(data, Mapping):
             if warn:
-                print(
-                    f"[providers] WARNING: provider definition '{stem}' is not a YAML mapping; "
-                    "its secret_env variables cannot be applied.",
-                    file=sys.stderr,
+                _warn_definition_once(
+                    entry,
+                    stem,
+                    "is not a YAML mapping; its secret_env variables cannot be applied.",
                 )
             continue
-        definition_problem: str | None = None
+        problems: list[str] = []
         allowed_keys = {
             "kind",
             "provision",
@@ -200,17 +228,12 @@ def command_definition_secret_env_names(*, warn: bool = True) -> tuple[str, ...]
             command for command in ("provision", "status", "terminate") if command not in data
         ]
         if unknown_keys:
-            definition_problem = f"unknown key(s): {', '.join(unknown_keys)}"
+            problems.append(f"has unknown key(s): {', '.join(unknown_keys)}")
         elif missing_commands:
-            definition_problem = f"missing required command(s): {', '.join(missing_commands)}"
+            problems.append(f"is missing required command(s): {', '.join(missing_commands)}")
         elif data.get("kind", "command") != "command":
-            definition_problem = f"unsupported kind {data.get('kind')!r}"
-        if definition_problem and warn:
-            print(
-                f"[providers] WARNING: provider definition '{stem}' is invalid "
-                f"({definition_problem}); its valid secret_env entries are still applied.",
-                file=sys.stderr,
-            )
+            problems.append(f"has unsupported kind {data.get('kind')!r}")
+        declared_names: dict[str, set[str]] = {}
         for key in ("secret_env", "api_key_env"):
             raw = data.get(key)
             if raw is None:
@@ -218,18 +241,33 @@ def command_definition_secret_env_names(*, warn: bool = True) -> tuple[str, ...]
             values = [raw] if isinstance(raw, str) else raw
             if isinstance(values, (list, tuple)):
                 if any(not isinstance(item, str) or not item.strip() for item in values):
-                    if warn:
-                        print(
-                            f"[providers] WARNING: provider definition '{stem}' has an invalid "
-                            f"{key} declaration; its valid entries are still applied.",
-                            file=sys.stderr,
-                        )
-            elif warn:
-                print(
-                    f"[providers] WARNING: provider definition '{stem}' has an invalid {key} "
-                    "declaration; it is ignored.",
-                    file=sys.stderr,
-                )
+                    problems.append(
+                        f"has an invalid {key} declaration; its valid entries are still applied"
+                    )
+                declared_names[key] = {
+                    item.strip()
+                    for item in values
+                    if isinstance(item, str)
+                    and item.strip()
+                    and _ENV_NAME_PATTERN.fullmatch(item.strip())
+                }
+            else:
+                problems.append(f"has an invalid {key} declaration; it is ignored")
+        overlap_names = sorted(
+            declared_names.get("secret_env", set()) & declared_names.get("api_key_env", set())
+        )
+        if overlap_names:
+            problems.append(
+                f"has overlapping secret_env and api_key_env ({', '.join(overlap_names)})"
+            )
+        if problems and warn:
+            _warn_definition_once(
+                entry,
+                stem,
+                "is invalid ("
+                + "; ".join(problems)
+                + "); its valid secret_env entries are still applied.",
+            )
         names.extend(_extract_definition_secret_names(data))
     return tuple(dict.fromkeys(names))
 

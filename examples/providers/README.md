@@ -14,9 +14,36 @@ the script and the command arguments with your own cloud CLI or shell script.
   `terminate` using a local OpenAI-compatible HTTP server and JSON state files
   under `EXAMPLE_CLOUD_STATE_DIR`.
 
+## Install the example
+
+Place both the definition and the script outside the repository so the provider
+works from any current directory.
+
+```bash
+# 1. Put the definition where CommandInfer reads providers.
+mkdir -p ~/.config/commandinfer/providers
+cp examples/providers/example-cloud.yaml \
+  ~/.config/commandinfer/providers/example-cloud.yaml
+
+# 2. Put the script in a directory on PATH (for example ~/.local/bin).
+#    The YAML invokes `example-cloud.sh`; make sure the directory is on PATH,
+#    or replace `example-cloud.sh` in the YAML with the script's absolute path.
+mkdir -p ~/.local/bin
+cp examples/providers/example-cloud.sh ~/.local/bin/example-cloud.sh
+chmod +x ~/.local/bin/example-cloud.sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+(`COMMANDINFER_CONFIG_DIR` can replace `~/.config/commandinfer`.) The example
+script keeps its fake-cloud JSON state under
+`~/.cache/commandinfer/example-cloud` (configurable with
+`EXAMPLE_CLOUD_STATE_DIR`) and rejects instance IDs containing `/`, `\`, `..`,
+control characters, or a leading `-`.
+
 ## Try it
 
-From the repository root:
+The following commands work from any current directory after the install steps
+above:
 
 ```bash
 export EXAMPLE_INFER_API_KEY="example-inference-key"

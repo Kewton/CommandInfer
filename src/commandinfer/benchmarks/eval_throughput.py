@@ -646,6 +646,9 @@ def build_parser(
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    from commandinfer.providers.registry import reset_definition_warnings
+
+    reset_definition_warnings()
     explicit_provider, provider_error = _scan_provider_argument(argv_list)
     if provider_error is not None:
         print(f"[bench] ERROR: {provider_error}", file=sys.stderr)
@@ -870,37 +873,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("[bench] ERROR: Provider cannot be instantiated.", file=sys.stderr)
             return 2
         t_boot = time.monotonic()
-        with provider.managed_instance(
-            gpu_type=gpu_type,
-            model_config=config_ref,
-            volume_id=getattr(args, "volume_id", None),
-            timeout=timeout,
-        ) as instance:
-            cold_start_s = time.monotonic() - t_boot
-            rate_known = (
-                bool(instance.metadata.get("hourly_rate_known", True))
-                if isinstance(instance.metadata, Mapping)
-                else True
-            )
-            provision_hourly_rate = float(instance.hourly_cost_usd) if rate_known else None
-            command_http_options: dict[str, Any] = {}
-            if is_command_provider:
-                from commandinfer.providers.endpoint import endpoint_allows_local_upstream
-
-                local_upstream = endpoint_allows_local_upstream(instance.openai_base_url)
-                command_http_options = {
-                    "trust_env": not local_upstream,
-                    "follow_redirects": False,
-                }
-            reports = asyncio.run(
-                _execute(
-                    base_url=instance.openai_base_url,
-                    api_key=instance.api_key,
-                    hourly_rate=provision_hourly_rate,
-                    cold_start_s=cold_start_s,
-                    http_options=command_http_options or None,
+        try:
+            with provider.managed_instance(
+                gpu_type=gpu_type,
+                model_config=config_ref,
+                volume_id=getattr(args, "volume_id", None),
+                timeout=timeout,
+            ) as instance:
+                cold_start_s = time.monotonic() - t_boot
+                rate_known = (
+                    bool(instance.metadata.get("hourly_rate_known", True))
+                    if isinstance(instance.metadata, Mapping)
+                    else True
                 )
-            )
+                provision_hourly_rate = float(instance.hourly_cost_usd) if rate_known else None
+                command_http_options: dict[str, Any] = {}
+                if is_command_provider:
+                    from commandinfer.providers.endpoint import endpoint_allows_local_upstream
+
+                    local_upstream = endpoint_allows_local_upstream(instance.openai_base_url)
+                    command_http_options = {
+                        "trust_env": not local_upstream,
+                        "follow_redirects": False,
+                    }
+                reports = asyncio.run(
+                    _execute(
+                        base_url=instance.openai_base_url,
+                        api_key=instance.api_key,
+                        hourly_rate=provision_hourly_rate,
+                        cold_start_s=cold_start_s,
+                        http_options=command_http_options or None,
+                    )
+                )
+        except ProviderError as exc:
+            if is_command_provider:
+                print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                return 1
+            raise
     else:
         if not args.base_url:
             parser.error("Provide --base-url or pass --provision.")

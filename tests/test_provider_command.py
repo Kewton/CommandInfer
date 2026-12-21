@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
 import textwrap
+import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -184,6 +188,73 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
             return 0
         if mode == "delayed_no_id":
             time.sleep(float(os.environ.get("FAKE_CLOUD_SLEEP_SECONDS", "0.4")))
+            return 0
+        if mode == "block_no_id":
+            ready = os.environ.get("FAKE_CLOUD_READY_FILE")
+            if ready:
+                Path(ready).write_text("ready", encoding="utf-8")
+            fifo = os.environ.get("FAKE_CLOUD_FIFO", "")
+            if fifo:
+                with open(fifo, "r", encoding="utf-8") as handle:
+                    handle.readline()
+            return 0
+        if mode == "wait_fifo_id":
+            ready = os.environ.get("FAKE_CLOUD_READY_FILE")
+            if ready:
+                Path(ready).write_text("ready", encoding="utf-8")
+            fifo = os.environ.get("FAKE_CLOUD_FIFO", "")
+            if fifo:
+                with open(fifo, "r", encoding="utf-8") as handle:
+                    handle.readline()
+            print(
+                json.dumps(
+                    {
+                        "instance_id": instance_id,
+                        "endpoint_url": "http://127.0.0.1:1/v1",
+                    }
+                ),
+                flush=True,
+            )
+            return 0
+        if mode == "print_id_then_block":
+            print(
+                json.dumps(
+                    {
+                        "instance_id": instance_id,
+                        "endpoint_url": "http://127.0.0.1:1/v1",
+                    }
+                ),
+                flush=True,
+            )
+            ready = os.environ.get("FAKE_CLOUD_READY_FILE")
+            if ready:
+                Path(ready).write_text("ready", encoding="utf-8")
+            fifo = os.environ.get("FAKE_CLOUD_FIFO", "")
+            if fifo:
+                with open(fifo, "r", encoding="utf-8") as handle:
+                    handle.readline()
+            return 0
+        if mode in ("grandchild_stdout", "overflow_output"):
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            pid_file = os.environ.get("FAKE_CLOUD_CHILD_PID_FILE")
+            if pid_file:
+                Path(pid_file).write_text(str(child.pid), encoding="utf-8")
+            if mode == "grandchild_stdout":
+                print(
+                    json.dumps(
+                        {
+                            "instance_id": instance_id,
+                            "endpoint_url": "http://example.com/v1",
+                        }
+                    ),
+                    flush=True,
+                )
+                return 0
+            try:
+                sys.stdout.write("x" * (2 * 1024 * 1024))
+                sys.stdout.flush()
+            except BrokenPipeError:
+                pass
             return 0
         port = free_port()
         server_pid = start_server(port, served)
@@ -859,23 +930,35 @@ def test_wait_failure_keeps_record_and_exits_1_when_cleanup_unconfirmed(
 
 def test_provision_interrupt_waits_for_id_then_confirms_cleanup(
     harness: Harness,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    ready = tmp_path / "provision.ready"
+    fifo = _make_fifo(tmp_path)
     harness.write_definition(
         "fake-cloud",
         hourly_cost_usd=1.0,
         env={
-            "FAKE_CLOUD_PROVISION_MODE": "delayed_id",
-            "FAKE_CLOUD_SLEEP_SECONDS": "0.4",
+            "FAKE_CLOUD_PROVISION_MODE": "wait_fifo_id",
+            "FAKE_CLOUD_READY_FILE": str(ready),
+            "FAKE_CLOUD_FIFO": str(fifo),
         },
     )
     real_sleep = time.sleep
-    interrupts = {"remaining": 1}
+    phase = {"value": 0}
 
     def _controlled_sleep(seconds: float) -> None:
-        if interrupts["remaining"] > 0:
-            interrupts["remaining"] -= 1
+        if phase["value"] == 0:
+            if not ready.exists():
+                real_sleep(0.01)
+                return
+            phase["value"] = 1
             raise KeyboardInterrupt()
+        if phase["value"] == 1:
+            phase["value"] = 2
+            _release_fifo(fifo)
+            real_sleep(seconds)
+            return
         real_sleep(seconds)
 
     monkeypatch.setattr(command_module.time, "sleep", _controlled_sleep)
@@ -889,24 +972,33 @@ def test_provision_interrupt_waits_for_id_then_confirms_cleanup(
 
 def test_provision_second_interrupt_stops_without_retry_or_cleanup(
     harness: Harness,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    ready = tmp_path / "provision.ready"
+    fifo = _make_fifo(tmp_path)
     harness.write_definition(
         "fake-cloud",
         hourly_cost_usd=1.0,
         env={
-            "FAKE_CLOUD_PROVISION_MODE": "delayed_no_id",
-            "FAKE_CLOUD_SLEEP_SECONDS": "0.4",
+            "FAKE_CLOUD_PROVISION_MODE": "block_no_id",
+            "FAKE_CLOUD_READY_FILE": str(ready),
+            "FAKE_CLOUD_FIFO": str(fifo),
         },
     )
     real_sleep = time.sleep
-    interrupts = {"remaining": 2}
+    phase = {"value": 0}
 
     def _double_interrupt(seconds: float) -> None:
-        if interrupts["remaining"] > 0:
-            interrupts["remaining"] -= 1
-            real_sleep(0.15)
+        if phase["value"] == 0:
+            if not ready.exists():
+                real_sleep(0.01)
+                return
+            phase["value"] = 1
+            raise KeyboardInterrupt()
+        if phase["value"] == 1:
+            phase["value"] = 2
             raise KeyboardInterrupt()
         real_sleep(seconds)
 
@@ -1778,80 +1870,141 @@ def test_example_cloud_provider_definition_and_script(
     isolate_commandinfer_config_dir: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    import signal
     import subprocess
 
     repo_root = Path(__file__).resolve().parent.parent
     example_yaml = repo_root / "examples" / "providers" / "example-cloud.yaml"
     example_script = repo_root / "examples" / "providers" / "example-cloud.sh"
+    readme = (repo_root / "examples" / "providers" / "README.md").read_text(encoding="utf-8")
+    assert "~/.local/bin/example-cloud.sh" in readme
+    assert "PATH" in readme or "absolute path" in readme
     providers_dir = config_module.get_user_providers_dir()
     providers_dir.mkdir(parents=True, exist_ok=True)
     (providers_dir / "example-cloud.yaml").write_bytes(example_yaml.read_bytes())
-    rc = cli.main(["provider", "check", "example-cloud", "--dry-run"])
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    original_cwd = Path.cwd()
+    os.chdir(other_cwd)
+    try:
+        rc = cli.main(["provider", "check", "example-cloud", "--dry-run"])
+    finally:
+        os.chdir(original_cwd)
     assert rc == 0
     out = capsys.readouterr().out
     assert "example-cloud.sh provision" in out
     assert "{gpu_type}" not in out
     assert "env: EXAMPLE_CLOUD_STATE_DIR=***" in out
 
+    example_state = tmp_path / "example_state"
     env = dict(os.environ)
-    env["EXAMPLE_CLOUD_STATE_DIR"] = str(tmp_path / "example_state")
-    provision = subprocess.run(
-        [
-            str(example_script),
-            "provision",
-            "--gpu-type",
-            "NVIDIA L40S",
-            "--model-id",
-            "Qwen/Qwen3.8-27B-FP8",
-            "--served-model-name",
-            "qwen3.8-27b",
-            "--max-runtime-seconds",
-            "60",
-            "--vllm-args-json",
-            "[]",
-        ],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert provision.returncode == 0, provision.stderr
-    payload = json.loads(provision.stdout.strip().splitlines()[-1])
-    instance_id = payload["instance_id"]
-    assert payload["endpoint_url"].startswith("http://127.0.0.1:")
-    status_call = subprocess.run(
-        [str(example_script), "status", instance_id],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert status_call.returncode == 0
-    assert json.loads(status_call.stdout.strip())["status"] == "running"
-    terminate_call = subprocess.run(
-        [str(example_script), "terminate", instance_id],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert terminate_call.returncode == 0
-    after = subprocess.run(
-        [str(example_script), "status", instance_id],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert json.loads(after.stdout.strip())["status"] == "terminated"
+    env["EXAMPLE_CLOUD_STATE_DIR"] = str(example_state)
+    instance_id: str | None = None
+    try:
+        provision = subprocess.run(
+            [
+                str(example_script),
+                "provision",
+                "--gpu-type",
+                "NVIDIA L40S",
+                "--model-id",
+                "Qwen/Qwen3.8-27B-FP8",
+                "--served-model-name",
+                "qwen3.8-27b",
+                "--max-runtime-seconds",
+                "60",
+                "--vllm-args-json",
+                "[]",
+            ],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert provision.returncode == 0, provision.stderr
+        payload = json.loads(provision.stdout.strip().splitlines()[-1])
+        instance_id = payload["instance_id"]
+        assert payload["endpoint_url"].startswith("http://127.0.0.1:")
+
+        for bad_id in ("../evil", "bad/id", "..", "-bad"):
+            status_bad = subprocess.run(
+                [str(example_script), "status", bad_id],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert status_bad.returncode == 2, bad_id
+            terminate_bad = subprocess.run(
+                [str(example_script), "terminate", bad_id],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert terminate_bad.returncode == 2, bad_id
+        assert not (tmp_path / "evil.json").exists()
+
+        status_call = subprocess.run(
+            [str(example_script), "status", instance_id],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert status_call.returncode == 0
+        assert json.loads(status_call.stdout.strip())["status"] == "running"
+        terminate_call = subprocess.run(
+            [str(example_script), "terminate", instance_id],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert terminate_call.returncode == 0
+        after = subprocess.run(
+            [str(example_script), "status", instance_id],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert json.loads(after.stdout.strip())["status"] == "terminated"
+    finally:
+        if instance_id:
+            subprocess.run(
+                [str(example_script), "terminate", instance_id],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        if example_state.exists():
+            for state_path in example_state.glob("*.json"):
+                try:
+                    data = json.loads(state_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                pid = data.get("server_pid")
+                if isinstance(pid, int):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
 
 
 def test_missing_or_broken_definition_keeps_record_and_exits_2(
@@ -2039,3 +2192,1364 @@ def test_status_and_down_work_when_definition_api_key_env_is_unset(
     assert not harness.state_file.exists()
     assert [call["instance_id"] for call in harness.calls("terminate")] == [instance_id]
     assert any(call["instance_id"] == instance_id for call in harness.calls("status"))
+
+
+def _wait_for_path(path: Path, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for marker {path.name}")
+        time.sleep(0.01)
+
+
+def _wait_until_process_gone(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not cli._pid_is_alive(pid):
+            return True
+        time.sleep(0.01)
+    return not cli._pid_is_alive(pid)
+
+
+def _make_fifo(tmp_path: Path, name: str = "control.fifo") -> Path:
+    path = tmp_path / name
+    os.mkfifo(path)
+    return path
+
+
+def _release_fifo(path: Path) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write("go\n")
+
+
+def _command_record(
+    instance_id: str,
+    *,
+    provider: str = "command:fake-cloud",
+    hourly_cost_usd: float | None = 1.0,
+    created_at: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "instance_id": instance_id,
+        "endpoint_url": "http://127.0.0.1:1/v1",
+        "openai_base_url": "http://127.0.0.1:1/v1",
+        "provider": provider,
+        "gpu_type": "NVIDIA L40S",
+        "model_config": "qwen3.8-27b",
+        "hourly_cost_usd": hourly_cost_usd,
+        "created_at": created_at or datetime.now(timezone.utc).isoformat(),
+        "volume_id": None,
+        "api_key": None,
+    }
+    record.update(extra)
+    return record
+
+
+def _make_command_provider(
+    name: str = "fake-cloud",
+    *,
+    max_runtime_seconds: float | None = None,
+    terminate_on_exit: bool = False,
+) -> command_module.CommandProvider:
+    definition = command_module.load_command_definition(name)
+    assert definition is not None
+    provider_cls = command_module.command_provider_class(definition)
+    return provider_cls(
+        max_runtime_seconds=max_runtime_seconds,
+        terminate_on_exit=terminate_on_exit,
+        terminate_retry_delay_seconds=0.0,
+        poll_interval=0.01,
+    )
+
+
+def _invalid_endpoint_response(instance_id: str) -> str:
+    return json.dumps(
+        {
+            "instance_id": instance_id,
+            "endpoint_url": "http://example.com/v1",
+            "hourly_cost_usd": 1.0,
+        }
+    )
+
+
+def _run_cli_process(
+    argv: list[str],
+    *,
+    timeout: float = 60.0,
+) -> subprocess.CompletedProcess[str]:
+    repo_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH")
+    src_path = str(repo_root / "src")
+    env["PYTHONPATH"] = (
+        src_path if not existing_pythonpath else f"{src_path}{os.pathsep}{existing_pythonpath}"
+    )
+    runner = "import sys\nfrom commandinfer import cli\nraise SystemExit(cli.main(sys.argv[1:]))\n"
+    return subprocess.run(
+        [sys.executable, "-c", runner, *argv],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def test_post_id_failure_records_remain_when_cleanup_unconfirmed(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cases = [
+        ("fail-up", "fail-up-id"),
+        ("fail-exec", "fail-exec-id"),
+        ("fail-batch", "fail-batch-id"),
+    ]
+    for name, instance_id in cases:
+        harness.write_definition(
+            name,
+            hourly_cost_usd=1.0,
+            env={
+                "FAKE_CLOUD_STATUS_MODE": "always_running",
+                "FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response(instance_id),
+            },
+        )
+
+    assert harness.run(["up", "--provider", "fail-up"]) == 1
+    out = capsys.readouterr()
+    assert "fail-up-id" in out.err
+    assert "--provider command:fail-up" in out.err
+    assert "fail-up-id" in harness.state()
+    assert harness.state()["fail-up-id"]["provider"] == "command:fail-up"
+    assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
+    assert len(harness.calls("status")) == command_module.MAX_TERMINATE_ATTEMPTS
+
+    harness.log_path.unlink()
+    exec_marker = tmp_path / "exec-should-not-run"
+    rc_exec = harness.run(
+        [
+            "exec",
+            "--provider",
+            "fail-exec",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(exec_marker)!r}, 'w').write('ran')",
+        ]
+    )
+    assert rc_exec == 1
+    out = capsys.readouterr()
+    assert "fail-exec-id" in out.err
+    assert not exec_marker.exists()
+    assert "fail-exec-id" in harness.state()
+    assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
+    assert len(harness.calls("status")) == command_module.MAX_TERMINATE_ATTEMPTS
+
+    harness.log_path.unlink()
+    batch_marker = tmp_path / "batch-should-not-run"
+    tasks_file = _write_tasks(
+        tmp_path,
+        [
+            {
+                "id": "t1",
+                "cmd": [
+                    sys.executable,
+                    "-c",
+                    f"open({str(batch_marker)!r}, 'w').write('ran')",
+                ],
+            }
+        ],
+    )
+    rc_batch = harness.run(
+        [
+            "batch",
+            "--provider",
+            "fail-batch",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "batch_out_fail"),
+        ]
+    )
+    assert rc_batch == 1
+    out = capsys.readouterr()
+    assert "fail-batch-id" in out.err
+    assert not batch_marker.exists()
+    assert "fail-batch-id" in harness.state()
+    assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
+    assert len(harness.calls("status")) == command_module.MAX_TERMINATE_ATTEMPTS
+
+
+def test_interrupt_during_stop_confirmation_keeps_record(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    instance_id = "interrupt-cleanup-id"
+    harness.write_definition(
+        "fail-cleanup",
+        hourly_cost_usd=1.0,
+        env={"FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response(instance_id)},
+    )
+
+    def _interrupt(self: Any, requested_id: str) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(command_module.CommandProvider, "terminate", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        harness.run(["up", "--provider", "fail-cleanup"])
+    capsys.readouterr()
+    assert instance_id in harness.state()
+    assert harness.state()[instance_id]["provider"] == "command:fail-cleanup"
+
+
+def test_bench_provision_failure_is_short_error_with_id_and_manual_cleanup(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.benchmarks import eval_throughput
+
+    instance_id = "bench-fail-id"
+    harness.write_definition(
+        "bench-fail",
+        hourly_cost_usd=1.0,
+        env={"FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response(instance_id)},
+    )
+    rc = eval_throughput.main(
+        [
+            "--provision",
+            "--provider",
+            "bench-fail",
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+        ]
+    )
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "[bench] ERROR:" in err
+    assert instance_id in err
+    assert "manually" in err.lower()
+    assert "Traceback" not in err
+    assert not harness.state_file.exists()
+
+
+def test_collision_in_subprocess_does_not_overwrite_or_terminate(
+    harness: Harness,
+    tmp_path: Path,
+) -> None:
+    harness.write_definition(
+        "fake-cloud",
+        hourly_cost_usd=1.0,
+        env={
+            "FAKE_CLOUD_INSTANCE_ID": "fixed-collision",
+            "FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response("fixed-collision"),
+        },
+    )
+    original = {
+        "fixed-collision": {
+            "instance_id": "fixed-collision",
+            "provider": "runpod",
+            "openai_base_url": "https://other.invalid/v1",
+            "api_key": "other-key",
+        }
+    }
+    cli.save_state(harness.state_file, original)
+    marker = tmp_path / "collision-exec-probe"
+    result = _run_cli_process(
+        [
+            "--state-file",
+            str(harness.state_file),
+            "exec",
+            "--provider",
+            "fake-cloud",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        ]
+    )
+    _stop_fake_servers(harness.state_dir)
+    assert result.returncode == 2, result.stderr
+    assert "already tracked" in result.stderr
+    assert not marker.exists()
+    assert harness.calls("terminate") == []
+    assert harness.state() == original
+
+    harness.write_definition(
+        "fake-cloud",
+        hourly_cost_usd=1.0,
+        env={
+            "FAKE_CLOUD_INSTANCE_ID": "fixed-collision",
+            "FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response("fixed-collision"),
+        },
+    )
+    marker2 = tmp_path / "collision-exec-probe2"
+    result2 = _run_cli_process(
+        [
+            "--state-file",
+            str(harness.state_file),
+            "exec",
+            "--provider",
+            "fake-cloud",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker2)!r}, 'w').write('ran')",
+        ]
+    )
+    _stop_fake_servers(harness.state_dir)
+    assert result2.returncode == 2, result2.stderr
+    assert not marker2.exists()
+    assert harness.calls("terminate") == []
+    assert harness.state() == original
+
+
+def test_on_provisioned_collision_discards_registration_and_timers(
+    harness: Harness,
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    provider = _make_command_provider(max_runtime_seconds=60.0, terminate_on_exit=False)
+
+    class Collision(RuntimeError):
+        skip_termination = True
+
+    def _raise_collision(instance: Any) -> None:
+        raise Collision(instance.instance_id)
+
+    try:
+        with pytest.raises(Collision):
+            with provider.managed_instance(
+                gpu_type="NVIDIA L40S",
+                model_config="qwen3.8-27b",
+                on_provisioned=_raise_collision,
+            ):
+                pass
+        assert provider._instances == {}
+        assert provider._max_runtime_timers == {}
+        provider.terminate_all()
+        assert harness.calls("terminate") == []
+    finally:
+        _stop_fake_servers(harness.state_dir)
+
+
+def test_provision_arguments_keep_inline_placeholders_in_one_argv(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition(
+        "fake-cloud",
+        hourly_cost_usd=1.0,
+        provision_args=[
+            "--gpu={gpu_type}",
+            "--pair={gpu_type}:{served_model_name}",
+        ],
+    )
+    rc = harness.run(["up", "--provider", "fake-cloud", "--gpu", "NVIDIA Test GPU"])
+    assert rc == 0
+    argv = harness.calls("provision")[0]["argv"]
+    assert "--gpu=NVIDIA Test GPU" in argv
+    assert "--pair=NVIDIA Test GPU:qwen3.8-27b" in argv
+    assert "--gpu=" not in argv
+    instance_id = next(iter(harness.state()))
+    assert harness.run(["down", instance_id]) == 0
+    capsys.readouterr()
+
+
+def test_idless_down_excludes_in_use_before_counting(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    pid = os.getpid()
+    in_use_record = _command_record(
+        "inst_in_use",
+        in_use_by="exec",
+        in_use_pid=pid,
+    )
+    normal_record = _command_record("inst_normal")
+    cli.save_state(
+        harness.state_file,
+        {"inst_in_use": in_use_record, "inst_normal": normal_record},
+    )
+    rc = harness.run(["down"])
+    out = capsys.readouterr()
+    assert rc == 0
+    assert "inst_in_use" in out.err
+    assert [entry["instance_id"] for entry in harness.calls("terminate")] == ["inst_normal"]
+    assert set(harness.state()) == {"inst_in_use"}
+
+    harness.log_path.unlink()
+    all_in_use = {
+        "inst_in_use": in_use_record,
+        "inst_in_use_2": _command_record(
+            "inst_in_use_2",
+            in_use_by="batch",
+            in_use_pid=pid,
+        ),
+    }
+    cli.save_state(harness.state_file, all_in_use)
+    rc2 = harness.run(["down"])
+    out2 = capsys.readouterr()
+    assert rc2 == 0
+    assert "inst_in_use" in out2.err
+    assert "inst_in_use_2" in out2.err
+    assert harness.calls("terminate") == []
+    assert harness.state() == all_in_use
+
+
+def test_batch_reuse_applies_command_connection_rules_but_not_runpod(
+    harness: Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer import batch as batch_module
+
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    tasks_file = _write_tasks(
+        tmp_path,
+        [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+    )
+    captured: dict[str, Any] = {}
+
+    def _health(url: str, key: str | None, **kwargs: Any) -> bool:
+        captured["health"] = (url, key, dict(kwargs))
+        return True
+
+    def _metrics(url: str, key: str | None, **kwargs: Any) -> str | None:
+        captured["metrics"] = (url, key, dict(kwargs))
+        return None
+
+    def _pool(tasks: list[Any], **kwargs: Any) -> tuple[int, dict[str, Any]]:
+        captured["pool"] = dict(kwargs)
+        kwargs["health_check_fn"]()
+        kwargs["metrics_fetch_fn"]()
+        return 0, {"tasks_total": len(tasks)}
+
+    monkeypatch.setattr(batch_module, "check_vllm_health", _health)
+    monkeypatch.setattr(batch_module, "fetch_vllm_metrics", _metrics)
+    monkeypatch.setattr(batch_module, "run_batch_pool", _pool)
+
+    local_record = _command_record("reuse-local")
+    cli.save_state(harness.state_file, {"reuse-local": local_record})
+    rc = harness.run(
+        [
+            "--state-file",
+            str(harness.state_file),
+            "batch",
+            "--provider",
+            "fake-cloud",
+            "--reuse",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_cmd"),
+        ]
+    )
+    assert rc == 0
+    assert captured["health"][2]["trust_env"] is False
+    assert captured["health"][2]["follow_redirects"] is False
+    assert captured["metrics"][2]["trust_env"] is False
+    assert captured["metrics"][2]["follow_redirects"] is False
+    assert captured["metrics"][2]["include_exception_detail"] is False
+    assert captured["pool"]["allow_local_upstream"] is True
+
+    harness.log_path.unlink(missing_ok=True)
+    captured.clear()
+    runpod_record = {
+        "instance_id": "runpod-local",
+        "endpoint_url": "https://other.invalid/v1",
+        "openai_base_url": "http://127.0.0.1:9/v1",
+        "provider": "runpod",
+        "gpu_type": "NVIDIA L40S",
+        "model_config": "qwen3.8-27b",
+        "hourly_cost_usd": 1.0,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "volume_id": None,
+        "api_key": None,
+    }
+    cli.save_state(harness.state_file, {"runpod-local": runpod_record})
+    rc_runpod = harness.run(
+        [
+            "--state-file",
+            str(harness.state_file),
+            "batch",
+            "--reuse",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "out_runpod"),
+        ]
+    )
+    assert rc_runpod == 0
+    assert captured["health"][2] == {}
+    assert captured["metrics"][2] == {}
+    assert captured["pool"]["allow_local_upstream"] is False
+
+
+def test_definition_unknown_rate_rejects_free_response_after_id(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition(
+        "unknown-rate",
+        env={"FAKE_CLOUD_HOURLY_JSON": "0"},
+    )
+    rc = harness.run(["up", "--provider", "unknown-rate"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "billing" in err.lower()
+    assert harness.calls("terminate")
+    assert harness.calls("status")
+    assert harness.state() == {}
+
+
+def test_second_interrupt_with_valid_id_keeps_record_and_shows_id(
+    harness: Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ready = tmp_path / "forced.ready"
+    fifo = _make_fifo(tmp_path, "forced.fifo")
+    harness.write_definition(
+        "fake-cloud",
+        hourly_cost_usd=1.0,
+        env={
+            "FAKE_CLOUD_PROVISION_MODE": "print_id_then_block",
+            "FAKE_CLOUD_INSTANCE_ID": "forced-valid-id",
+            "FAKE_CLOUD_READY_FILE": str(ready),
+            "FAKE_CLOUD_FIFO": str(fifo),
+        },
+    )
+    real_sleep = time.sleep
+    phase = {"value": 0}
+
+    def _double_interrupt(seconds: float) -> None:
+        if phase["value"] == 0:
+            if not ready.exists():
+                real_sleep(0.01)
+                return
+            phase["value"] = 1
+            raise KeyboardInterrupt()
+        if phase["value"] == 1:
+            phase["value"] = 2
+            raise KeyboardInterrupt()
+        real_sleep(seconds)
+
+    monkeypatch.setattr(command_module.time, "sleep", _double_interrupt)
+    rc = harness.run(["up", "--provider", "fake-cloud"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "forced-valid-id" in err
+    assert "--provider command:fake-cloud" in err
+    assert "manually" in err.lower()
+    state = harness.state()
+    assert "forced-valid-id" in state
+    assert state["forced-valid-id"]["provider"] == "command:fake-cloud"
+    assert harness.calls("terminate") == []
+    assert harness.calls("status") == []
+
+
+def test_first_interrupt_during_validation_confirms_cleanup(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    original = command_module.CommandProvider._validate_provision_endpoint
+    interrupted = {"done": False}
+
+    def _interrupt_once(self: Any, raw: Any) -> Any:
+        if not interrupted["done"]:
+            interrupted["done"] = True
+            raise KeyboardInterrupt()
+        return original(self, raw)
+
+    monkeypatch.setattr(
+        command_module.CommandProvider, "_validate_provision_endpoint", _interrupt_once
+    )
+    with pytest.raises(KeyboardInterrupt):
+        harness.run(["up", "--provider", "fake-cloud"])
+    assert harness.calls("terminate")
+    assert harness.calls("status")
+    assert harness.state() == {}
+
+
+def test_first_interrupt_during_response_parsing_confirms_cleanup(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    original = command_module._last_nonempty_line
+    interrupted = {"done": False}
+
+    def _interrupt_once(text: str) -> str:
+        if not interrupted["done"]:
+            interrupted["done"] = True
+            raise KeyboardInterrupt()
+        return original(text)
+
+    monkeypatch.setattr(command_module, "_last_nonempty_line", _interrupt_once)
+    with pytest.raises(KeyboardInterrupt):
+        harness.run(["up", "--provider", "fake-cloud"])
+    assert harness.calls("terminate")
+    assert harness.calls("status")
+    assert harness.state() == {}
+
+
+def test_parent_exit_with_grandchild_holding_stdout_stops_group_bounded(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    harness.write_definition(
+        "fake-cloud",
+        hourly_cost_usd=1.0,
+        env={
+            "FAKE_CLOUD_PROVISION_MODE": "grandchild_stdout",
+            "FAKE_CLOUD_CHILD_PID_FILE": str(pid_file),
+            "FAKE_CLOUD_INSTANCE_ID": "grandchild-id",
+        },
+    )
+    started = time.monotonic()
+    rc = harness.run(["up", "--provider", "fake-cloud"])
+    elapsed = time.monotonic() - started
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "grandchild-id" in err
+    assert elapsed < 5.0
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _wait_until_process_gone(child_pid)
+    assert harness.state() == {}
+
+
+def test_output_limit_stops_process_group_and_fails(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid_file = tmp_path / "overflow-child.pid"
+    harness.write_definition(
+        "fake-cloud",
+        hourly_cost_usd=1.0,
+        env={
+            "FAKE_CLOUD_PROVISION_MODE": "overflow_output",
+            "FAKE_CLOUD_CHILD_PID_FILE": str(pid_file),
+        },
+    )
+    started = time.monotonic()
+    rc = harness.run(["up", "--provider", "fake-cloud"])
+    elapsed = time.monotonic() - started
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "output limit" in err.lower()
+    assert elapsed < 5.0
+    assert harness.calls("terminate") == []
+    assert harness.calls("status") == []
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _wait_until_process_gone(child_pid)
+    assert harness.state() == {}
+
+
+def test_up_wait_redirect_returns_short_error_exit_1_and_removes_record(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition(
+        "fake-cloud",
+        hourly_cost_usd=1.0,
+        env={"FAKE_CLOUD_SERVER_MODE": "redirect"},
+    )
+    rc = harness.run(["up", "--provider", "fake-cloud", "--timeout", "5"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "[up] ERROR:" in captured.err
+    assert "redirect" in captured.err or "302" in captured.err
+    assert "Traceback" not in captured.err
+    assert harness.calls("terminate")
+    assert harness.calls("status")
+    assert harness.state() == {}
+
+
+def test_up_success_releases_local_timers(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    released: list[tuple[Any, str]] = []
+    original = command_module.CommandProvider.release_handed_off_instance
+
+    def _release(self: Any, instance_id: str) -> None:
+        released.append((self, instance_id))
+        original(self, instance_id)
+
+    monkeypatch.setattr(command_module.CommandProvider, "release_handed_off_instance", _release)
+    rc = harness.run(["up", "--provider", "fake-cloud"])
+    assert rc == 0
+    capsys.readouterr()
+    assert len(released) == 1
+    provider, instance_id = released[0]
+    assert provider._max_runtime_timers == {}
+    assert provider._idle_timers == {}
+    assert instance_id in harness.state()
+    assert harness.run(["down", instance_id]) == 0
+    capsys.readouterr()
+
+
+def test_concurrent_terminate_and_timer_single_flight_per_id(
+    harness: Harness,
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    provider = _make_command_provider(terminate_on_exit=False)
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _run(action: Any) -> None:
+        try:
+            barrier.wait(timeout=5)
+            action()
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_run, args=(lambda: provider.terminate("same-id"),)),
+        threading.Thread(
+            target=_run,
+            args=(lambda: provider._force_terminate("same-id", "timer test"),),
+        ),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert len(harness.calls("terminate")) == 1
+
+
+def test_failed_three_attempts_are_not_retried_by_terminate_all(
+    harness: Harness,
+) -> None:
+    from commandinfer.providers.base import TerminationError
+
+    harness.write_definition(
+        "fake-cloud",
+        hourly_cost_usd=1.0,
+        env={"FAKE_CLOUD_STATUS_MODE": "always_running"},
+    )
+    provider = _make_command_provider(max_runtime_seconds=None, terminate_on_exit=False)
+    instance = provider.provision("NVIDIA L40S", "qwen3.8-27b")
+    with pytest.raises(TerminationError):
+        provider.terminate(instance.instance_id)
+    assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
+    provider.terminate_all()
+    with pytest.raises(TerminationError):
+        provider.terminate(instance.instance_id)
+    assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
+
+
+def test_timer_termination_failure_prints_id_and_manual_guidance(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition(
+        "fake-cloud",
+        hourly_cost_usd=1.0,
+        env={"FAKE_CLOUD_STATUS_MODE": "always_running"},
+    )
+    provider = _make_command_provider(terminate_on_exit=False)
+    provider._force_terminate("timer-id-1", "max_runtime_seconds exceeded")
+    err = capsys.readouterr().err
+    assert "timer-id-1" in err
+    assert "commandinfer down timer-id-1 --provider command:fake-cloud" in err
+    assert "Manually delete" in err
+    assert len(harness.calls("terminate")) == command_module.MAX_TERMINATE_ATTEMPTS
+
+
+def test_state_write_error_does_not_close_fd_twice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_file = tmp_path / "state" / "instances.json"
+    close_calls: list[int] = []
+    real_close = os.close
+
+    def _spy_close(fd: int) -> None:
+        close_calls.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(cli.os, "close", _spy_close)
+
+    def _boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("dump failed")
+
+    monkeypatch.setattr(cli.json, "dump", _boom)
+    with pytest.raises(RuntimeError, match="dump failed"):
+        cli.save_state(state_file, {"inst": {"instance_id": "inst"}})
+    assert len(close_calls) == 1
+    assert not list(state_file.parent.glob(f".{state_file.name}.*.tmp"))
+
+
+def test_lock_timeout_status_down_and_reuse_return_2_short(
+    harness: Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import fcntl
+
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    cli.save_state(
+        harness.state_file,
+        {"inst_locked": _command_record("inst_locked")},
+    )
+    tasks_file = _write_tasks(
+        tmp_path,
+        [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+    )
+    monkeypatch.setattr(cli, "STATE_LOCK_TIMEOUT_SECONDS", 0.05)
+    lock_path = harness.state_file.with_name(harness.state_file.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    commands = [
+        ["status"],
+        ["down", "--all"],
+        ["exec", "--reuse", "--", sys.executable, "-c", "pass"],
+        [
+            "batch",
+            "--reuse",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "locked_out"),
+        ],
+    ]
+    try:
+        for argv in commands:
+            rc = harness.run(argv)
+            err = capsys.readouterr().err
+            assert rc == 2, argv
+            assert "Traceback" not in err, argv
+            assert "Timed out waiting for the state file lock" in err, argv
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_status_reads_readonly_folder_but_down_and_reuse_exit_2(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("permission test requires a non-root user")
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    cli.save_state(
+        harness.state_file,
+        {"inst_view": _command_record("inst_view")},
+    )
+    state_dir = harness.state_file.parent
+    lock_path = harness.state_file.with_name(harness.state_file.name + ".lock")
+    lock_path.unlink(missing_ok=True)
+    os.chmod(state_dir, 0o555)
+    try:
+        rc = harness.run(["status"])
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert "inst_view" in captured.out
+        assert "Traceback" not in captured.err
+
+        rc_down = harness.run(["down", "--all"])
+        err_down = capsys.readouterr().err
+        assert rc_down == 2
+        assert "Cannot create state lock file" in err_down
+        assert "Traceback" not in err_down
+        assert "inst_view" in json.loads(harness.state_file.read_text(encoding="utf-8"))
+
+        rc_reuse = harness.run(["exec", "--reuse", "--", sys.executable, "-c", "pass"])
+        err_reuse = capsys.readouterr().err
+        assert rc_reuse == 2
+        assert "Cannot create state lock file" in err_reuse
+        assert "Traceback" not in err_reuse
+    finally:
+        os.chmod(state_dir, 0o755)
+
+
+def test_status_command_cost_uses_record_time_and_rate_or_unknown(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    created_at = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    cli.save_state(
+        harness.state_file,
+        {
+            "cost_known": _command_record("cost_known", hourly_cost_usd=1.0, created_at=created_at),
+            "cost_unknown": _command_record(
+                "cost_unknown", hourly_cost_usd=None, created_at=created_at
+            ),
+        },
+    )
+    rc = harness.run(["status"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    lines = [line for line in out.splitlines() if line.startswith("- ")]
+    known_line = next(line for line in lines if "cost_known" in line)
+    unknown_line = next(line for line in lines if "cost_unknown" in line)
+    match = re.search(r"est_cost=\$([0-9.]+)", known_line)
+    assert match is not None
+    assert 1.9 <= float(match.group(1)) <= 2.1
+    assert "est_cost=unknown" in unknown_line
+
+
+def test_explicit_reuse_of_in_use_record_warns_without_overwriting(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        record = _command_record(
+            "held_inst",
+            in_use_by="batch",
+            in_use_pid=holder.pid,
+        )
+        original = {"held_inst": record}
+        cli.save_state(harness.state_file, original)
+        rc = harness.run(["exec", "--instance-id", "held_inst", "--", sys.executable, "-c", "pass"])
+        out = capsys.readouterr()
+        assert rc == 0
+        assert "already in use" in out.err.lower()
+        assert "batch" in out.err
+        assert str(holder.pid) in out.err
+        assert harness.state() == original
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
+
+
+def test_reuse_claim_marks_and_clears_in_same_operation(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    cli.save_state(
+        harness.state_file,
+        {"reuse_marked": _command_record("reuse_marked")},
+    )
+    snapshot_path = tmp_path / "state_snapshot.json"
+    child_code = (
+        "from pathlib import Path; "
+        f"Path({str(snapshot_path)!r}).write_text("
+        f"Path({str(harness.state_file)!r}).read_text(encoding='utf-8'), encoding='utf-8')"
+    )
+    rc = harness.run(["exec", "--reuse", "--", sys.executable, "-c", child_code])
+    assert rc == 0
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    marked = snapshot["reuse_marked"]
+    assert marked["in_use_by"] == "exec"
+    assert marked["in_use_pid"] == os.getpid()
+    after = harness.state()["reuse_marked"]
+    assert "in_use_by" not in after
+    assert "in_use_pid" not in after
+    capsys.readouterr()
+
+
+def test_batch_reuse_unknown_command_record_rate_with_budget_exits_2(
+    harness: Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer import batch as batch_module
+
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    tasks_file = _write_tasks(
+        tmp_path,
+        [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+    )
+    record = _command_record("unknown_rate", hourly_cost_usd=None)
+    original = {"unknown_rate": record}
+    called = {"count": 0}
+
+    def _pool(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+        called["count"] += 1
+        return 0, {}
+
+    monkeypatch.setattr(batch_module, "run_batch_pool", _pool)
+    for extra_args in (
+        ["--instance-id", "unknown_rate"],
+        ["--reuse"],
+    ):
+        cli.save_state(harness.state_file, original)
+        rc = harness.run(
+            [
+                "batch",
+                "--provider",
+                "fake-cloud",
+                *extra_args,
+                "--tasks",
+                str(tasks_file),
+                "--output-dir",
+                str(tmp_path / "budget_out"),
+                "--max-budget-usd",
+                "1",
+            ]
+        )
+        err = capsys.readouterr().err
+        assert rc == 2, extra_args
+        assert "--max-budget-usd" in err
+        assert "hourly" in err.lower()
+        assert "Traceback" not in err
+        assert called["count"] == 0
+        assert harness.state() == original
+
+
+def test_batch_reuse_unknown_runpod_record_rate_with_budget_still_runs(
+    harness: Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer import batch as batch_module
+
+    tasks_file = _write_tasks(
+        tmp_path,
+        [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+    )
+    record = {
+        "instance_id": "runpod-unknown",
+        "endpoint_url": "https://other.invalid/v1",
+        "openai_base_url": "https://other.invalid/v1",
+        "provider": "runpod",
+        "gpu_type": "NVIDIA L40S",
+        "model_config": "qwen3.8-27b",
+        "hourly_cost_usd": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "volume_id": None,
+        "api_key": "runpod-key-value",
+    }
+    cli.save_state(harness.state_file, {"runpod-unknown": record})
+    called = {"count": 0}
+
+    def _pool(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+        called["count"] += 1
+        return 0, {"tasks_total": 1}
+
+    monkeypatch.setattr(batch_module, "run_batch_pool", _pool)
+    rc = harness.run(
+        [
+            "batch",
+            "--reuse",
+            "--tasks",
+            str(tasks_file),
+            "--output-dir",
+            str(tmp_path / "runpod_budget_out"),
+            "--max-budget-usd",
+            "1",
+        ]
+    )
+    assert rc == 0
+    assert called["count"] == 1
+
+
+def test_definition_overlap_secret_and_api_key_env_exits_2(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    harness.write_definition(
+        "overlap-cloud",
+        hourly_cost_usd=1.0,
+        secret_env=["SHARED_KEY"],
+        api_key_env="SHARED_KEY",
+    )
+    rc = harness.run(["provider", "check", "overlap-cloud"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "overlap" in err.lower()
+    assert harness.calls() == []
+
+
+def test_control_commands_strip_definition_own_api_key_env(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("OWN_CONTROL_KEY", "parent-infer-secret")
+    monkeypatch.setenv("RUNPOD_API_KEY", "management-secret")
+    harness.write_definition(
+        "own-key-cloud",
+        hourly_cost_usd=1.0,
+        api_key_env="OWN_CONTROL_KEY",
+        env={
+            "OWN_CONTROL_KEY": "injected-own-secret",
+            "FAKE_CLOUD_CHECK_ENV": "OWN_CONTROL_KEY,RUNPOD_API_KEY",
+        },
+    )
+    rc = harness.run(["up", "--provider", "own-key-cloud"])
+    assert rc == 0
+    provision = harness.calls("provision")[0]
+    assert provision["env"] == {"OWN_CONTROL_KEY": False, "RUNPOD_API_KEY": False}
+    instance_id = next(iter(harness.state()))
+    assert harness.run(["down", instance_id]) == 0
+    for entry in harness.calls("terminate"):
+        assert entry["env"]["OWN_CONTROL_KEY"] is False
+        assert entry["env"]["RUNPOD_API_KEY"] is False
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "parent-infer-secret" not in combined
+    assert "injected-own-secret" not in combined
+    assert "management-secret" not in combined
+
+
+def test_command_provider_rejects_invalid_status_and_terminate_ids(
+    harness: Harness,
+) -> None:
+    from commandinfer.providers.base import ProviderConfigError
+
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    provider = _make_command_provider(terminate_on_exit=False)
+    for bad_id in ("", "-leading", "line\nbreak", "tab\tid", "del\x7fid", " leading"):
+        with pytest.raises(ProviderConfigError):
+            provider.terminate(bad_id)
+        with pytest.raises(ProviderConfigError):
+            provider._status_confirmation(bad_id)
+    assert harness.calls("terminate") == []
+    assert harness.calls("status") == []
+
+
+def test_manual_guidance_includes_provider_and_endpoint_error_has_no_flag(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    instance_id = "guidance-id"
+    harness.write_definition(
+        "guide-cloud",
+        hourly_cost_usd=1.0,
+        env={
+            "FAKE_CLOUD_STATUS_MODE": "always_running",
+            "FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response(instance_id),
+        },
+    )
+    rc = harness.run(["up", "--provider", "guide-cloud"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert instance_id in err
+    assert "commandinfer down guidance-id --provider command:guide-cloud" in err
+    assert "--endpoint-url" not in err
+
+
+def test_invalid_command_endpoint_message_does_not_mention_endpoint_url_flag(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    instance_id = "endpoint-flag-id"
+    harness.write_definition(
+        "endpoint-flag-cloud",
+        hourly_cost_usd=1.0,
+        env={"FAKE_CLOUD_RESPONSE_JSON": _invalid_endpoint_response(instance_id)},
+    )
+    rc = harness.run(["up", "--provider", "endpoint-flag-cloud"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert instance_id in err
+    assert "--endpoint-url" not in err
+    assert "endpoint_url" in err
+    assert harness.state() == {}
+
+
+def test_broken_definition_warning_once_per_cli_run(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (harness.providers_dir / "broken-warning.yaml").write_text(
+        "kind: command\nprovision: [\n", encoding="utf-8"
+    )
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    rc = harness.run(["exec", "--provider", "fake-cloud", "--", sys.executable, "-c", "pass"])
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert err.count("broken-warning") == 1
+
+
+def test_isolated_command_run_without_key_ignores_parent_openai_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer import batch as batch_module
+    from commandinfer import vllm_proxy
+
+    started: list[dict[str, Any]] = []
+    torn_down: list[str] = []
+
+    def _start(**kwargs: Any) -> vllm_proxy.IsolatedProxyHandle:
+        started.append(dict(kwargs))
+        return vllm_proxy.IsolatedProxyHandle(
+            network_name="ci-net-command",
+            container_name="ci-proxy-command",
+            proxy_alias="ci-vllm-proxy",
+            proxy_url="http://ci-vllm-proxy:8080/v1",
+        )
+
+    def _teardown(handle: vllm_proxy.IsolatedProxyHandle) -> dict[str, Any]:
+        torn_down.append(handle.network_name)
+        return {"container_removed": True, "network_removed": True}
+
+    def _cleanup(batch_id: str, **kwargs: Any) -> dict[str, Any]:
+        return {"batch_id": batch_id}
+
+    monkeypatch.setattr(batch_module, "start_isolated_proxy", _start)
+    monkeypatch.setattr(batch_module, "teardown_isolated_proxy", _teardown)
+    monkeypatch.setattr(batch_module, "cleanup_batch_docker_containers", _cleanup)
+    monkeypatch.setattr(batch_module, "check_vllm_health", lambda *a, **k: True)
+    monkeypatch.setattr(batch_module, "fetch_vllm_metrics", lambda *a, **k: None)
+
+    tasks_file = _write_tasks(
+        tmp_path,
+        [{"id": "t1", "cmd": [sys.executable, "-c", "pass"]}],
+    )
+    tasks = batch_module.load_batch_tasks(tasks_file)
+    base_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "OPENAI_API_KEY": "parent-openai-secret",
+        "COMMANDINFER_API_KEY": "",
+        "COMMANDINFER_BASE_URL": "https://upstream.invalid/v1",
+        "COMMANDINFER_MODEL": "m",
+        "COMMANDINFER_CONTEXT_BUDGET": "1024",
+    }
+    rc, _summary = batch_module.run_batch_pool(
+        tasks,
+        base_exec_env=base_env,
+        output_dir=tmp_path / "isolated_command_out",
+        concurrency=1,
+        isolate_network=True,
+        provider="command:fake-cloud",
+        health_check_fn=lambda: True,
+        metrics_fetch_fn=lambda: None,
+        progress_interval=1.0,
+        health_check_interval=0.01,
+        budget_check_interval=0.01,
+    )
+    assert rc == 0
+    assert len(started) == 1
+    assert started[0]["api_key"] == ""
+    assert "parent-openai-secret" not in json.dumps(started, default=str)
+    assert torn_down == ["ci-net-command"]
+
+
+def test_state_lock_contention_across_processes_preserves_records(
+    tmp_path: Path,
+) -> None:
+    import fcntl
+
+    state_file = tmp_path / "state" / "instances.json"
+    cli.save_state(state_file, {"pre": {"instance_id": "pre"}})
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    started = tmp_path / "worker.started"
+    timed_out = tmp_path / "worker.timed_out"
+    worker_code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from commandinfer import cli\n"
+        f"Path({str(started)!r}).write_text('started', encoding='utf-8')\n"
+        "cli.STATE_LOCK_TIMEOUT_SECONDS = 0.05\n"
+        "try:\n"
+        f"    cli.update_state(Path({str(state_file)!r}), lambda state: state.setdefault('added', {{'instance_id': 'added'}}))\n"
+        "except TimeoutError as exc:\n"
+        f"    Path({str(timed_out)!r}).write_text(str(exc), encoding='utf-8')\n"
+        "    raise SystemExit(7)\n"
+    )
+    repo_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH")
+    src_path = str(repo_root / "src")
+    env["PYTHONPATH"] = (
+        src_path if not existing_pythonpath else f"{src_path}{os.pathsep}{existing_pythonpath}"
+    )
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", worker_code],
+        cwd=repo_root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_for_path(started)
+        stdout, stderr = proc.communicate(timeout=10)
+        assert proc.returncode == 7, (stdout, stderr)
+        assert "Timed out waiting for the state file lock" in timed_out.read_text(encoding="utf-8")
+        assert json.loads(state_file.read_text(encoding="utf-8")) == {"pre": {"instance_id": "pre"}}
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    success_code = (
+        "from pathlib import Path\n"
+        "from commandinfer import cli\n"
+        f"cli.update_state(Path({str(state_file)!r}), lambda state: state.setdefault('added', {{'instance_id': 'added'}}))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", success_code],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert set(cli.load_state(state_file)) == {"pre", "added"}
+
+
+def test_first_interrupt_during_record_hook_confirms_cleanup(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    original = command_module.CommandProvider._record_provision_instance
+    interrupted = {"done": False}
+
+    def _interrupt_once(self: Any, *args: Any, **kwargs: Any) -> bool:
+        if not interrupted["done"]:
+            interrupted["done"] = True
+            raise KeyboardInterrupt()
+        return bool(original(self, *args, **kwargs))
+
+    monkeypatch.setattr(
+        command_module.CommandProvider, "_record_provision_instance", _interrupt_once
+    )
+    with pytest.raises(KeyboardInterrupt):
+        harness.run(["up", "--provider", "fake-cloud"])
+    assert harness.calls("terminate")
+    assert harness.calls("status")
+    assert harness.state() == {}
+
+
+def test_down_rejects_invalid_tracked_id_without_running_terminate(
+    harness: Harness,
+) -> None:
+    harness.write_definition("fake-cloud", hourly_cost_usd=1.0)
+    bad_id = "bad\x01id"
+    record = _command_record(bad_id)
+    cli.save_state(harness.state_file, {bad_id: record})
+    rc = harness.run(["down", "--all"])
+    assert rc == 2
+    assert harness.calls("terminate") == []
+    assert harness.state() == {bad_id: record}

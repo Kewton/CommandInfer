@@ -2,7 +2,7 @@
 kind: command
 
 provision:
-  - examples/providers/example-cloud.sh
+  - example-cloud.sh
   - provision
   - --gpu-type
   - "{gpu_type}"
@@ -16,12 +16,12 @@ provision:
   - "{vllm_args_json}"
 
 status:
-  - examples/providers/example-cloud.sh
+  - example-cloud.sh
   - status
   - "{instance_id}"
 
 terminate:
-  - examples/providers/example-cloud.sh
+  - example-cloud.sh
   - terminate
   - "{instance_id}"
 
@@ -44,4 +44,4 @@ api_key_env:
   - EXAMPLE_INFER_API_KEY
 
 env:
-  EXAMPLE_CLOUD_STATE_DIR: .example-cloud-state
+  EXAMPLE_CLOUD_STATE_DIR: ~/.cache/commandinfer/example-cloud

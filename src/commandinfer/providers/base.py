@@ -309,6 +309,33 @@ class ComputeProvider(ABC):
         Implementations MUST terminate (delete) rather than stop/pause the instance.
         """
 
+    def discard_provisioned_instance(self, instance_id: str) -> None:
+        """Remove an instance from in-memory tracking and timers without terminating it."""
+        lock = getattr(self, "_lock", None)
+        if lock is not None and hasattr(lock, "__enter__"):
+            with lock:
+                self._discard_provisioned_instance_unlocked(instance_id)
+        else:
+            self._discard_provisioned_instance_unlocked(instance_id)
+
+    def _discard_provisioned_instance_unlocked(self, instance_id: str) -> None:
+        instances = getattr(self, "_instances", None)
+        if isinstance(instances, dict):
+            instances.pop(instance_id, None)
+        for attr in ("_created_at", "_effective_rates"):
+            mapping = getattr(self, attr, None)
+            if isinstance(mapping, dict):
+                mapping.pop(instance_id, None)
+        for attr in ("_max_runtime_timers", "_idle_timers"):
+            timers = getattr(self, attr, None)
+            if isinstance(timers, dict):
+                timer = timers.pop(instance_id, None)
+                if timer is not None:
+                    try:
+                        timer.cancel()
+                    except Exception:
+                        pass
+
     @contextmanager
     def managed_instance(
         self,
@@ -352,6 +379,12 @@ class ComputeProvider(ABC):
                 except BaseException as exc:
                     if getattr(exc, "skip_termination", False):
                         skip_termination_override = True
+                        discard = getattr(self, "discard_provisioned_instance", None)
+                        if callable(discard):
+                            try:
+                                discard(instance.instance_id)
+                            except Exception:
+                                pass
                     raise
             ready_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
             instance.endpoint_url = ready_url

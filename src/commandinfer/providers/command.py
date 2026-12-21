@@ -89,8 +89,29 @@ DEFAULT_TERMINATE_RETRY_DELAY_SECONDS = DEFAULT_RETRY_DELAY_SECONDS
 DEFAULT_POLL_INTERVAL_SECONDS = 0.5
 MAX_TERMINATE_ATTEMPTS = 3
 MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024
+STREAM_DRAIN_GRACE_SECONDS = 0.25
+STREAM_KILL_JOIN_SECONDS = 0.25
 _MISSING = object()
 _ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@dataclass
+class _ProvisionInterruptState:
+    stage: str = "none"
+
+    def first_seen(self) -> bool:
+        return self.stage != "none"
+
+    def handle_first(self) -> bool:
+        if self.stage == "none":
+            self.stage = "first"
+            return True
+        self.stage = "second"
+        return False
+
+
+class _ProvisionForcedStop(Exception):
+    """Internal marker raised after a second provision interrupt."""
 
 
 @dataclass(frozen=True)
@@ -112,6 +133,24 @@ class CommandDefinition:
 class _TemplateToken:
     kind: str
     value: str
+
+
+def _is_valid_instance_id(value: Any) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    candidate = value.strip()
+    if not candidate or candidate != value or candidate.startswith("-"):
+        return False
+    return not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate)
+
+
+def validate_instance_id(value: Any) -> str:
+    if not _is_valid_instance_id(value):
+        raise ProviderConfigError(
+            "Instance ID must be non-empty, must not contain control characters, "
+            "and must not start with '-'."
+        )
+    return str(value)
 
 
 @dataclass(frozen=True)
@@ -253,14 +292,14 @@ def _parse_template(
     return tokens
 
 
-def _render_tokens(tokens: list[_TemplateToken], values: Mapping[str, str]) -> tuple[str, ...]:
+def _render_tokens(tokens: list[_TemplateToken], values: Mapping[str, str]) -> str:
     rendered: list[str] = []
     for token in tokens:
         if token.kind == "placeholder":
             rendered.append(str(values[token.value]))
         else:
             rendered.append(token.value)
-    return tuple(rendered)
+    return "".join(rendered)
 
 
 def _render_argv(
@@ -276,7 +315,7 @@ def _render_argv(
         tokens = _parse_template(
             item, allowed=allowed, command=command, definition_name=definition_name
         )
-        rendered.extend(_render_tokens(tokens, values))
+        rendered.append(_render_tokens(tokens, values))
     return tuple(rendered)
 
 
@@ -397,6 +436,13 @@ def parse_command_definition(name: str, data: Mapping[str, Any]) -> CommandDefin
             validated_key_envs.append(env_name)
         api_key_env = tuple(dict.fromkeys(validated_key_envs))
 
+    overlap = sorted(set(secret_env) & set(api_key_env))
+    if overlap:
+        raise ProviderConfigError(
+            f"Provider definition '{validated_name}': secret_env and api_key_env must not "
+            f"overlap ({', '.join(overlap)})."
+        )
+
     env: dict[str, str] = {}
     raw_env = raw.get("env")
     if raw_env is not None:
@@ -511,11 +557,12 @@ def render_instance_argv(
 ) -> tuple[str, ...]:
     if command not in ("status", "terminate"):
         raise ValueError(f"Unsupported instance command: {command!r}")
+    validated_id = validate_instance_id(instance_id)
     argv = definition.status if command == "status" else definition.terminate
     return _render_argv(
         argv,
         allowed=INSTANCE_PLACEHOLDERS,
-        values={"instance_id": instance_id},
+        values={"instance_id": validated_id},
         command=command,
         definition_name=definition.name,
     )
@@ -679,8 +726,35 @@ class CommandProvider(ComputeProvider):
         self._provisioned_api_key_envs: set[str] = set()
         self._max_runtime_timers: dict[str, threading.Timer] = {}
         self._idle_timers: dict[str, threading.Timer] = {}
+        self._terminate_locks: dict[str, threading.Lock] = {}
+        self._terminated_ids: set[str] = set()
+        self._termination_failures: dict[str, str] = {}
+        self._discarded_ids: set[str] = set()
+        self._provision_record_hook: (
+            Any  # Callable[[str, Mapping[str, Any]], None] | None
+        ) = None
+        self._provision_remove_hook: Any = None  # Callable[[str], None] | None
         if terminate_on_exit:
             atexit.register(self.terminate_all)
+
+    def set_provision_record_hooks(
+        self,
+        on_record: Any,
+        on_remove: Any,
+    ) -> None:
+        self._provision_record_hook = on_record
+        self._provision_remove_hook = on_remove
+
+    def discard_provisioned_instance(self, instance_id: str) -> None:
+        with self._lock:
+            self._discarded_ids.add(instance_id)
+            self._instances.pop(instance_id, None)
+            self._created_at.pop(instance_id, None)
+            self._effective_rates.pop(instance_id, None)
+            self._cancel_timers(instance_id)
+
+    def release_handed_off_instance(self, instance_id: str) -> None:
+        self.discard_provisioned_instance(instance_id)
 
     def secret_env_names(self) -> tuple[str, ...]:
         names = [
@@ -699,12 +773,14 @@ class CommandProvider(ComputeProvider):
             strip_names.update(command_definition_secret_env_names(warn=True))
         except Exception:
             pass
-        strip_names.difference_update(set(self._definition.secret_env))
+        keep_secret_env = set(self._definition.secret_env) - set(self._definition.api_key_env)
+        strip_names.difference_update(keep_secret_env)
+        strip_names.update(self._definition.api_key_env)
         for name in strip_names:
             env.pop(name, None)
         for key, value in self._definition.env.items():
             env[key] = value
-        for name in MANAGEMENT_SECRET_ENV_NAMES:
+        for name in (*MANAGEMENT_SECRET_ENV_NAMES, *self._definition.api_key_env):
             env.pop(name, None)
         return env
 
@@ -715,6 +791,7 @@ class CommandProvider(ComputeProvider):
         *,
         timeout: float,
         interactive_provision: bool = False,
+        interrupt_state: _ProvisionInterruptState | None = None,
     ) -> _CommandResult:
         env = self._build_control_env()
         try:
@@ -732,6 +809,12 @@ class CommandProvider(ComputeProvider):
                 f"Provider definition '{self._definition.name}': {command} command could not "
                 f"be started ({type(exc).__name__})."
             ) from None
+        except KeyboardInterrupt:
+            if interactive_provision and interrupt_state is not None:
+                if interrupt_state.handle_first():
+                    return _CommandResult(None, "", "", interrupted=True)
+                return _CommandResult(None, "", "", forced_stop=True)
+            raise
 
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
@@ -777,6 +860,39 @@ class CommandProvider(ComputeProvider):
         timed_out = False
         forced_stop = False
         interrupted = False
+
+        def _handle_interrupt() -> bool:
+            nonlocal interrupted, forced_stop
+            interrupted = True
+            if interactive_provision and interrupt_state is not None:
+                if interrupt_state.handle_first():
+                    return True
+                forced_stop = True
+                _kill_process_group(proc)
+                return False
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            raise KeyboardInterrupt
+
+        def _wait_for_process(wait_seconds: float) -> None:
+            end_time = time.monotonic() + wait_seconds
+            while proc.poll() is None:
+                remaining_wait = end_time - time.monotonic()
+                if remaining_wait <= 0:
+                    _kill_process_group(proc)
+                    break
+                try:
+                    proc.wait(timeout=min(0.05, remaining_wait))
+                except subprocess.TimeoutExpired:
+                    continue
+                except KeyboardInterrupt:
+                    if not _handle_interrupt():
+                        break
+                    continue
+
         while True:
             if overflow.is_set():
                 _kill_process_group(proc)
@@ -791,31 +907,43 @@ class CommandProvider(ComputeProvider):
             try:
                 time.sleep(min(0.05, remaining))
             except KeyboardInterrupt:
-                if interactive_provision and not interrupted:
-                    interrupted = True
-                    continue
-                if interactive_provision:
-                    forced_stop = True
-                    _kill_process_group(proc)
+                if not _handle_interrupt():
                     break
-                _kill_process_group(proc)
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
-                raise
+                continue
 
         if proc.poll() is None:
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc)
+            _wait_for_process(2.0)
+            if proc.poll() is None:
+                _wait_for_process(1.0)
+
+        def _join_readers(grace: float) -> bool:
+            nonlocal interrupted, forced_stop
+            end_time = time.monotonic() + grace
+            threads = (out_thread, err_thread)
+            while any(thread.is_alive() for thread in threads):
+                remaining_join = end_time - time.monotonic()
+                if remaining_join <= 0:
+                    return False
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                    for thread in threads:
+                        if thread.is_alive():
+                            thread.join(timeout=min(0.02, max(0.0, remaining_join)))
+                except KeyboardInterrupt:
+                    if not _handle_interrupt():
+                        return False
+            return True
+
+        if not _join_readers(STREAM_DRAIN_GRACE_SECONDS):
+            _kill_process_group(proc)
+            if proc.poll() is None:
+                _wait_for_process(1.0)
+            _join_readers(STREAM_KILL_JOIN_SECONDS)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
                     pass
-        out_thread.join(timeout=2)
-        err_thread.join(timeout=2)
         with lock:
             stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
             stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
@@ -842,8 +970,17 @@ class CommandProvider(ComputeProvider):
         return (
             f"Instance {instance_id} created by provider definition '{self._definition.name}' "
             "could not be confirmed terminated. Manually delete the instance in your cloud "
-            f"provider, then remove it from local state with `commandinfer down {instance_id}` "
-            "once the definition is restored, or edit the state file manually."
+            "provider, then remove it from local state with "
+            f"`commandinfer down {instance_id} --provider "
+            f"{COMMAND_PROVIDER_PREFIX}{self._definition.name}` once the definition is "
+            "restored, or edit the state file manually."
+        )
+
+    def _manual_unrecorded_instance_guidance(self, instance_id: str) -> str:
+        return (
+            f"Instance {instance_id} created by provider definition '{self._definition.name}' "
+            "is not recorded in local state. Manually delete the cloud resource using your "
+            "cloud provider's CLI or console and verify that it is gone."
         )
 
     def _status_confirmation(self, instance_id: str) -> tuple[bool, str]:
@@ -916,18 +1053,40 @@ class CommandProvider(ComputeProvider):
                 self._reset_idle_timer(instance_id)
 
     def _force_terminate(self, instance_id: str, reason: str) -> None:
+        with self._lock:
+            if (
+                instance_id in self._terminated_ids
+                or instance_id in self._termination_failures
+                or instance_id in self._discarded_ids
+            ):
+                return
         print(
             f"[{self._definition.name}] WARNING: {reason}; terminating instance {instance_id}.",
             file=sys.stderr,
         )
         try:
             self.terminate(instance_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
+            if instance_id in detail and "manually" in detail.lower():
+                message = detail
+            else:
+                message = f"{detail}. {self._manual_termination_guidance(instance_id)}"
+            print(
+                f"[{self._definition.name}] ERROR: automatic termination failed for instance "
+                f"{instance_id}: {message}",
+                file=sys.stderr,
+            )
 
     def terminate_all(self) -> None:
         with self._lock:
-            active_ids = list(self._instances)
+            active_ids = [
+                instance_id
+                for instance_id in self._instances
+                if instance_id not in self._terminated_ids
+                and instance_id not in self._termination_failures
+                and instance_id not in self._discarded_ids
+            ]
         for instance_id in active_ids:
             try:
                 self.terminate(instance_id)
@@ -955,6 +1114,12 @@ class CommandProvider(ComputeProvider):
                     "known": False,
                     "source": "unknown",
                 }
+            if response_rate == 0:
+                raise ProvisionError(
+                    f"Provider definition '{self._definition.name}': provision returned "
+                    "hourly_cost_usd 0, which changes the billing class declared by the "
+                    "definition (billing enabled, rate unknown)."
+                )
             return {
                 "effective": float(response_rate),
                 "known": True,
@@ -1013,27 +1178,161 @@ class CommandProvider(ComputeProvider):
         self._provisioned_api_key_envs.add(chosen)
         return key_value, chosen
 
-    def _annotate_provision_failure(self, exc: BaseException, instance_id: str) -> BaseException:
+    def _annotate_provision_failure(
+        self,
+        exc: BaseException,
+        instance_id: str,
+        *,
+        cleanup_done: bool = True,
+    ) -> BaseException:
         try:
             setattr(exc, "instance_id", instance_id)
-            setattr(exc, "provision_cleanup_done", True)
+            setattr(exc, "provision_cleanup_done", cleanup_done)
             setattr(exc, "skip_termination", True)
         except Exception:
             pass
         return exc
 
-    def _cleanup_failed_provision(self, instance_id: str, cause: BaseException) -> BaseException:
+    def _provision_info_payload(
+        self,
+        payload: Mapping[str, Any] | None,
+        *,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None,
+    ) -> dict[str, Any]:
+        approved = self._definition.api_key_env
+        api_key_env: str | None = None
+        raw_env = payload.get("api_key_env") if isinstance(payload, Mapping) else None
+        if isinstance(raw_env, str) and raw_env.strip() in approved:
+            api_key_env = raw_env.strip()
+        elif len(approved) == 1:
+            api_key_env = approved[0]
+        return {
+            "gpu_type": str(gpu_type),
+            "model_config": str(model_config),
+            "volume_id": volume_id,
+            "hourly_cost_usd": self._definition.hourly_cost_usd,
+            "api_key_env": api_key_env,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def _record_provision_instance(
+        self,
+        instance_id: str,
+        payload: Mapping[str, Any] | None,
+        *,
+        gpu_type: str,
+        model_config: str,
+        volume_id: str | None,
+    ) -> bool:
+        hook = self._provision_record_hook
+        if hook is None:
+            return False
+        info = self._provision_info_payload(
+            payload,
+            gpu_type=gpu_type,
+            model_config=model_config,
+            volume_id=volume_id,
+        )
+        hook(instance_id, info)
+        return True
+
+    def _remove_provision_record(self, instance_id: str) -> None:
+        hook = self._provision_remove_hook
+        if hook is None:
+            return
+        try:
+            hook(instance_id)
+        except Exception as exc:
+            reason = str(exc).strip() or type(exc).__name__
+            print(
+                f"[{self._definition.name}] WARNING: failed to remove state record for "
+                f"instance {instance_id}: {reason}",
+                file=sys.stderr,
+            )
+
+    def _post_id_failure_detail(self, instance_id: str, cause: BaseException) -> str:
+        reason = str(cause).strip() or type(cause).__name__
+        return (
+            f"Provider definition '{self._definition.name}': instance {instance_id} was "
+            f"created, but {reason}"
+        )
+
+    def _cleanup_provision_instance(
+        self,
+        instance_id: str,
+        cause: BaseException,
+    ) -> BaseException:
+        summary = self._post_id_failure_detail(instance_id, cause)
+        unrecorded_note = (
+            f" {self._manual_unrecorded_instance_guidance(instance_id)}"
+            if self._provision_record_hook is None
+            else ""
+        )
         try:
             self.terminate(instance_id)
-        except TerminationError as term_exc:
+        except KeyboardInterrupt:
+            raise
+        except BaseException as term_exc:
             message = (
-                f"Provider definition '{self._definition.name}': provision failed after "
-                f"instance {instance_id} was created ({cause}); termination could not be "
-                f"confirmed. {term_exc}"
+                f"{summary}. Termination could not be confirmed: {term_exc} "
+                f"{self._manual_termination_guidance(instance_id)}{unrecorded_note}"
             )
-            wrapped = TerminationError(message)
-            return self._annotate_provision_failure(wrapped, instance_id)
-        return self._annotate_provision_failure(cause, instance_id)
+            return self._annotate_provision_failure(
+                TerminationError(message), instance_id, cleanup_done=False
+            )
+        self._remove_provision_record(instance_id)
+        if self._provision_record_hook is None:
+            summary = f"{summary}. {self._manual_unrecorded_instance_guidance(instance_id)}"
+        return self._annotate_provision_failure(
+            ProvisionError(summary), instance_id, cleanup_done=True
+        )
+
+    def _cleanup_after_first_interrupt(self, instance_id: str) -> None:
+        try:
+            self.terminate(instance_id)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as term_exc:
+            message = (
+                f"Provider definition '{self._definition.name}': provision was interrupted "
+                f"and termination could not be confirmed for instance {instance_id}: "
+                f"{term_exc} {self._manual_termination_guidance(instance_id)}"
+            )
+            raise self._annotate_provision_failure(
+                TerminationError(message), instance_id, cleanup_done=False
+            ) from None
+        self._remove_provision_record(instance_id)
+        raise KeyboardInterrupt
+
+    def _forced_stop_failure(
+        self,
+        instance_id: str | None,
+        record_error: BaseException | None,
+    ) -> BaseException:
+        if instance_id is None:
+            return ProvisionError(
+                f"Provider definition '{self._definition.name}': provision was interrupted "
+                "twice and stopped. The instance ID is unknown. "
+                f"{self._manual_id_guidance()}"
+            )
+        if self._provision_record_hook is None:
+            guidance = self._manual_unrecorded_instance_guidance(instance_id)
+        else:
+            guidance = self._manual_termination_guidance(instance_id)
+        note = ""
+        if record_error is not None:
+            detail = str(record_error).strip() or type(record_error).__name__
+            note = f" Recording the instance also failed: {detail}."
+        return self._annotate_provision_failure(
+            ProvisionError(
+                f"Provider definition '{self._definition.name}': provision was interrupted "
+                f"twice and stopped after creating instance {instance_id}.{note} {guidance}"
+            ),
+            instance_id,
+            cleanup_done=False,
+        )
 
     def provision(
         self,
@@ -1067,46 +1366,61 @@ class CommandProvider(ComputeProvider):
             max_runtime_seconds=max_runtime_text,
             vllm_args_json=vllm_args_json,
         )
+        interrupt_state = _ProvisionInterruptState()
         try:
             result = self._run_control_command(
                 "provision",
                 argv,
                 timeout=self._definition.timeout_seconds["provision"],
                 interactive_provision=True,
+                interrupt_state=interrupt_state,
             )
         except ProviderError:
             raise
 
-        if result.forced_stop:
-            raise ProvisionError(
-                f"Provider definition '{self._definition.name}': provision was interrupted "
-                "twice and stopped. The instance ID is unknown. "
-                f"{self._manual_id_guidance()}"
-            )
+        def _parse_output() -> tuple[Mapping[str, Any] | None, str | None]:
+            line = _last_nonempty_line(result.stdout)
+            payload_value: Mapping[str, Any] | None = None
+            if line:
+                try:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, Mapping):
+                        payload_value = parsed
+                except Exception:
+                    payload_value = None
+            found_id: str | None = None
+            if payload_value is not None:
+                raw_id = payload_value.get("instance_id")
+                if _is_valid_instance_id(raw_id):
+                    found_id = str(raw_id)
+            return payload_value, found_id
 
-        line = _last_nonempty_line(result.stdout)
-        payload: Mapping[str, Any] | None = None
-        if line:
+        forced_during_parse = False
+        while True:
             try:
-                parsed = json.loads(line)
-                if isinstance(parsed, Mapping):
-                    payload = parsed
-            except Exception:
-                payload = None
-        instance_id: str | None = None
-        if payload is not None:
-            raw_id = payload.get("instance_id")
-            if isinstance(raw_id, str):
-                candidate = raw_id.strip()
-                if (
-                    candidate
-                    and not candidate.startswith("-")
-                    and candidate == raw_id
-                    and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate)
-                ):
-                    instance_id = candidate
+                payload, instance_id = _parse_output()
+                break
+            except KeyboardInterrupt:
+                if interrupt_state.handle_first():
+                    continue
+                forced_during_parse = True
+                try:
+                    payload, instance_id = _parse_output()
+                except Exception:
+                    payload, instance_id = None, None
+                break
+
+        forced = result.forced_stop or forced_during_parse or interrupt_state.stage == "second"
+        interrupted = result.interrupted or interrupt_state.first_seen()
 
         if instance_id is None:
+            if forced:
+                raise self._forced_stop_failure(None, None)
+            if interrupted:
+                raise ProvisionError(
+                    f"Provider definition '{self._definition.name}': provision command was "
+                    f"interrupted and returned no valid instance_id. {self._manual_id_guidance()}"
+                )
             failure_kind = "timed out" if result.timed_out else "failed"
             if result.output_limit_exceeded:
                 failure_kind = "exceeded the output limit"
@@ -1117,11 +1431,56 @@ class CommandProvider(ComputeProvider):
                 f"{failure_kind} and returned no valid instance_id. {self._manual_id_guidance()}"
             )
 
-        if result.interrupted:
-            cleanup_error = self._cleanup_failed_provision(instance_id, KeyboardInterrupt())
-            if isinstance(cleanup_error, TerminationError):
-                raise cleanup_error
-            raise KeyboardInterrupt
+        record_error: BaseException | None = None
+        while True:
+            try:
+                self._record_provision_instance(
+                    instance_id,
+                    payload,
+                    gpu_type=str(gpu_type),
+                    model_config=str(model_config),
+                    volume_id=volume_id,
+                )
+                break
+            except KeyboardInterrupt:
+                if interrupt_state.handle_first():
+                    continue
+                forced = True
+                try:
+                    self._record_provision_instance(
+                        instance_id,
+                        payload,
+                        gpu_type=str(gpu_type),
+                        model_config=str(model_config),
+                        volume_id=volume_id,
+                    )
+                except KeyboardInterrupt:
+                    pass
+                except BaseException as rec_exc:
+                    if getattr(rec_exc, "skip_termination", False):
+                        self.discard_provisioned_instance(instance_id)
+                        raise
+                    record_error = rec_exc
+                break
+            except BaseException as rec_exc:
+                if getattr(rec_exc, "skip_termination", False):
+                    self.discard_provisioned_instance(instance_id)
+                    raise
+                record_error = rec_exc
+                break
+
+        forced = forced or interrupt_state.stage == "second"
+        interrupted = result.interrupted or interrupt_state.first_seen()
+        if forced:
+            raise self._forced_stop_failure(instance_id, record_error)
+
+        if interrupted:
+            if record_error is not None:
+                raise self._cleanup_provision_instance(instance_id, record_error)
+            self._cleanup_after_first_interrupt(instance_id)
+
+        if record_error is not None:
+            raise self._cleanup_provision_instance(instance_id, record_error)
 
         if result.timed_out or result.output_limit_exceeded or result.returncode != 0:
             reason = (
@@ -1132,14 +1491,12 @@ class CommandProvider(ComputeProvider):
                 else f"exited with code {result.returncode}"
             )
             cause = ProvisionError(
-                f"Provider definition '{self._definition.name}': provision command {reason} "
-                f"after creating instance {instance_id}."
+                f"provision command {reason} after creating instance {instance_id}."
             )
-            raise self._cleanup_failed_provision(instance_id, cause)
+            raise self._cleanup_provision_instance(instance_id, cause)
 
-        try:
-            endpoint_url = payload.get("endpoint_url")
-            endpoint = validate_endpoint_url(endpoint_url if isinstance(endpoint_url, str) else "")
+        def _build_instance() -> tuple[InstanceInfo, dict[str, Any]]:
+            endpoint = self._validate_provision_endpoint(payload.get("endpoint_url"))
             rate_info = self._resolve_provision_rate(payload)
             api_key, api_key_env = self._resolve_provision_api_key(payload)
             metadata: dict[str, Any] = {
@@ -1156,7 +1513,7 @@ class CommandProvider(ComputeProvider):
             hourly_cost = (
                 float(rate_info["effective"]) if rate_info["effective"] is not None else 0.0
             )
-            instance = InstanceInfo(
+            built = InstanceInfo(
                 instance_id=instance_id,
                 endpoint_url=endpoint.base_url,
                 provider=self.name,
@@ -1169,12 +1526,32 @@ class CommandProvider(ComputeProvider):
                 status=InstanceStatus.STARTING,
                 metadata=metadata,
             )
-        except ProviderConfigError as exc:
-            raise self._cleanup_failed_provision(instance_id, ProvisionError(str(exc))) from None
-        except ProviderError as exc:
-            raise self._cleanup_failed_provision(instance_id, exc) from None
-        except BaseException as exc:
-            raise self._cleanup_failed_provision(instance_id, exc)
+            return built, rate_info
+
+        while True:
+            try:
+                instance, rate_info = _build_instance()
+                break
+            except KeyboardInterrupt:
+                if interrupt_state.handle_first():
+                    continue
+                forced = True
+                break
+            except ProviderConfigError as exc:
+                raise self._cleanup_provision_instance(
+                    instance_id, ProvisionError(str(exc))
+                ) from None
+            except ProviderError as exc:
+                raise self._cleanup_provision_instance(instance_id, exc) from None
+            except BaseException as exc:
+                raise self._cleanup_provision_instance(instance_id, exc)
+
+        forced = forced or interrupt_state.stage == "second"
+        interrupted = result.interrupted or interrupt_state.first_seen()
+        if forced:
+            raise self._forced_stop_failure(instance_id, record_error)
+        if interrupted:
+            self._cleanup_after_first_interrupt(instance_id)
 
         with self._lock:
             self._instances[instance_id] = instance
@@ -1273,38 +1650,86 @@ class CommandProvider(ComputeProvider):
         elapsed = max(0.0, (datetime.now(timezone.utc) - created_at).total_seconds())
         return round((elapsed / 3600.0) * float(rate), 6)
 
-    def terminate(self, instance_id: str) -> None:
+    def _get_terminate_lock(self, instance_id: str) -> threading.Lock:
         with self._lock:
-            self._cancel_timers(instance_id)
-        argv = render_instance_argv(self._definition, "terminate", instance_id=instance_id)
-        last_reason = "termination was not confirmed"
-        for attempt in range(1, MAX_TERMINATE_ATTEMPTS + 1):
-            try:
-                self._run_control_command(
-                    "terminate",
-                    argv,
-                    timeout=self._definition.timeout_seconds["terminate"],
-                )
-            except KeyboardInterrupt:
-                raise
-            except Exception:
-                pass
-            confirmed, reason = self._status_confirmation(instance_id)
-            if confirmed:
-                with self._lock:
-                    self._instances.pop(instance_id, None)
-                    self._created_at.pop(instance_id, None)
-                    self._effective_rates.pop(instance_id, None)
-                    self._cancel_timers(instance_id)
-                return
-            last_reason = reason
-            if attempt < MAX_TERMINATE_ATTEMPTS and self._retry_delay_seconds > 0:
-                time.sleep(self._retry_delay_seconds)
-        raise TerminationError(
-            f"Provider definition '{self._definition.name}': failed to confirm termination of "
-            f"instance {instance_id} after {MAX_TERMINATE_ATTEMPTS} attempt(s) "
-            f"({last_reason}). {self._manual_termination_guidance(instance_id)}"
-        )
+            return self._terminate_locks.setdefault(instance_id, threading.Lock())
+
+    def _validate_provision_endpoint(self, raw_endpoint: Any) -> Any:
+        if not isinstance(raw_endpoint, str) or not raw_endpoint.strip():
+            raise ProvisionError(
+                f"Provider definition '{self._definition.name}': provision response "
+                "endpoint_url is missing or invalid."
+            )
+        try:
+            return validate_endpoint_url(raw_endpoint)
+        except ProviderConfigError:
+            raise ProvisionError(
+                f"Provider definition '{self._definition.name}': provision response "
+                "endpoint_url is invalid; use https for remote hosts or http only for "
+                "localhost, 127.0.0.1, ::1, or host.docker.internal."
+            ) from None
+
+    def terminate(self, instance_id: str) -> None:
+        validated_id = validate_instance_id(instance_id)
+        terminate_lock = self._get_terminate_lock(validated_id)
+        with terminate_lock:
+            with self._lock:
+                if validated_id in self._discarded_ids or validated_id in self._terminated_ids:
+                    return
+                if validated_id in self._termination_failures:
+                    raise TerminationError(self._termination_failures[validated_id])
+                self._cancel_timers(validated_id)
+            argv = render_instance_argv(self._definition, "terminate", instance_id=validated_id)
+            last_reason = "termination was not confirmed"
+            for attempt in range(1, MAX_TERMINATE_ATTEMPTS + 1):
+                try:
+                    self._run_control_command(
+                        "terminate",
+                        argv,
+                        timeout=self._definition.timeout_seconds["terminate"],
+                    )
+                except KeyboardInterrupt:
+                    with self._lock:
+                        self._instances.pop(validated_id, None)
+                        self._created_at.pop(validated_id, None)
+                        self._effective_rates.pop(validated_id, None)
+                        self._cancel_timers(validated_id)
+                    raise
+                except Exception:
+                    pass
+                try:
+                    confirmed, reason = self._status_confirmation(validated_id)
+                except KeyboardInterrupt:
+                    with self._lock:
+                        self._instances.pop(validated_id, None)
+                        self._created_at.pop(validated_id, None)
+                        self._effective_rates.pop(validated_id, None)
+                        self._cancel_timers(validated_id)
+                    raise
+                if confirmed:
+                    with self._lock:
+                        self._instances.pop(validated_id, None)
+                        self._created_at.pop(validated_id, None)
+                        self._effective_rates.pop(validated_id, None)
+                        self._cancel_timers(validated_id)
+                        self._terminated_ids.add(validated_id)
+                        self._termination_failures.pop(validated_id, None)
+                    return
+                last_reason = reason
+                if attempt < MAX_TERMINATE_ATTEMPTS and self._retry_delay_seconds > 0:
+                    time.sleep(self._retry_delay_seconds)
+            message = (
+                f"Provider definition '{self._definition.name}': failed to confirm termination "
+                f"of instance {validated_id} after {MAX_TERMINATE_ATTEMPTS} attempt(s) "
+                f"({last_reason}). {self._manual_termination_guidance(validated_id)}"
+            )
+            with self._lock:
+                self._instances.pop(validated_id, None)
+                self._created_at.pop(validated_id, None)
+                self._effective_rates.pop(validated_id, None)
+                self._cancel_timers(validated_id)
+                self._termination_failures[validated_id] = message
+            raise TerminationError(message)
 
 
 def command_provider_class(definition: CommandDefinition) -> type[CommandProvider]:
