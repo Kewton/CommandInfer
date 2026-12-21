@@ -10,14 +10,28 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from importlib.resources import files
-from importlib.resources.abc import Traversable
-from pathlib import Path
 from typing import Any, ClassVar
 
-import yaml
+from commandinfer.config import (
+    apply_vllm_overrides,
+    normalize_model_config,
+)
+from commandinfer.config import load_model_config as load_model_config
 
 MANAGEMENT_SECRET_ENV_NAMES: tuple[str, ...] = ("RUNPOD_API_KEY", "HF_TOKEN")
+
+
+def cap_max_runtime_for_budget(
+    max_runtime: float | None,
+    *,
+    max_budget_usd: float,
+    hourly_rate: float,
+) -> int:
+    """Return the lesser of ``max_runtime`` and the budget-derived runtime cap."""
+    budget_cap = max(60, int((max_budget_usd / hourly_rate) * 3600) + 300)
+    if max_runtime is None or max_runtime <= 0:
+        return budget_cap
+    return min(int(max_runtime), budget_cap)
 
 
 class ProviderError(Exception):
@@ -146,62 +160,6 @@ def normalize_openai_base_url(endpoint_url: str) -> str:
     return f"{stripped}/v1"
 
 
-def load_model_config(model_config: str | Path) -> dict[str, Any]:
-    """Load a model configuration YAML by path or config name.
-
-    Accepts either a direct file path (e.g. ``./my-model.yaml``) or a short
-    config name (e.g. ``qwen3.8-27b``). A path that does not exist falls back,
-    by file name, to the model configs bundled in ``commandinfer.configs``, so
-    ``configs/qwen3.8-27b.yaml`` and ``qwen3.8-27b.yaml`` keep working.
-    """
-    candidate: Path | Traversable = Path(model_config)
-    if not candidate.exists():
-        bundled = files("commandinfer.configs")
-        name = Path(model_config).name
-        if Path(model_config).suffix in {".yaml", ".yml"}:
-            candidate = bundled / name
-        else:
-            candidate = bundled / f"{name}.yaml"
-
-    if not candidate.is_file():
-        raise FileNotFoundError(f"Model config file not found: {model_config}")
-
-    with candidate.open("r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-
-    if not isinstance(data, dict):
-        raise ValueError(f"Model config must be a YAML mapping: {candidate}")
-
-    return data
-
-
-def apply_vllm_overrides(
-    config: dict[str, Any],
-    vllm_overrides: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Return a shallow copy of ``config`` with non-None ``vllm`` overrides applied."""
-    if not vllm_overrides:
-        return config
-
-    filtered = {k: v for k, v in vllm_overrides.items() if v is not None}
-    if not filtered:
-        return config
-
-    for int_key in ("max_model_len", "max_num_seqs"):
-        if int_key in filtered:
-            val = filtered[int_key]
-            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-                raise ValueError(
-                    f"vllm override '{int_key}' must be a positive integer, got {val!r}"
-                )
-
-    updated = dict(config)
-    vllm_cfg = dict(config.get("vllm") or {})
-    vllm_cfg.update(filtered)
-    updated["vllm"] = vllm_cfg
-    return updated
-
-
 def build_vllm_args(
     config: dict[str, Any],
     *,
@@ -209,6 +167,7 @@ def build_vllm_args(
 ) -> list[str]:
     """Build vLLM CLI arguments from a parsed model config dictionary."""
     effective_config = apply_vllm_overrides(config, vllm_overrides)
+    effective_config = normalize_model_config(effective_config)
     model_cfg = effective_config.get("model", {})
     runtime_cfg = effective_config.get("runtime", {})
     vllm_cfg = effective_config.get("vllm", {})
@@ -404,3 +363,13 @@ class ComputeProvider(ABC):
             )
             if not skip_termination:
                 self.terminate(instance.instance_id)
+
+
+def has_custom_hourly_rate(provider_target: Any) -> bool:
+    """Return True when ``provider_target`` overrides ComputeProvider.hourly_rate."""
+    hourly_rate_fn = getattr(provider_target, "hourly_rate", None)
+    if not callable(hourly_rate_fn):
+        return False
+    hourly_func = getattr(hourly_rate_fn, "__func__", hourly_rate_fn)
+    base_func = getattr(ComputeProvider.hourly_rate, "__func__", ComputeProvider.hourly_rate)
+    return hourly_func is not base_func

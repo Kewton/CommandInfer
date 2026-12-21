@@ -28,14 +28,18 @@ import re
 import statistics
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from commandinfer.providers.base import ProviderError, load_model_config
+from commandinfer.providers.base import (
+    ProviderError,
+    has_custom_hourly_rate,
+    load_model_config,
+)
 from commandinfer.providers.registry import (
     DEFAULT_PROVIDER_NAME,
     UnknownProviderError,
@@ -157,8 +161,8 @@ class BenchmarkReport:
     latency_max_s: float
     apc_hit_rate: float | None
     apc_cache_hit_tokens: float | None
-    hourly_rate_usd: float
-    batch_cost_usd: float
+    hourly_rate_usd: float | None
+    batch_cost_usd: float | None
     cost_per_completed_task_usd: float | None
 
 
@@ -307,7 +311,7 @@ async def run_benchmark(
     max_tokens: int = 256,
     temperature: float = 0.2,
     warmup: bool = True,
-    hourly_rate_usd: float = 1.09,
+    hourly_rate_usd: float | None = 1.09,
     cold_start_s: float | None = None,
     shared_prefix: str | None = None,
     prefix_tokens: int | None = None,
@@ -388,8 +392,12 @@ async def run_benchmark(
     total_completion = sum(r.completion_tokens for r in ok_results)
 
     apc_rate, apc_hit_tokens = compute_apc_metrics(metrics_before, metrics_after)
-    batch_cost = (wall_time / 3600.0) * hourly_rate_usd
-    cost_per_task = (batch_cost / len(ok_results)) if ok_results else None
+    if hourly_rate_usd is None:
+        batch_cost: float | None = None
+        cost_per_task: float | None = None
+    else:
+        batch_cost = (wall_time / 3600.0) * hourly_rate_usd
+        cost_per_task = (batch_cost / len(ok_results)) if ok_results else None
 
     return BenchmarkReport(
         model=model,
@@ -410,7 +418,7 @@ async def run_benchmark(
         apc_hit_rate=apc_rate,
         apc_cache_hit_tokens=apc_hit_tokens,
         hourly_rate_usd=hourly_rate_usd,
-        batch_cost_usd=round(batch_cost, 6),
+        batch_cost_usd=round(batch_cost, 6) if batch_cost is not None else None,
         cost_per_completed_task_usd=round(cost_per_task, 6) if cost_per_task is not None else None,
     )
 
@@ -418,11 +426,19 @@ async def run_benchmark(
 def format_report(report: BenchmarkReport) -> str:
     """Format a BenchmarkReport as a readable CLI summary."""
     apc_str = f"{report.apc_hit_rate * 100:.1f}%" if report.apc_hit_rate is not None else "n/a"
-    cost_task_str = (
-        f"${report.cost_per_completed_task_usd:.6f}"
-        if report.cost_per_completed_task_usd is not None
-        else "n/a"
-    )
+    rate_unknown = report.hourly_rate_usd is None or report.batch_cost_usd is None
+    if rate_unknown:
+        cost_task_str = "unknown"
+        batch_cost_line = "Batch Cost (@unknown/hr): unknown"
+    else:
+        cost_task_str = (
+            f"${report.cost_per_completed_task_usd:.6f}"
+            if report.cost_per_completed_task_usd is not None
+            else "n/a"
+        )
+        batch_cost_line = (
+            f"Batch Cost (@${report.hourly_rate_usd:.2f}/hr): ${report.batch_cost_usd:.6f}"
+        )
     lines = [
         "=== CommandInfer Benchmark Report ===",
         f"Model                    : {report.model}",
@@ -440,7 +456,7 @@ def format_report(report: BenchmarkReport) -> str:
             f"Aggregate Total TPS      : {report.total_tps:.2f} tok/s",
             f"Latency (p50 / p95 / max): {report.latency_p50_s:.2f}s / {report.latency_p95_s:.2f}s / {report.latency_max_s:.2f}s",
             f"APC Hit Rate             : {apc_str}",
-            f"Batch Cost (@${report.hourly_rate_usd:.2f}/hr): ${report.batch_cost_usd:.6f}",
+            batch_cost_line,
             f"Cost per Completed Task  : {cost_task_str}",
         ]
     )
@@ -456,16 +472,22 @@ def format_sweep_table(reports: Sequence[BenchmarkReport]) -> str:
     for r in reports:
         avg_prompt = int(r.total_prompt_tokens / r.succeeded) if r.succeeded else 0
         apc = f"{r.apc_hit_rate * 100:.1f}%" if r.apc_hit_rate is not None else "n/a"
-        cpt = (
-            f"${r.cost_per_completed_task_usd:.6f}"
-            if r.cost_per_completed_task_usd is not None
-            else "n/a"
-        )
+        rate_unknown = r.hourly_rate_usd is None or r.batch_cost_usd is None
+        if rate_unknown:
+            batch_cost_str = "unknown"
+            cpt = "unknown"
+        else:
+            batch_cost_str = f"${r.batch_cost_usd:.6f}"
+            cpt = (
+                f"${r.cost_per_completed_task_usd:.6f}"
+                if r.cost_per_completed_task_usd is not None
+                else "n/a"
+            )
         lines.append(
             f"| {r.concurrency} | {r.succeeded}/{r.num_requests} | {r.wall_time_s:.2f} | "
             f"{avg_prompt} | {r.completion_tps:.1f} | {r.total_tps:.1f} | "
             f"{r.latency_p50_s:.2f} / {r.latency_p95_s:.2f} / {r.latency_max_s:.2f} | "
-            f"{apc} | ${r.batch_cost_usd:.6f} | {cpt} |"
+            f"{apc} | {batch_cost_str} | {cpt} |"
         )
     return "\n".join(lines)
 
@@ -684,10 +706,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             config_ref = str(getattr(provider_cls, "default_model_config", None) or "qwen3.8-27b")
         else:
             config_ref = args.config
-        cfg = load_model_config(config_ref)
+        try:
+            cfg = load_model_config(config_ref)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[bench] ERROR: {exc}", file=sys.stderr)
+            return 2
         model_name = args.model or str(
             cfg.get("model", {}).get("served_model_name") or cfg["model"]["id"]
         )
+
+    if not is_endpoint and args.provision:
+        hardware_cfg = cfg.get("hardware") if isinstance(cfg, Mapping) else None
+        hardware_map = hardware_cfg if isinstance(hardware_cfg, Mapping) else {}
+        gpu_candidate = args.gpu or str(hardware_map.get("recommended_gpu", "NVIDIA L40S"))
+        candidates = [gpu_candidate]
+        raw_fallbacks = hardware_map.get("fallback_gpus")
+        if isinstance(raw_fallbacks, (list, tuple)):
+            for fallback in raw_fallbacks:
+                text = str(fallback)
+                if text not in candidates:
+                    candidates.append(text)
+        capabilities = getattr(provider_cls, "capabilities", None)
+        billing = not (capabilities is not None and getattr(capabilities, "billing", True) is False)
+        hourly_rate_fn = getattr(provider_cls, "hourly_rate", None)
+        if billing and callable(hourly_rate_fn) and has_custom_hourly_rate(provider_cls):
+            for candidate in candidates:
+                try:
+                    rate = float(hourly_rate_fn(candidate, cloud_type="SECURE"))
+                except ValueError as exc:
+                    print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                    return 2
+                if rate <= 0:
+                    print(
+                        f"[bench] WARNING: hourly rate for GPU {candidate!r} is unknown; "
+                        "add it to rates.yaml. Will use the provider-reported rate if available.",
+                        file=sys.stderr,
+                    )
 
     shared_prefix = build_shared_prefix(args.prefix_tokens)
     sweep_levels = parse_sweep_levels(args.sweep) if args.sweep else None
@@ -695,7 +749,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     async def _execute(
         base_url: str,
         api_key: str | None,
-        hourly_rate: float,
+        hourly_rate: float | None,
         cold_start_s: float | None,
         *,
         http_options: dict[str, Any] | None = None,
@@ -807,11 +861,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=timeout,
         ) as instance:
             cold_start_s = time.monotonic() - t_boot
+            rate_known = (
+                bool(instance.metadata.get("hourly_rate_known", True))
+                if isinstance(instance.metadata, Mapping)
+                else True
+            )
+            provision_hourly_rate = (
+                (instance.hourly_cost_usd or args.hourly_rate) if rate_known else None
+            )
             reports = asyncio.run(
                 _execute(
                     base_url=instance.openai_base_url,
                     api_key=instance.api_key,
-                    hourly_rate=instance.hourly_cost_usd or args.hourly_rate,
+                    hourly_rate=provision_hourly_rate,
                     cold_start_s=cold_start_s,
                 )
             )

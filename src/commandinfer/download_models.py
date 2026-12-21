@@ -25,7 +25,7 @@ from importlib.resources.abc import Traversable
 from importlib.resources import files
 from pathlib import Path
 
-from commandinfer.providers.base import load_model_config
+from commandinfer.config import load_bundled_model_config
 
 DEFAULT_HF_HOME = "/workspace/huggingface"
 
@@ -65,7 +65,7 @@ def resolve_targets(
         where = configs_dir if configs_dir is not None else "the bundled configs"
         raise ValueError(f"No YAML model configs found in {where}")
 
-    return [load_model_config(name) for name in names]
+    return [load_bundled_model_config(name) for name in names]
 
 
 def check_free_space_gb(target_dir: Path) -> float:

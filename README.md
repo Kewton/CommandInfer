@@ -61,7 +61,8 @@ CommandInfer/
 │   └── workflows/
 │       └── build-runtime.yml           # GHCR 向け linux/amd64 ランタイムイメージ自動ビルド・公開
 ├── src/commandinfer/                   # 配布パッケージ本体（`uv build` で wheel / sdist を作成）
-│   ├── cli.py                          # CLI エントリポイント（up / exec / batch / status / down / bench）
+│   ├── cli.py                          # CLI エントリポイント（up / exec / batch / status / down / bench / config）
+│   ├── config.py                       # 設定 YAML の正規化・探索・単価表・秘密情報の伏字
 │   ├── batch.py                        # ワーカープール並列バッチランナー（Docker 並列制御・自動掃除付き）
 │   ├── vllm_proxy.py                   # 隔離用リバースプロキシ（標準ライブラリのみ・コンテナへ単体でマウント）
 │   ├── download_models.py              # Network Volume へのモデル事前ダウンロード（python -m commandinfer.download_models）
@@ -104,6 +105,8 @@ CommandInfer/
 │   ├── test_providers.py
 │   ├── test_runtime.py
 │   ├── test_cli.py
+│   ├── test_config.py                  # 設定の正規化・利用者上書き・rates.yaml・config コマンド
+│   ├── conftest.py                     # 全テストを実際の利用者設定フォルダから隔離
 │   ├── test_benchmarks.py
 │   ├── test_download_models.py
 │   ├── test_packaging.py               # wheel / sdist の中身とインストール後の動作確認
@@ -143,6 +146,57 @@ export RUNPOD_API_KEY="your-runpod-api-key"       # 必須: RunPod API キー
 export RUNPOD_VOLUME_ID="<your-volume-id>"        # 任意: up / exec 時の --volume-id 既定値
 export HF_TOKEN="your-huggingface-token"          # 任意: gated モデル利用時
 ```
+
+### 設定フォルダと `rates.yaml`
+
+同梱設定はパッケージ内にあるため、利用者は `COMMANDINFER_CONFIG_DIR`（未設定時は `~/.config/commandinfer/`）でモデル設定と GPU 単価表を上書きできます。
+
+```text
+~/.config/commandinfer/          # または $COMMANDINFER_CONFIG_DIR
+├── configs/                     # モデル設定 YAML（同名なら同梱設定より優先）
+├── providers/                   # 実行環境向け設定（拡張用）
+└── rates.yaml                   # GPU 単価表の上書き
+```
+
+- モデル設定の探索順は「`--config` に渡した実在パス → 利用者の `configs/` → 同梱設定」です。利用者側に同名ファイルがある場合は、内容が壊れていても同梱へ切り替えず終了コード 2 で停止します。
+- 読み込み元は `commandinfer config list` / `commandinfer config show <name>`、および `exec`・`batch` の標準エラー出力で確認できます（`batch` は `summary.json` の `config_source` にも記録します）。`config list` / `config show` はプロバイダの生成・コマンド実行・プロバイダモジュールの import を行わず、`env` の値・秘密らしいキー・`extra_args` の秘密オプション値は伏せて表示します。
+- モデル設定 YAML は従来形式（`hardware`・`runtime`・`vllm`・`env` が最上位）と新形式の両方に対応します。新形式では `model`、`serving.vllm`（`image`・`port`・`health_check_path`・`startup_timeout_seconds`・vLLM 引数・`env`）、`providers.runpod`（`recommended_gpu`・`fallback_gpus`・`min_vram_gb`・`container_disk_gb`・`volume_mount_path`）に分けて書けます。新旧を混在させる場合、同じ項目に異なる値や型があると矛盾として終了コード 2 になります。
+
+```yaml
+model:
+  id: "Qwen/Qwen3.8-27B-FP8"
+  served_model_name: "qwen3.8-27b"
+serving:
+  vllm:
+    image: "ghcr.io/kewton/commandinfer-vllm:latest"
+    port: 8000
+    health_check_path: "/v1/models"
+    startup_timeout_seconds: 240
+    max_model_len: 40960
+    max_num_seqs: 128
+    env:
+      HF_HOME: "/workspace/huggingface"
+providers:
+  runpod:
+    recommended_gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    fallback_gpus: ["NVIDIA L40S"]
+```
+
+`rates.yaml` はプロバイダ・クラウド種別・GPU ごとに時間単価（USD）を上書きします。
+
+```yaml
+runpod:
+  SECURE:
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition": 2.69
+    "NVIDIA L40S": 1.09
+  COMMUNITY:
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition": 1.69
+```
+
+- GPU 名は RunPod の別名（`L40S` など）を正規化して扱い、同じ GPU の重複はエラーです。クラウド種別は `SECURE` / `COMMUNITY` のみ指定できます。単価は有限の正数でなければならず、`0`・負数・`NaN`/`Inf`・文字列・`bool` は読み込み時に終了コード 2 で拒否されます。
+- 指定した GPU・クラウド種別の単価は `rates.yaml` を優先し、RunPod が返す `costPerHr` では上書きしません（RunPod の実単価の方が高ければ両方の値を標準エラーに警告します）。未指定の GPU は既定表へフォールバックします。
+- **注意**: 実際の契約単価より低い値を `rates.yaml` に書くと、`--max-budget-usd` から計算される `MAX_RUNTIME_SECONDS` の上限が緩くなります。実請求額が予算を超えないよう、契約単価に合わせて設定してください。
+- 単価が分からない GPU で `--max-budget-usd` を指定すると、起動前に終了コード 2 となり `rates.yaml` へ追加する方法を表示します。予算指定がない場合は起動前に単価不明を警告し、RunPod の `costPerHr` が得られればそれを使います（得られない間は費用を 0 と表示せず不明として扱います）。
 
 ### Network Volume へのモデル事前ダウンロード（60GB+ コールドスタート短縮）
 
@@ -184,6 +238,7 @@ python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8 --dry-run
 | `commandinfer status` | 追跡中 Pod の GPU 種別・推定累積コスト・OpenAI 互換 URL を表示 |
 | `commandinfer down` | 指定した Pod（1 台のみ追跡中なら ID 省略可、または `--all` で全件）を永久 Terminate（Stop しない）して状態から削除 |
 | `commandinfer bench` | `commandinfer.benchmarks.eval_throughput`（`src/commandinfer/benchmarks/eval_throughput.py`）による高並列スループット・APC ヒット率・コストベンチマークを実行 |
+| `commandinfer config` | `config list` でモデル設定の読み込み元と上書き有無を表示、`config show <name>` で読み込み元と正規化後の内容（秘密情報は伏字）を表示 |
 
 実行環境はプロバイダ登録制（`src/commandinfer/providers/registry.py`）で、既定は `runpod` です。`up`・`exec`・`batch`・`status`・`down` は `--provider <name>` で実行環境を選択でき、`bench` は `eval_throughput.py` 側で同じく `--provider` を受け付けます（未知の名前は候補一覧つきで終了コード 2）。状態ファイルには各レコードの `provider` を保存し、`status` / `down` はレコードごとにそのプロバイダで処理します（`provider` を持たない旧形式のレコードは `runpod` として扱います）。
 
