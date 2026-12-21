@@ -19,6 +19,7 @@ import importlib
 import inspect
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -43,7 +44,7 @@ DEFAULT_CONTEXT_RESERVE = 4096
 REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
 STATE_LOCK_TIMEOUT_SECONDS = 30.0
 STATE_LOCK_POLL_SECONDS = 0.05
-_COMMANDS = ("up", "exec", "batch", "status", "down", "bench", "config")
+_COMMANDS = ("up", "exec", "batch", "status", "down", "bench", "config", "provider")
 _UNSET = object()
 _STATE_LOCKS = threading.local()
 
@@ -306,6 +307,22 @@ def instance_to_record(instance: InstanceInfo) -> dict[str, Any]:
     return record
 
 
+def _provider_is_command(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().startswith("command:")
+    if getattr(value, "provider_kind", None) == "command":
+        return True
+    record_name = getattr(value, "record_provider_name", None)
+    return isinstance(record_name, str) and record_name.startswith("command:")
+
+
+def _provider_record_key(provider_cls: Any, fallback: str) -> str:
+    record_name = getattr(provider_cls, "record_provider_name", None)
+    if isinstance(record_name, str) and record_name:
+        return record_name
+    return fallback
+
+
 def _safe_exc_reason(exc: BaseException) -> str:
     if isinstance(exc, OSError) and exc.strerror:
         return exc.strerror
@@ -329,6 +346,13 @@ def _build_instance_record(
     record["provider"] = provider_key
     if isinstance(vllm_overrides, Mapping) and vllm_overrides:
         record["vllm_overrides"] = dict(vllm_overrides)
+    provider_for_kind = provider if provider is not None else provider_key
+    if _provider_is_command(provider_for_kind):
+        record["api_key"] = None
+        metadata = instance.metadata if isinstance(instance.metadata, Mapping) else {}
+        api_key_env = metadata.get("api_key_env")
+        if isinstance(api_key_env, str) and api_key_env:
+            record["api_key_env"] = api_key_env
     if provider is not None:
         extra_secret_envs = _unstripped_secret_env_names(provider)
         if extra_secret_envs:
@@ -355,6 +379,11 @@ def _save_provisioned_record(
                 existing_provider = _record_provider_name(existing)
             except UnknownProviderError:
                 existing_provider = None
+            if existing_provider is not None:
+                try:
+                    existing_provider, _existing_cls = _resolve_provider(existing_provider)
+                except (UnknownProviderError, ValueError):
+                    pass
             if existing_provider != provider_key:
                 raise _InstanceCollisionError(instance_id, existing_provider)
         state[instance_id] = record
@@ -516,6 +545,14 @@ def _build_managed_hooks(
     return hooks
 
 
+def _report_command_termination_failure(command: str, exc: BaseException) -> None:
+    print(
+        f"[{command}] ERROR: termination could not be confirmed; manual cleanup is required.",
+        file=sys.stderr,
+    )
+    print(f"[{command}] ERROR: {exc}", file=sys.stderr)
+
+
 def _matches_long_option(token: str, option: str) -> bool:
     option_part = token.split("=", 1)[0]
     return option_part.startswith("--") and len(option_part) > 2 and option.startswith(option_part)
@@ -653,11 +690,9 @@ def _scan_provider_argument(
 
 
 def _resolve_provider(provider_name: str) -> tuple[str, Any]:
-    from commandinfer.providers.registry import get_provider_class
+    from commandinfer.providers.registry import resolve_provider
 
-    key = provider_name.strip()
-    provider_cls = get_provider_class(key)
-    return key, provider_cls
+    return resolve_provider(provider_name)
 
 
 def _record_provider_name(record: Mapping[str, Any]) -> str:
@@ -1011,6 +1046,19 @@ def _preflight_hourly_rates(
 ) -> int | None:
     from commandinfer.providers.base import has_custom_hourly_rate
 
+    if _provider_is_command(provider_cls):
+        definition = getattr(provider_cls, "definition", None)
+        hourly_cost = getattr(definition, "hourly_cost_usd", None)
+        if hourly_cost is None:
+            if budget_usd is not None and budget_usd > 0:
+                definition_name = getattr(definition, "name", "unknown")
+                print(
+                    f"[{command}] ERROR: Command provider '{definition_name}' does not set "
+                    "hourly_cost_usd; cannot enforce --max-budget-usd MAX_RUNTIME_SECONDS cap.",
+                    file=sys.stderr,
+                )
+                return 2
+        return None
     capabilities = getattr(provider_cls, "capabilities", None)
     if capabilities is not None and getattr(capabilities, "billing", True) is False:
         return None
@@ -1093,8 +1141,19 @@ def cmd_exec(
                 return 2
             selected_id, record = next(iter(usable.items()))
 
-        record_provider = _record_provider_name(record)
-        record_provider_cls = get_provider_class(record_provider)
+        from commandinfer.providers.base import ProviderConfigError
+        from commandinfer.providers.registry import UnknownProviderError
+
+        try:
+            record_provider_raw = _record_provider_name(record)
+            record_provider, record_provider_cls = _resolve_provider(record_provider_raw)
+        except (ProviderConfigError, UnknownProviderError) as exc:
+            print(
+                f"[exec] ERROR: {exc} Restore the provider definition or remove the tracked "
+                "record manually.",
+                file=sys.stderr,
+            )
+            return 2
         if record_provider == "endpoint":
             print(
                 "[exec] ERROR: endpoint does not support --reuse or --instance-id; "
@@ -1143,22 +1202,37 @@ def cmd_exec(
             except ValueError as exc:
                 print(f"[exec] ERROR: {exc}", file=sys.stderr)
                 return 2
-        api_key = record.get("api_key")
-        rejection = _reject_inference_key("exec", _stringify_inference_key(api_key))
+        recorded_api_key_env = record.get("api_key_env")
+        api_key_env_name = (
+            recorded_api_key_env.strip()
+            if isinstance(recorded_api_key_env, str) and recorded_api_key_env.strip()
+            else None
+        )
+        if api_key_env_name:
+            resolved_api_key = os.environ.get(api_key_env_name)
+            if not resolved_api_key:
+                print(
+                    f"[exec] ERROR: Environment variable {api_key_env_name} named by "
+                    "api_key_env is not set or is empty.",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            resolved_api_key = record.get("api_key")
+        rejection = _reject_inference_key("exec", _stringify_inference_key(resolved_api_key))
         if rejection is not None:
             return rejection
-        extra_secret_envs = tuple(
-            dict.fromkeys(
-                [
-                    *_provider_class_secret_env_names(record_provider_cls),
-                    *_record_secret_env_names(record),
-                ]
-            )
-        )
+        secret_env_parts = [
+            *_provider_class_secret_env_names(record_provider_cls),
+            *_record_secret_env_names(record),
+        ]
+        if api_key_env_name:
+            secret_env_parts.append(api_key_env_name)
+        extra_secret_envs = tuple(dict.fromkeys(secret_env_parts))
         child_env = build_exec_env(
             cfg,
             openai_base_url=str(record["openai_base_url"]),
-            api_key=api_key,
+            api_key=resolved_api_key,
             context_reserve=args.context_reserve,
             extra_secret_envs=extra_secret_envs,
         )
@@ -1188,7 +1262,9 @@ def cmd_exec(
     # Normal on-demand mode: provision, run child, report cost to stderr, guarantee Terminate
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
+    provider_key = _provider_record_key(provider_cls, provider_name)
     is_endpoint = provider_name == "endpoint"
+    is_command = _provider_is_command(provider_cls) or _provider_is_command(provider_name)
     config_source: config_module.ModelConfigSource | None = None
     if is_endpoint:
         from commandinfer.providers.endpoint import resolve_endpoint_settings
@@ -1270,6 +1346,13 @@ def cmd_exec(
     if hooks_enabled:
         state_reason = _state_writable_reason(state_file)
         if state_reason is not None:
+            if is_command:
+                print(
+                    f"[exec] ERROR: state file is not writable ({state_reason}); refusing to "
+                    "start.",
+                    file=sys.stderr,
+                )
+                return 2
             print(
                 f"[exec] WARNING: state file is not writable ({state_reason}); continuing "
                 "without tracking this instance.",
@@ -1281,8 +1364,8 @@ def cmd_exec(
             state_file,
             "exec",
             provider,
-            provider_name,
-            tolerant=True,
+            provider_key,
+            tolerant=not is_command,
         )
         if _managed_instance_accepts_hook(provider, "on_provisioned"):
             managed_kwargs["on_provisioned"] = hooks["on_provisioned"]
@@ -1291,6 +1374,8 @@ def cmd_exec(
 
     exit_code = 1
     entered = False
+    from commandinfer.providers.base import ProviderConfigError, TerminationError
+
     try:
         with provider.managed_instance(**managed_kwargs) as instance:
             entered = True
@@ -1348,8 +1433,21 @@ def cmd_exec(
             file=sys.stderr,
         )
         return 2
+    except ProviderConfigError as exc:
+        if is_command:
+            print(f"[exec] ERROR: {exc}", file=sys.stderr)
+            return 2
+        raise
+    except TerminationError as exc:
+        if is_command:
+            _report_command_termination_failure("exec", exc)
+            return 1
+        raise
     except ProviderError as exc:
         if not entered and _provider_is_unmanaged(provider):
+            print(f"[exec] ERROR: {exc}", file=sys.stderr)
+            return 1
+        if is_command:
             print(f"[exec] ERROR: {exc}", file=sys.stderr)
             return 1
         raise
@@ -1368,7 +1466,9 @@ def cmd_batch(
 
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
+    provider_key = _provider_record_key(provider_cls, provider_name)
     is_endpoint = provider_name == "endpoint"
+    is_command = _provider_is_command(provider_cls) or _provider_is_command(provider_name)
     cloud_type = getattr(args, "cloud_type", None)
     effective_volume_id = (
         None if getattr(args, "no_volume", False) else getattr(args, "volume_id", None)
@@ -1450,8 +1550,19 @@ def cmd_batch(
                 return 2
             selected_id, record = next(iter(usable.items()))
 
-        record_provider = _record_provider_name(record)
-        record_provider_cls = get_provider_class(record_provider)
+        from commandinfer.providers.base import ProviderConfigError
+        from commandinfer.providers.registry import UnknownProviderError
+
+        try:
+            record_provider_raw = _record_provider_name(record)
+            record_provider, record_provider_cls = _resolve_provider(record_provider_raw)
+        except (ProviderConfigError, UnknownProviderError) as exc:
+            print(
+                f"[batch] ERROR: {exc} Restore the provider definition or remove the tracked "
+                "record manually.",
+                file=sys.stderr,
+            )
+            return 2
         if record_provider == "endpoint":
             print(
                 "[batch] ERROR: endpoint does not support --reuse or --instance-id; "
@@ -1502,18 +1613,33 @@ def cmd_batch(
                 return 2
 
         openai_base_url = str(record["openai_base_url"])
-        api_key = record.get("api_key")
+        recorded_api_key_env = record.get("api_key_env")
+        api_key_env_name = (
+            recorded_api_key_env.strip()
+            if isinstance(recorded_api_key_env, str) and recorded_api_key_env.strip()
+            else None
+        )
+        if api_key_env_name:
+            api_key = os.environ.get(api_key_env_name)
+            if not api_key:
+                print(
+                    f"[batch] ERROR: Environment variable {api_key_env_name} named by "
+                    "api_key_env is not set or is empty.",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            api_key = record.get("api_key")
         rejection = _reject_inference_key("batch", _stringify_inference_key(api_key))
         if rejection is not None:
             return rejection
-        extra_secret_envs = tuple(
-            dict.fromkeys(
-                [
-                    *_provider_class_secret_env_names(record_provider_cls),
-                    *_record_secret_env_names(record),
-                ]
-            )
-        )
+        secret_env_parts = [
+            *_provider_class_secret_env_names(record_provider_cls),
+            *_record_secret_env_names(record),
+        ]
+        if api_key_env_name:
+            secret_env_parts.append(api_key_env_name)
+        extra_secret_envs = tuple(dict.fromkeys(secret_env_parts))
         base_exec_env = build_exec_env(
             cfg,
             openai_base_url=openai_base_url,
@@ -1674,6 +1800,13 @@ def cmd_batch(
     if hooks_enabled:
         state_reason = _state_writable_reason(state_file)
         if state_reason is not None:
+            if is_command:
+                print(
+                    f"[batch] ERROR: state file is not writable ({state_reason}); refusing to "
+                    "start.",
+                    file=sys.stderr,
+                )
+                return 2
             print(
                 f"[batch] WARNING: state file is not writable ({state_reason}); continuing "
                 "without tracking this instance.",
@@ -1685,8 +1818,8 @@ def cmd_batch(
             state_file,
             "batch",
             provider,
-            provider_name,
-            tolerant=True,
+            provider_key,
+            tolerant=not is_command,
         )
         if _managed_instance_accepts_hook(provider, "on_provisioned"):
             managed_kwargs["on_provisioned"] = hooks["on_provisioned"]
@@ -1695,6 +1828,8 @@ def cmd_batch(
 
     exit_code = 1
     entered = False
+    from commandinfer.providers.base import ProviderConfigError, TerminationError
+
     try:
         with provider.managed_instance(**managed_kwargs) as instance:
             entered = True
@@ -1709,20 +1844,19 @@ def cmd_batch(
             allow_local_upstream = args.allow_local_upstream
             endpoint_http_options: dict[str, Any] = {}
             endpoint_metrics_options: dict[str, Any] = {}
-            if is_endpoint:
+            if is_endpoint or is_command:
                 from commandinfer.providers.endpoint import endpoint_allows_local_upstream
 
+                local_upstream = endpoint_allows_local_upstream(instance.openai_base_url)
                 endpoint_http_options = {
-                    "trust_env": not endpoint_allows_local_upstream(instance.openai_base_url),
+                    "trust_env": not local_upstream,
                     "follow_redirects": False,
                 }
                 endpoint_metrics_options = {
                     **endpoint_http_options,
                     "include_exception_detail": False,
                 }
-                allow_local_upstream = allow_local_upstream or endpoint_allows_local_upstream(
-                    instance.openai_base_url
-                )
+                allow_local_upstream = allow_local_upstream or local_upstream
             exit_code, _summary = batch.run_batch_pool(
                 pending_tasks,
                 base_exec_env=base_exec_env,
@@ -1752,7 +1886,7 @@ def cmd_batch(
                 instance_id=instance.instance_id,
                 gpu_type=instance.gpu_type,
                 cloud_type=cloud_type,
-                provider=provider_name,
+                provider=provider_key,
                 endpoint_url=_safe_url_for_output(instance.openai_base_url),
                 served_model_name=_served_model_name_from_config(cfg),
                 config_source=(
@@ -1777,8 +1911,21 @@ def cmd_batch(
             file=sys.stderr,
         )
         return 2
+    except ProviderConfigError as exc:
+        if is_command:
+            print(f"[batch] ERROR: {exc}", file=sys.stderr)
+            return 2
+        raise
+    except TerminationError as exc:
+        if is_command:
+            _report_command_termination_failure("batch", exc)
+            return 1
+        raise
     except ProviderError as exc:
         if not entered and _provider_is_unmanaged(provider):
+            print(f"[batch] ERROR: {exc}", file=sys.stderr)
+            return 1
+        if is_command:
             print(f"[batch] ERROR: {exc}", file=sys.stderr)
             return 1
         raise
@@ -1790,7 +1937,7 @@ def cmd_up(
     args: argparse.Namespace,
     provider_factory: Callable[..., Any] | None,
 ) -> int:
-    from commandinfer.providers.base import apply_vllm_overrides
+    from commandinfer.providers.base import ProviderError, apply_vllm_overrides, TerminationError
     from commandinfer.providers.registry import (
         DEFAULT_PROVIDER_NAME,
         get_provider_class,
@@ -1798,7 +1945,17 @@ def cmd_up(
 
     provider_name = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     provider_cls = get_provider_class(provider_name)
+    provider_key = _provider_record_key(provider_cls, provider_name)
+    is_command = _provider_is_command(provider_cls) or _provider_is_command(provider_name)
     state_file = Path(args.state_file)
+    if is_command:
+        state_reason = _state_writable_reason(state_file)
+        if state_reason is not None:
+            print(
+                f"[up] ERROR: state file is not writable ({state_reason}); refusing to start.",
+                file=sys.stderr,
+            )
+            return 2
     config_ref = _default_model_config(provider_cls) if args.config is None else args.config
     if config_ref is None:
         print("[up] ERROR: No model config is available; pass --config.", file=sys.stderr)
@@ -1854,7 +2011,13 @@ def cmd_up(
     if vllm_overrides:
         provision_kwargs["vllm_overrides"] = vllm_overrides
 
-    instance = provider.provision(**provision_kwargs)
+    try:
+        instance = provider.provision(**provision_kwargs)
+    except ProviderError as exc:
+        if is_command:
+            print(f"[up] ERROR: {exc}", file=sys.stderr)
+            return 1
+        raise
     rate_known = (
         bool(instance.metadata.get("hourly_rate_known", True))
         if isinstance(instance.metadata, Mapping)
@@ -1870,12 +2033,20 @@ def cmd_up(
     try:
         record = _build_instance_record(
             instance,
-            provider_name,
+            provider_key,
             provider=provider,
             vllm_overrides=vllm_overrides,
         )
-        _save_provisioned_record(state_file, instance.instance_id, record, provider_name)
+        _save_provisioned_record(state_file, instance.instance_id, record, provider_key)
     except _InstanceCollisionError as exc:
+        if is_command:
+            print(
+                f"[up] ERROR: Instance '{instance.instance_id}' is already tracked for provider "
+                f"{exc.existing_provider!r}; refusing to overwrite or terminate it. Check the "
+                "tracked instance manually before removing its record.",
+                file=sys.stderr,
+            )
+            return 2
         try:
             provider.terminate(instance.instance_id)
         except Exception as term_exc:
@@ -1890,19 +2061,50 @@ def cmd_up(
             file=sys.stderr,
         )
         return 2
-    except BaseException:
-        print(
-            f"[up] Failed to record pod {instance.instance_id}; terminating pod to prevent idle billing...",
-            file=sys.stderr,
-        )
+    except BaseException as record_exc:
+        if is_command:
+            print(
+                f"[up] Failed to record instance {instance.instance_id}; terminating and "
+                "confirming cleanup...",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[up] Failed to record pod {instance.instance_id}; terminating pod to prevent "
+                "idle billing...",
+                file=sys.stderr,
+            )
+        cleanup_failed = False
         try:
             provider.terminate(instance.instance_id)
-        except Exception as term_exc:
+        except TerminationError as term_exc:
+            if is_command:
+                _report_command_termination_failure("up", term_exc)
+                return 1
+            cleanup_failed = True
             print(
                 f"[up] WARNING: Failed to terminate {instance.instance_id}: "
                 f"{_safe_exc_reason(term_exc)}",
                 file=sys.stderr,
             )
+        except Exception as term_exc:
+            if is_command:
+                _report_command_termination_failure("up", term_exc)
+                return 1
+            cleanup_failed = True
+            print(
+                f"[up] WARNING: Failed to terminate {instance.instance_id}: "
+                f"{_safe_exc_reason(term_exc)}",
+                file=sys.stderr,
+            )
+        if is_command:
+            if not cleanup_failed:
+                try:
+                    _remove_state_record(state_file, instance.instance_id)
+                except Exception:
+                    pass
+            print(f"[up] ERROR: {_safe_exc_reason(record_exc)}", file=sys.stderr)
+            return 1
         raise
 
     try:
@@ -1915,7 +2117,19 @@ def cmd_up(
         )
         try:
             provider.terminate(instance.instance_id)
+        except TerminationError as term_exc:
+            if is_command:
+                _report_command_termination_failure("up", term_exc)
+                return 1
+            print(
+                f"[up] WARNING: Failed to terminate {instance.instance_id}: "
+                f"{_safe_exc_reason(term_exc)}",
+                file=sys.stderr,
+            )
         except Exception as term_exc:
+            if is_command:
+                _report_command_termination_failure("up", term_exc)
+                return 1
             print(
                 f"[up] WARNING: Failed to terminate {instance.instance_id}: "
                 f"{_safe_exc_reason(term_exc)}",
@@ -1925,16 +2139,22 @@ def cmd_up(
             try:
                 _remove_state_record(state_file, instance.instance_id)
             except Exception as remove_exc:
-                print(
-                    f"[up] WARNING: Failed to remove state record for terminated instance "
-                    f"{instance.instance_id}: {_safe_exc_reason(remove_exc)}",
-                    file=sys.stderr,
-                )
+                if is_command:
+                    print(
+                        f"[up] WARNING: Failed to remove state record for terminated instance "
+                        f"{instance.instance_id}: {_safe_exc_reason(remove_exc)}",
+                        file=sys.stderr,
+                    )
         raise
 
     print(f"[ready] instance_id    : {instance.instance_id}")
     print(f"[ready] openai_base_url: {instance.openai_base_url}")
-    if instance.api_key:
+    if is_command:
+        metadata = instance.metadata if isinstance(instance.metadata, Mapping) else {}
+        api_key_env = metadata.get("api_key_env")
+        if isinstance(api_key_env, str) and api_key_env:
+            print(f"[ready] api_key_env    : {api_key_env}")
+    elif instance.api_key:
         print(f"[ready] api_key        : {instance.api_key}")
     print(f"[ready] gpu_type       : {instance.gpu_type} ({rate_label})")
     print(f"[ready] terminate cmd  : commandinfer down {instance.instance_id}")
@@ -1946,14 +2166,14 @@ def _record_provider_plans(
     state: Mapping[str, Mapping[str, Any]],
     args: argparse.Namespace,
 ) -> list[tuple[str, dict[str, Any], str, Any]]:
-    from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, get_provider_class
+    from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME
 
     fallback_provider = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
     plans: list[tuple[str, dict[str, Any], str, Any]] = []
     for pod_id in target_ids:
         record = _child_record(state.get(pod_id, {}), pod_id)
         provider_name = _record_provider_name(record) if pod_id in state else fallback_provider
-        provider_cls = get_provider_class(provider_name)
+        provider_name, provider_cls = _resolve_provider(provider_name)
         plans.append((pod_id, record, provider_name, provider_cls))
     return plans
 
@@ -1962,7 +2182,8 @@ def cmd_status(
     args: argparse.Namespace,
     provider_factory: Callable[..., Any] | None,
 ) -> int:
-    from commandinfer.providers.base import ProviderError
+    from commandinfer.providers.base import ProviderConfigError, ProviderError
+    from commandinfer.providers.registry import UnknownProviderError
 
     state_file = Path(args.state_file)
     try:
@@ -1981,7 +2202,15 @@ def cmd_status(
         print("No tracked instances found.")
         return 0
 
-    plans = _record_provider_plans(target_ids, state, args)
+    try:
+        plans = _record_provider_plans(target_ids, state, args)
+    except (ProviderConfigError, UnknownProviderError) as exc:
+        print(
+            f"[status] ERROR: {exc} Restore the provider definition or remove the tracked "
+            "record manually.",
+            file=sys.stderr,
+        )
+        return 2
     providers: dict[str, Any] = {}
     for pod_id, rec, provider_name, provider_cls in plans:
         provider = providers.get(provider_name)
@@ -2021,7 +2250,8 @@ def cmd_down(
     args: argparse.Namespace,
     provider_factory: Callable[..., Any] | None,
 ) -> int:
-    from commandinfer.providers.base import ProviderError
+    from commandinfer.providers.base import ProviderConfigError, ProviderError
+    from commandinfer.providers.registry import UnknownProviderError
 
     state_file = Path(args.state_file)
     try:
@@ -2053,7 +2283,15 @@ def cmd_down(
         )
         return 2
 
-    plans = _record_provider_plans(target_ids, state, args)
+    try:
+        plans = _record_provider_plans(target_ids, state, args)
+    except (ProviderConfigError, UnknownProviderError) as exc:
+        print(
+            f"[down] ERROR: {exc} Restore the provider definition or remove the tracked "
+            "record manually.",
+            file=sys.stderr,
+        )
+        return 2
     providers: dict[str, Any] = {}
     failed_ids: list[str] = []
     for pod_id, _rec, provider_name, provider_cls in plans:
@@ -2161,6 +2399,114 @@ def cmd_config(argv: Sequence[str]) -> int:
     if args.config_command == "list":
         return _cmd_config_list()
     return _cmd_config_show(args.name)
+
+
+def _redact_command_argv(argv: Sequence[str]) -> list[str]:
+    from commandinfer.config import _is_secret_key
+
+    redacted: list[str] = []
+    mask_next = False
+    for item in argv:
+        if mask_next:
+            redacted.append("***")
+            mask_next = False
+            continue
+        if item.startswith("-"):
+            flag, separator, _value = item.partition("=")
+            flag_name = flag.lstrip("-")
+            if _is_secret_key(flag_name):
+                if separator:
+                    redacted.append(f"{flag}=***")
+                else:
+                    redacted.append(item)
+                    mask_next = True
+                continue
+        if "=" in item and not item.startswith("-"):
+            key, separator, _value = item.partition("=")
+            if separator and _is_secret_key(key):
+                redacted.append(f"{key}=***")
+                continue
+        redacted.append(item)
+    return redacted
+
+
+def _cmd_provider_check(name: str, *, dry_run: bool) -> int:
+    from commandinfer.providers.command import (
+        load_command_definition,
+        render_instance_argv,
+        render_provision_argv,
+    )
+    from commandinfer.providers.registry import COMMAND_PROVIDER_PREFIX
+
+    raw_name = name.strip()
+    if raw_name.startswith(COMMAND_PROVIDER_PREFIX):
+        raw_name = raw_name[len(COMMAND_PROVIDER_PREFIX) :]
+    try:
+        definition = load_command_definition(raw_name)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[provider] ERROR: {exc}", file=sys.stderr)
+        return 2
+    if definition is None:
+        print(f"[provider] ERROR: Provider definition '{raw_name}' was not found.", file=sys.stderr)
+        return 2
+    if not dry_run:
+        rate_text = (
+            f"{definition.hourly_cost_usd:g}" if definition.hourly_cost_usd is not None else "unset"
+        )
+        print(f"definition={definition.name} kind=command valid=yes")
+        print(
+            f"timeouts: provision={definition.timeout_seconds['provision']:g}s "
+            f"status={definition.timeout_seconds['status']:g}s "
+            f"terminate={definition.timeout_seconds['terminate']:g}s"
+        )
+        print(f"hourly_cost_usd={rate_text}")
+        if definition.api_key_env:
+            print(f"api_key_env={', '.join(definition.api_key_env)}")
+        if definition.secret_env:
+            print(f"secret_env={', '.join(definition.secret_env)}")
+        return 0
+    sample_vllm_args = json.dumps(
+        ["--model", "Qwen/Qwen3.8-27B-FP8", "--host", "0.0.0.0", "--port", "8000"],
+        separators=(",", ":"),
+    )
+    provision_argv = render_provision_argv(
+        definition,
+        gpu_type="NVIDIA L40S",
+        model_id="Qwen/Qwen3.8-27B-FP8",
+        served_model_name="qwen3.8-27b",
+        max_runtime_seconds="3600",
+        vllm_args_json=sample_vllm_args,
+    )
+    status_argv = render_instance_argv(definition, "status", instance_id="example-instance-id")
+    terminate_argv = render_instance_argv(
+        definition, "terminate", instance_id="example-instance-id"
+    )
+    print(f"provision: {shlex.join(_redact_command_argv(provision_argv))}")
+    print(f"status: {shlex.join(_redact_command_argv(status_argv))}")
+    print(f"terminate: {shlex.join(_redact_command_argv(terminate_argv))}")
+    for key in definition.env:
+        print(f"env: {key}=***")
+    return 0
+
+
+def cmd_provider(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="commandinfer provider",
+        description="Inspect YAML command provider definitions without running them.",
+    )
+    subparsers = parser.add_subparsers(dest="provider_command", required=True)
+    check_parser = subparsers.add_parser("check", help="Validate a command provider definition.")
+    check_parser.add_argument("name", help="Provider definition name.")
+    check_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the substituted commands without executing them.",
+    )
+    args = parser.parse_args(list(argv))
+    if args.provider_command == "check":
+        return _cmd_provider_check(args.name, dry_run=args.dry_run)
+    parser.error(f"Unknown provider command: {args.provider_command}")
+    return 2
 
 
 def _validate_bench_prefix(prefix: Sequence[str]) -> None:
@@ -2586,6 +2932,17 @@ def build_parser(
         help="Config subcommand arguments (list or show <name>).",
     )
 
+    provider_parser = subparsers.add_parser(
+        "provider",
+        add_help=False,
+        help="Inspect YAML command provider definitions (provider check <name> [--dry-run]).",
+    )
+    provider_parser.add_argument(
+        "provider_args",
+        nargs=argparse.REMAINDER,
+        help="Provider subcommand arguments (check <name> [--dry-run]).",
+    )
+
     return parser
 
 
@@ -2602,6 +2959,9 @@ def main(
     if subcommand == "bench":
         _validate_bench_prefix(argv_list[:subcommand_index])
         return cmd_bench(argparse.Namespace(bench_args=argv_list[subcommand_index + 1 :]))
+    if subcommand == "provider":
+        _validate_bench_prefix(argv_list[:subcommand_index])
+        return cmd_provider(argv_list[subcommand_index + 1 :])
 
     from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, UnknownProviderError
 
@@ -2620,7 +2980,7 @@ def main(
     )
     try:
         provider_key, provider_cls = _resolve_provider(requested_provider)
-    except UnknownProviderError as exc:
+    except (UnknownProviderError, ValueError) as exc:
         print(f"[{subcommand or 'command'}] ERROR: {exc}", file=sys.stderr)
         return 2
 
@@ -2651,15 +3011,25 @@ def main(
             resolved_provider = provider_key
             provider_explicit = None
         else:
-            resolved_provider = parsed_provider.strip()
-            if resolved_provider != provider_key:
+            raw_provider = parsed_provider.strip()
+            try:
+                parsed_key, _parsed_cls = _resolve_provider(raw_provider)
+            except (UnknownProviderError, ValueError):
                 print(
                     f"[{command}] ERROR: --provider {parsed_provider!r} does not match "
                     f"the pre-resolved provider {provider_key!r}.",
                     file=sys.stderr,
                 )
                 return 2
-            provider_explicit = resolved_provider
+            if parsed_key != provider_key:
+                print(
+                    f"[{command}] ERROR: --provider {parsed_provider!r} does not match "
+                    f"the pre-resolved provider {provider_key!r}.",
+                    file=sys.stderr,
+                )
+                return 2
+            resolved_provider = provider_key
+            provider_explicit = provider_key
         args.provider = resolved_provider
         args.provider_explicit = provider_explicit
         validator = getattr(provider_cls, "validate_cli_args", None)

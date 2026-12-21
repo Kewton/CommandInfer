@@ -1,0 +1,47 @@
+# Example command provider (local fake cloud)
+kind: command
+
+provision:
+  - examples/providers/example-cloud.sh
+  - provision
+  - --gpu-type
+  - "{gpu_type}"
+  - --model-id
+  - "{model_id}"
+  - --served-model-name
+  - "{served_model_name}"
+  - --max-runtime-seconds
+  - "{max_runtime_seconds}"
+  - --vllm-args-json
+  - "{vllm_args_json}"
+
+status:
+  - examples/providers/example-cloud.sh
+  - status
+  - "{instance_id}"
+
+terminate:
+  - examples/providers/example-cloud.sh
+  - terminate
+  - "{instance_id}"
+
+timeout_seconds:
+  provision: 600
+  status: 60
+  terminate: 120
+
+# Replace with the real hourly price of the cloud resource. Set 0 only for a
+# genuinely free resource. Omitting it means "billed, rate unknown".
+hourly_cost_usd: 1.0
+
+# Variables removed from agent child processes/containers and passed to the
+# control scripts above.
+secret_env:
+  - EXAMPLE_CLOUD_TOKEN
+
+# Approved inference API key environment variable names.
+api_key_env:
+  - EXAMPLE_INFER_API_KEY
+
+env:
+  EXAMPLE_CLOUD_STATE_DIR: .example-cloud-state

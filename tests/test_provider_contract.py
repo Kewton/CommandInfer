@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from commandinfer import batch, cli, vllm_proxy
+from commandinfer import config as config_module
 from commandinfer.providers import contract, registry
 from commandinfer.providers.base import (
     MANAGEMENT_SECRET_ENV_NAMES,
@@ -2180,6 +2181,149 @@ def test_managed_instance_terminates_on_wait_interrupt_and_user_exception() -> N
             raise RuntimeError("user failure")
     assert failing.terminate_calls == 1
     assert failing.backend.destructive_operations == 1
+
+
+_COMMAND_CONTRACT_SCRIPT = """
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+state_dir = Path(os.environ["COMMAND_CONTRACT_STATE_DIR"])
+fail_marker = Path(os.environ["COMMAND_CONTRACT_FAIL_MARKER"])
+log_path = Path(os.environ["COMMAND_CONTRACT_LOG"])
+
+
+def log(record):
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\\n")
+
+
+command = sys.argv[1]
+if command == "provision":
+    instance_id = f"cmd-contract-{os.getpid()}-{int(time.monotonic_ns() % 1000000)}"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / f"{instance_id}.json").write_text(
+        json.dumps({"status": "running"}), encoding="utf-8"
+    )
+    log({"kind": "provision", "instance_id": instance_id})
+    print(
+        json.dumps(
+            {
+                "instance_id": instance_id,
+                "endpoint_url": "https://contract.invalid/v1",
+                "hourly_cost_usd": 1.5,
+            }
+        ),
+        flush=True,
+    )
+elif command == "status":
+    instance_id = sys.argv[2]
+    log({"kind": "status", "instance_id": instance_id})
+    state_path = state_dir / f"{instance_id}.json"
+    if not state_path.exists():
+        print(json.dumps({"status": "not_found"}), flush=True)
+    else:
+        print(
+            json.dumps({"status": json.loads(state_path.read_text())["status"]}),
+            flush=True,
+        )
+elif command == "terminate":
+    instance_id = sys.argv[2]
+    log({"kind": "terminate", "instance_id": instance_id})
+    if fail_marker.exists():
+        print("terminate failed", file=sys.stderr)
+        sys.exit(1)
+    state_path = state_dir / f"{instance_id}.json"
+    if state_path.exists():
+        data = json.loads(state_path.read_text())
+        data["status"] = "terminated"
+        state_path.write_text(json.dumps(data), encoding="utf-8")
+        log({"kind": "destructive", "instance_id": instance_id})
+    sys.exit(0)
+else:
+    sys.exit(2)
+"""
+
+
+class _CommandScenarioRunner:
+    def __init__(self, tmp_path: Path, providers_dir: Path, script: Path) -> None:
+        self.tmp_path = tmp_path
+        self.providers_dir = providers_dir
+        self.script = script
+        self._counter = 0
+
+    def __call__(self, scenario: str) -> contract.ScenarioHarness:
+        self._counter += 1
+        root = self.tmp_path / f"scenario-{self._counter}"
+        root.mkdir()
+        state_dir = root / "state"
+        log_path = root / "calls.jsonl"
+        fail_marker = root / "fail-terminate"
+        if scenario == contract.SCENARIO_TERMINATE_FAILURE:
+            fail_marker.write_text("fail", encoding="utf-8")
+        name = f"contract-command-{self._counter}"
+        definition = {
+            "kind": "command",
+            "provision": [sys.executable, str(self.script), "provision"],
+            "status": [sys.executable, str(self.script), "status", "{instance_id}"],
+            "terminate": [sys.executable, str(self.script), "terminate", "{instance_id}"],
+            "timeout_seconds": {"provision": 5, "status": 5, "terminate": 5},
+            "hourly_cost_usd": 1.5,
+            "secret_env": ["COMMAND_CONTRACT_SECRET"],
+            "env": {
+                "COMMAND_CONTRACT_STATE_DIR": str(state_dir),
+                "COMMAND_CONTRACT_LOG": str(log_path),
+                "COMMAND_CONTRACT_FAIL_MARKER": str(fail_marker),
+            },
+        }
+        (self.providers_dir / f"{name}.yaml").write_text(json.dumps(definition), encoding="utf-8")
+        provider_cls = registry.get_provider_class(name)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path != "/v1/models":
+                raise AssertionError(f"Unexpected request: {request.url}")
+            if scenario == contract.SCENARIO_WAIT_INTERRUPT:
+                raise KeyboardInterrupt()
+            if scenario == contract.SCENARIO_WAIT_TIMEOUT:
+                return httpx.Response(503, text="starting")
+            return httpx.Response(200, json={"data": [{"id": "contract-model"}]})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        provider = provider_cls(
+            http_client=client,
+            max_runtime_seconds=None,
+            terminate_on_exit=False,
+            terminate_retry_delay_seconds=0,
+            poll_interval=0.001,
+        )
+
+        def _count(kind: str) -> int:
+            if not log_path.exists():
+                return 0
+            total = 0
+            for line in log_path.read_text(encoding="utf-8").splitlines():
+                if line.strip() and json.loads(line).get("kind") == kind:
+                    total += 1
+            return total
+
+        return contract.ScenarioHarness(
+            provider=provider,
+            mock_terminate_calls=lambda: _count("terminate"),
+            destructive_operations=lambda: _count("destructive"),
+            cleanup=client.close,
+        )
+
+
+def test_provider_contract_passes_on_command_provider(tmp_path: Path) -> None:
+    script = tmp_path / "contract_command.py"
+    script.write_text(_COMMAND_CONTRACT_SCRIPT, encoding="utf-8")
+    providers_dir = config_module.get_user_providers_dir()
+    providers_dir.mkdir(parents=True, exist_ok=True)
+    runner = _CommandScenarioRunner(tmp_path, providers_dir, script)
+    contract.run_provider_contract(runner)
 
 
 def _state_hooks(state_file: Path, instance_id_holder: list[str]) -> tuple[Any, Any]:
