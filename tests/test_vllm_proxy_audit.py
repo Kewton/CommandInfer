@@ -5750,3 +5750,334 @@ def test_revocation_before_grace_deadline_still_sends(
             _stop_proxy(server)
     finally:
         upstream.close()
+
+
+def _drain_until_closed(sock: socket.socket, *, timeout: float = 2.0) -> bytes:
+    sock.settimeout(timeout)
+    data = bytearray()
+    while True:
+        try:
+            chunk = sock.recv(65536)
+        except ConnectionResetError:
+            break
+        except TimeoutError:
+            pytest.fail("connection was left open")
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _track_request_threads(server: Any, expected: int) -> threading.Event:
+    done = threading.Event()
+    state = {"count": 0}
+    lock = threading.Lock()
+    original = server.process_request_thread
+
+    def _tracked(request: Any, client_address: Any) -> None:
+        try:
+            original(request, client_address)
+        finally:
+            with lock:
+                state["count"] += 1
+                if state["count"] >= expected:
+                    done.set()
+
+    server.process_request_thread = _tracked
+    return done
+
+
+def test_expired_revocation_cuts_all_inflight_requests_and_finalizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream = MockUpstream()
+    stream_started = threading.Event()
+    release_upstream = threading.Event()
+
+    def _responder(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+        if rec["request_id"] != "stream-hold":
+            _default_responder(handler, rec)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        chunk = b'data: {"delta":"first"}\n\n'
+        handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+        handler.wfile.flush()
+        stream_started.set()
+        release_upstream.wait(timeout=5.0)
+        try:
+            handler.wfile.write(b"0\r\n\r\n")
+            handler.wfile.flush()
+        except OSError:
+            pass
+        handler.close_connection = True
+
+    upstream.responder = _responder
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            revoke_grace_seconds=0.5,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        requests_done = _track_request_threads(server, expected=2)
+        second_entered = threading.Event()
+        second_proceed = threading.Event()
+        original_forward = vllm_proxy.VLLMProxyRequestHandler._forward_request
+
+        def _paused_second_forward(
+            self_handler: Any, *, body: bytes, is_kev: bool, lease: Any
+        ) -> None:
+            if self_handler.headers.get("X-Request-Id") == "second":
+                second_entered.set()
+                assert second_proceed.wait(timeout=3.0)
+            original_forward(
+                self_handler,
+                body=body,
+                is_kev=is_kev,
+                lease=lease,
+            )
+
+        monkeypatch.setattr(
+            vllm_proxy.VLLMProxyRequestHandler,
+            "_forward_request",
+            _paused_second_forward,
+        )
+        stream_body = b'{"model":"m","stream":true}'
+        stream_sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=2.0)
+        second_result: dict[str, Any] = {}
+
+        def _second_request() -> None:
+            try:
+                status, _, _, _ = _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    headers={"X-Request-Id": "second"},
+                    body=b'{"model":"m"}',
+                    timeout=3.0,
+                )
+                second_result["status"] = status
+            except Exception as exc:  # noqa: BLE001 - cut connection is expected
+                second_result["error"] = type(exc).__name__
+
+        second_thread = threading.Thread(target=_second_request, daemon=True)
+        try:
+            stream_request = _raw_post_request(
+                TOKEN_A,
+                [
+                    f"Content-Length: {len(stream_body)}".encode("ascii"),
+                    b"X-Request-Id: stream-hold",
+                ],
+                body=stream_body,
+                connection=b"keep-alive",
+            )
+            stream_sock.sendall(stream_request)
+            assert stream_started.wait(timeout=3.0)
+            partial = b""
+            stream_sock.settimeout(2.0)
+            while b"data:" not in partial:
+                data = stream_sock.recv(4096)
+                if not data:
+                    break
+                partial += data
+            assert b"data:" in partial
+
+            second_thread.start()
+            assert second_entered.wait(timeout=3.0)
+            _write_tokens_atomic(tokens_file, _table_payload(2, {}))
+            server.audit.refresh_table()
+            with server.audit._lock:
+                record = server.audit._attempts["tid-a-0001"]
+                record.revoke_deadline = time.monotonic() - 1.0
+            second_proceed.set()
+            assert requests_done.wait(timeout=2.0)
+            second_thread.join(timeout=2.0)
+            assert not second_thread.is_alive()
+            assert "error" in second_result
+            _drain_until_closed(stream_sock)
+
+            data = vllm_proxy.wait_for_finalized_proxy_stats(
+                stats_dir / "stats.json",
+                token_id="tid-a-0001",
+                expected_generation=2,
+                timeout=2.0,
+                poll_interval=0.01,
+            )
+            assert data is not None
+            attempt = data["attempts"]["tid-a-0001"]
+            assert attempt["finalized"] is True
+            assert attempt["finalized_generation"] == 2
+            assert attempt["allowed_requests"] == 1
+            assert attempt["inference_requests"] == 1
+            assert attempt["upstream_error"] == 0
+            assert attempt["client_disconnect"] == 0
+        finally:
+            second_proceed.set()
+            second_thread.join(timeout=2.0)
+            stream_sock.close()
+            release_upstream.set()
+            _stop_proxy(server)
+    finally:
+        release_upstream.set()
+        upstream.close()
+
+
+@pytest.mark.parametrize("stream_kind", ["chunked", "content-length"])
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_stream_read_attribute_error_is_quiet_when_cut_and_upstream_error_otherwise(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stream_kind: str,
+    cancelled: bool,
+) -> None:
+    upstream = MockUpstream()
+    release_upstream = threading.Event()
+
+    def _responder(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+        if rec["request_id"] != "stream-target":
+            _default_responder(handler, rec)
+            return
+        if stream_kind == "chunked":
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            chunk = b"data: x\n\n"
+            handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+            handler.wfile.flush()
+        else:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", "50")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b"hello")
+            handler.wfile.flush()
+        release_upstream.wait(timeout=5.0)
+        handler.close_connection = True
+
+    upstream.responder = _responder
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    tokens_file.parent.mkdir(parents=True, exist_ok=True)
+    original_read1 = http.client.HTTPResponse.read1
+    second_read_started = threading.Event()
+    allow_second_read = threading.Event()
+    read_calls = {"count": 0}
+
+    def _flaky_read1(self_resp: http.client.HTTPResponse, n: int = -1) -> bytes:
+        read_calls["count"] += 1
+        if read_calls["count"] == 2:
+            second_read_started.set()
+            assert allow_second_read.wait(timeout=3.0)
+            raise AttributeError("'NoneType' object has no attribute 'close'")
+        return original_read1(self_resp, n)
+
+    monkeypatch.setattr(http.client.HTTPResponse, "read1", _flaky_read1)
+    try:
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(1, {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")}),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            revoke_grace_seconds=0.5,
+            table_poll_seconds=60.0,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        request_done = _track_request_threads(server, expected=1)
+        capsys.readouterr()
+        client_sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=2.0)
+        try:
+            body = b'{"model":"m","stream":true}'
+            request = _raw_post_request(
+                TOKEN_A,
+                [
+                    f"Content-Length: {len(body)}".encode("ascii"),
+                    b"X-Request-Id: stream-target",
+                ],
+                body=body,
+                connection=b"keep-alive",
+            )
+            client_sock.sendall(request)
+            assert second_read_started.wait(timeout=3.0)
+            if cancelled:
+                _write_tokens_atomic(tokens_file, _table_payload(2, {}))
+                server.audit.refresh_table()
+                with server.audit._lock:
+                    record = server.audit._attempts["tid-a-0001"]
+                    record.revoke_deadline = time.monotonic() - 1.0
+                    server.audit._process_revocations_locked(time.monotonic())
+            allow_second_read.set()
+            assert request_done.wait(timeout=2.0)
+            _drain_until_closed(client_sock)
+            captured = capsys.readouterr()
+            assert "Traceback" not in captured.err
+            if cancelled:
+                assert "UPSTREAM_ERROR" not in captured.err
+                assert "OK " not in captured.err
+                data = vllm_proxy.wait_for_finalized_proxy_stats(
+                    stats_dir / "stats.json",
+                    token_id="tid-a-0001",
+                    expected_generation=2,
+                    timeout=2.0,
+                    poll_interval=0.01,
+                )
+                assert data is not None
+                attempt = data["attempts"]["tid-a-0001"]
+                assert attempt["finalized"] is True
+                assert attempt["allowed_requests"] == 1
+                assert attempt["inference_requests"] == 1
+                assert attempt["upstream_error"] == 0
+                assert attempt["client_disconnect"] == 0
+            else:
+                assert "UPSTREAM_ERROR phase=stream" in captured.err
+                assert "OK " not in captured.err
+                raw_stats = _wait_for_attempt(
+                    stats_dir,
+                    "tid-a-0001",
+                    lambda att: (
+                        att["allowed_requests"] == 1
+                        and att["inference_requests_provisional"] == 1
+                        and att["upstream_error"] == 1
+                    ),
+                    timeout=2.0,
+                )
+                assert raw_stats is not None
+                assert raw_stats["attempts"]["tid-a-0001"]["upstream_error"] == 1
+        finally:
+            allow_second_read.set()
+            client_sock.close()
+            release_upstream.set()
+            _stop_proxy(server)
+    finally:
+        release_upstream.set()
+        upstream.close()

@@ -1816,7 +1816,7 @@ class ProxyAuditController:
                 and time.monotonic() >= record.revoke_deadline
             ):
                 record.cut_done = True
-                lease.cut()
+                self._cut_leases_for_record_locked(record)
                 self._dirty = True
                 return False
             return True
@@ -2920,7 +2920,13 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         chunk = resp.read1(4096)
                     except TimeoutError:
                         raise
-                    except (http.client.HTTPException, OSError, ssl.SSLError, ValueError):
+                    except (
+                        http.client.HTTPException,
+                        OSError,
+                        ssl.SSLError,
+                        ValueError,
+                        AttributeError,
+                    ):
                         if lease is not None and lease.cancelled:
                             self.close_connection = True
                             aborted = True
@@ -2964,7 +2970,13 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                         chunk = resp.read1(65536)
                     except TimeoutError:
                         raise
-                    except (http.client.HTTPException, OSError, ssl.SSLError, ValueError):
+                    except (
+                        http.client.HTTPException,
+                        OSError,
+                        ssl.SSLError,
+                        ValueError,
+                        AttributeError,
+                    ):
                         if lease is not None and lease.cancelled:
                             self.close_connection = True
                             aborted = True
