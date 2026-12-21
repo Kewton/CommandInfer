@@ -5,12 +5,17 @@ All data here is synthetic: no gold patch, gold test or real evaluation output.
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 
 import pytest
 
+from commandinfer.adapters import AgentAdapter, Invocation, InvocationRequest
 from commandinfer.contracts.agent_result import (
+    MAX_NOTES,
+    MAX_RESULT_BYTES,
+    MAX_SUMMARY_BYTES,
     NORMAL_STOP_CLASSES,
     RESULT_SCHEMA_VERSION,
     RETRY_EMPTY_PATCH,
@@ -35,6 +40,7 @@ def make_result(stop_reason: str | None = "completed", **overrides: object):
         "patch_extracted": True,
         "patch_bytes": 10,
         "patch_sha256": "0" * 64,
+        "agent_executed_after_last_edit": False,
     }
     values.update(overrides)
     measured = MeasuredOutcome(**values)  # type: ignore[arg-type]
@@ -145,18 +151,24 @@ def test_build_result_never_takes_trusted_fields_from_self_report() -> None:
         verify_passed=True,
         verify_exit_code=0,
     )
-    document = result.to_dict()
-    trusted = document["trusted"]
+    trusted = result.to_dict()["trusted"]
     assert trusted["exit_code"] == 0
     assert trusted["patch_bytes"] == 7
     assert trusted["inference_requests"] == 4
     assert trusted["verify_passed"] is True
-    # A self-report with the same key cannot overwrite a measurement.
     self_report = parse_agent_report(
         {"schema_version": "1.0", "stop_reason": "completed", "exit_code": 5}
     )
     rebuilt = build_result(self_report, result.measured)
     assert rebuilt.to_dict()["trusted"]["exit_code"] == 0
+
+
+def test_build_result_rejects_a_report_with_a_wrong_version() -> None:
+    with pytest.raises(ResultContractError, match="schema_version"):
+        build_result(
+            AgentReport("0.9"),
+            MeasuredOutcome(exit_code=0, patch_extracted=True, patch_bytes=1),
+        )
 
 
 def test_stop_class_is_recomputed_from_stop_reason() -> None:
@@ -204,6 +216,34 @@ def test_parse_result_json_rejects_bad_schema_version() -> None:
         parse_result_json(json.dumps(document))
 
 
+def test_parse_result_json_rejects_non_bool_trusted_flags() -> None:
+    for value in (0, 1, 0.0):
+        document = make_result().to_dict()
+        document["trusted"]["verify_executed"] = value
+        with pytest.raises(ResultContractError, match="boolean"):
+            parse_result_json(json.dumps(document))
+
+
+def test_parse_result_json_rejects_nan_and_infinity() -> None:
+    text = make_result().to_json()
+    for constant in ("NaN", "Infinity", "-Infinity"):
+        broken = text.replace('"exit_code": 0', f'"exit_code": {constant}')
+        with pytest.raises(ResultContractError):
+            parse_result_json(broken)
+
+
+def test_parse_result_json_enforces_the_size_limit() -> None:
+    with pytest.raises(ResultContractError, match="MiB"):
+        parse_result_json("x" * (MAX_RESULT_BYTES + 1))
+
+
+def test_agent_report_limits_summary_and_notes() -> None:
+    with pytest.raises(ResultContractError, match="summary"):
+        parse_agent_report({"schema_version": "1.0", "summary": "a" * (MAX_SUMMARY_BYTES + 1)})
+    with pytest.raises(ResultContractError, match="notes"):
+        parse_agent_report({"schema_version": "1.0", "notes": ["n"] * (MAX_NOTES + 1)})
+
+
 def test_measured_outcome_rejects_inconsistent_verify() -> None:
     with pytest.raises(ResultContractError):
         MeasuredOutcome(
@@ -232,8 +272,44 @@ def test_measured_outcome_rejects_inconsistent_verify() -> None:
         )
 
 
+def test_measured_outcome_rejects_non_bool_flags() -> None:
+    for value in (0, 1, 0.0):
+        with pytest.raises(ResultContractError, match="boolean"):
+            MeasuredOutcome(
+                exit_code=0,
+                patch_extracted=True,
+                patch_bytes=1,
+                verify_executed=value,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ResultContractError, match="boolean"):
+            MeasuredOutcome(
+                exit_code=0,
+                patch_extracted=True,
+                patch_bytes=1,
+                agent_executed_after_last_edit=value,  # type: ignore[arg-type]
+            )
+
+
+def test_security_pass_cannot_carry_violations() -> None:
+    with pytest.raises(ResultContractError, match="security"):
+        MeasuredOutcome(
+            exit_code=0,
+            patch_extracted=True,
+            patch_bytes=1,
+            security_passed=True,
+            security_violations=("raw-key",),
+        )
+    MeasuredOutcome(
+        exit_code=0,
+        patch_extracted=True,
+        patch_bytes=1,
+        security_passed=False,
+        security_violations=("raw-key",),
+    )
+
+
 # ---------------------------------------------------------------------------
-# Selective Retry: anomalies
+# Selective Retry: measured anomalies only
 # ---------------------------------------------------------------------------
 
 
@@ -259,17 +335,50 @@ def test_anomalies_fail_without_retry(overrides: dict[str, object]) -> None:
 
 @pytest.mark.parametrize(
     "stop_reason",
-    ["offline", "workspace_policy_blocked: hidden path", "stream_error", "stagnation"],
+    [
+        None,
+        "offline",
+        "workspace_policy_blocked: hidden path",
+        "stream_error",
+        "stagnation",
+        "something unexpected",
+    ],
 )
-def test_abnormal_stop_classes_fail_without_retry(stop_reason: str) -> None:
-    decision = decide(make_result(stop_reason=stop_reason))
+def test_self_reported_stop_class_does_not_force_failure(stop_reason: str | None) -> None:
+    result = make_result(
+        stop_reason=stop_reason,
+        verify_executed=True,
+        verify_passed=True,
+        verify_exit_code=0,
+    )
+    decision = decide(result, verify_cmd="pytest -q")
+    assert decision.status == "verified_ready"
+    assert decision.retry is False
+
+
+def test_wall_clock_empty_patch_fails_without_retry() -> None:
+    result = make_result(
+        stop_reason="wall_clock_timeout",
+        patch_bytes=0,
+        patch_sha256=None,
+        inference_requests=5,
+    )
+    decision = decide(result)
     assert decision.status == "failed"
     assert decision.retry is False
 
 
-def test_wall_clock_stop_fails_without_retry() -> None:
-    decision = decide(make_result(stop_reason="wall_clock_timeout"))
-    assert decision.status == "failed"
+def test_wall_clock_non_empty_patch_is_review_ready_without_retry() -> None:
+    result = make_result(
+        stop_reason="wall_clock_timeout",
+        patch_bytes=5,
+        inference_requests=2,
+        verify_executed=True,
+        verify_passed=False,
+        verify_exit_code=1,
+    )
+    decision = decide(result, verify_cmd="pytest -q")
+    assert decision.status == "review_ready"
     assert decision.retry is False
 
 
@@ -284,13 +393,6 @@ def test_verify_failure_is_failed_and_not_retried() -> None:
         verify_passed=False,
         verify_exit_code=1,
     )
-    decision = decide(result, verify_cmd="pytest -q")
-    assert decision.status == "failed"
-    assert decision.retry is False
-
-
-def test_verify_start_failure_is_failed_and_not_retried() -> None:
-    result = make_result(verify_start_failed=True)
     decision = decide(result, verify_cmd="pytest -q")
     assert decision.status == "failed"
     assert decision.retry is False
@@ -320,6 +422,55 @@ def test_verify_success_with_agent_exit_1_is_review_ready() -> None:
     decision = decide(result, verify_cmd="pytest -q")
     assert decision.status == "review_ready"
     assert decision.retry is False
+
+
+def test_verify_success_with_empty_patch_fails_without_retry() -> None:
+    result = make_result(
+        patch_bytes=0,
+        patch_sha256=None,
+        inference_requests=5,
+        verify_executed=True,
+        verify_passed=True,
+        verify_exit_code=0,
+    )
+    decision = decide(result, verify_cmd="pytest -q")
+    assert decision.status == "failed"
+    assert decision.retry is False
+
+
+def test_verify_success_with_zero_inference_is_failed() -> None:
+    result = make_result(
+        inference_requests=0,
+        verify_executed=True,
+        verify_passed=True,
+        verify_exit_code=0,
+    )
+    decision = decide(result, verify_cmd="pytest -q")
+    assert decision.status == "failed"
+    assert decision.retry is False
+
+
+def test_verified_ready_requires_a_hash_and_a_non_blank_verify_cmd() -> None:
+    no_hash = make_result(
+        patch_sha256=None,
+        inference_requests=2,
+        verify_executed=True,
+        verify_passed=True,
+        verify_exit_code=0,
+    )
+    assert decide(no_hash, verify_cmd="pytest -q").status == "review_ready"
+    blank_cmd = make_result(
+        inference_requests=2,
+        verify_executed=True,
+        verify_passed=True,
+        verify_exit_code=0,
+    )
+    assert decide(blank_cmd, verify_cmd="   ").status == "review_ready"
+
+
+def test_blank_verify_cmd_is_treated_as_absent() -> None:
+    result = make_result(inference_requests=2)
+    assert decide(result, verify_cmd="  \t ").status == "review_ready"
 
 
 # ---------------------------------------------------------------------------
@@ -383,13 +534,24 @@ def test_non_empty_diff_with_zero_inference_is_failed() -> None:
 
 
 def test_non_empty_diff_with_unknown_inference_is_review_ready() -> None:
-    decision = decide(make_result(inference_requests=None))
+    # Known agent history, known verify history: only inference_requests is unknown.
+    result = make_result(
+        inference_requests=None,
+        verify_executed=False,
+        agent_executed_after_last_edit=False,
+    )
+    decision = decide(result, verify_cmd=None)
     assert decision.status == "review_ready"
     assert decision.retry is False
 
 
 def test_unknown_verify_history_is_review_ready() -> None:
-    result = make_result(inference_requests=2, verify_executed=None)
+    # Only verify_executed is unknown; agent history and inference count are known.
+    result = make_result(
+        inference_requests=2,
+        verify_executed=None,
+        agent_executed_after_last_edit=False,
+    )
     decision = decide(result, verify_cmd=None)
     assert decision.status == "review_ready"
     assert decision.retry is False
@@ -402,12 +564,12 @@ def test_declared_verify_cmd_that_did_not_execute_is_review_ready() -> None:
     assert decision.retry is False
 
 
-def test_unverified_turn_limit_retries() -> None:
+def test_unverified_turn_limit_retries_on_explicit_non_execution() -> None:
     result = make_result(
         stop_reason="budget_exhausted",
         patch_bytes=4,
         inference_requests=2,
-        runner_executed=False,
+        verify_executed=False,
         agent_executed_after_last_edit=False,
     )
     decision = decide(result, verify_cmd=None)
@@ -416,12 +578,25 @@ def test_unverified_turn_limit_retries() -> None:
     assert decision.suffix_instruction == build_suffix_meta_instruction(RETRY_UNVERIFIED_TURN_LIMIT)
 
 
+def test_unverified_turn_limit_does_not_retry_when_verify_history_is_unknown() -> None:
+    result = make_result(
+        stop_reason="budget_exhausted",
+        patch_bytes=4,
+        inference_requests=2,
+        verify_executed=None,
+        agent_executed_after_last_edit=False,
+    )
+    decision = decide(result, verify_cmd=None)
+    assert decision.status == "review_ready"
+    assert decision.retry is False
+
+
 def test_unverified_turn_limit_does_not_retry_when_agent_executed_after_edit() -> None:
     result = make_result(
         stop_reason="budget_exhausted",
         patch_bytes=4,
         inference_requests=2,
-        runner_executed=False,
+        verify_executed=False,
         agent_executed_after_last_edit=True,
     )
     decision = decide(result, verify_cmd=None)
@@ -434,7 +609,7 @@ def test_unverified_turn_limit_does_not_retry_at_attempt_limit() -> None:
         stop_reason="budget_exhausted",
         patch_bytes=4,
         inference_requests=2,
-        runner_executed=False,
+        verify_executed=False,
         agent_executed_after_last_edit=False,
     )
     decision = decide(result, verify_cmd=None, attempt_count=2, max_attempts=2)
@@ -449,7 +624,7 @@ def test_only_empty_patch_and_unverified_turn_limit_are_retryable() -> None:
             stop_reason="budget_exhausted",
             patch_bytes=1,
             inference_requests=1,
-            runner_executed=False,
+            verify_executed=False,
             agent_executed_after_last_edit=False,
         ),
         make_result(inference_requests=1),
@@ -461,13 +636,119 @@ def test_only_empty_patch_and_unverified_turn_limit_are_retryable() -> None:
         assert decision.retry_reason is None or decision.retry_reason in RETRY_REASONS
 
 
+def test_decision_priority_order() -> None:
+    cases = [
+        # A measured anomaly beats a successful verify.
+        ({"security_passed": False}, {"verify_cmd": "pytest"}, "failed", None),
+        ({"exit_code": 2}, {"verify_cmd": "pytest"}, "failed", None),
+        # Verify runs before the empty-patch rule.
+        (
+            {
+                "patch_bytes": 0,
+                "patch_sha256": None,
+                "inference_requests": 5,
+                "verify_executed": True,
+                "verify_passed": False,
+                "verify_exit_code": 1,
+            },
+            {"verify_cmd": "pytest"},
+            "failed",
+            None,
+        ),
+        # Empty patch decides before the non-empty rules.
+        (
+            {"patch_bytes": 0, "patch_sha256": None, "inference_requests": 5},
+            {},
+            "retry_pending",
+            RETRY_EMPTY_PATCH,
+        ),
+        ({"patch_bytes": 0, "patch_sha256": None, "inference_requests": 0}, {}, "failed", None),
+        # Non-empty with zero inference fails before the review fallback.
+        ({"inference_requests": 0}, {}, "failed", None),
+        # wall_clock is checked before the verify result.
+        (
+            {
+                "stop_reason": "wall_clock_timeout",
+                "patch_bytes": 5,
+                "verify_executed": True,
+                "verify_passed": False,
+                "verify_exit_code": 1,
+            },
+            {"verify_cmd": "pytest"},
+            "review_ready",
+            None,
+        ),
+    ]
+    for overrides, options, status, reason in cases:
+        decision = decide(make_result(**overrides), **options)
+        assert (decision.status, decision.retry_reason) == (status, reason)
+
+
+def test_decide_attempt_validates_bounds() -> None:
+    result = make_result()
+    for attempt_count, max_attempts in ((0, 3), (1, 0), (True, 3), (1, False), (1.0, 3)):
+        with pytest.raises(ValueError):
+            decide_attempt(
+                result,
+                allow_empty_patch=False,
+                attempt_count=attempt_count,  # type: ignore[arg-type]
+                max_attempts=max_attempts,  # type: ignore[arg-type]
+                verify_cmd=None,
+            )
+
+
 def test_suffix_instruction_rejects_unknown_reason() -> None:
     with pytest.raises(ValueError):
         build_suffix_meta_instruction("nope")
 
 
 # ---------------------------------------------------------------------------
-# Import direction: src must not import scripts
+# AgentAdapter
+# ---------------------------------------------------------------------------
+
+
+class _DummyAdapter:
+    harness_name = "dummy"
+
+    def build_invocation(self, request: InvocationRequest) -> Invocation:
+        return Invocation(
+            argv=("agent", "--prompt", request.prompt),
+            env={"AGENT_API_KEY": "secret-env-value"},
+            config_files={"config.toml": "secret-file-value"},
+        )
+
+    def normalize_result(self, report: AgentReport, *, measured: MeasuredOutcome):
+        return build_result(report, measured)
+
+
+def test_agent_adapter_protocol_and_normalization() -> None:
+    adapter = _DummyAdapter()
+    assert isinstance(adapter, AgentAdapter)
+    measured = MeasuredOutcome(exit_code=0, patch_extracted=True, patch_bytes=1)
+    report = AgentReport(RESULT_SCHEMA_VERSION, "completed")
+    assert adapter.normalize_result(report, measured=measured).measured == measured
+
+
+def test_invocation_repr_does_not_leak_values() -> None:
+    secret = "super-secret-token"
+    request = InvocationRequest(
+        prompt=f"do the work with {secret}",
+        workdir="/repo",
+        options={"api_key": secret},
+    )
+    invocation = Invocation(
+        argv=("agent", "--token", secret),
+        env={"AGENT_API_KEY": secret},
+        config_files={"config.toml": secret},
+    )
+    for text in (repr(request), repr(invocation)):
+        assert secret not in text
+        assert "AGENT_API_KEY" not in text
+        assert "api_key" not in text
+
+
+# ---------------------------------------------------------------------------
+# Import direction and re-export identity
 # ---------------------------------------------------------------------------
 
 
@@ -475,8 +756,22 @@ def test_src_does_not_import_scripts() -> None:
     src = Path(__file__).resolve().parent.parent / "src" / "commandinfer"
     offenders: list[str] = []
     for path in sorted(src.rglob("*.py")):
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith(("import scripts", "from scripts")):
-                offenders.append(f"{path.relative_to(src.parent.parent)}:{lineno}: {stripped}")
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "scripts" or alias.name.startswith("scripts."):
+                        offenders.append(f"{path}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module == "scripts" or module.startswith("scripts."):
+                    offenders.append(f"{path}:{node.lineno}: from {module}")
     assert offenders == []
+
+
+def test_swebench_analyze_reexports_the_same_objects() -> None:
+    from scripts import swebench_analyze
+
+    assert swebench_analyze.classify_stop_reason is classify_stop_reason
+    assert swebench_analyze.STOP_CLASSES is STOP_CLASSES
+    assert swebench_analyze.NORMAL_STOP_CLASSES is NORMAL_STOP_CLASSES

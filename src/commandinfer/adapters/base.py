@@ -19,10 +19,10 @@ from commandinfer.contracts.agent_result import AgentReport, AgentResult, Measur
 class InvocationRequest:
     """Everything the runner knows when it asks an adapter to build a command."""
 
-    prompt: str
+    prompt: str = field(repr=False)
     workdir: str
     model: str | None = None
-    options: Mapping[str, Any] = field(default_factory=dict)
+    options: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -34,9 +34,9 @@ class Invocation:
     content the runner must materialize before starting the process.
     """
 
-    argv: tuple[str, ...]
-    env: Mapping[str, str] = field(default_factory=dict)
-    config_files: Mapping[str, str] = field(default_factory=dict)
+    argv: tuple[str, ...] = field(repr=False)
+    env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    config_files: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
 @runtime_checkable

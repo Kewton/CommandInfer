@@ -7,11 +7,17 @@ timestamp ordering (state-transition order, ``destinations.yaml`` agreement,
 date formats and ordering, raw-key absence) are *not* row CHECKs: the future
 QueueStore verifies them in the same transaction.  See
 ``docs/design-zero-trust-queue.md``.
+
+Initialization is atomic and concurrency-safe: ``busy_timeout`` is set first, a
+call from inside an open transaction is refused, and checking, creating the
+four tables and recording the version all happen inside ``BEGIN IMMEDIATE``.
+A database that already holds another application's tables is refused.
 """
 
 from __future__ import annotations
 
 import sqlite3
+import time
 from typing import Any
 
 from commandinfer.contracts.agent_result import STOP_CLASSES
@@ -21,6 +27,11 @@ TABLE_NAMES = ("schema_meta", "drain_runs", "jobs", "job_attempts")
 
 _BUSY_TIMEOUT_MS = 5000
 _SYNCHRONOUS_FULL = 2
+_WAL_ATTEMPTS = 20
+_WAL_RETRY_SECONDS = 0.05
+# Trim spaces, tabs, newlines, vertical tab and form feed; ``trim(x)`` alone
+# strips only spaces.
+_WHITESPACE = "' ' || char(9) || char(10) || char(11) || char(12) || char(13)"
 
 
 class SchemaInitializationError(RuntimeError):
@@ -28,23 +39,46 @@ class SchemaInitializationError(RuntimeError):
 
 
 def _not_blank(column: str) -> str:
-    return f"{column} IS NULL OR trim({column}) <> ''"
+    return f"{column} IS NULL OR trim({column}, {_WHITESPACE}) <> ''"
+
+
+def _non_blank(column: str) -> str:
+    return f"{column} IS NOT NULL AND trim({column}, {_WHITESPACE}) <> ''"
 
 
 def _json_shape(column: str, kind: str) -> str:
     return (
-        f"{column} IS NULL OR (trim({column}) <> '' AND "
+        f"{column} IS NULL OR (trim({column}, {_WHITESPACE}) <> '' AND "
         f"CASE WHEN json_valid({column}) THEN json_type({column}) = '{kind}' ELSE 0 END)"
     )
 
 
 def _json_nonempty_array(column: str) -> str:
     return (
-        f"{column} IS NOT NULL AND trim({column}) <> '' AND "
+        f"{column} IS NOT NULL AND trim({column}, {_WHITESPACE}) <> '' AND "
         f"CASE WHEN json_valid({column}) THEN "
         f"CASE WHEN json_type({column}) = 'array' THEN json_array_length({column}) > 0 "
         f"ELSE 0 END ELSE 0 END"
     )
+
+
+def _integer(column: str, *, nullable: bool, minimum: int | None = None) -> str:
+    expression = f"typeof({column}) = 'integer'"
+    if minimum is not None:
+        expression += f" AND {column} >= {minimum}"
+    return f"{column} IS NULL OR ({expression})" if nullable else f"({expression})"
+
+
+def _real(column: str, *, nullable: bool, minimum: int | None = None) -> str:
+    expression = f"typeof({column}) IN ('integer', 'real')"
+    if minimum is not None:
+        expression += f" AND {column} >= {minimum}"
+    return f"{column} IS NULL OR ({expression})" if nullable else f"({expression})"
+
+
+def _flag(column: str, *, nullable: bool) -> str:
+    expression = f"typeof({column}) = 'integer' AND {column} IN (0, 1)"
+    return f"{column} IS NULL OR ({expression})" if nullable else f"({expression})"
 
 
 def _render_table(name: str, entries: list[str]) -> str:
@@ -56,7 +90,7 @@ def _schema_meta_sql() -> str:
     return _render_table(
         "schema_meta",
         [
-            "key TEXT PRIMARY KEY",
+            "key TEXT PRIMARY KEY NOT NULL",
             "value TEXT NOT NULL",
             f"CHECK ({_not_blank('key')})",
             f"CHECK ({_not_blank('value')})",
@@ -81,6 +115,9 @@ def _drain_runs_sql() -> str:
         "provider_billing TEXT",
         "budget_usd REAL",
         "max_runtime_seconds INTEGER",
+        "idle_timeout_seconds INTEGER",
+        "max_consecutive_errors INTEGER",
+        "fixed_cost_usd REAL",
         "stop_reason TEXT",
         "total_cost_usd REAL",
         "started_at TEXT",
@@ -96,11 +133,14 @@ def _drain_runs_sql() -> str:
         "resource_status <> 'none' OR provider_instance_id IS NULL",
         "resource_status <> 'cleanup_failed' OR cleanup_error IS NOT NULL",
         "(status = 'running') = (finished_at IS NULL)",
-        "hourly_rate_usd IS NULL OR hourly_rate_usd >= 0",
-        "termination_grace_seconds IS NULL OR termination_grace_seconds >= 0",
-        "budget_usd IS NULL OR budget_usd >= 0",
-        "max_runtime_seconds IS NULL OR max_runtime_seconds >= 0",
-        "total_cost_usd IS NULL OR total_cost_usd >= 0",
+        _real("hourly_rate_usd", nullable=True, minimum=0),
+        _integer("termination_grace_seconds", nullable=True, minimum=0),
+        _real("budget_usd", nullable=True, minimum=0),
+        _integer("max_runtime_seconds", nullable=True, minimum=0),
+        _integer("idle_timeout_seconds", nullable=True, minimum=0),
+        _integer("max_consecutive_errors", nullable=True, minimum=0),
+        _real("fixed_cost_usd", nullable=True, minimum=0),
+        _real("total_cost_usd", nullable=True, minimum=0),
         _json_shape("summary_json", "object"),
     ]
     for column in (
@@ -153,13 +193,15 @@ def _jobs_sql() -> str:
         "tags_json TEXT",
         "priority INTEGER NOT NULL DEFAULT 0",
         "attempt_count INTEGER NOT NULL DEFAULT 0",
-        "max_attempts INTEGER NOT NULL DEFAULT 1",
+        "max_attempts INTEGER NOT NULL DEFAULT 2",
         "max_iterations INTEGER",
         "timeout_seconds INTEGER",
         "current_drain_id INTEGER REFERENCES drain_runs(id) ON DELETE RESTRICT",
         "retry_meta_prompt TEXT",
         "last_error TEXT",
         "result_json TEXT",
+        "result_path TEXT",
+        "patch_path TEXT",
         "patch_sha256 TEXT",
         "patch_bytes INTEGER",
         "applied_commit TEXT",
@@ -175,31 +217,29 @@ def _jobs_sql() -> str:
         "isolation_policy IN ('strict', 'proxy_only')",
         "agent_bin_mode IN ('auto', 'image', 'mount')",
         "agent_config_mode IN ('inject', 'image', 'merge')",
-        "allow_empty_patch IN (0, 1)",
-        "resolve_at_runtime IN (0, 1)",
+        _flag("allow_empty_patch", nullable=False),
+        _flag("resolve_at_runtime", nullable=False),
         "(status = 'running') = (current_drain_id IS NOT NULL)",
-        "target_mode <> 'repo' OR (repo_path IS NOT NULL AND trim(repo_path) <> '')",
-        "target_mode <> 'image' OR (docker_image IS NOT NULL AND trim(docker_image) <> '')",
-        "target_mode <> 'container' OR "
-        "(target_container IS NOT NULL AND trim(target_container) <> '')",
+        f"target_mode <> 'repo' OR ({_non_blank('repo_path')})",
+        f"target_mode <> 'image' OR ({_non_blank('docker_image')})",
+        f"target_mode <> 'container' OR ({_non_blank('target_container')})",
         "isolation_policy <> 'proxy_only' OR "
         "(target_mode = 'container' AND data_policy = 'cloud_allowed')",
-        "status <> 'verified_ready' OR (verify_cmd IS NOT NULL AND trim(verify_cmd) <> '' "
-        "AND base_sha IS NOT NULL AND trim(base_sha) <> '')",
+        f"status <> 'verified_ready' OR ({_non_blank('verify_cmd')} AND {_non_blank('base_sha')})",
         "data_policy <> 'approved_endpoints' OR ("
         + _json_nonempty_array("approved_destination_ids_json")
-        + " AND destination_policy_version IS NOT NULL "
-        "AND trim(destination_policy_version) <> '')",
+        + f" AND {_non_blank('destination_policy_version')})",
         _json_shape("approved_destination_ids_json", "array"),
         _json_shape("harness_options_json", "object"),
         _json_shape("extra_env_json", "object"),
         _json_shape("tags_json", "array"),
         _json_shape("result_json", "object"),
-        "attempt_count >= 0",
-        "max_attempts >= 1",
-        "max_iterations IS NULL OR max_iterations >= 1",
-        "timeout_seconds IS NULL OR timeout_seconds > 0",
-        "patch_bytes IS NULL OR patch_bytes >= 0",
+        _integer("priority", nullable=False),
+        _integer("attempt_count", nullable=False, minimum=0),
+        _integer("max_attempts", nullable=False, minimum=1),
+        _integer("max_iterations", nullable=True, minimum=1),
+        _integer("timeout_seconds", nullable=True, minimum=1),
+        _integer("patch_bytes", nullable=True, minimum=0),
     ]
     for column in (
         "approved_destination_ids_json",
@@ -223,6 +263,8 @@ def _jobs_sql() -> str:
         "retry_meta_prompt",
         "last_error",
         "result_json",
+        "result_path",
+        "patch_path",
         "patch_sha256",
         "applied_commit",
         "applied_at",
@@ -254,10 +296,23 @@ def _job_attempts_sql() -> str:
         "patch_safety_passed INTEGER",
         "patch_sha256 TEXT",
         "patch_bytes INTEGER",
+        "result_path TEXT",
+        "patch_path TEXT",
         "verify_executed INTEGER",
         "verify_passed INTEGER",
         "verify_exit_code INTEGER",
         "inference_requests INTEGER",
+        "prompt_tokens INTEGER",
+        "completion_tokens INTEGER",
+        "allowed_requests INTEGER",
+        "rejected_403 INTEGER",
+        "rejected_redirect INTEGER",
+        "upstream_timeout INTEGER",
+        "upstream_error INTEGER",
+        "client_disconnect INTEGER",
+        "kev_requests INTEGER",
+        "bytes_in INTEGER",
+        "bytes_out INTEGER",
         "stop_reason TEXT",
         "stop_class TEXT",
         "exit_code INTEGER",
@@ -273,18 +328,33 @@ def _job_attempts_sql() -> str:
         "isolation_level IN ('strict', 'proxy_only')",
         "retry_reason IS NULL OR retry_reason IN ('empty_patch', 'unverified_turn_limit')",
         f"stop_class IS NULL OR stop_class IN ({stop_classes})",
-        "attempt_no >= 1",
-        "container_owned IN (0, 1)",
-        "patch_safety_passed IS NULL OR patch_safety_passed IN (0, 1)",
-        "verify_executed IS NULL OR verify_executed IN (0, 1)",
-        "verify_passed IS NULL OR verify_passed IN (0, 1)",
+        _integer("attempt_no", nullable=False, minimum=1),
+        _flag("container_owned", nullable=False),
+        _flag("patch_safety_passed", nullable=True),
+        _integer("patch_bytes", nullable=True, minimum=0),
+        _flag("verify_executed", nullable=True),
+        _flag("verify_passed", nullable=True),
+        _integer("verify_exit_code", nullable=True),
+        _integer("inference_requests", nullable=True, minimum=0),
+        _integer("prompt_tokens", nullable=True, minimum=0),
+        _integer("completion_tokens", nullable=True, minimum=0),
+        _integer("allowed_requests", nullable=True, minimum=0),
+        _integer("rejected_403", nullable=True, minimum=0),
+        _integer("rejected_redirect", nullable=True, minimum=0),
+        _integer("upstream_timeout", nullable=True, minimum=0),
+        _integer("upstream_error", nullable=True, minimum=0),
+        _integer("client_disconnect", nullable=True, minimum=0),
+        _integer("kev_requests", nullable=True, minimum=0),
+        _integer("bytes_in", nullable=True, minimum=0),
+        _integer("bytes_out", nullable=True, minimum=0),
+        _integer("exit_code", nullable=True),
         "(status = 'running') = (finished_at IS NULL)",
         "COALESCE(verify_executed, 0) = 1 OR (verify_passed IS NULL AND verify_exit_code IS NULL)",
-        "verify_passed IS NOT 1 OR verify_exit_code = 0",
+        "verify_executed IS NOT 1 OR verify_passed IS NOT NULL",
+        "verify_executed IS NOT 1 OR verify_exit_code IS NOT NULL",
+        "verify_passed IS NOT 1 OR verify_exit_code IS 0",
         _json_shape("destination_ids_json", "array"),
         _json_shape("runner_metadata_json", "object"),
-        "patch_bytes IS NULL OR patch_bytes >= 0",
-        "inference_requests IS NULL OR inference_requests >= 0",
     ]
     for column in (
         "agent_harness",
@@ -294,6 +364,8 @@ def _job_attempts_sql() -> str:
         "image_digest",
         "proxy_token_id",
         "patch_sha256",
+        "result_path",
+        "patch_path",
         "stop_reason",
         "runner_metadata_json",
         "lease_expires_at",
@@ -316,15 +388,37 @@ def ddl_statements() -> tuple[str, ...]:
     )
 
 
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL, retrying while another initializer holds the database.
+
+    ``PRAGMA journal_mode=WAL`` needs an exclusive lock and can return
+    ``database is locked`` without waiting on the busy handler, so a concurrent
+    first initialization is retried a few times.
+    """
+    last_error: sqlite3.OperationalError | None = None
+    for _ in range(_WAL_ATTEMPTS):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower():
+                raise
+            last_error = exc
+            time.sleep(_WAL_RETRY_SECONDS)
+    raise SchemaInitializationError(f"could not enable WAL: {last_error}")
+
+
 def configure_connection(conn: sqlite3.Connection) -> dict[str, Any]:
     """Set the required pragmas outside a transaction and verify they applied.
 
-    ``:memory:`` databases cannot use WAL, so ``memory`` is accepted there.
+    ``busy_timeout`` is set first so a concurrent initializer waits instead of
+    failing.  ``:memory:`` databases cannot use WAL, so ``memory`` is accepted
+    there.
     """
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+    _enable_wal(conn)
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
     applied = {
         "journal_mode": str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower(),
         "synchronous": int(conn.execute("PRAGMA synchronous").fetchone()[0]),
@@ -342,41 +436,62 @@ def configure_connection(conn: sqlite3.Connection) -> dict[str, Any]:
     return applied
 
 
-def initialize_schema(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Create the schema on a fresh database, or validate an existing one.
-
-    Only a database with none of the four tables is initialized.  A partial
-    schema or a different ``schema_version`` is an error: nothing is migrated
-    or dropped.
-    """
-    applied = configure_connection(conn)
-    existing = {
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    return {
         str(row[0])
         for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    present = set(TABLE_NAMES) & existing
-    if not present:
-        with conn:
+
+
+def initialize_schema(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Create the schema on a fresh database, or validate an existing one.
+
+    A call from inside an open transaction is refused.  Checking, creating and
+    recording the version happen inside one ``BEGIN IMMEDIATE`` transaction, so
+    a failure leaves no table behind and two concurrent initializers serialize.
+    Only a database with none of the four tables is initialized; foreign tables,
+    a partial schema or a different ``schema_version`` are errors and nothing is
+    migrated or dropped.
+    """
+    if conn.in_transaction:
+        raise SchemaInitializationError("cannot initialize schema inside an open transaction")
+    applied = configure_connection(conn)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = _table_names(conn)
+        present = set(TABLE_NAMES) & existing
+        foreign = existing - set(TABLE_NAMES)
+        if not present:
+            if foreign:
+                raise SchemaInitializationError(
+                    f"database holds other application tables {sorted(foreign)}; refusing"
+                )
             for statement in ddl_statements():
                 conn.execute(statement)
             conn.execute(
                 "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
-        return applied
-    if present != set(TABLE_NAMES):
-        missing = sorted(set(TABLE_NAMES) - present)
-        raise SchemaInitializationError(
-            f"partial schema: missing tables {missing}; refusing to migrate or drop"
-        )
-    row = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
-    if row is None or str(row[0]) != str(SCHEMA_VERSION):
-        found = None if row is None else row[0]
-        raise SchemaInitializationError(
-            f"unsupported schema_version {found!r}; expected {SCHEMA_VERSION}"
-        )
+        elif present != set(TABLE_NAMES):
+            missing = sorted(set(TABLE_NAMES) - present)
+            raise SchemaInitializationError(
+                f"partial schema: missing tables {missing}; refusing to migrate or drop"
+            )
+        else:
+            row = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if row is None or str(row[0]) != str(SCHEMA_VERSION):
+                found = None if row is None else row[0]
+                raise SchemaInitializationError(
+                    f"unsupported schema_version {found!r}; expected {SCHEMA_VERSION}"
+                )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     return applied
 
 

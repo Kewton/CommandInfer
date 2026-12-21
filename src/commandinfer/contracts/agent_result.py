@@ -9,6 +9,12 @@ overwrite them.  ``stop_class`` is always recomputed from ``stop_reason`` with
 :func:`classify_stop_reason`, the single implementation shared with the
 SWE-bench analysis script.
 
+Anomalies in :func:`decide_attempt` come from measured values only.
+``stop_class`` is self-reported, so it is read only to recognise the
+``wall_clock`` stop (which never retries) and the ``budget`` stop needed by the
+``unverified_turn_limit`` retry.  The QueueStore, not this module, checks that
+an independent Verify used the same base revision and image as the attempt.
+
 Phase 0 fixes the contract only.  Nothing here launches an agent, a container
 or a provider.
 """
@@ -21,6 +27,9 @@ from dataclasses import dataclass
 from typing import Any
 
 RESULT_SCHEMA_VERSION = "1.0"
+MAX_RESULT_BYTES = 1024 * 1024
+MAX_SUMMARY_BYTES = 64 * 1024
+MAX_NOTES = 100
 
 STOP_CLASSES = (
     "completed",
@@ -130,11 +139,15 @@ def parse_agent_report(payload: Mapping[str, Any]) -> AgentReport:
     summary = payload.get("summary", "")
     if not isinstance(summary, str):
         raise ResultContractError("summary must be a string")
+    if len(summary.encode("utf-8")) > MAX_SUMMARY_BYTES:
+        raise ResultContractError(f"summary exceeds {MAX_SUMMARY_BYTES} bytes")
     notes_raw = payload.get("notes", ())
     if not isinstance(notes_raw, (list, tuple)) or any(
         not isinstance(note, str) for note in notes_raw
     ):
         raise ResultContractError("notes must be a list of strings")
+    if len(notes_raw) > MAX_NOTES:
+        raise ResultContractError(f"notes exceeds {MAX_NOTES} items")
     return AgentReport(
         schema_version=version,
         stop_reason=stop_reason,
@@ -163,7 +176,6 @@ class MeasuredOutcome:
     security_passed: bool = True
     security_violations: tuple[str, ...] = ()
     inference_requests: int | None = None
-    runner_executed: bool = True
     agent_executed_after_last_edit: bool | None = None
     interrupted: bool = False
     deadline_exceeded: bool = False
@@ -181,8 +193,13 @@ class MeasuredOutcome:
             not isinstance(self.patch_sha256, str) or not self.patch_sha256.strip()
         ):
             raise ResultContractError("patch_sha256 must be a non-empty string or null")
-        if self.verify_executed not in (True, False, None):
-            raise ResultContractError("verify_executed must be a boolean or null")
+        _require_optional_bool(self.verify_executed, "verify_executed")
+        _require_optional_bool(self.verify_passed, "verify_passed")
+        _require_optional_bool(
+            self.agent_executed_after_last_edit, "agent_executed_after_last_edit"
+        )
+        if not isinstance(self.verify_start_failed, bool):
+            raise ResultContractError("verify_start_failed must be a boolean")
         if self.verify_start_failed:
             if self.verify_executed is True or self.verify_passed is not None:
                 raise ResultContractError("a verify that failed to start cannot be executed")
@@ -201,15 +218,7 @@ class MeasuredOutcome:
             not _is_int(self.inference_requests) or self.inference_requests < 0
         ):
             raise ResultContractError("inference_requests must be a non-negative integer or null")
-        if self.agent_executed_after_last_edit not in (True, False, None):
-            raise ResultContractError("agent_executed_after_last_edit must be a boolean or null")
-        for flag in (
-            "runner_executed",
-            "interrupted",
-            "deadline_exceeded",
-            "config_error",
-            "oom",
-        ):
+        for flag in ("interrupted", "deadline_exceeded", "config_error", "oom"):
             if not isinstance(getattr(self, flag), bool):
                 raise ResultContractError(f"{flag} must be a boolean")
         if not isinstance(self.security_passed, bool):
@@ -218,6 +227,10 @@ class MeasuredOutcome:
             not isinstance(item, str) for item in self.security_violations
         ):
             raise ResultContractError("security_violations must be a tuple of strings")
+        if self.security_passed and self.security_violations:
+            raise ResultContractError(
+                "security_passed=true contradicts a non-empty security_violations"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -232,7 +245,6 @@ class MeasuredOutcome:
             "security_passed": self.security_passed,
             "security_violations": list(self.security_violations),
             "inference_requests": self.inference_requests,
-            "runner_executed": self.runner_executed,
             "agent_executed_after_last_edit": self.agent_executed_after_last_edit,
             "interrupted": self.interrupted,
             "deadline_exceeded": self.deadline_exceeded,
@@ -268,7 +280,10 @@ class AgentResult:
         }
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True)
+        try:
+            return json.dumps(self.to_dict(), sort_keys=True, allow_nan=False)
+        except ValueError as exc:
+            raise ResultContractError(f"result.json cannot be serialized: {exc}") from exc
 
 
 _RESULT_KEYS = frozenset(
@@ -279,6 +294,10 @@ _TRUSTED_KEYS = frozenset(MeasuredOutcome.__dataclass_fields__)
 
 def build_result(report: AgentReport, measured: MeasuredOutcome) -> AgentResult:
     """Assemble a v1.0 result from an untrusted report and trusted measurements."""
+    if not isinstance(report, AgentReport) or report.schema_version != RESULT_SCHEMA_VERSION:
+        raise ResultContractError(
+            f"Agent report must carry schema_version {RESULT_SCHEMA_VERSION!r}"
+        )
     return AgentResult(
         schema_version=RESULT_SCHEMA_VERSION,
         stop_reason=report.stop_reason,
@@ -292,11 +311,16 @@ def build_result(report: AgentReport, measured: MeasuredOutcome) -> AgentResult:
 def parse_result_json(text: str) -> AgentResult:
     """Parse and validate a ``result.json`` v1.0 document.
 
+    The document is limited to 1 MiB, and ``NaN``/``Infinity`` are rejected.
     Unknown keys in the trusted part (and at the top level) are rejected, so a
     file cannot smuggle in fields the contract does not define.
     """
+    if not isinstance(text, str):
+        raise ResultContractError("result.json must be text")
+    if len(text.encode("utf-8")) > MAX_RESULT_BYTES:
+        raise ResultContractError(f"result.json exceeds {MAX_RESULT_BYTES} bytes (1 MiB)")
     try:
-        payload = json.loads(text)
+        payload = json.loads(text, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise ResultContractError(f"result.json is not valid JSON: {exc}") from exc
     if not isinstance(payload, Mapping):
@@ -356,7 +380,6 @@ def _measured_from_mapping(data: Mapping[str, Any]) -> MeasuredOutcome:
         security_passed=_bool_field(data, "security_passed"),
         security_violations=tuple(violations_raw),
         inference_requests=_optional_int_field(data, "inference_requests"),
-        runner_executed=_bool_field(data, "runner_executed"),
         agent_executed_after_last_edit=_optional_bool_field(data, "agent_executed_after_last_edit"),
         interrupted=_bool_field(data, "interrupted"),
         deadline_exceeded=_bool_field(data, "deadline_exceeded"),
@@ -393,17 +416,32 @@ def decide_attempt(
 ) -> AttemptDecision:
     """Apply the Selective Retry table to one assembled attempt.
 
-    The rule order is: anomalies, the independent verify result, the empty
-    patch, then the non-empty patch.  The first matching rule decides, and only
-    ``empty_patch`` and ``unverified_turn_limit`` ask for a retry.
+    The rule order is: measured anomalies, the ``wall_clock`` stop, the
+    independent verify result, the empty patch, then the non-empty patch.  The
+    first matching rule decides, and only ``empty_patch`` and
+    ``unverified_turn_limit`` ask for a retry.  A blank ``verify_cmd`` means no
+    verify was configured.
+
+    The QueueStore, not this function, checks that the independent Verify used
+    the same base revision and image as the attempt; here only the measured
+    verify result is read.
     """
+    if not _is_int(attempt_count) or attempt_count < 1:
+        raise ValueError("attempt_count must be an integer >= 1")
+    if not _is_int(max_attempts) or max_attempts < 1:
+        raise ValueError("max_attempts must be an integer >= 1")
+    if not isinstance(allow_empty_patch, bool):
+        raise ValueError("allow_empty_patch must be a boolean")
+    effective_verify_cmd = verify_cmd.strip() if isinstance(verify_cmd, str) else None
+    if not effective_verify_cmd:
+        effective_verify_cmd = None
     measured = result.measured
 
     if not measured.security_passed:
         return AttemptDecision("failed")
     if not measured.patch_extracted:
         return AttemptDecision("failed")
-    if measured.deadline_exceeded or result.stop_class == "wall_clock":
+    if measured.deadline_exceeded:
         return AttemptDecision("failed")
     if measured.interrupted:
         return AttemptDecision("failed")
@@ -413,60 +451,87 @@ def decide_attempt(
         return AttemptDecision("failed")
     if measured.exit_code not in (0, 1):
         return AttemptDecision("failed")
-    if result.stop_class not in NORMAL_STOP_CLASSES:
-        return AttemptDecision("failed")
+
+    if result.stop_class == "wall_clock":
+        if measured.patch_bytes == 0:
+            return AttemptDecision("failed")
+        return AttemptDecision("review_ready")
 
     if measured.verify_start_failed:
         return AttemptDecision("failed")
     if measured.verify_executed is True and measured.verify_passed is False:
         return AttemptDecision("failed")
     if measured.verify_executed is True and measured.verify_passed is True:
-        if _is_verified_ready(measured):
+        if measured.patch_bytes == 0:
+            return _empty_patch_decision(
+                measured,
+                allow_empty_patch=allow_empty_patch,
+                retry_allowed=False,
+                attempt_count=attempt_count,
+                max_attempts=max_attempts,
+            )
+        if measured.inference_requests == 0:
+            return AttemptDecision("failed")
+        if _is_verified_ready(measured, effective_verify_cmd):
             return AttemptDecision("verified_ready")
         return AttemptDecision("review_ready")
 
     if measured.patch_bytes == 0:
-        if allow_empty_patch:
-            if (
-                measured.exit_code == 0
-                and measured.inference_requests is not None
-                and measured.inference_requests >= 1
-            ):
-                return AttemptDecision("review_ready")
-            return AttemptDecision("failed")
-        if not _has_inference(measured.inference_requests):
-            return AttemptDecision("failed")
-        if attempt_count >= max_attempts:
-            return AttemptDecision("failed")
-        return _retry(RETRY_EMPTY_PATCH)
+        return _empty_patch_decision(
+            measured,
+            allow_empty_patch=allow_empty_patch,
+            retry_allowed=True,
+            attempt_count=attempt_count,
+            max_attempts=max_attempts,
+        )
 
     if measured.inference_requests == 0:
         return AttemptDecision("failed")
-    if verify_cmd is None:
+    if effective_verify_cmd is None:
         if measured.inference_requests is None:
             return AttemptDecision("review_ready")
         if measured.agent_executed_after_last_edit is None:
             return AttemptDecision("review_ready")
         if attempt_count >= max_attempts:
             return AttemptDecision("review_ready")
-        if (
-            not measured.runner_executed
-            and measured.agent_executed_after_last_edit is False
-            and result.stop_class == "budget"
-        ):
-            return _retry(RETRY_UNVERIFIED_TURN_LIMIT)
-        return AttemptDecision("review_ready")
-    if measured.verify_executed is not True:
+        if measured.verify_executed is False and measured.agent_executed_after_last_edit is False:
+            if result.stop_class == "budget":
+                return _retry(RETRY_UNVERIFIED_TURN_LIMIT)
         return AttemptDecision("review_ready")
     return AttemptDecision("review_ready")
 
 
-def _is_verified_ready(measured: MeasuredOutcome) -> bool:
+def _empty_patch_decision(
+    measured: MeasuredOutcome,
+    *,
+    allow_empty_patch: bool,
+    retry_allowed: bool,
+    attempt_count: int,
+    max_attempts: int,
+) -> AttemptDecision:
+    if allow_empty_patch:
+        if (
+            measured.exit_code == 0
+            and measured.inference_requests is not None
+            and measured.inference_requests >= 1
+        ):
+            return AttemptDecision("review_ready")
+        return AttemptDecision("failed")
+    if not _has_inference(measured.inference_requests):
+        return AttemptDecision("failed")
+    if not retry_allowed or attempt_count >= max_attempts:
+        return AttemptDecision("failed")
+    return _retry(RETRY_EMPTY_PATCH)
+
+
+def _is_verified_ready(measured: MeasuredOutcome, verify_cmd: str | None) -> bool:
     return (
         measured.exit_code == 0
+        and measured.security_passed
         and measured.patch_bytes > 0
         and measured.patch_sha256 is not None
-        and measured.security_passed
+        and verify_cmd is not None
+        and measured.verify_exit_code == 0
     )
 
 
@@ -489,6 +554,15 @@ def _retry(reason: str) -> AttemptDecision:
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _require_optional_bool(value: Any, name: str) -> None:
+    if value is not None and not isinstance(value, bool):
+        raise ResultContractError(f"{name} must be a boolean or null")
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ResultContractError(f"result.json may not contain {value}")
 
 
 def _reject_unknown(mapping: Mapping[str, Any], allowed: frozenset[str], where: str) -> None:
@@ -539,6 +613,9 @@ def _optional_str_field(data: Mapping[str, Any], key: str) -> str | None:
 
 
 __all__ = [
+    "MAX_NOTES",
+    "MAX_RESULT_BYTES",
+    "MAX_SUMMARY_BYTES",
     "NORMAL_STOP_CLASSES",
     "RESULT_SCHEMA_VERSION",
     "RETRY_EMPTY_PATCH",

@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -63,6 +65,19 @@ def insert_attempt(connection: sqlite3.Connection, job_id: int, **overrides: obj
     return _insert(connection, "job_attempts", {"job_id": job_id, **ATTEMPT_DEFAULTS, **overrides})
 
 
+def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
+
+
+def _tables(connection: sqlite3.Connection) -> set[str]:
+    return {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+
+
 # ---------------------------------------------------------------------------
 # DDL generation and initialization
 # ---------------------------------------------------------------------------
@@ -82,13 +97,7 @@ def test_ddl_statements_define_all_tables_in_order() -> None:
 
 
 def test_initialize_schema_creates_tables_and_version(conn: sqlite3.Connection) -> None:
-    tables = {
-        str(row[0])
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-        )
-    }
-    assert set(schema.TABLE_NAMES) <= tables
+    assert set(schema.TABLE_NAMES) <= _tables(conn)
     version = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
     assert version == (str(schema.SCHEMA_VERSION),)
 
@@ -131,6 +140,47 @@ def test_initialize_schema_rejects_partial_schema() -> None:
     connection.close()
 
 
+def test_initialize_schema_rejects_another_application_database() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE other_app (x INTEGER)")
+    connection.commit()
+    with pytest.raises(schema.SchemaInitializationError, match="other application"):
+        schema.initialize_schema(connection)
+    connection.close()
+
+
+def test_initialize_schema_rejects_an_open_transaction() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(schema.SchemaInitializationError, match="transaction"):
+            schema.initialize_schema(connection)
+    finally:
+        connection.rollback()
+        connection.close()
+
+
+def test_initialize_schema_rolls_back_a_failed_creation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = sqlite3.connect(":memory:")
+    original = schema.ddl_statements()
+    monkeypatch.setattr(schema, "ddl_statements", lambda: (original[0], "CREATE TABLE broken ("))
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            schema.initialize_schema(connection)
+        assert _tables(connection) == set()
+    finally:
+        connection.close()
+
+
+def test_initialize_schema_rejects_a_missing_version_row(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM schema_meta")
+    conn.commit()
+    with pytest.raises(schema.SchemaInitializationError, match="schema_version"):
+        schema.initialize_schema(conn)
+
+
 def test_initialize_schema_rejects_unknown_version(tmp_path: Path) -> None:
     connection = sqlite3.connect(tmp_path / "queue.db")
     schema.initialize_schema(connection)
@@ -139,6 +189,106 @@ def test_initialize_schema_rejects_unknown_version(tmp_path: Path) -> None:
     with pytest.raises(schema.SchemaInitializationError, match="schema_version"):
         schema.initialize_schema(connection)
     connection.close()
+
+
+def test_concurrent_initialization_from_two_processes(tmp_path: Path) -> None:
+    database = tmp_path / "queue.db"
+    code = (
+        "import sqlite3, sys\n"
+        "from commandinfer.jobqueue import schema\n"
+        "connection = sqlite3.connect(sys.argv[1])\n"
+        "schema.initialize_schema(connection)\n"
+        "connection.close()\n"
+    )
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", code, str(database)],
+            cwd=REPO_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    results = [process.communicate() for process in processes]
+    assert [process.returncode for process in processes] == [0, 0], [
+        result[1] for result in results
+    ]
+    connection = sqlite3.connect(database)
+    try:
+        assert _tables(connection) == set(schema.TABLE_NAMES)
+        version = connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        assert version == (str(schema.SCHEMA_VERSION),)
+    finally:
+        connection.close()
+
+
+# ---------------------------------------------------------------------------
+# Added columns and defaults
+# ---------------------------------------------------------------------------
+
+
+def test_added_columns_exist(conn: sqlite3.Connection) -> None:
+    assert {"result_path", "patch_path"} <= _columns(conn, "jobs")
+    assert {
+        "idle_timeout_seconds",
+        "max_consecutive_errors",
+        "fixed_cost_usd",
+    } <= _columns(conn, "drain_runs")
+    assert {
+        "result_path",
+        "patch_path",
+        "prompt_tokens",
+        "completion_tokens",
+        "allowed_requests",
+        "rejected_403",
+        "rejected_redirect",
+        "upstream_timeout",
+        "upstream_error",
+        "client_disconnect",
+        "kev_requests",
+        "bytes_in",
+        "bytes_out",
+    } <= _columns(conn, "job_attempts")
+
+
+def test_usage_and_audit_counters_are_non_negative_integers(conn: sqlite3.Connection) -> None:
+    job_id = insert_job(conn)
+    for column in (
+        "prompt_tokens",
+        "completion_tokens",
+        "allowed_requests",
+        "rejected_403",
+        "rejected_redirect",
+        "upstream_timeout",
+        "upstream_error",
+        "client_disconnect",
+        "kev_requests",
+        "bytes_in",
+        "bytes_out",
+    ):
+        with pytest.raises(sqlite3.IntegrityError):
+            insert_attempt(conn, job_id, **{column: -1})
+        with pytest.raises(sqlite3.IntegrityError):
+            insert_attempt(conn, job_id, **{column: "many"})
+    insert_attempt(
+        conn,
+        job_id,
+        prompt_tokens=1,
+        completion_tokens=2,
+        bytes_in=3,
+        bytes_out=4,
+    )
+
+
+def test_jobs_default_max_attempts_is_two(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "INSERT INTO jobs (status, target_mode, repo_path, prompt, agent_harness, "
+        "created_at, updated_at) VALUES ('queued', 'repo', '/repo', 'p', 'h', 'a', 'b')"
+    )
+    assert conn.execute("SELECT max_attempts FROM jobs").fetchone() == (2,)
 
 
 # ---------------------------------------------------------------------------
@@ -221,7 +371,7 @@ def test_verified_ready_requires_verify_cmd_and_base_sha(conn: sqlite3.Connectio
             conn,
             status="verified_ready",
             base_sha="sha1",
-            verify_cmd="   ",
+            verify_cmd="\t\n ",
         )
     insert_job(conn, status="verified_ready", base_sha="sha1", verify_cmd="pytest -q")
 
@@ -251,14 +401,25 @@ def test_running_job_and_current_drain_are_consistent(conn: sqlite3.Connection) 
 # ---------------------------------------------------------------------------
 
 
-def test_terminated_requires_confirmation_in_both_directions(conn: sqlite3.Connection) -> None:
+def test_terminated_requires_confirmation_in_both_directions(
+    conn: sqlite3.Connection,
+) -> None:
+    # One violation only: the resource is retained and owned, but not confirmed.
     with pytest.raises(sqlite3.IntegrityError):
-        insert_drain(conn, status="completed", resource_status="terminated", finished_at="t")
+        insert_drain(
+            conn,
+            status="completed",
+            resource_status="terminated",
+            ownership_ref="owner-1",
+            finished_at="t",
+        )
+    # One violation only: a confirmation on a resource that is not terminated.
     with pytest.raises(sqlite3.IntegrityError):
         insert_drain(
             conn,
             status="running",
             resource_status="active",
+            ownership_ref="owner-1",
             termination_confirmed_at="2026-01-01T00:00:00Z",
         )
     insert_drain(
@@ -325,16 +486,34 @@ def test_foreign_key_violations_are_rejected(conn: sqlite3.Connection) -> None:
         insert_job(conn, status="running", current_drain_id=999)
 
 
+def test_parent_rows_cannot_be_deleted(conn: sqlite3.Connection) -> None:
+    drain_id = insert_drain(conn)
+    job_id = insert_job(conn, status="running", current_drain_id=drain_id)
+    insert_attempt(conn, job_id)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("DELETE FROM drain_runs WHERE id = ?", (drain_id,))
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+    conn.execute("DELETE FROM job_attempts WHERE job_id = ?", (job_id,))
+    conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+    conn.execute("DELETE FROM drain_runs WHERE id = ?", (drain_id,))
+
+
 def test_verify_columns_are_consistent(conn: sqlite3.Connection) -> None:
     job_id = insert_job(conn)
     with pytest.raises(sqlite3.IntegrityError):
-        insert_attempt(conn, job_id, verify_executed=0, verify_passed=1)
+        insert_attempt(conn, job_id, attempt_no=1, verify_executed=1, verify_passed=1)
     with pytest.raises(sqlite3.IntegrityError):
-        insert_attempt(conn, job_id, verify_passed=1)
+        insert_attempt(conn, job_id, attempt_no=2, verify_executed=1, verify_exit_code=0)
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_attempt(conn, job_id, attempt_no=3, verify_executed=0, verify_passed=1)
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_attempt(conn, job_id, attempt_no=4, verify_executed=0, verify_exit_code=5)
     with pytest.raises(sqlite3.IntegrityError):
         insert_attempt(
             conn,
             job_id,
+            attempt_no=5,
             verify_executed=1,
             verify_passed=1,
             verify_exit_code=1,
@@ -344,14 +523,14 @@ def test_verify_columns_are_consistent(conn: sqlite3.Connection) -> None:
     insert_attempt(
         conn,
         job_id,
-        attempt_no=2,
+        attempt_no=6,
         verify_executed=1,
         verify_passed=1,
         verify_exit_code=0,
         status="succeeded",
         finished_at="t",
     )
-    insert_attempt(conn, job_id, attempt_no=3, verify_executed=0)
+    insert_attempt(conn, job_id, attempt_no=7, verify_executed=0)
 
 
 def test_retry_reason_and_stop_class_are_constrained(conn: sqlite3.Connection) -> None:
@@ -364,7 +543,7 @@ def test_retry_reason_and_stop_class_are_constrained(conn: sqlite3.Connection) -
 
 
 # ---------------------------------------------------------------------------
-# NULL, empty strings and JSON shapes
+# NULL, empty strings, numeric typing and JSON shapes
 # ---------------------------------------------------------------------------
 
 
@@ -372,12 +551,39 @@ def test_required_strings_reject_null_and_blank(conn: sqlite3.Connection) -> Non
     with pytest.raises(sqlite3.IntegrityError):
         insert_job(conn, prompt="   ")
     with pytest.raises(sqlite3.IntegrityError):
+        insert_job(conn, prompt="\t\n ")
+    with pytest.raises(sqlite3.IntegrityError):
         insert_job(conn, repo_path="")
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_job(conn, repo_path="\t")
     with pytest.raises(sqlite3.IntegrityError):
         insert_job(conn, created_at="")
     with pytest.raises(sqlite3.IntegrityError):
         insert_job(conn, agent_harness=None)
     insert_job(conn, base_ref=None, verify_cmd=None)
+
+
+def test_schema_meta_key_rejects_null_and_blank(conn: sqlite3.Connection) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO schema_meta (key, value) VALUES (NULL, 'x')")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO schema_meta (key, value) VALUES (?, 'x')", (" \t\n",))
+
+
+def test_numeric_columns_reject_text(conn: sqlite3.Connection) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_job(conn, priority="high")
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_job(conn, attempt_count="many")
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_drain(conn, hourly_rate_usd="cheap")
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_drain(conn, idle_timeout_seconds="soon")
+    job_id = insert_job(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_attempt(conn, job_id, allowed_requests="many")
+    insert_drain(conn, hourly_rate_usd=1)
+    insert_drain(conn, fixed_cost_usd=0.5)
 
 
 def test_json_columns_check_shape(conn: sqlite3.Connection) -> None:
