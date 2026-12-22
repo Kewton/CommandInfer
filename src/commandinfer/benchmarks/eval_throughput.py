@@ -25,6 +25,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import statistics
 import sys
 import time
@@ -36,9 +37,19 @@ from typing import Any
 import httpx
 
 from commandinfer.providers.base import (
+    ComputeProvider,
+    ProviderConfigError,
     ProviderError,
+    PythonProviderStopError,
+    PythonProviderValidationError,
     has_custom_hourly_rate,
     load_model_config,
+    validate_inference_key_value,
+)
+from commandinfer.providers.loader import (
+    PythonProviderRef,
+    load_python_provider,
+    reset_loaded_python_providers,
 )
 from commandinfer.providers.registry import (
     DEFAULT_PROVIDER_NAME,
@@ -531,6 +542,113 @@ def _scan_provider_argument(argv: Sequence[str]) -> tuple[str | None, str | None
 _UNSET = object()
 
 
+def _secret_names_from_value(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return (value,) if value else ()
+    try:
+        items = tuple(value)
+    except TypeError:
+        return ()
+    return tuple(name for name in items if isinstance(name, str) and name)
+
+
+def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
+    capabilities = None
+    try:
+        capabilities = getattr(provider, "capabilities")
+    except Exception:
+        capabilities = None
+    names: list[str] = []
+    if capabilities is not None:
+        names.extend(_secret_names_from_value(getattr(capabilities, "secret_env", ())))
+    get_names = getattr(provider, "secret_env_names", None)
+    if callable(get_names):
+        try:
+            names.extend(_secret_names_from_value(get_names()))
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            raise PythonProviderValidationError(
+                f"Python provider secret_env_names() failed ({type(exc).__name__})."
+            ) from None
+    ordered = tuple(dict.fromkeys(name for name in names if isinstance(name, str) and name))
+    reserved = [name for name in ordered if name.startswith("COMMANDINFER_")]
+    if reserved:
+        raise PythonProviderValidationError(
+            "Python provider secret_env_names() must not declare COMMANDINFER_ variables: "
+            + ", ".join(reserved)
+        )
+    return ordered
+
+
+def _python_validate_ready(
+    provider: Any,
+    instance: Any,
+) -> dict[str, Any]:
+    try:
+        validate_inference_key_value(instance.api_key)
+    except ProviderConfigError as exc:
+        raise PythonProviderValidationError(str(exc)) from None
+    names = _python_secret_env_names_checked(provider)
+    return {
+        "api_key": instance.api_key,
+        "secret_env_names": names,
+        "endpoint_url": instance.endpoint_url,
+        "openai_base_url": instance.openai_base_url,
+    }
+
+
+def _python_manual_guidance(instance_id: str, provider_key: str | None) -> str:
+    if provider_key:
+        return (
+            f"Manually delete instance {instance_id} in your cloud provider, then remove its "
+            f"tracked record with `commandinfer down {instance_id} --provider "
+            f"{shlex.quote(provider_key)}` once the provider is available."
+        )
+    return (
+        f"Manually delete instance {instance_id} in your cloud provider and remove its tracked "
+        "record."
+    )
+
+
+def _python_creation_error(exc: BaseException) -> int:
+    if isinstance(exc, ProviderConfigError):
+        message = str(exc)
+        if len(message) > 200:
+            message = message[:200]
+        print(f"[bench] ERROR: {message}", file=sys.stderr)
+    else:
+        print(
+            f"[bench] ERROR: Python provider could not be created ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
+    return 2
+
+
+def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
+    if isinstance(exc, PythonProviderValidationError):
+        print(f"[bench] ERROR: {exc}", file=sys.stderr)
+        return 2
+    if isinstance(exc, PythonProviderStopError):
+        print(f"[bench] ERROR: {exc}", file=sys.stderr)
+    else:
+        print(
+            f"[bench] ERROR: Python provider failed ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
+    instance_id = trace.get("instance_id")
+    if instance_id and trace.get("managed") and not trace.get("confirmed"):
+        print(
+            f"[bench] ERROR: termination of instance {instance_id} could not be confirmed.",
+            file=sys.stderr,
+        )
+        print(
+            f"[bench] ERROR: {_python_manual_guidance(str(instance_id), trace.get('provider_key'))}",
+            file=sys.stderr,
+        )
+    return 1
+
+
 def build_parser(
     provider_name: str = DEFAULT_PROVIDER_NAME,
     *,
@@ -576,7 +694,11 @@ def build_parser(
         default=None,
         help="GPU type override for --provision (default: config hardware.recommended_gpu).",
     )
-    adder = getattr(provider_cls, "add_cli_arguments", None)
+    adder = (
+        None
+        if isinstance(provider_cls, PythonProviderRef)
+        else getattr(provider_cls, "add_cli_arguments", None)
+    )
     if callable(adder):
         adder(parser, "bench")
     parser.add_argument(
@@ -649,6 +771,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from commandinfer.providers.registry import reset_definition_warnings
 
     reset_definition_warnings()
+    reset_loaded_python_providers()
     explicit_provider, provider_error = _scan_provider_argument(argv_list)
     if provider_error is not None:
         print(f"[bench] ERROR: {provider_error}", file=sys.stderr)
@@ -657,7 +780,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         explicit_provider if explicit_provider is not None else DEFAULT_PROVIDER_NAME
     )
     try:
-        provider_key, provider_cls = _resolve_provider(requested_provider)
+        provider_key, provider_entry = _resolve_provider(requested_provider)
     except (UnknownProviderError, ValueError) as exc:
         print(f"[bench] ERROR: {exc}", file=sys.stderr)
         return 2
@@ -693,13 +816,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         resolved_provider = provider_key
     args.provider = resolved_provider
 
-    validator = getattr(provider_cls, "validate_cli_args", None)
-    if callable(validator):
+    is_python_provider = isinstance(provider_entry, PythonProviderRef)
+    is_command_provider = getattr(provider_entry, "provider_kind", None) == "command"
+    is_user_defined = is_python_provider or is_command_provider
+    provider_cls: Any = None if is_python_provider else provider_entry
+
+    def _ensure_provider_class() -> int | None:
+        nonlocal provider_cls
+        if provider_cls is not None:
+            return None
         try:
-            validator(args, "bench")
-        except ValueError as exc:
+            provider_cls = load_python_provider(provider_entry)
+        except ProviderConfigError as exc:
             print(f"[bench] ERROR: {exc}", file=sys.stderr)
             return 2
+        return None
+
+    if not is_python_provider:
+        validator = getattr(provider_cls, "validate_cli_args", None)
+        if callable(validator):
+            try:
+                validator(args, "bench")
+            except ValueError as exc:
+                print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                return 2
 
     is_endpoint = provider_key == "endpoint"
     config_ref: str | None = None
@@ -716,6 +856,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg: dict[str, Any] = endpoint_settings.config
     else:
         if args.config is None:
+            if is_python_provider:
+                load_error = _ensure_provider_class()
+                if load_error is not None:
+                    return load_error
             config_ref = str(getattr(provider_cls, "default_model_config", None) or "qwen3.8-27b")
         else:
             config_ref = args.config
@@ -729,6 +873,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     if not is_endpoint and args.provision:
+        if is_python_provider:
+            load_error = _ensure_provider_class()
+            if load_error is not None:
+                return load_error
         hardware_cfg = cfg.get("hardware") if isinstance(cfg, Mapping) else None
         hardware_map = hardware_cfg if isinstance(hardware_cfg, Mapping) else {}
         gpu_candidate = args.gpu or str(hardware_map.get("recommended_gpu", "NVIDIA L40S"))
@@ -742,7 +890,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         capabilities = getattr(provider_cls, "capabilities", None)
         billing = not (capabilities is not None and getattr(capabilities, "billing", True) is False)
         hourly_rate_fn = getattr(provider_cls, "hourly_rate", None)
-        is_command_provider = getattr(provider_cls, "provider_kind", None) == "command"
         if (
             not is_command_provider
             and billing
@@ -752,8 +899,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             for candidate in candidates:
                 try:
                     rate = float(hourly_rate_fn(candidate, cloud_type="SECURE"))
-                except ValueError as exc:
-                    print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception as exc:
+                    if is_python_provider:
+                        print(
+                            f"[bench] ERROR: Python provider hourly_rate() failed "
+                            f"({type(exc).__name__}).",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(f"[bench] ERROR: {exc}", file=sys.stderr)
                     return 2
                 if rate <= 0:
                     print(
@@ -862,24 +1018,84 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise
     elif args.provision:
         assert config_ref is not None
+        if is_python_provider:
+            load_error = _ensure_provider_class()
+            if load_error is not None:
+                return load_error
         gpu_type = args.gpu or str(cfg.get("hardware", {}).get("recommended_gpu", "NVIDIA L40S"))
         timeout = int(cfg.get("runtime", {}).get("startup_timeout_seconds", 240))
         from_cli_args = getattr(provider_cls, "from_cli_args", None)
-        if callable(from_cli_args):
-            provider = from_cli_args(args, max_runtime_seconds=1800)
-        elif callable(provider_cls):
-            provider = provider_cls(max_runtime_seconds=1800)
-        else:
-            print("[bench] ERROR: Provider cannot be instantiated.", file=sys.stderr)
-            return 2
+        try:
+            if callable(from_cli_args):
+                provider = from_cli_args(args, max_runtime_seconds=1800)
+            elif callable(provider_cls):
+                provider = provider_cls(max_runtime_seconds=1800)
+            else:
+                print("[bench] ERROR: Provider cannot be instantiated.", file=sys.stderr)
+                return 2
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            if not is_python_provider:
+                raise
+            return _python_creation_error(exc)
+        python_trace: dict[str, Any] = {
+            "instance_id": None,
+            "provider_key": provider_key,
+            "managed": True,
+            "confirmed": False,
+        }
+        python_config: dict[str, Any] | None = None
+        if is_python_provider:
+            try:
+                _python_secret_env_names_checked(provider)
+            except PythonProviderValidationError as exc:
+                print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                return 2
+            capabilities = getattr(provider, "capabilities", None)
+            python_trace["managed"] = not (
+                capabilities is not None
+                and getattr(capabilities, "managed_lifecycle", True) is False
+            )
+
+            def on_provisioned(instance: Any) -> None:
+                python_trace["instance_id"] = instance.instance_id
+
+            def on_terminated(instance: Any) -> None:
+                python_trace["confirmed"] = True
+
+            def validate_ready(instance: Any) -> dict[str, Any]:
+                return _python_validate_ready(provider, instance)
+
+            def on_ready(instance: Any, checked: Mapping[str, Any], controller: Any) -> None:
+                return None
+
+            python_config = {
+                "validate_ready": validate_ready,
+                "on_ready": on_ready,
+                "max_runtime_seconds": 1800,
+                "idle_timeout_seconds": None,
+            }
         t_boot = time.monotonic()
         try:
-            with provider.managed_instance(
-                gpu_type=gpu_type,
-                model_config=config_ref,
-                volume_id=getattr(args, "volume_id", None),
-                timeout=timeout,
-            ) as instance:
+            managed_kwargs: dict[str, Any] = {
+                "gpu_type": gpu_type,
+                "model_config": config_ref,
+                "volume_id": getattr(args, "volume_id", None),
+                "timeout": timeout,
+            }
+            if is_python_provider:
+                assert python_config is not None
+                managed_context = ComputeProvider.managed_instance(
+                    provider,
+                    **managed_kwargs,
+                    python_config=python_config,
+                    on_provisioned=on_provisioned,
+                    on_terminated=on_terminated,
+                )
+            else:
+                managed_context = provider.managed_instance(**managed_kwargs)
+            with managed_context as instance:
                 cold_start_s = time.monotonic() - t_boot
                 rate_known = (
                     bool(instance.metadata.get("hourly_rate_known", True))
@@ -888,7 +1104,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 provision_hourly_rate = float(instance.hourly_cost_usd) if rate_known else None
                 command_http_options: dict[str, Any] = {}
-                if is_command_provider:
+                if is_user_defined:
                     from commandinfer.providers.endpoint import endpoint_allows_local_upstream
 
                     local_upstream = endpoint_allows_local_upstream(instance.openai_base_url)
@@ -905,10 +1121,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         http_options=command_http_options or None,
                     )
                 )
-        except ProviderError as exc:
-            if is_command_provider:
-                print(f"[bench] ERROR: {exc}", file=sys.stderr)
-                return 1
+        except Exception as exc:
+            if is_python_provider:
+                return _python_failure(python_trace, exc)
+            if isinstance(exc, ProviderError):
+                if is_command_provider:
+                    print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                    return 1
+                raise
             raise
         except KeyboardInterrupt:
             if is_command_provider:

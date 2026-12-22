@@ -1,0 +1,543 @@
+"""Loading and validation of user Python provider files."""
+
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import keyword
+import re
+import stat
+import sys
+import threading
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import yaml
+
+from commandinfer.config import display_path, get_user_providers_dir
+from commandinfer.providers.base import (
+    ComputeProvider,
+    ProviderCapabilities,
+    ProviderConfigError,
+    validate_provider_capabilities,
+)
+
+PYTHON_PROVIDER_KIND = "python"
+_PYTHON_SUFFIX = ".py"
+_RESERVED_ENV_PREFIX = "COMMANDINFER_"
+
+_PROVIDER_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PYTHON_DEFINITION_KEYS = frozenset({"kind", "python", "secret_env"})
+_PYTHON_SECTION_KEYS = frozenset({"path", "class"})
+_COMMAND_ONLY_KEYS = frozenset(
+    {
+        "provision",
+        "status",
+        "terminate",
+        "timeout_seconds",
+        "hourly_cost_usd",
+        "api_key_env",
+        "env",
+    }
+)
+_FORBIDDEN_OVERRIDES = ("add_cli_arguments", "validate_cli_args", "managed_instance")
+
+_LOAD_LOCK = threading.Lock()
+_LOADED_MODULES: dict[str, ModuleType] = {}
+_LOADED_CLASSES: dict[str, type[ComputeProvider]] = {}
+_REGISTERED_MODULE_NAMES: set[str] = set()
+_USER_CLASS_IDS: set[int] = set()
+_MODULE_COUNTER = 0
+
+
+@dataclass(frozen=True)
+class PythonProviderRef:
+    """Resolved reference to a user Python provider class (never loaded here)."""
+
+    spec: str
+    record_key: str
+    path: Path
+    class_name: str
+    origin: str
+
+
+@dataclass(frozen=True)
+class PythonProviderDefinition:
+    """Validated YAML Python provider definition."""
+
+    name: str
+    path: Path
+    class_name: str
+    secret_env: tuple[str, ...] = ()
+
+
+def _display_path(path: Path) -> str:
+    shown = display_path(path)
+    if shown != str(path):
+        return shown
+    try:
+        real_home = Path.home().resolve()
+        real_path = Path(path).resolve()
+        if real_path == real_home:
+            return "~"
+        return "~/" + real_path.relative_to(real_home).as_posix()
+    except (KeyError, RuntimeError, OSError, ValueError):
+        return shown
+
+
+def reset_loaded_python_providers() -> None:
+    """Forget modules loaded during a previous CLI invocation."""
+    global _MODULE_COUNTER
+    with _LOAD_LOCK:
+        for module_name in list(_REGISTERED_MODULE_NAMES):
+            sys.modules.pop(module_name, None)
+        _REGISTERED_MODULE_NAMES.clear()
+        _LOADED_MODULES.clear()
+        _LOADED_CLASSES.clear()
+        _USER_CLASS_IDS.clear()
+        _MODULE_COUNTER = 0
+
+
+def validate_definition_name(name: Any) -> str:
+    """Validate a provider definition name before any filesystem access."""
+    if not isinstance(name, str) or not name:
+        raise ProviderConfigError("Provider definition name must be a non-empty string.")
+    if (
+        ".." in name
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or not _PROVIDER_NAME_PATTERN.fullmatch(name)
+    ):
+        raise ProviderConfigError(
+            f"Invalid provider name {name!r}: provider names must match "
+            "'^[a-z0-9][a-z0-9_-]{0,63}$' and must not contain path separators or '..'."
+        )
+    return name
+
+
+def split_direct_python_spec(value: Any) -> tuple[str, str] | None:
+    """Return ``(path_part, class_name)`` for a ``.py:Class`` direct spec."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if ":" not in text:
+        return None
+    left, right = text.rsplit(":", 1)
+    if not left.endswith(_PYTHON_SUFFIX):
+        return None
+    return left, right
+
+
+def _validate_class_name(raw: Any, *, label: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        raise ProviderConfigError(
+            f"{label}: Python provider class name must be a non-empty string."
+        )
+    if not raw.isidentifier() or keyword.iskeyword(raw):
+        raise ProviderConfigError(
+            f"{label}: invalid Python provider class name {raw!r}; it must be a Python identifier."
+        )
+    return raw
+
+
+def _normalize_python_path(
+    raw_path: Any,
+    *,
+    base_dir: Path | None = None,
+    label: str,
+) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ProviderConfigError(f"{label}: Python provider path must be a non-empty string.")
+    text = raw_path.strip()
+    if "\x00" in text:
+        raise ProviderConfigError(f"{label}: Python provider path contains a NUL byte.")
+    try:
+        expanded = Path(text).expanduser()
+    except (KeyError, RuntimeError, OSError) as exc:
+        raise ProviderConfigError(
+            f"{label}: cannot resolve Python provider path ({type(exc).__name__})."
+        ) from None
+    if not expanded.is_absolute():
+        expanded = (base_dir if base_dir is not None else Path.cwd()) / expanded
+    try:
+        resolved = expanded.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ProviderConfigError(
+            f"{label}: cannot resolve Python provider path ({type(exc).__name__})."
+        ) from None
+    if not resolved.name.endswith(_PYTHON_SUFFIX):
+        raise ProviderConfigError(
+            f"{label}: Python provider path must end with '{_PYTHON_SUFFIX}': "
+            f"{_display_path(resolved)}."
+        )
+    try:
+        file_stat = resolved.stat()
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise ProviderConfigError(
+            f"{label}: Python provider file not found or unreadable: "
+            f"{_display_path(resolved)} ({reason})."
+        ) from None
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise ProviderConfigError(
+            f"{label}: Python provider path is not a regular file: {_display_path(resolved)}."
+        )
+    return resolved
+
+
+def parse_python_spec(value: Any) -> PythonProviderRef | None:
+    """Parse a direct ``*.py:Class`` value without opening or executing the file."""
+    direct = split_direct_python_spec(value)
+    if direct is None:
+        return None
+    path_part, class_name = direct
+    label = "Python provider"
+    validated_class = _validate_class_name(class_name, label=label)
+    resolved = _normalize_python_path(path_part, base_dir=Path.cwd(), label=label)
+    text = value.strip() if isinstance(value, str) else str(value)
+    return PythonProviderRef(
+        spec=text,
+        record_key=f"{resolved}:{validated_class}",
+        path=resolved,
+        class_name=validated_class,
+        origin="direct",
+    )
+
+
+def _parse_secret_env(raw: Any, *, name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        values = [raw]
+    elif isinstance(raw, list):
+        values = raw
+    else:
+        raise ProviderConfigError(
+            f"Provider definition '{name}': secret_env must be a list of strings."
+        )
+    names: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or not item.strip():
+            raise ProviderConfigError(
+                f"Provider definition '{name}': secret_env entries must be non-empty strings."
+            )
+        env_name = item.strip()
+        if not _ENV_NAME_PATTERN.fullmatch(env_name):
+            raise ProviderConfigError(
+                f"Provider definition '{name}': secret_env {env_name!r} is not a valid "
+                "environment variable name."
+            )
+        if env_name.startswith(_RESERVED_ENV_PREFIX):
+            raise ProviderConfigError(
+                f"Provider definition '{name}': secret_env {env_name!r} starts with "
+                f"{_RESERVED_ENV_PREFIX} and cannot be stripped from child processes."
+            )
+        names.append(env_name)
+    return tuple(dict.fromkeys(names))
+
+
+def definition_kind(data: Mapping[str, Any]) -> str:
+    """Classify a provider YAML mapping as ``python`` or ``command``."""
+    kind = data.get("kind")
+    if kind == PYTHON_PROVIDER_KIND:
+        return PYTHON_PROVIDER_KIND
+    if kind is None and "python" in data:
+        return PYTHON_PROVIDER_KIND
+    return "command"
+
+
+def parse_python_definition(
+    name: str,
+    data: Mapping[str, Any],
+    *,
+    yaml_dir: Path | None = None,
+) -> PythonProviderDefinition:
+    """Validate a YAML Python provider definition without loading user code."""
+    validated_name = validate_definition_name(name)
+    if not isinstance(data, Mapping):
+        raise ProviderConfigError(
+            f"Provider definition '{validated_name}': must be a YAML mapping."
+        )
+    kind = data.get("kind")
+    if kind is not None and kind != PYTHON_PROVIDER_KIND:
+        raise ProviderConfigError(
+            f"Provider definition '{validated_name}': kind {kind!r} does not match a "
+            "Python provider definition."
+        )
+    if "python" not in data:
+        raise ProviderConfigError(
+            f"Provider definition '{validated_name}': missing required 'python' section."
+        )
+    unknown_keys = sorted(str(key) for key in data if str(key) not in _PYTHON_DEFINITION_KEYS)
+    if unknown_keys:
+        command_keys = [key for key in unknown_keys if key in _COMMAND_ONLY_KEYS]
+        if command_keys:
+            raise ProviderConfigError(
+                f"Provider definition '{validated_name}': cannot mix 'python' with "
+                f"command provider key(s): {', '.join(command_keys)}."
+            )
+        raise ProviderConfigError(
+            f"Provider definition '{validated_name}': unknown key(s): {', '.join(unknown_keys)}."
+        )
+    section = data.get("python")
+    if not isinstance(section, Mapping):
+        raise ProviderConfigError(
+            f"Provider definition '{validated_name}': 'python' must be a mapping with "
+            "'path' and 'class'."
+        )
+    extra_keys = sorted(str(key) for key in section if str(key) not in _PYTHON_SECTION_KEYS)
+    if extra_keys:
+        raise ProviderConfigError(
+            f"Provider definition '{validated_name}': unknown python key(s): "
+            f"{', '.join(extra_keys)}."
+        )
+    missing_keys = [key for key in ("path", "class") if key not in section]
+    if missing_keys:
+        raise ProviderConfigError(
+            f"Provider definition '{validated_name}': python section is missing "
+            f"required key(s): {', '.join(missing_keys)}."
+        )
+    label = f"Provider definition '{validated_name}'"
+    class_name = _validate_class_name(section.get("class"), label=label)
+    path = _normalize_python_path(
+        section.get("path"),
+        base_dir=yaml_dir,
+        label=label,
+    )
+    secret_env = _parse_secret_env(data.get("secret_env"), name=validated_name)
+    return PythonProviderDefinition(
+        name=validated_name,
+        path=path,
+        class_name=class_name,
+        secret_env=secret_env,
+    )
+
+
+def _definition_yaml_paths(name: str, providers_dir: Path | None = None) -> tuple[Path, Path]:
+    validated = validate_definition_name(name)
+    directory = providers_dir if providers_dir is not None else get_user_providers_dir()
+    return (
+        Path(directory) / f"{validated}.yaml",
+        Path(directory) / f"{validated}.yml",
+    )
+
+
+def _is_path_present(path: Path) -> bool:
+    try:
+        return path.exists() or path.is_symlink()
+    except OSError:
+        return False
+
+
+def read_definition_yaml(
+    name: str,
+    *,
+    providers_dir: Path | None = None,
+) -> tuple[Mapping[str, Any], Path]:
+    """Read ``providers/<name>.yaml`` as a mapping with consistent errors."""
+    yaml_path, yml_path = _definition_yaml_paths(name, providers_dir)
+    if not _is_path_present(yaml_path):
+        if _is_path_present(yml_path):
+            raise ProviderConfigError(
+                f"Provider definition '{name}' must use the .yaml extension; found {name}.yml."
+            )
+        raise FileNotFoundError(f"Provider definition '{name}' was not found.")
+    label = _display_path(yaml_path)
+    try:
+        with yaml_path.open("r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+        if mark is not None:
+            raise ProviderConfigError(
+                f"Provider definition '{name}' ({label}): YAML syntax error at line "
+                f"{mark.line + 1}, column {mark.column + 1}."
+            ) from None
+        raise ProviderConfigError(
+            f"Provider definition '{name}' ({label}): YAML syntax error."
+        ) from None
+    except UnicodeDecodeError:
+        raise ProviderConfigError(
+            f"Provider definition '{name}' ({label}): cannot decode file as UTF-8."
+        ) from None
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise ProviderConfigError(
+            f"Provider definition '{name}' ({label}): cannot read file: {reason}"
+        ) from None
+    if not isinstance(data, Mapping):
+        raise ProviderConfigError(
+            f"Provider definition '{name}' ({label}): must be a YAML mapping."
+        )
+    return data, yaml_path
+
+
+def load_python_definition(
+    name: str,
+    *,
+    providers_dir: Path | None = None,
+) -> PythonProviderDefinition:
+    """Read and validate a YAML Python provider definition."""
+    data, yaml_path = read_definition_yaml(name, providers_dir=providers_dir)
+    return parse_python_definition(name, data, yaml_dir=yaml_path.parent)
+
+
+def definition_name_is_python(
+    name: str,
+    *,
+    providers_dir: Path | None = None,
+) -> bool:
+    """Return True when ``providers/<name>.yaml`` declares a Python provider."""
+    try:
+        data, _yaml_path = read_definition_yaml(name, providers_dir=providers_dir)
+    except Exception:
+        return False
+    return definition_kind(data) == PYTHON_PROVIDER_KIND
+
+
+def _warn_user_code(path: Path, class_name: str) -> None:
+    print(
+        f"WARNING: executing user Python code from {_display_path(path)} (class {class_name})",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _validate_provider_class(
+    provider_cls: Any,
+    *,
+    path: Path,
+    class_name: str,
+) -> type[ComputeProvider]:
+    label = f"Python provider {_display_path(path)}:{class_name}"
+    if not isinstance(provider_cls, type):
+        raise ProviderConfigError(f"{label}: attribute {class_name!r} is not a class.")
+    if provider_cls is ComputeProvider:
+        raise ProviderConfigError(f"{label}: ComputeProvider itself cannot be used as a provider.")
+    if not issubclass(provider_cls, ComputeProvider):
+        raise ProviderConfigError(f"{label}: {class_name!r} must subclass ComputeProvider.")
+    if inspect.isabstract(provider_cls) or getattr(provider_cls, "__abstractmethods__", None):
+        raise ProviderConfigError(f"{label}: {class_name!r} has unimplemented abstract method(s).")
+    provider_name = getattr(provider_cls, "name", None)
+    if not isinstance(provider_name, str) or not provider_name.strip():
+        raise ProviderConfigError(f"{label}: provider 'name' must be a non-empty string.")
+    from commandinfer.providers.registry import builtin_provider_names
+
+    if provider_name.strip() in builtin_provider_names():
+        raise ProviderConfigError(
+            f"{label}: provider name {provider_name!r} is reserved by a built-in provider."
+        )
+    declared = False
+    for base in provider_cls.__mro__:
+        if base is ComputeProvider:
+            break
+        if "capabilities" in base.__dict__:
+            declared = True
+            break
+    if not declared:
+        raise ProviderConfigError(
+            f"{label}: provider must declare 'capabilities' explicitly on the class."
+        )
+    capabilities = getattr(provider_cls, "capabilities", None)
+    validate_provider_capabilities(capabilities, provider_name=provider_name)
+    assert isinstance(capabilities, ProviderCapabilities)
+    reserved_secret = sorted(
+        name
+        for name in capabilities.secret_env
+        if isinstance(name, str) and name.startswith(_RESERVED_ENV_PREFIX)
+    )
+    if reserved_secret:
+        raise ProviderConfigError(
+            f"{label}: capabilities.secret_env has reserved variable(s): {', '.join(reserved_secret)}."
+        )
+    for attr_name in _FORBIDDEN_OVERRIDES:
+        candidate = getattr(provider_cls, attr_name)
+        base_attr = getattr(ComputeProvider, attr_name)
+        candidate_fn = getattr(candidate, "__func__", candidate)
+        base_fn = getattr(base_attr, "__func__", base_attr)
+        if candidate_fn is not base_fn:
+            raise ProviderConfigError(f"{label}: Python providers cannot override {attr_name}().")
+    return provider_cls
+
+
+def _read_provider_file(path: Path, class_name: str) -> ModuleType:
+    key = str(path)
+    with _LOAD_LOCK:
+        cached = _LOADED_MODULES.get(key)
+    if cached is not None:
+        return cached
+    global _MODULE_COUNTER
+    with _LOAD_LOCK:
+        _MODULE_COUNTER += 1
+        safe_stem = re.sub(r"[^A-Za-z0-9_]", "_", path.stem)
+        module_name = f"_commandinfer_user_provider_{safe_stem}_{_MODULE_COUNTER}"
+    spec = importlib.util.spec_from_file_location(module_name, str(path))
+    if spec is None or spec.loader is None:
+        raise ProviderConfigError(
+            f"Python provider {_display_path(path)}:{class_name}: cannot create an import spec."
+        )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    with _LOAD_LOCK:
+        _REGISTERED_MODULE_NAMES.add(module_name)
+    _warn_user_code(path, class_name)
+    try:
+        spec.loader.exec_module(module)
+    except (KeyboardInterrupt, SystemExit):
+        sys.modules.pop(module_name, None)
+        with _LOAD_LOCK:
+            _REGISTERED_MODULE_NAMES.discard(module_name)
+        raise
+    except BaseException as exc:
+        sys.modules.pop(module_name, None)
+        with _LOAD_LOCK:
+            _REGISTERED_MODULE_NAMES.discard(module_name)
+        raise ProviderConfigError(
+            f"Python provider {_display_path(path)}:{class_name}: failed to load "
+            f"({type(exc).__name__})."
+        ) from None
+    with _LOAD_LOCK:
+        _LOADED_MODULES[key] = module
+    return module
+
+
+def load_python_provider(ref: PythonProviderRef) -> type[ComputeProvider]:
+    """Import and validate the user provider class described by ``ref``."""
+    if not isinstance(ref, PythonProviderRef):
+        from commandinfer.providers.registry import get_provider_class
+
+        entry = get_provider_class(str(ref))
+        if isinstance(entry, PythonProviderRef):
+            ref = entry
+        else:
+            return entry  # type: ignore[return-value]
+    with _LOAD_LOCK:
+        cached = _LOADED_CLASSES.get(ref.record_key)
+    if cached is not None:
+        return cached
+    module = _read_provider_file(ref.path, ref.class_name)
+    missing = object()
+    provider_cls = getattr(module, ref.class_name, missing)
+    if provider_cls is missing:
+        raise ProviderConfigError(
+            f"Python provider {_display_path(ref.path)}:{ref.class_name}: "
+            f"class {ref.class_name!r} was not found."
+        )
+    validated = _validate_provider_class(provider_cls, path=ref.path, class_name=ref.class_name)
+    with _LOAD_LOCK:
+        _LOADED_CLASSES[ref.record_key] = validated
+        _USER_CLASS_IDS.add(id(validated))
+    return validated
+
+
+def is_user_python_provider_class(value: Any) -> bool:
+    """Return True when ``value`` is a class loaded from a user Python provider file."""
+    if not isinstance(value, type):
+        return False
+    with _LOAD_LOCK:
+        return id(value) in _USER_CLASS_IDS

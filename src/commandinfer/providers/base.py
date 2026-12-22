@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
+import sys
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -40,6 +43,14 @@ class ProviderError(Exception):
 
 class ProviderConfigError(ValueError):
     """Raised when provider-specific CLI arguments are invalid (exit 2)."""
+
+
+class PythonProviderValidationError(ProviderConfigError):
+    """Raised when a loaded Python provider fails a runtime validation (exit 2)."""
+
+
+class PythonProviderStopError(ProviderError):
+    """Raised when a Python provider stop started before the body (exit 1)."""
 
 
 @dataclass(frozen=True)
@@ -235,6 +246,224 @@ def build_vllm_args(
     return args
 
 
+class PythonStopController:
+    """Serialize termination, deadman timers, and stop confirmation for Python providers."""
+
+    def __init__(
+        self,
+        provider: Any,
+        *,
+        on_terminated: Callable[[InstanceInfo], None] | None = None,
+    ) -> None:
+        self._provider = provider
+        self._on_terminated = on_terminated
+        self._instance: InstanceInfo | None = None
+        self._condition = threading.Condition(threading.RLock())
+        self._max_timer: threading.Timer | None = None
+        self._idle_timer: threading.Timer | None = None
+        self._idle_timeout_seconds: float | None = None
+        self._stop_started = False
+        self._stop_done = False
+        self._terminated = False
+        self._discarded = False
+        self._released = False
+        self._stop_reason: str | None = None
+        self._termination_error: BaseException | None = None
+        self._hook_error: BaseException | None = None
+        self._hook_called = False
+
+    def bind(self, instance: InstanceInfo) -> None:
+        with self._condition:
+            self._instance = instance
+
+    def discard(self) -> None:
+        with self._condition:
+            self._discarded = True
+            self._cancel_timers_locked()
+
+    @property
+    def discarded(self) -> bool:
+        with self._condition:
+            return self._discarded
+
+    @property
+    def stop_started(self) -> bool:
+        with self._condition:
+            return self._stop_started
+
+    @property
+    def stop_reason(self) -> str | None:
+        with self._condition:
+            return self._stop_reason
+
+    @property
+    def terminated(self) -> bool:
+        with self._condition:
+            return self._terminated
+
+    @property
+    def termination_error(self) -> BaseException | None:
+        with self._condition:
+            return self._termination_error
+
+    def _cancel_timers_locked(self) -> None:
+        for timer in (self._max_timer, self._idle_timer):
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+        self._max_timer = None
+        self._idle_timer = None
+
+    def cancel_timers(self) -> None:
+        with self._condition:
+            self._cancel_timers_locked()
+
+    def _label(self) -> str:
+        name = getattr(self._provider, "name", None)
+        if isinstance(name, str) and name:
+            return name
+        return type(self._provider).__name__
+
+    def arm(
+        self,
+        *,
+        max_runtime_seconds: float | None,
+        idle_timeout_seconds: float | None,
+    ) -> None:
+        with self._condition:
+            instance = self._instance
+            if instance is None or self._discarded or self._released or self._stop_started:
+                return
+            instance_id = instance.instance_id
+            self._idle_timeout_seconds = idle_timeout_seconds
+            if (
+                isinstance(max_runtime_seconds, (int, float))
+                and not isinstance(max_runtime_seconds, bool)
+                and max_runtime_seconds > 0
+            ):
+                timer = threading.Timer(
+                    float(max_runtime_seconds),
+                    self._timer_fired,
+                    args=(instance_id, "max_runtime_seconds exceeded"),
+                )
+                timer.daemon = True
+                self._max_timer = timer
+                timer.start()
+            if (
+                isinstance(idle_timeout_seconds, (int, float))
+                and not isinstance(idle_timeout_seconds, bool)
+                and idle_timeout_seconds > 0
+            ):
+                self._start_idle_timer_locked(instance_id)
+
+    def _start_idle_timer_locked(self, instance_id: str) -> None:
+        if self._idle_timeout_seconds is None or self._idle_timeout_seconds <= 0:
+            return
+        if self._discarded or self._released or self._stop_started:
+            return
+        existing = self._idle_timer
+        if existing is not None:
+            try:
+                existing.cancel()
+            except Exception:
+                pass
+        timer = threading.Timer(
+            float(self._idle_timeout_seconds),
+            self._timer_fired,
+            args=(instance_id, "idle_timeout_seconds exceeded"),
+        )
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def reset_idle(self) -> None:
+        with self._condition:
+            instance = self._instance
+            if instance is None or self._idle_timeout_seconds is None:
+                return
+            self._start_idle_timer_locked(instance.instance_id)
+
+    def _timer_fired(self, instance_id: str, reason: str) -> None:
+        with self._condition:
+            if self._released or self._discarded or self._stop_started or self._stop_done:
+                return
+            self._stop_started = True
+            self._stop_reason = reason
+            self._stop_done = False
+            self._cancel_timers_locked()
+        print(
+            f"[{self._label()}] WARNING: {reason}; terminating instance {instance_id}.",
+            file=sys.stderr,
+        )
+        self._perform_terminate(instance_id)
+
+    def _perform_terminate(self, instance_id: str) -> None:
+        try:
+            self._provider.terminate(instance_id)
+        except BaseException as exc:
+            with self._condition:
+                self._termination_error = exc
+                self._stop_done = True
+                self._condition.notify_all()
+            return
+        with self._condition:
+            self._terminated = True
+        self._run_terminated_hook()
+        with self._condition:
+            self._stop_done = True
+            self._condition.notify_all()
+
+    def _run_terminated_hook(self) -> None:
+        with self._condition:
+            if self._hook_called or self._discarded:
+                return
+            self._hook_called = True
+            hook = self._on_terminated
+            instance = self._instance
+        if callable(hook) and instance is not None:
+            try:
+                hook(instance)
+            except BaseException as exc:
+                with self._condition:
+                    self._hook_error = exc
+
+    def terminate_now(self, instance_id: str) -> None:
+        with self._condition:
+            if self._discarded:
+                return
+            if self._stop_started:
+                while not self._stop_done:
+                    self._condition.wait()
+                error = self._termination_error or self._hook_error
+                if error is not None:
+                    raise error
+                return
+            self._stop_started = True
+            self._stop_done = False
+            self._cancel_timers_locked()
+        self._perform_terminate(instance_id)
+        with self._condition:
+            error = self._termination_error or self._hook_error
+        if error is not None:
+            raise error
+
+    def release_for_handoff(self) -> bool:
+        with self._condition:
+            if self._stop_started:
+                return False
+            self._released = True
+            self._cancel_timers_locked()
+            return True
+
+    def wait_for_stop(self) -> tuple[bool, BaseException | None]:
+        with self._condition:
+            while self._stop_started and not self._stop_done:
+                self._condition.wait()
+            return self._terminated, self._termination_error or self._hook_error
+
+
 class ComputeProvider(ABC):
     """Abstract base class for cloud/local GPU compute providers.
 
@@ -257,7 +486,27 @@ class ComputeProvider(ABC):
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace, **common: Any) -> ComputeProvider:
         """Create a provider instance from parsed CLI arguments."""
-        return cls(**common)
+        init = cls.__init__
+        if init is object.__init__:
+            return cls()
+        try:
+            signature = inspect.signature(init)
+        except (TypeError, ValueError):
+            return cls()
+        parameters = list(signature.parameters.values())
+        if any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters):
+            return cls(**common)
+        accepted = {
+            parameter.name
+            for parameter in parameters
+            if parameter.name != "self"
+            and parameter.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        }
+        return cls(**{key: value for key, value in common.items() if key in accepted})
 
     @classmethod
     def endpoint_for_record(cls, record: Mapping[str, Any]) -> str:
@@ -309,6 +558,90 @@ class ComputeProvider(ABC):
         Implementations MUST terminate (delete) rather than stop/pause the instance.
         """
 
+    @contextmanager
+    def _python_managed_instance(
+        self,
+        gpu_type: str,
+        model_config: str,
+        *,
+        volume_id: str | None,
+        timeout: int,
+        vllm_overrides: Mapping[str, Any] | None,
+        on_provisioned: Callable[[InstanceInfo], None] | None,
+        on_terminated: Callable[[InstanceInfo], None] | None,
+        python_config: Mapping[str, Any],
+    ) -> Iterator[InstanceInfo]:
+        entry_capabilities = self.capabilities
+        validate_provider_capabilities(
+            entry_capabilities,
+            provider_name=self.name or type(self).__name__,
+        )
+        assert isinstance(entry_capabilities, ProviderCapabilities)
+        managed_lifecycle = bool(entry_capabilities.managed_lifecycle)
+        billing = bool(entry_capabilities.billing)
+        provision_kwargs: dict[str, Any] = {
+            "gpu_type": gpu_type,
+            "model_config": model_config,
+            "volume_id": volume_id,
+        }
+        if vllm_overrides:
+            provision_kwargs["vllm_overrides"] = vllm_overrides
+        controller = PythonStopController(self, on_terminated=on_terminated)
+        instance: InstanceInfo | None = None
+        try:
+            instance = self.provision(**provision_kwargs)
+            controller.bind(instance)
+            if on_provisioned is not None:
+                try:
+                    on_provisioned(instance)
+                except BaseException as exc:
+                    if getattr(exc, "skip_termination", False):
+                        controller.discard()
+                        discard = getattr(self, "discard_provisioned_instance", None)
+                        if callable(discard):
+                            try:
+                                discard(instance.instance_id)
+                            except Exception:
+                                pass
+                    raise
+            try:
+                validate_inference_key_value(instance.api_key)
+            except ProviderConfigError as exc:
+                raise PythonProviderValidationError(str(exc)) from None
+            if managed_lifecycle and billing:
+                controller.arm(
+                    max_runtime_seconds=python_config.get("max_runtime_seconds"),
+                    idle_timeout_seconds=python_config.get("idle_timeout_seconds"),
+                )
+            ready_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
+            instance.endpoint_url = ready_url
+            instance.status = InstanceStatus.READY
+            controller.reset_idle()
+            validate_ready = python_config.get("validate_ready")
+            checked: dict[str, Any] = {}
+            if callable(validate_ready):
+                raw_checked = validate_ready(instance)
+                if isinstance(raw_checked, Mapping):
+                    checked = dict(raw_checked)
+            if "api_key" in checked:
+                instance.api_key = checked["api_key"]
+            on_ready = python_config.get("on_ready")
+            if callable(on_ready):
+                on_ready(instance, checked, controller)
+            instance.endpoint_url = ready_url
+            if controller.stop_started:
+                reason = controller.stop_reason or "provider stop started"
+                raise PythonProviderStopError(f"{reason}; instance {instance.instance_id}")
+            yield instance
+        finally:
+            if instance is not None:
+                if managed_lifecycle:
+                    if not controller.discarded:
+                        controller.terminate_now(instance.instance_id)
+                else:
+                    controller.discard()
+                controller.cancel_timers()
+
     def discard_provisioned_instance(self, instance_id: str) -> None:
         """Remove an instance from in-memory tracking and timers without terminating it."""
         lock = getattr(self, "_lock", None)
@@ -346,6 +679,8 @@ class ComputeProvider(ABC):
         vllm_overrides: Mapping[str, Any] | None = None,
         on_provisioned: Callable[[InstanceInfo], None] | None = None,
         on_terminated: Callable[[InstanceInfo], None] | None = None,
+        *,
+        python_config: Mapping[str, Any] | None = None,
     ) -> Iterator[InstanceInfo]:
         """Provision, wait for readiness, and guarantee termination on exit.
 
@@ -353,6 +688,19 @@ class ComputeProvider(ABC):
         readiness waiting) and ``on_terminated`` runs only after ``terminate``
         succeeds. Both hooks are optional for backward compatibility.
         """
+        if python_config is not None:
+            with self._python_managed_instance(
+                gpu_type,
+                model_config,
+                volume_id=volume_id,
+                timeout=timeout,
+                vllm_overrides=vllm_overrides,
+                on_provisioned=on_provisioned,
+                on_terminated=on_terminated,
+                python_config=python_config,
+            ) as instance:
+                yield instance
+            return
         try:
             entry_capabilities = self.capabilities
         except Exception:
