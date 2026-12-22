@@ -32,13 +32,15 @@ SAFE_FILE_MODES = frozenset({"100644", "100755"})
 _BINARY_FILES_RE = re.compile(r"^Binary files .* differ$")
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:[ \t].*)?$")
 _INDEX_HASH_RE = re.compile(r"^[0-9a-fA-F]+\.\.[0-9a-fA-F]+$")
+_SIMILARITY_RE = re.compile(r"^(?:similarity|dissimilarity) index (\d+)%$")
 _MODE_LINE_PREFIXES = (
     "new file mode ",
     "deleted file mode ",
     "old mode ",
     "new mode ",
 )
-_RENAME_PREFIXES = ("rename from ", "rename to ", "copy from ", "copy to ")
+_OLD_PATH_PREFIXES = ("rename from ", "copy from ", "rename old ")
+_NEW_PATH_PREFIXES = ("rename to ", "copy to ", "rename new ")
 _RECONCILE_STEPS = (
     "Confirm the patch is present at the apply target and matches patch_sha256.",
     "Compare the applied change with the recorded job id and attempt number.",
@@ -305,16 +307,17 @@ def _strip_prefix(path: str, prefix: str) -> str:
 
 
 def _parse_header_token(text: str, *, preferred_prefix: str | None = None) -> str:
-    stripped = text.strip()
-    if not stripped:
+    if not text:
         raise PatchInspectionError("missing path in diff header")
-    if stripped.startswith('"'):
-        raw, end = _c_unquote(stripped, 0)
-        trailing = stripped[end:]
-        if trailing and not trailing.startswith("\t"):
+    if text.startswith('"'):
+        raw, end = _c_unquote(text, 0)
+        trailing = text[end:]
+        if trailing and trailing[0] != "\t" and trailing.strip(" "):
             raise PatchInspectionError("unexpected trailing data in quoted diff path")
     else:
-        raw = stripped.split("\t", 1)[0].strip()
+        raw = text.split("\t", 1)[0].strip(" ")
+        if '"' in raw:
+            raise PatchInspectionError("quoted path marker inside unquoted path")
     if raw == "/dev/null":
         return raw
     if preferred_prefix is not None:
@@ -322,64 +325,87 @@ def _parse_header_token(text: str, *, preferred_prefix: str | None = None) -> st
     return _validate_patch_path(raw)
 
 
-def _find_diff_git_separator(rest: str) -> int | None:
+def _validated_diff_path(raw: str, prefix: str) -> str | None:
+    marker = f"{prefix}/"
+    if not raw.startswith(marker):
+        return None
+    try:
+        return _validate_patch_path(raw[len(marker) :])
+    except PatchInspectionError:
+        return None
+
+
+def _parse_diff_git_line(line: str) -> list[tuple[str, str, bool]]:
+    rest = line[len("diff --git ") :].lstrip(" ")
+    if not rest:
+        raise PatchInspectionError("diff --git line has no paths")
+    if rest.startswith('"'):
+        old_decoded, pos = _c_unquote(rest, 0)
+        remainder = rest[pos:]
+        if not remainder.startswith(" ") or len(remainder) == 1:
+            raise PatchInspectionError("diff --git line has one path only")
+        remainder = remainder[1:]
+        if remainder.startswith('"'):
+            new_decoded, end = _c_unquote(remainder, 0)
+            if remainder[end:].strip(" "):
+                raise PatchInspectionError("unexpected trailing data in diff --git line")
+        else:
+            if '"' in remainder:
+                raise PatchInspectionError("quoted path marker inside unquoted path")
+            new_decoded = remainder.strip(" ")
+        old_path = _validated_diff_path(old_decoded, "a")
+        new_path = _validated_diff_path(new_decoded, "b")
+        if old_path is None or new_path is None:
+            raise PatchInspectionError("diff --git paths are ambiguous or invalid")
+        return [(old_path, new_path, True)]
+    candidates: dict[tuple[str, str], bool] = {}
     position = 0
     while True:
         position = rest.find(" ", position)
         if position == -1:
-            return None
+            break
+        old_raw = rest[:position]
         remainder = rest[position + 1 :]
-        if remainder.startswith("b/") or remainder.startswith('"b/'):
-            return position
         position += 1
-
-
-def _parse_diff_git_line(line: str) -> tuple[str, str]:
-    rest = line[len("diff --git ") :].lstrip()
-    if not rest:
-        raise PatchInspectionError("diff --git line has no paths")
-    if rest.startswith('"'):
-        old_raw, pos = _c_unquote(rest, 0)
-        remainder = rest[pos:].lstrip()
-        if not remainder:
-            raise PatchInspectionError("diff --git line has one path only")
-        if remainder.startswith('"'):
-            new_raw, end = _c_unquote(remainder, 0)
-            if remainder[end:].strip():
-                raise PatchInspectionError("unexpected trailing data in diff --git line")
-        else:
-            new_raw = remainder.strip()
-    else:
-        separator = _find_diff_git_separator(rest)
-        if separator is None:
-            pieces = rest.split(" ", 1)
-            if len(pieces) != 2:
-                raise PatchInspectionError("diff --git line has one path only")
-            old_raw, remainder = pieces[0], pieces[1].lstrip()
-        else:
-            old_raw = rest[:separator]
-            remainder = rest[separator + 1 :].lstrip()
-        if remainder.startswith('"'):
-            new_raw, end = _c_unquote(remainder, 0)
-            if remainder[end:].strip():
-                raise PatchInspectionError("unexpected trailing data in diff --git line")
-        else:
-            new_raw = remainder.strip()
-    if not old_raw.startswith("a/") or not new_raw.startswith("b/"):
-        raise PatchInspectionError("diff --git paths must use a/ and b/ prefixes")
-    old_path = _validate_patch_path(old_raw[2:])
-    new_path = _validate_patch_path(new_raw[2:])
-    return old_path, new_path
+        if '"' in old_raw:
+            continue
+        if remainder.startswith('"b/'):
+            try:
+                new_decoded, end = _c_unquote(remainder, 0)
+            except PatchInspectionError:
+                continue
+            if remainder[end:].strip(" "):
+                continue
+            old_path = _validated_diff_path(old_raw, "a")
+            new_path = _validated_diff_path(new_decoded, "b")
+            if old_path is None or new_path is None:
+                continue
+            candidates[(old_path, new_path)] = True
+        elif remainder.startswith("b/"):
+            if '"' in remainder:
+                continue
+            new_raw = remainder.strip(" ")
+            old_path = _validated_diff_path(old_raw, "a")
+            new_path = _validated_diff_path(new_raw, "b")
+            if old_path is None or new_path is None:
+                continue
+            key = (old_path, new_path)
+            candidates[key] = candidates.get(key, False) or (old_path == new_path)
+    if not candidates:
+        raise PatchInspectionError("diff --git paths are ambiguous or invalid")
+    return [(old, new, flag) for (old, new), flag in candidates.items()]
 
 
 def _parse_quoted_or_raw(value: str) -> str:
-    stripped = value.strip()
-    if stripped.startswith('"'):
-        decoded, end = _c_unquote(stripped, 0)
-        if stripped[end:].strip():
+    candidate = value.strip(" ")
+    if candidate.startswith('"'):
+        decoded, end = _c_unquote(candidate, 0)
+        if candidate[end:]:
             raise PatchInspectionError("unexpected trailing data in quoted diff path")
         return decoded
-    return stripped
+    if '"' in candidate:
+        raise PatchInspectionError("quoted path marker inside unquoted path")
+    return candidate
 
 
 def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> InspectedPatch:
@@ -404,9 +430,47 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
     old_left = 0
     new_left = 0
 
+    section_active = False
+    diff_candidates: list[tuple[str, str, bool]] | None = None
+    old_constraints: set[str] = set()
+    new_constraints: set[str] = set()
+    seen_hunk = False
+    section_resolved = True
+
     def record(path: str) -> None:
         if path != "/dev/null":
             paths.append(path)
+
+    def start_section(candidates: list[tuple[str, str, bool]] | None) -> None:
+        nonlocal section_active, diff_candidates, old_constraints, new_constraints
+        nonlocal seen_hunk, section_resolved
+        section_active = True
+        diff_candidates = candidates
+        old_constraints = set()
+        new_constraints = set()
+        seen_hunk = False
+        section_resolved = candidates is None
+
+    def finalize_section() -> None:
+        nonlocal section_resolved
+        if diff_candidates is None or section_resolved:
+            return
+        matches: list[tuple[str, str]] = []
+        for old_path, new_path, unambiguous in diff_candidates:
+            if old_constraints and any(old_path != item for item in old_constraints):
+                continue
+            if new_constraints and any(new_path != item for item in new_constraints):
+                continue
+            if not old_constraints and not new_constraints and not unambiguous:
+                continue
+            matches.append((old_path, new_path))
+        distinct = set(matches)
+        if len(distinct) != 1:
+            raise PatchInspectionError("ambiguous diff --git paths")
+        old_path, new_path = distinct.pop()
+        record(old_path)
+        record(new_path)
+        section_resolved = True
 
     for raw_line in lines:
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
@@ -421,7 +485,7 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
                 if old_left < 0:
                     raise PatchInspectionError("hunk line count mismatch")
                 continue
-            if line.startswith("\\"):
+            if line.startswith("\\ "):
                 continue
             if line == "" or line.startswith(" "):
                 old_left -= 1
@@ -430,62 +494,96 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
                     raise PatchInspectionError("hunk line count mismatch")
                 continue
             raise PatchInspectionError("invalid hunk body line")
-        if line.startswith("\\"):
-            continue
-        if line.startswith("@@"):
-            match = _HUNK_HEADER_RE.match(line)
-            if match is None:
-                raise PatchInspectionError("invalid hunk header")
-            old_left = int(match.group(2)) if match.group(2) is not None else 1
-            new_left = int(match.group(4)) if match.group(4) is not None else 1
-            saw_change = True
-            saw_file_header = True
-            continue
         if line.startswith("GIT binary patch"):
             raise PatchInspectionError("binary patches are rejected")
         if _BINARY_FILES_RE.match(line):
             raise PatchInspectionError("binary file diffs are rejected")
         if line.startswith(("diff --cc ", "diff --combined ")):
             raise PatchInspectionError("combined diffs are rejected")
+        if line.startswith("\\ "):
+            continue
         if line.startswith("diff --git "):
+            if section_active:
+                finalize_section()
+            candidates = _parse_diff_git_line(line)
+            start_section(candidates)
             saw_file_header = True
-            old_path, new_path = _parse_diff_git_line(line)
-            record(old_path)
-            record(new_path)
             continue
         if line.startswith("--- "):
+            if section_active and seen_hunk:
+                raise PatchInspectionError("unexpected header after hunk")
+            if not section_active:
+                start_section(None)
+            path = _parse_header_token(line[4:], preferred_prefix="a")
             saw_file_header = True
-            record(_parse_header_token(line[4:], preferred_prefix="a"))
+            if diff_candidates is not None and path != "/dev/null":
+                old_constraints.add(path)
+            record(path)
             continue
         if line.startswith("+++ "):
+            if section_active and seen_hunk:
+                raise PatchInspectionError("unexpected header after hunk")
+            if not section_active:
+                start_section(None)
+            path = _parse_header_token(line[4:], preferred_prefix="b")
             saw_file_header = True
-            record(_parse_header_token(line[4:], preferred_prefix="b"))
+            if diff_candidates is not None and path != "/dev/null":
+                new_constraints.add(path)
+            record(path)
             continue
-        matched_rename = False
-        for prefix in _RENAME_PREFIXES:
+        matched_old = False
+        for prefix in _OLD_PATH_PREFIXES:
             if line.startswith(prefix):
+                if not section_active or diff_candidates is None or seen_hunk:
+                    raise PatchInspectionError("unexpected extended header")
+                path = _validate_patch_path(_parse_quoted_or_raw(line[len(prefix) :]))
                 saw_file_header = True
-                raw_value = _parse_quoted_or_raw(line[len(prefix) :])
-                record(_validate_patch_path(raw_value))
+                old_constraints.add(path)
+                record(path)
                 saw_change = True
-                matched_rename = True
+                matched_old = True
                 break
-        if matched_rename:
+        if matched_old:
+            continue
+        matched_new = False
+        for prefix in _NEW_PATH_PREFIXES:
+            if line.startswith(prefix):
+                if not section_active or diff_candidates is None or seen_hunk:
+                    raise PatchInspectionError("unexpected extended header")
+                path = _validate_patch_path(_parse_quoted_or_raw(line[len(prefix) :]))
+                saw_file_header = True
+                new_constraints.add(path)
+                record(path)
+                saw_change = True
+                matched_new = True
+                break
+        if matched_new:
             continue
         matched_mode = False
         for prefix in _MODE_LINE_PREFIXES:
             if line.startswith(prefix):
-                mode_tokens = line[len(prefix) :].strip().split()
-                if len(mode_tokens) != 1 or mode_tokens[0] not in SAFE_FILE_MODES:
-                    mode = mode_tokens[0] if mode_tokens else ""
+                if not section_active or diff_candidates is None or seen_hunk:
+                    raise PatchInspectionError("unexpected extended header")
+                mode = line[len(prefix) :]
+                if mode not in SAFE_FILE_MODES:
                     raise PatchInspectionError(f"unsafe file mode {mode!r} is rejected")
                 saw_change = True
                 matched_mode = True
                 break
         if matched_mode:
             continue
+        similarity = _SIMILARITY_RE.match(line)
+        if similarity is not None:
+            if not section_active or diff_candidates is None or seen_hunk:
+                raise PatchInspectionError("unexpected extended header")
+            if int(similarity.group(1)) > 100:
+                raise PatchInspectionError("invalid similarity index")
+            saw_file_header = True
+            continue
         if line.startswith("index "):
-            tokens = line.split()
+            if not section_active or diff_candidates is None or seen_hunk:
+                raise PatchInspectionError("unexpected extended header")
+            tokens = line.split(" ")
             if len(tokens) not in (2, 3) or tokens[0] != "index":
                 raise PatchInspectionError("invalid index line")
             if not _INDEX_HASH_RE.match(tokens[1]):
@@ -494,10 +592,25 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
                 raise PatchInspectionError(f"unsafe file mode {tokens[2]!r} is rejected")
             saw_file_header = True
             continue
-        if line.startswith(("+", "-")):
-            raise PatchInspectionError("unexpected hunk line outside a hunk")
+        if line.startswith("@@"):
+            match = _HUNK_HEADER_RE.match(line)
+            if match is None:
+                raise PatchInspectionError("invalid hunk header")
+            if section_active:
+                finalize_section()
+            else:
+                start_section(None)
+            seen_hunk = True
+            old_left = int(match.group(2)) if match.group(2) is not None else 1
+            new_left = int(match.group(4)) if match.group(4) is not None else 1
+            saw_change = True
+            saw_file_header = True
+            continue
+        raise PatchInspectionError("unexpected diff header line")
     if old_left != 0 or new_left != 0:
         raise PatchInspectionError("hunk line count mismatch")
+    if section_active:
+        finalize_section()
     if not saw_file_header or not saw_change:
         raise PatchInspectionError("empty diff is rejected")
     digest = _sha256_bytes(data)
@@ -618,11 +731,45 @@ def _require_git_repo(repo_path: Path) -> None:
         raise ApplyPreconditionError(f"{repo_path} is not a git working tree")
 
 
+def _parse_numstat_paths(output: bytes) -> tuple[str, ...]:
+    fields = output.split(b"\x00")
+    paths: list[str] = []
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if not field:
+            continue
+        parts = field.split(b"\t", 2)
+        if len(parts) != 3:
+            raise PatchInspectionError("git apply --numstat returned malformed output")
+        path = parts[2]
+        if path:
+            paths.append(path.decode("utf-8", errors="surrogateescape"))
+            continue
+        if index + 1 >= len(fields):
+            raise PatchInspectionError("git apply --numstat has incomplete rename paths")
+        for item in (fields[index], fields[index + 1]):
+            if not item:
+                raise PatchInspectionError("git apply --numstat has an empty rename path")
+            paths.append(item.decode("utf-8", errors="surrogateescape"))
+        index += 2
+    return tuple(paths)
+
+
 def _git_apply_bytes(
-    target_dir: Path, data: bytes, *, cleanup: Callable[[], None] | None = None
+    target_dir: Path,
+    data: bytes,
+    *,
+    inspected_paths: frozenset[str],
+    cleanup: Callable[[], None] | None = None,
 ) -> None:
     try:
-        check = _run_git(["apply", "--check", "-"], cwd=target_dir, input_bytes=data)
+        check = _run_git(
+            ["apply", "--check", "--numstat", "-z", "-"],
+            cwd=target_dir,
+            input_bytes=data,
+        )
     except BaseException:
         if cleanup is not None:
             cleanup()
@@ -631,6 +778,17 @@ def _git_apply_bytes(
         if cleanup is not None:
             cleanup()
         raise ApplyError(f"git apply --check rejected the patch: {_stderr_text(check)}")
+    try:
+        reported = _parse_numstat_paths(check.stdout)
+    except BaseException:
+        if cleanup is not None:
+            cleanup()
+        raise
+    unexpected = sorted({path for path in reported if path not in inspected_paths})
+    if unexpected:
+        if cleanup is not None:
+            cleanup()
+        raise PatchInspectionError("git apply reported uninspected paths: " + ", ".join(unexpected))
     try:
         applied = _run_git(["apply", "-"], cwd=target_dir, input_bytes=data)
     except BaseException:
@@ -685,6 +843,7 @@ def apply_prepared_patch(
     _require_git_repo(repo)
     base_commit = _resolve_commit(repo, base_sha)
     data = recomputed.data
+    inspected_paths = frozenset(recomputed.paths)
 
     if in_place:
         head = _resolve_commit(repo, "HEAD")
@@ -695,7 +854,7 @@ def apply_prepared_patch(
             raise ApplyError(f"git status failed: {_stderr_text(status)}")
         if status.stdout.strip():
             raise ApplyPreconditionError("--in-place requires an unchanged working tree")
-        _git_apply_bytes(repo, data)
+        _git_apply_bytes(repo, data, inspected_paths=inspected_paths)
         return AppliedTarget(target_mode="in_place", target=str(repo), applied_commit=None)
 
     if worktree is not None:
@@ -723,7 +882,12 @@ def apply_prepared_patch(
             cleanup_target()
             raise ApplyPreconditionError(f"git worktree add failed: {_stderr_text(added)}")
         try:
-            _git_apply_bytes(target_path, data, cleanup=cleanup_target)
+            _git_apply_bytes(
+                target_path,
+                data,
+                inspected_paths=inspected_paths,
+                cleanup=cleanup_target,
+            )
         except BaseException:
             cleanup_target()
             raise
@@ -749,7 +913,12 @@ def apply_prepared_patch(
         added = _run_git(["worktree", "add", "-b", branch, str(temp_dir), base_commit], cwd=repo)
         if added.returncode != 0:
             raise ApplyPreconditionError(f"git worktree add failed: {_stderr_text(added)}")
-        _git_apply_bytes(temp_dir, data, cleanup=cleanup_branch)
+        _git_apply_bytes(
+            temp_dir,
+            data,
+            inspected_paths=inspected_paths,
+            cleanup=cleanup_branch,
+        )
         staged = _run_git(["add", "-A"], cwd=temp_dir)
         if staged.returncode != 0:
             raise ApplyError(f"git add failed: {_stderr_text(staged)}")

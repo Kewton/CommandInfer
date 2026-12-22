@@ -1291,5 +1291,169 @@ def test_concurrent_double_apply_is_exclusive(env: ApplyEnv) -> None:
     )
 
 
+@pytest.mark.parametrize("suffix", ["\x0c", "\u2028", "\r\r"])
+def test_inspect_patch_bytes_rejects_trailing_controls_preserved_by_parser(
+    suffix: str,
+) -> None:
+    patch = (
+        f"diff --git a/x b/evil{suffix}\n--- a/x\n+++ b/evil{suffix}\n@@ -1 +1 @@\n-a\n+b\n"
+    ).encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(patch)
+    rename = (
+        f"diff --git a/x b/x\nsimilarity index 100%\nrename from x\nrename to evil{suffix}\n"
+    ).encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(rename)
+
+
+def test_inspect_patch_bytes_rejects_control_before_tab_timestamp() -> None:
+    patch = (
+        "diff --git a/x b/x\n"
+        "--- a/x\n"
+        "+++ b/evil\x0c\t2026-01-01 00:00:00 +0000\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n"
+    ).encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(patch)
+
+
+def test_inspect_patch_bytes_allowlists_extended_headers() -> None:
+    allowed = (
+        "diff --git a/old.txt b/new.txt\n"
+        "similarity index 100%\n"
+        "rename old old.txt\n"
+        "rename new new.txt\n"
+    ).encode("utf-8")
+    inspected = inspect_patch_bytes(allowed)
+    assert set(inspected.paths) == {"old.txt", "new.txt"}
+
+    mode_change = (
+        "diff --git a/x b/x\n"
+        "old mode 100644\n"
+        "new mode 100755\n"
+        "dissimilarity index 12%\n"
+        "index 1111111..2222222 100755\n"
+        "--- a/x\n"
+        "+++ b/x\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n"
+    ).encode("utf-8")
+    assert "x" in set(inspect_patch_bytes(mode_change).paths)
+
+    for bad in (
+        "diff --git a/old.txt b/new.txt\n"
+        "similarity index 100%\n"
+        "rename old old.txt\n"
+        "rename new ../evil.txt\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n",
+        "diff --git a/old.txt b/new.txt\n"
+        "similarity index 100%\n"
+        "rename old ../evil.txt\n"
+        "rename new new.txt\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n",
+        "diff --git a/x b/x\nunknown header value\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+        "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\nsimilarity index 100%\n",
+    ):
+        with pytest.raises(PatchInspectionError):
+            inspect_patch_bytes(bad.encode("utf-8"))
+
+
+def test_inspect_patch_bytes_resolves_b_segment_paths_and_header_consistency() -> None:
+    malicious = (
+        'diff --git a/dir b/.GIT "b/dir b/.GIT"\n'
+        "--- a/dir\n"
+        '+++ b/.GIT "b/dir b/.GIT"\n'
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n"
+    ).encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(malicious)
+
+    valid = (
+        'diff --git a/dir b/README.md "b/caf\\303\\251.md"\n'
+        "--- a/dir b/README.md\n"
+        '+++ "b/caf\\303\\251.md"\n'
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n"
+    ).encode("utf-8")
+    inspected = inspect_patch_bytes(valid)
+    assert set(inspected.paths) == {"dir b/README.md", "café.md"}
+
+    ambiguous = ("diff --git a/old.txt b/new.txt\n@@ -1 +1 @@\n-a\n+b\n").encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(ambiguous)
+
+    inconsistent_headers = ("diff --git a/x b/x\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n").encode(
+        "utf-8"
+    )
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(inconsistent_headers)
+
+    inconsistent_rename = (
+        "diff --git a/old.txt b/new.txt\n"
+        "similarity index 100%\n"
+        "rename from old.txt\n"
+        "rename to other.txt\n"
+    ).encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(inconsistent_rename)
+
+    real_git_rename = (
+        "diff --git a/README.md b/dir b/README.md\n"
+        "similarity index 100%\n"
+        "rename from README.md\n"
+        "rename to dir b/README.md\n"
+    ).encode("utf-8")
+    real_checked = inspect_patch_bytes(real_git_rename)
+    assert set(real_checked.paths) == {"README.md", "dir b/README.md"}
+
+
+def test_apply_prepared_patch_verifies_git_numstat_paths(
+    env: ApplyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch = modify_readme_patch()
+    real_inspect = apply_module.inspect_patch_bytes
+    inspected = real_inspect(patch)
+
+    def bypassed_inspect(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Any:
+        genuine = real_inspect(data, max_bytes=max_bytes)
+        return apply_module.InspectedPatch(
+            data=genuine.data,
+            sha256=genuine.sha256,
+            size=genuine.size,
+            paths=("unrelated.txt",),
+        )
+
+    monkeypatch.setattr(apply_module, "inspect_patch_bytes", bypassed_inspect)
+    with pytest.raises(PatchInspectionError):
+        apply_prepared_patch(
+            inspected,
+            repo_path=env.repo,
+            base_sha=env.base_sha,
+            in_place=True,
+        )
+    assert (env.repo / "README.md").read_text(encoding="utf-8") == "hello\n"
+    target = env.tmp_path / "bypass-worktree"
+    with pytest.raises(PatchInspectionError):
+        apply_prepared_patch(
+            inspected,
+            repo_path=env.repo,
+            base_sha=env.base_sha,
+            worktree=target,
+        )
+    assert not target.exists()
+    assert (env.repo / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
 def test_patch_inspection_constant_size() -> None:
     assert MAX_PATCH_BYTES == 10 * 1024 * 1024
