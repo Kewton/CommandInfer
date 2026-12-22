@@ -222,6 +222,7 @@ def test_wheel_contents(wheel_path: Path) -> None:
         "commandinfer/vllm_proxy.py",
         "commandinfer/download_models.py",
         "commandinfer/providers/base.py",
+        "commandinfer/providers/command.py",
         "commandinfer/providers/endpoint.py",
         "commandinfer/providers/contract.py",
         "commandinfer/providers/registry.py",

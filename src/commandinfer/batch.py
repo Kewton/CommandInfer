@@ -510,6 +510,13 @@ def compute_effective_max_runtime(
     capabilities = getattr(rate_source, "capabilities", None)
     if capabilities is not None and getattr(capabilities, "billing", True) is False:
         return max_runtime
+    if getattr(rate_source, "provider_kind", None) == "command":
+        definition = getattr(rate_source, "definition", None)
+        if definition is not None and getattr(definition, "hourly_cost_usd", None) is None:
+            raise BatchConfigError(
+                f"Command provider '{definition.name}' does not set hourly_cost_usd; "
+                "cannot enforce --max-budget-usd MAX_RUNTIME_SECONDS cap."
+            )
     hourly_rate_fn = getattr(rate_source, "hourly_rate", None)
     if not callable(hourly_rate_fn):
         provider_label = getattr(rate_source, "__name__", type(rate_source).__name__)
@@ -1241,7 +1248,8 @@ def run_batch_pool(
                 or effective_base_env.get("OPENAI_BASE_URL")
                 or ""
             )
-            if provider and provider.strip().lower() == "endpoint":
+            normalized_provider = (provider or "").strip().lower()
+            if normalized_provider == "endpoint" or normalized_provider.startswith("command:"):
                 upstream_api_key = effective_base_env.get("COMMANDINFER_API_KEY") or ""
             else:
                 upstream_api_key = (

@@ -61,13 +61,14 @@ CommandInfer/
 │   └── workflows/
 │       └── build-runtime.yml           # GHCR 向け linux/amd64 ランタイムイメージ自動ビルド・公開
 ├── src/commandinfer/                   # 配布パッケージ本体（`uv build` で wheel / sdist を作成）
-│   ├── cli.py                          # CLI エントリポイント（up / exec / batch / status / down / bench / config）
+│   ├── cli.py                          # CLI エントリポイント（up / exec / batch / status / down / bench / config / provider）
 │   ├── config.py                       # 設定 YAML の正規化・探索・単価表・秘密情報の伏字
 │   ├── batch.py                        # ワーカープール並列バッチランナー（Docker 並列制御・自動掃除付き）
 │   ├── vllm_proxy.py                   # 隔離用リバースプロキシ（標準ライブラリのみ・コンテナへ単体でマウント）
 │   ├── download_models.py              # Network Volume へのモデル事前ダウンロード（python -m commandinfer.download_models）
 │   ├── providers/                      # クラウド別ライフサイクル制御（ComputeProvider 実装）
 │   │   ├── base.py                     # ComputeProvider 共通インターフェース・YAML 設定ローダ・vLLM 引数ビルダー
+│   │   ├── command.py                  # YAML 定義の `command` 実行環境（起動・状態確認・停止を外部コマンドに委譲）
 │   │   ├── registry.py                 # プロバイダ登録・名前解決（--provider の選択先）
 │   │   └── runpod.py                   # RunPod GraphQL API 実装（デッドマンズスイッチ付き）
 │   ├── benchmarks/
@@ -95,7 +96,8 @@ CommandInfer/
 │   ├── commandagent-integration.md     # CommandAgent 連携ガイド
 │   └── swebench-evaluation.md          # SWE-bench 評価ガイド（Host vs Docker コンテナ実行モード）
 ├── examples/
-│   └── commandagent/config.toml        # CommandAgent 用 preset テンプレート
+│   ├── commandagent/config.toml        # CommandAgent 用 preset テンプレート
+│   └── providers/                      # YAML `command` プロバイダの雛形（example-cloud.yaml / .sh / README.md）
 ├── scripts/                            # 評価・開発用スクリプト（配布物には含めない）
 │   ├── swebench_eval.py                # SWE-bench 評価パイプライン CLI（prepare / pull / score / compare / analyze / cleanup）
 │   ├── swebench_analyze.py             # 反復 Run の分析（analyze: タスク別 k/N・対応比較・停止要因・隔離監査）
@@ -154,7 +156,7 @@ export HF_TOKEN="your-huggingface-token"          # 任意: gated モデル利�
 ```text
 ~/.config/commandinfer/          # または $COMMANDINFER_CONFIG_DIR
 ├── configs/                     # モデル設定 YAML（同名なら同梱設定より優先）
-├── providers/                   # 実行環境向け設定（拡張用）
+├── providers/                   # command プロバイダ定義 (<name>.yaml)
 └── rates.yaml                   # GPU 単価表の上書き
 ```
 
@@ -239,8 +241,9 @@ python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8 --dry-run
 | `commandinfer down` | 指定した Pod（1 台のみ追跡中なら ID 省略可、または `--all` で全件）を永久 Terminate（Stop しない）して状態から削除 |
 | `commandinfer bench` | `commandinfer.benchmarks.eval_throughput`（`src/commandinfer/benchmarks/eval_throughput.py`）による高並列スループット・APC ヒット率・コストベンチマークを実行 |
 | `commandinfer config` | `config list` でモデル設定の読み込み元と上書き有無を表示、`config show <name>` で読み込み元と正規化後の内容（秘密情報は伏字）を表示 |
+| `commandinfer provider check <name> [--dry-run]` | `providers/<name>.yaml` の `command` プロバイダ定義を検査（誤りは終了コード 2）。`--dry-run` は差し込み後のコマンドを表示し、実行・通信はしない（`env` の値と秘密らしい引数は伏字） |
 
-実行環境はプロバイダ登録制（`src/commandinfer/providers/registry.py`）で、既定は `runpod` です。`up`・`exec`・`batch`・`status`・`down` は `--provider <name>` で実行環境を選択でき、`bench` は `eval_throughput.py` 側で同じく `--provider` を受け付けます（未知の名前は候補一覧つきで終了コード 2）。状態ファイルには各レコードの `provider` を保存し、`status` / `down` はレコードごとにそのプロバイダで処理します（`provider` を持たない旧形式のレコードは `runpod` として扱います）。
+実行環境はプロバイダ登録制（`src/commandinfer/providers/registry.py`）で、既定は `runpod` です。`up`・`exec`・`batch`・`status`・`down` は `--provider <name>` で実行環境を選択でき、`bench` は `eval_throughput.py` 側で同じく `--provider` を受け付けます（未知の名前は候補一覧つきで終了コード 2）。利用者の `providers/<name>.yaml` に書いた `command` プロバイダも `--provider <name>` で選べます（同名の組み込みプロバイダがある場合は組み込みが優先され、定義側は `--provider command:<name>` で指定します）。状態ファイルには各レコードの `provider` を保存し、`status` / `down` はレコードごとにそのプロバイダで処理します（`provider` を持たない旧形式のレコードは `runpod` として扱います）。`exec` / `batch` の実行中レコードにはコマンド名とプロセス番号を残し、そのプロセスが生きている間は ID 省略の `--reuse`・`down` と `down --all` の対象から外して対象外 ID を表示します（ID を明示した `down` は停止し、`status` は使用中と表示します）。
 
 ### CLI ワンショット実行（`commandinfer exec`・推奨）
 
@@ -370,6 +373,37 @@ commandinfer bench --provider endpoint \
 - `--concurrency` 未指定時の既定並列数は `endpoint` が 4、`runpod` が 16 です（実行環境の既定を超える指定には警告が出ます）。`--endpoint-api-key-env` と `--context-length` 以外のサーバー起動専用引数（`--vllm-api-key`・`--max-model-len`・`--max-num-seqs`・`--gpu`・`--idle-timeout`）は `endpoint` では終了コード 2 で拒否します。`--max-runtime` は既定値のため明示を見分けられず、`endpoint` では効きません。
 - `batch` の `summary.json` と `exec` の標準エラー出力には `provider`・エンドポイント URL（鍵・userinfo なし）・`served_model_name` が残ります。`--max-budget-usd` を指定すると、接続先の外部請求は制御せず費用を `$0` として記録する旨の警告が出ます。連続失敗での停止（`--max-consecutive-errors`）は通常どおり効きます。
 - `--isolate-network` では、接続先ホストが上記ローカル許可先に完全一致するときだけ上流ローカル HTTP 許可（`--allow-local-upstream` 相当）を自動で有効にし、上流は `--endpoint-url` のホストとポートに限定します。`169.254.169.254`・`192.168.1.10` などのプライベート IP や `127.0.0.1.evil.com` では自動有効化しません。
+
+## YAML 定義の実行環境（`command` プロバイダ）
+
+RunPod 以外のクラウドでも、起動・状態確認・停止のコマンドを `~/.config/commandinfer/providers/<name>.yaml` に書くだけで `up`・`exec`・`batch`・`status`・`down`・`bench --provision` の実行環境として使えます。待機・費用計算・予算上限・必ず停止すること・状態ファイルへの記録は CommandInfer が引き受けます。
+
+```bash
+# 定義を検査（誤りは終了コード 2）と差し込み後のコマンド表示（実行しない）
+commandinfer provider check my-cloud --dry-run
+commandinfer provider check my-cloud
+
+export MY_CLOUD_TOKEN="..."        # 定義の secret_env
+export MY_INFER_API_KEY="..."      # 定義の api_key_env で承認した推論用キー
+
+commandinfer up --provider my-cloud --config qwen3.8-27b
+commandinfer exec --provider my-cloud -- <command> [args...]
+commandinfer batch --provider my-cloud --tasks tasks.jsonl --output-dir ./batch_out
+commandinfer status
+commandinfer down --all
+```
+
+雛形と定義リファレンスは [examples/providers/README.md](examples/providers/README.md) にあります。
+
+- 定義名は `^[a-z0-9][a-z0-9_-]{0,63}$` の安全な識別子のみ許可し、`/`・`\`・`..`・NUL を含む名前は終了コード 2 で拒否します。拡張子は `.yaml` だけです。`kind` は省略時 `command`、それ以外の値・未知のキー・必須コマンドの欠け・許可されていない差し込み値・不正な `hourly_cost_usd` は実行前に終了コード 2 になります。
+- `provision`・`status`・`terminate` は argv 配列（`shell=False`、新しいプロセスグループ、標準入力は閉じる）。差し込みは既知の `{name}` を明示的に置換するだけで、`str.format()` は使いません（`provision`: `{gpu_type}`・`{model_id}`・`{served_model_name}`・`{max_runtime_seconds}`・`{vllm_args_json}`、`status`/`terminate`: `{instance_id}`）。`{{name}}` は既知の名前のときだけリテラル `{name}` になり、JSON や `jq` の `{...}` などそれ以外の波かっこは変更しません。差し込んだ値の中は再置換しません。
+- `provision` は標準出力の**最後の非空行**が JSON `{"instance_id", "endpoint_url", "hourly_cost_usd"?, "api_key_env"?}`、`status` は `{"status": "running" | "terminated" | ...}` を返します。生の標準出力・標準エラーや鍵の実値は表示・状態ファイル・dry-run・失敗出力に出しません。`timeout_seconds` は既定 `provision=600` / `status=60` / `terminate=120` 秒で、時間切れ・出力上限超過ではプロセスグループごと止めます。
+- `provision` の正当な `instance_id`（空・制御文字・先頭 `-` は拒否）を取得した時点で回収責任を引き受け、`endpoint_url`（`endpoint` と同じ URL 規則: 平文 HTTP はローカル 4 ホストのみ、リモートは HTTPS）・単価・鍵の検証、記録フック、保存、準備待ちのどこで失敗しても停止確認へ進みます。ID 不明（応答喪失・中断 2 回など）のときは成功とせず、定義名と手動照合の案内を出し、起動コマンドを自動再送しません。`provision` 中の最初の Ctrl+C はスクリプトを殺さず残りの制限時間まで ID を待って停止確認し、2 回目で強制停止して ID 不明として扱います。
+- `terminate` の後に必ず `status` を呼び、`terminated` / `not_found` だけを確認済みとします。`terminate` が非ゼロ終了しても直後の `status` が確認済みなら成功です。確認できるまで最大 3 回やり直し（待機間隔は既定数秒、テストから注入可能）、確認できなければインスタンス ID・定義名・手動削除手順を含むエラーを表示して終了コード 1 になり、状態ファイルにレコードを残します。
+- 状態ファイルは同一ディレクトリの一時ファイルから `0600` で原子的に置き換え、別のロックファイルに `fcntl.flock` をかけます（待つのは最長 30 秒、ロック中に外部コマンドや通信は行いません）。壊れた状態ファイルは空とみなして上書きしません。記録を消して空になったらファイルも消します。状態ファイルに書けないことを起動前に確認し、`command` プロバイダは起動せず終了コード 2、RunPod の `exec` / `batch` は警告して継続、`up` は従来どおり失敗して停止します。`down` は全種類で、成功した ID を 1 件ごとに状態から消し、一部が失敗しても残りを続けて失敗分を残し終了コード 1 にします。
+- 単価は定義の `hourly_cost_usd` だけから読み、`rates.yaml` は使いません（同じ名前の節があれば使われない旨を警告します）。未指定は「課金あり・単価不明」、明示した `0` だけが無償です。単価不明で `--max-budget-usd` を指定すると起動前に終了コード 2、予算指定がなければ警告して起動し `provision` が返した単価があれば使います。応答の単価が定義より高い、または課金の有無が変わる場合はジョブを送らず停止確認して失敗します（定義より低ければ費用見積もりは定義の単価のまま）。
+- `secret_env` と定義の `api_key_env`（文字列または配列）で承認した推論用キーを、子プロセスとコンテナから常に除去します。`providers/` にある全定義の同じ変数も対象で、壊れた定義があれば名前を警告します。`provision` の応答が承認していない `api_key_env` を返したら停止確認して失敗とし、定義に 1 つだけあり応答になければそれを使います。指定した環境変数が未設定・空なら明確なエラーで失敗し、鍵の値は出力しません。`--vllm-api-key` は `command` プロバイダでは終了コード 2 で拒否します。制御コマンドには自定義の `secret_env` と `env` だけを渡し、`RUNPOD_API_KEY`・`HF_TOKEN` や他定義の秘密変数は渡しません。`up` の表示・状態ファイルには鍵の実値を残さず、参照名 `api_key_env` だけを記録して再利用時は環境変数から再解決します。
+- 時間上限と無操作の停止は RunPod と同じく手元のタイマーでも行いますが、手元のプロセスが強制終了されると止まりません。`{max_runtime_seconds}` を起動スクリプトへ渡し、クラウド側の自動停止も設定してください。鍵がない隔離実行（`batch --isolate-network`）では親環境の `OPENAI_API_KEY` を代わりに使いません（`command` プロバイダのみ、RunPod は従来どおり）。
 
 ### ローカル運用上の注意点
 

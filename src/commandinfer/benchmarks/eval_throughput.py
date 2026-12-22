@@ -43,7 +43,6 @@ from commandinfer.providers.base import (
 from commandinfer.providers.registry import (
     DEFAULT_PROVIDER_NAME,
     UnknownProviderError,
-    get_provider_class,
 )
 
 # Repeating reference paragraph (~50 tokens per repetition for Qwen/BPE tokenizers)
@@ -501,8 +500,9 @@ def parse_sweep_levels(sweep_str: str) -> list[int]:
 
 
 def _resolve_provider(provider_name: str) -> tuple[str, Any]:
-    key = provider_name.strip()
-    return key, get_provider_class(key)
+    from commandinfer.providers.registry import resolve_provider
+
+    return resolve_provider(provider_name)
 
 
 def _scan_provider_argument(argv: Sequence[str]) -> tuple[str | None, str | None]:
@@ -646,6 +646,9 @@ def build_parser(
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    from commandinfer.providers.registry import reset_definition_warnings
+
+    reset_definition_warnings()
     explicit_provider, provider_error = _scan_provider_argument(argv_list)
     if provider_error is not None:
         print(f"[bench] ERROR: {provider_error}", file=sys.stderr)
@@ -655,7 +658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     try:
         provider_key, provider_cls = _resolve_provider(requested_provider)
-    except UnknownProviderError as exc:
+    except (UnknownProviderError, ValueError) as exc:
         print(f"[bench] ERROR: {exc}", file=sys.stderr)
         return 2
 
@@ -670,14 +673,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         resolved_provider = provider_key
     else:
-        resolved_provider = args.provider.strip()
-        if resolved_provider != provider_key:
+        raw_provider = args.provider.strip()
+        try:
+            parsed_key, _parsed_cls = _resolve_provider(raw_provider)
+        except (UnknownProviderError, ValueError):
             print(
                 f"[bench] ERROR: --provider {args.provider!r} does not match "
                 f"the pre-resolved provider {provider_key!r}.",
                 file=sys.stderr,
             )
             return 2
+        if parsed_key != provider_key:
+            print(
+                f"[bench] ERROR: --provider {args.provider!r} does not match "
+                f"the pre-resolved provider {provider_key!r}.",
+                file=sys.stderr,
+            )
+            return 2
+        resolved_provider = provider_key
     args.provider = resolved_provider
 
     validator = getattr(provider_cls, "validate_cli_args", None)
@@ -729,7 +742,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         capabilities = getattr(provider_cls, "capabilities", None)
         billing = not (capabilities is not None and getattr(capabilities, "billing", True) is False)
         hourly_rate_fn = getattr(provider_cls, "hourly_rate", None)
-        if billing and callable(hourly_rate_fn) and has_custom_hourly_rate(provider_cls):
+        is_command_provider = getattr(provider_cls, "provider_kind", None) == "command"
+        if (
+            not is_command_provider
+            and billing
+            and callable(hourly_rate_fn)
+            and has_custom_hourly_rate(provider_cls)
+        ):
             for candidate in candidates:
                 try:
                     rate = float(hourly_rate_fn(candidate, cloud_type="SECURE"))
@@ -854,29 +873,47 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("[bench] ERROR: Provider cannot be instantiated.", file=sys.stderr)
             return 2
         t_boot = time.monotonic()
-        with provider.managed_instance(
-            gpu_type=gpu_type,
-            model_config=config_ref,
-            volume_id=getattr(args, "volume_id", None),
-            timeout=timeout,
-        ) as instance:
-            cold_start_s = time.monotonic() - t_boot
-            rate_known = (
-                bool(instance.metadata.get("hourly_rate_known", True))
-                if isinstance(instance.metadata, Mapping)
-                else True
-            )
-            provision_hourly_rate = (
-                (instance.hourly_cost_usd or args.hourly_rate) if rate_known else None
-            )
-            reports = asyncio.run(
-                _execute(
-                    base_url=instance.openai_base_url,
-                    api_key=instance.api_key,
-                    hourly_rate=provision_hourly_rate,
-                    cold_start_s=cold_start_s,
+        try:
+            with provider.managed_instance(
+                gpu_type=gpu_type,
+                model_config=config_ref,
+                volume_id=getattr(args, "volume_id", None),
+                timeout=timeout,
+            ) as instance:
+                cold_start_s = time.monotonic() - t_boot
+                rate_known = (
+                    bool(instance.metadata.get("hourly_rate_known", True))
+                    if isinstance(instance.metadata, Mapping)
+                    else True
                 )
-            )
+                provision_hourly_rate = float(instance.hourly_cost_usd) if rate_known else None
+                command_http_options: dict[str, Any] = {}
+                if is_command_provider:
+                    from commandinfer.providers.endpoint import endpoint_allows_local_upstream
+
+                    local_upstream = endpoint_allows_local_upstream(instance.openai_base_url)
+                    command_http_options = {
+                        "trust_env": not local_upstream,
+                        "follow_redirects": False,
+                    }
+                reports = asyncio.run(
+                    _execute(
+                        base_url=instance.openai_base_url,
+                        api_key=instance.api_key,
+                        hourly_rate=provision_hourly_rate,
+                        cold_start_s=cold_start_s,
+                        http_options=command_http_options or None,
+                    )
+                )
+        except ProviderError as exc:
+            if is_command_provider:
+                print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                return 1
+            raise
+        except KeyboardInterrupt:
+            if is_command_provider:
+                return 130
+            raise
     else:
         if not args.base_url:
             parser.error("Provide --base-url or pass --provision.")
