@@ -1295,29 +1295,69 @@ def test_concurrent_double_apply_is_exclusive(env: ApplyEnv) -> None:
 def test_inspect_patch_bytes_rejects_trailing_controls_preserved_by_parser(
     suffix: str,
 ) -> None:
-    patch = (
-        f"diff --git a/x b/evil{suffix}\n--- a/x\n+++ b/evil{suffix}\n@@ -1 +1 @@\n-a\n+b\n"
+    diff_git_control = (
+        f"diff --git a/x b/evil{suffix}\n--- a/x\n+++ b/evil\n@@ -1 +1 @@\n-a\n+b\n"
     ).encode("utf-8")
     with pytest.raises(PatchInspectionError):
-        inspect_patch_bytes(patch)
-    rename = (
-        f"diff --git a/x b/x\nsimilarity index 100%\nrename from x\nrename to evil{suffix}\n"
+        inspect_patch_bytes(diff_git_control)
+    header_control = (
+        f"diff --git a/x b/x\n--- a/x\n+++ b/x{suffix}\n@@ -1 +1 @@\n-a\n+b\n"
     ).encode("utf-8")
     with pytest.raises(PatchInspectionError):
-        inspect_patch_bytes(rename)
+        inspect_patch_bytes(header_control)
+    rename_control = (
+        f"diff --git a/x b/evil\nsimilarity index 100%\nrename from x\nrename to evil{suffix}\n"
+    ).encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(rename_control)
 
 
-def test_inspect_patch_bytes_rejects_control_before_tab_timestamp() -> None:
+@pytest.mark.parametrize("suffix", ["\x0c", "\u2028", "\r\r"])
+def test_inspect_patch_bytes_rejects_control_before_tab_timestamp(suffix: str) -> None:
     patch = (
         "diff --git a/x b/x\n"
         "--- a/x\n"
-        "+++ b/evil\x0c\t2026-01-01 00:00:00 +0000\n"
+        f"+++ b/x{suffix}\t2026-01-01 00:00:00 +0000\n"
         "@@ -1 +1 @@\n"
         "-a\n"
         "+b\n"
     ).encode("utf-8")
     with pytest.raises(PatchInspectionError):
         inspect_patch_bytes(patch)
+
+
+def test_inspect_patch_bytes_accepts_plain_unified_multifile_diff() -> None:
+    patch = (
+        "--- a/one\n"
+        "+++ b/one\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+        "--- a/two\n"
+        "+++ b/two\n"
+        "@@ -1 +1 @@\n"
+        "-alpha\n"
+        "+beta\n"
+    ).encode("utf-8")
+    inspected = inspect_patch_bytes(patch)
+    assert set(inspected.paths) == {"one", "two"}
+
+
+def test_inspect_patch_bytes_treats_hunk_body_dash_line_as_content() -> None:
+    patch = (
+        "--- a/one\n"
+        "+++ b/one\n"
+        "@@ -1 +1 @@\n"
+        "--- hunk content\n"
+        "+++ hunk content\n"
+        "--- a/two\n"
+        "+++ b/two\n"
+        "@@ -1 +1 @@\n"
+        "-alpha\n"
+        "+beta\n"
+    ).encode("utf-8")
+    inspected = inspect_patch_bytes(patch)
+    assert set(inspected.paths) == {"one", "two"}
 
 
 def test_inspect_patch_bytes_allowlists_extended_headers() -> None:

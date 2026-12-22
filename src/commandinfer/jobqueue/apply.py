@@ -511,8 +511,11 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
             continue
         if line.startswith("--- "):
             if section_active and seen_hunk:
-                raise PatchInspectionError("unexpected header after hunk")
-            if not section_active:
+                if diff_candidates is not None:
+                    raise PatchInspectionError("unexpected header after hunk")
+                finalize_section()
+                start_section(None)
+            elif not section_active:
                 start_section(None)
             path = _parse_header_token(line[4:], preferred_prefix="a")
             saw_file_header = True
