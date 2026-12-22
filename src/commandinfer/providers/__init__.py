@@ -14,6 +14,7 @@ from commandinfer.providers.base import (
     build_vllm_args,
     load_model_config,
 )
+from commandinfer.providers.command import CommandProvider
 from commandinfer.providers.registry import (
     DEFAULT_PROVIDER,
     UnknownProviderError,
@@ -26,6 +27,7 @@ from commandinfer.providers.endpoint import EndpointProvider
 
 __all__ = [
     "AuthenticationError",
+    "CommandProvider",
     "ComputeProvider",
     "DEFAULT_PROVIDER",
     "EndpointProvider",
