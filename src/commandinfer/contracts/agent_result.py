@@ -669,7 +669,9 @@ def _optional_str_field(data: Mapping[str, Any], key: str) -> str | None:
 
 __all__ = [
     "MAX_NOTES",
+    "MAX_NOTES_BYTES",
     "MAX_RESULT_BYTES",
+    "MAX_STOP_REASON_BYTES",
     "MAX_SUMMARY_BYTES",
     "NORMAL_STOP_CLASSES",
     "RESULT_SCHEMA_VERSION",

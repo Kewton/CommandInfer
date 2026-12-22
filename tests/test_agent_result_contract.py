@@ -36,6 +36,8 @@ from commandinfer.contracts.agent_result import (
     parse_result_json,
 )
 
+DESIGN_DOC = Path(__file__).resolve().parent.parent / "docs" / "design-zero-trust-queue.md"
+
 
 def make_result(stop_reason: str | None = "completed", **overrides: object):
     values: dict[str, object] = {
@@ -262,6 +264,27 @@ def test_parse_result_json_rejects_excessive_nesting() -> None:
         parse_result_json(text)
 
 
+def test_parse_result_json_rejects_depth_above_the_check_limit() -> None:
+    depth = 70
+    text = (
+        '{"schema_version": "1.0", "trusted": {"security_violations": '
+        + "[" * depth
+        + "]" * depth
+        + "}}"
+    )
+    with pytest.raises(ResultContractError, match="nested too deeply"):
+        parse_result_json(text)
+
+
+def test_to_json_rejects_nan_and_infinity() -> None:
+    for value in (float("nan"), float("inf"), float("-inf")):
+        measured = MeasuredOutcome(exit_code=0, patch_extracted=True, patch_bytes=1)
+        object.__setattr__(measured, "exit_code", value)
+        result = AgentResult(RESULT_SCHEMA_VERSION, "completed", "completed", "", (), measured)
+        with pytest.raises(ResultContractError, match="cannot be serialized"):
+            result.to_json()
+
+
 def test_to_json_rejects_non_utf8_text() -> None:
     result = AgentResult(
         schema_version=RESULT_SCHEMA_VERSION,
@@ -315,8 +338,10 @@ def test_parse_result_json_wraps_json_value_errors() -> None:
 
 def test_parse_result_json_does_not_double_wrap_result_errors() -> None:
     text = make_result().to_json().replace('"exit_code": 0', '"exit_code": NaN')
-    with pytest.raises(ResultContractError, match="may not contain NaN"):
+    with pytest.raises(ResultContractError) as excinfo:
         parse_result_json(text)
+    assert str(excinfo.value) == "result.json may not contain NaN"
+    assert excinfo.value.__cause__ is None
 
 
 def test_stop_reason_limit_applies_everywhere() -> None:
@@ -1006,3 +1031,23 @@ def test_contract_package_reexports_the_limits() -> None:
         "MAX_SUMMARY_BYTES",
     ):
         assert name in contracts.__all__
+
+
+def test_agent_result_exports_the_new_limits() -> None:
+    from commandinfer.contracts import agent_result
+
+    for name in ("MAX_NOTES_BYTES", "MAX_STOP_REASON_BYTES"):
+        assert name in agent_result.__all__
+
+
+def test_design_document_initialization_order_matches_code() -> None:
+    section = DESIGN_DOC.read_text(encoding="utf-8").split("### 3.6", 1)[1].split("## 4.", 1)[0]
+    markers = [
+        "open transaction",
+        "`busy_timeout = 5000`",
+        "`BEGIN IMMEDIATE`",
+        "`COMMIT`",
+        "enable WAL",
+    ]
+    positions = [section.index(marker) for marker in markers]
+    assert positions == sorted(positions)

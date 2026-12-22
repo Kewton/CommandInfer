@@ -246,20 +246,21 @@ The QueueStore enforces what a single row cannot:
 
 ### 3.6 Initialization and connection settings
 
-Initialization is atomic and safe under concurrency. It sets
-`busy_timeout = 5000` first, then enables WAL (retrying while another process
-holds the database) and refuses a call made inside an open transaction. It
-takes `BEGIN IMMEDIATE` and, in that one transaction, checks the database,
-creates all four tables and inserts `schema_version = 1`. A failure rolls the
-whole transaction back, so no table is left behind, and two concurrent first
-initializers serialize: the second sees the finished schema and the version.
-A database that holds another application's tables is refused, as are a
-partial schema and a version other than 1. Nothing is migrated or dropped
-automatically.
+Initialization is atomic and safe under concurrency, in this order:
 
-The other connection settings are applied outside a transaction and verified:
-`synchronous = FULL`, `foreign_keys = ON`, and the WAL setting (a `:memory:`
-database reports `memory`, which is allowed).
+1. Refuse a call made inside an open transaction.
+2. Set `busy_timeout = 5000`.
+3. Take `BEGIN IMMEDIATE` and, in that one transaction, check the database,
+   create the four tables if none exist and insert `schema_version = 1`.
+4. `COMMIT`; a failure runs `ROLLBACK`, so no table remains and no transaction
+   stays open, including on an `autocommit=True` connection.
+5. Only after accepting or creating the database, enable WAL (retrying while
+   another process holds it) and set `synchronous = FULL` and
+   `foreign_keys = ON`, each verified.
+
+Two concurrent first initializers serialize. A foreign, partial or
+wrong-version database is refused and keeps its journal mode and content;
+nothing is migrated or dropped, and `:memory:` reports `memory` for WAL.
 
 ## 4. Destination data policy (Planned)
 
