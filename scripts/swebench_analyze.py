@@ -39,6 +39,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from commandinfer.contracts.agent_result import (
+    NORMAL_STOP_CLASSES,
+    STOP_CLASSES,
+    classify_stop_reason,
+)
+
 FINISHED_STATUSES = frozenset({"ok", "failed", "timeout"})
 # Written by swebench_task_runner.py --retry-empty-patch (Issue #22).
 ATTEMPTS_FILENAME = "attempts.json"
@@ -51,20 +57,6 @@ REPEATS_NOTE = (
     "24 for 2 tasks."
 )
 
-STOP_CLASSES = (
-    "completed",
-    "budget",
-    "wall_clock",
-    "guard",
-    "offline",
-    "hidden_path",
-    "policy_blocked",
-    "stream",
-    "other",
-    "no_stop_event",
-    "no_events",
-)
-NORMAL_STOP_CLASSES = frozenset({"completed", "budget"})
 FAILURE_SPLIT_KEYS = (
     "empty",
     "breaks_pass_to_pass",
@@ -389,29 +381,6 @@ def classify_net_command(cmd: str) -> str | None:
 # ---------------------------------------------------------------------------
 # Loading one run
 # ---------------------------------------------------------------------------
-
-
-def classify_stop_reason(reason: str | None) -> str:
-    if reason is None:
-        return "no_stop_event"
-    r = str(reason).strip().lower()
-    if not r:
-        return "no_stop_event"
-    if r.startswith("completed"):
-        return "completed"
-    if r.startswith("budget_exhausted") or "max_iterations" in r or "iteration budget" in r:
-        return "budget"
-    if "wall_clock" in r:
-        return "wall_clock"
-    if "offline" in r:
-        return "offline"
-    if r.startswith("workspace_policy_blocked"):
-        return "hidden_path" if "hidden" in r else "policy_blocked"
-    if "stream" in r:
-        return "stream"
-    if any(k in r for k in ("stagnation", "loop_progress_exhausted", "repeated")):
-        return "guard"
-    return "other"
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
