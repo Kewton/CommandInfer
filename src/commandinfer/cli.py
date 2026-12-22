@@ -18,6 +18,7 @@ import argparse
 import importlib
 import inspect
 import json
+import math
 import os
 import shlex
 import signal
@@ -28,6 +29,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -431,12 +433,34 @@ def _provider_is_user_defined(value: Any) -> bool:
     return _provider_is_command(value) or _provider_is_python(value)
 
 
+@dataclass(frozen=True)
+class _PythonApproval:
+    ref: Any
+    identity: tuple[str, int, int, int, int] | None
+
+
+def _make_python_approval(ref: Any) -> _PythonApproval:
+    from commandinfer.providers.loader import python_file_identity
+
+    return _PythonApproval(ref=ref, identity=python_file_identity(ref.path))
+
+
 class _ProviderHandle:
     """Resolved provider key and entry (class, factory, or Python reference)."""
 
-    def __init__(self, key: str, entry: Any) -> None:
+    def __init__(
+        self,
+        key: str,
+        entry: Any,
+        approval: _PythonApproval | None = None,
+        approval_raw: str | None = None,
+    ) -> None:
         self.key = key
         self.entry = entry
+        self.approval = approval
+        self.approval_raw = approval_raw
+        if self.is_python and self.approval is None:
+            self.approval = _make_python_approval(entry)
         self._loaded: Any = None
 
     @property
@@ -454,11 +478,68 @@ class _ProviderHandle:
     def load(self) -> Any:
         if self.is_python:
             if self._loaded is None:
-                from commandinfer.providers.loader import load_python_provider
+                from commandinfer.providers.base import ProviderConfigError
+                from commandinfer.providers.loader import (
+                    load_python_provider,
+                    python_file_identity,
+                )
 
-                self._loaded = load_python_provider(self.entry)
+                if self.approval is None:
+                    raise ProviderConfigError(
+                        f"Python provider {self.key!r} has no approval record."
+                    )
+                current_identity = python_file_identity(self.approval.ref.path)
+                if self.approval.identity is None or current_identity != self.approval.identity:
+                    raise ProviderConfigError(
+                        f"Python provider {self.approval.ref.record_key}: "
+                        "file changed since approval; refusing to load."
+                    )
+                self._loaded = load_python_provider(self.approval.ref)
             return self._loaded
         return self.entry
+
+
+def _verify_handle_binding(command: str, handle: _ProviderHandle) -> int | None:
+    from commandinfer.providers.loader import (
+        PythonProviderRef,
+        python_file_identity,
+    )
+
+    if not handle.is_python or handle.approval is None:
+        return None
+    approval = handle.approval
+    ref = approval.ref
+    current_identity = python_file_identity(ref.path)
+    if approval.identity is None or current_identity != approval.identity:
+        print(
+            f"[{command}] ERROR: Python provider {ref.record_key} changed after approval; "
+            "refusing to load.",
+            file=sys.stderr,
+        )
+        return 2
+    if handle.approval_raw is not None:
+        try:
+            _key, entry = _resolve_provider(handle.approval_raw)
+        except Exception as exc:
+            print(
+                f"[{command}] ERROR: Python provider {handle.approval_raw!r} could not be "
+                f"resolved after approval ({type(exc).__name__}); refusing to load.",
+                file=sys.stderr,
+            )
+            return 2
+        if (
+            not isinstance(entry, PythonProviderRef)
+            or entry.record_key != ref.record_key
+            or entry.path != ref.path
+            or entry.class_name != ref.class_name
+        ):
+            print(
+                f"[{command}] ERROR: Python provider {handle.approval_raw!r} changed after "
+                "approval; refusing to load.",
+                file=sys.stderr,
+            )
+            return 2
+    return None
 
 
 def _provider_handle(name: str) -> _ProviderHandle:
@@ -466,9 +547,27 @@ def _provider_handle(name: str) -> _ProviderHandle:
     return _ProviderHandle(key, entry)
 
 
+def _args_provider_handle(args: argparse.Namespace, fallback_name: str) -> _ProviderHandle:
+    binding = getattr(args, "provider_binding", None)
+    if isinstance(binding, _PythonApproval):
+        raw = getattr(args, "provider", None)
+        if not isinstance(raw, str):
+            raw = binding.ref.record_key
+        return _ProviderHandle(
+            binding.ref.record_key,
+            binding.ref,
+            binding,
+            approval_raw=raw,
+        )
+    return _provider_handle(fallback_name)
+
+
 def _load_handle_class(command: str, handle: _ProviderHandle) -> tuple[Any, int | None]:
     from commandinfer.providers.base import ProviderConfigError
 
+    verify_error = _verify_handle_binding(command, handle)
+    if verify_error is not None:
+        return None, verify_error
     try:
         return handle.load(), None
     except ProviderConfigError as exc:
@@ -539,7 +638,7 @@ def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
     return ordered
 
 
-def _python_validate_inference_key(instance: InstanceInfo) -> None:
+def _python_validate_inference_key_value(value: Any) -> None:
     from commandinfer.providers.base import (
         ProviderConfigError,
         PythonProviderValidationError,
@@ -547,9 +646,13 @@ def _python_validate_inference_key(instance: InstanceInfo) -> None:
     )
 
     try:
-        validate_inference_key_value(instance.api_key)
+        validate_inference_key_value(value)
     except ProviderConfigError as exc:
         raise PythonProviderValidationError(str(exc)) from None
+
+
+def _python_validate_inference_key(instance: InstanceInfo) -> None:
+    _python_validate_inference_key_value(instance.api_key)
 
 
 def _python_validate_before_start(provider: Any) -> tuple[int, str] | None:
@@ -562,18 +665,26 @@ def _python_validate_before_start(provider: Any) -> tuple[int, str] | None:
     return None
 
 
-def _python_validate_ready(
+def _python_snapshot_connection(
     provider: Any,
     instance: InstanceInfo,
 ) -> dict[str, Any]:
-    _python_validate_inference_key(instance)
     names = _python_secret_env_names_checked(provider)
-    return {
+    snapshot: dict[str, Any] = {
         "api_key": instance.api_key,
         "secret_env_names": names,
         "endpoint_url": instance.endpoint_url,
         "openai_base_url": instance.openai_base_url,
     }
+    _python_validate_inference_key_value(snapshot["api_key"])
+    return snapshot
+
+
+def _python_validate_ready(
+    provider: Any,
+    instance: InstanceInfo,
+) -> dict[str, Any]:
+    return _python_snapshot_connection(provider, instance)
 
 
 class _PythonTrace:
@@ -599,20 +710,47 @@ def _python_manual_guidance(instance_id: str, provider_key: str | None) -> str:
     )
 
 
+def _python_instance_dict(instance: Any) -> Mapping[str, Any]:
+    try:
+        data = object.__getattribute__(instance, "__dict__")
+    except BaseException:
+        return {}
+    return data if isinstance(data, Mapping) else {}
+
+
+def _python_created_at_text(value: Any) -> str:
+    if isinstance(value, datetime):
+        try:
+            return datetime.isoformat(value)
+        except Exception:
+            pass
+    if isinstance(value, str) and value:
+        return value
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _python_provisional_record(
     instance: InstanceInfo,
     provider_key: str,
     *,
     in_use_by: str | None,
 ) -> dict[str, Any]:
-    record = instance_to_record(instance)
-    record["endpoint_url"] = ""
-    record["openai_base_url"] = ""
-    record["provider"] = provider_key
-    record["api_key"] = None
-    record.pop("api_key_env", None)
-    record.pop("vllm_overrides", None)
-    record.pop(STATE_SECRET_ENV_NAMES_KEY, None)
+    data = _python_instance_dict(instance)
+    instance_id = data.get("instance_id", "")
+    gpu_type = data.get("gpu_type", "")
+    model_config = data.get("model_config", "")
+    record: dict[str, Any] = {
+        "instance_id": instance_id,
+        "endpoint_url": "",
+        "openai_base_url": "",
+        "provider": provider_key,
+        "gpu_type": gpu_type if isinstance(gpu_type, str) else "",
+        "model_config": model_config if isinstance(model_config, str) else "",
+        "hourly_cost_usd": data.get("hourly_cost_usd"),
+        "created_at": _python_created_at_text(data.get("created_at")),
+        "volume_id": data.get("volume_id"),
+        "api_key": None,
+    }
     if in_use_by:
         record["in_use_by"] = in_use_by
         record["in_use_pid"] = os.getpid()
@@ -634,28 +772,25 @@ def _unstripped_secret_env_names_from_names(names: Iterable[str]) -> tuple[str, 
 
 
 def _python_ready_record(
-    instance: InstanceInfo,
-    provider_key: str,
+    provisional: Mapping[str, Any],
     checked: Mapping[str, Any],
     *,
-    in_use_by: str | None,
+    in_use_by: str | None = None,
     vllm_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    record = instance_to_record(instance)
-    record["provider"] = provider_key
-    record["api_key"] = checked.get("api_key", instance.api_key)
-    endpoint_url = str(checked.get("endpoint_url") or instance.endpoint_url)
-    record["endpoint_url"] = endpoint_url
-    record["openai_base_url"] = str(checked.get("openai_base_url") or instance.openai_base_url)
+    record = dict(provisional)
+    record["api_key"] = checked.get("api_key")
+    record["endpoint_url"] = str(checked.get("endpoint_url") or "")
+    record["openai_base_url"] = str(checked.get("openai_base_url") or "")
     record.pop("api_key_env", None)
     if isinstance(vllm_overrides, Mapping) and vllm_overrides:
         record["vllm_overrides"] = dict(vllm_overrides)
     secret_names = checked.get("secret_env_names", ())
-    extras = _unstripped_secret_env_names_from_names(
-        secret_names if isinstance(secret_names, Iterable) else ()
-    )
-    if extras:
-        record[STATE_SECRET_ENV_NAMES_KEY] = list(extras)
+    if isinstance(secret_names, str) or not isinstance(secret_names, Iterable):
+        secret_names = ()
+    names = tuple(dict.fromkeys(name for name in secret_names if isinstance(name, str) and name))
+    if names:
+        record[STATE_SECRET_ENV_NAMES_KEY] = list(names)
     else:
         record.pop(STATE_SECRET_ENV_NAMES_KEY, None)
     if in_use_by:
@@ -727,12 +862,16 @@ def _python_lifecycle_callbacks(
 ) -> tuple[Callable[[InstanceInfo], None], Callable[[InstanceInfo], None], dict[str, Any]]:
     def on_provisioned(instance: InstanceInfo) -> None:
         trace.provider_key = provider_key
-        trace.instance_id = instance.instance_id
+        record = _python_provisional_record(instance, provider_key, in_use_by=in_use_by)
+        instance_id = record.get("instance_id")
+        if not isinstance(instance_id, str) or not instance_id:
+            instance_id = instance.instance_id
+        trace.instance_id = instance_id
         if state_file is None:
             return
-        record = _python_provisional_record(instance, provider_key, in_use_by=in_use_by)
+        context["provisional"] = record
         try:
-            _save_provisioned_record(state_file, instance.instance_id, record, provider_key)
+            _save_provisioned_record(state_file, instance_id, record, provider_key)
         except _InstanceCollisionError:
             raise
         except (KeyboardInterrupt, SystemExit):
@@ -740,22 +879,26 @@ def _python_lifecycle_callbacks(
         except Exception as exc:
             trace.record_error = exc
             raise _PythonRecordError(
-                f"Failed to record instance {instance.instance_id}: {_safe_exc_reason(exc)}"
+                f"Failed to record instance {instance_id}: {_safe_exc_reason(exc)}"
             ) from None
 
     def on_terminated(instance: InstanceInfo) -> None:
         trace.terminated_confirmed = True
         if state_file is None:
             return
+        static_id = _python_instance_dict(instance).get("instance_id")
+        instance_id = (
+            static_id if isinstance(static_id, str) and static_id else instance.instance_id
+        )
         try:
-            _remove_state_record(state_file, instance.instance_id)
+            _remove_state_record(state_file, instance_id)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
             trace.record_error = exc
             raise _PythonRecordError(
                 f"Failed to remove state record for terminated instance "
-                f"{instance.instance_id}: {_safe_exc_reason(exc)}"
+                f"{instance_id}: {_safe_exc_reason(exc)}"
             ) from None
 
     def validate_ready(instance: InstanceInfo) -> dict[str, Any]:
@@ -769,9 +912,13 @@ def _python_lifecycle_callbacks(
         context["checked"] = dict(checked)
         if state_file is None:
             return
+        provisional = context.get("provisional")
+        if not isinstance(provisional, Mapping):
+            raise _PythonRecordError(
+                f"Missing provisional record for instance {instance.instance_id}."
+            )
         record = _python_ready_record(
-            instance,
-            provider_key,
+            provisional,
             checked,
             in_use_by=in_use_by,
             vllm_overrides=vllm_overrides,
@@ -984,15 +1131,27 @@ def _print_skipped_unusable(command: str, unusable: Mapping[str, str]) -> None:
         print(f"[{command}] WARNING: {unusable[instance_id]}", file=sys.stderr)
 
 
-def _explicit_provider_info(args: argparse.Namespace) -> tuple[str | None, bool]:
+def _explicit_provider_context(
+    args: argparse.Namespace,
+) -> tuple[str | None, bool, _PythonApproval | None]:
     explicit = getattr(args, "provider_explicit", None)
     if explicit is None:
-        return None, False
+        return None, False, None
+    binding = getattr(args, "provider_binding", None)
+    if isinstance(binding, _PythonApproval) and binding.ref.record_key == explicit:
+        return explicit, True, binding
     try:
         key, entry = _resolve_provider(explicit)
     except Exception:
-        return explicit, False
-    return key, _entry_is_python(entry) or _provider_is_python(entry)
+        return explicit, False, None
+    if _entry_is_python(entry):
+        return key, True, _make_python_approval(entry)
+    return key, _provider_is_python(entry), None
+
+
+def _explicit_provider_info(args: argparse.Namespace) -> tuple[str | None, bool]:
+    key, is_python, _approval = _explicit_provider_context(args)
+    return key, is_python
 
 
 def _direct_python_hint(raw: str) -> str:
@@ -1018,7 +1177,92 @@ def _python_record_common_error(record: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _python_record_reuse_error(
+def _python_record_is_python(record: Mapping[str, Any]) -> bool:
+    from commandinfer.providers.loader import definition_name_is_python
+
+    raw = record.get("provider")
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    if _is_direct_python_name(raw):
+        return True
+    try:
+        _key, entry = _resolve_provider(raw)
+    except Exception:
+        return definition_name_is_python(raw.strip())
+    return _entry_is_python(entry)
+
+
+def _python_record_approval_decision(
+    record: Mapping[str, Any],
+    *,
+    explicit_key: str | None,
+    explicit_is_python: bool,
+    explicit_approval: _PythonApproval | None,
+) -> tuple[str | None, _PythonApproval | None, bool]:
+    from commandinfer.providers.loader import (
+        definition_name_is_python,
+        parse_python_spec,
+    )
+
+    raw = record.get("provider")
+    if not isinstance(raw, str) or not raw.strip():
+        return None, None, False
+    instance_id = str(record.get("instance_id") or "")
+    if _is_direct_python_name(raw):
+        hint = _direct_python_hint(raw)
+        if explicit_key is None or not explicit_is_python or raw != explicit_key:
+            return (
+                f"Tracked instance '{instance_id}' uses direct Python provider {raw!r}, which is "
+                "not approved for loading from the state file. Pass the normalized path and "
+                f"class explicitly with --provider {shlex.quote(hint)}.",
+                None,
+                True,
+            )
+        if explicit_approval is not None and explicit_approval.ref.record_key == raw:
+            return None, explicit_approval, True
+        try:
+            ref = parse_python_spec(raw)
+        except Exception:
+            return (
+                f"Tracked instance '{instance_id}' uses direct Python provider {raw!r}, which "
+                f"could not be resolved. Pass the normalized path and class explicitly with "
+                f"--provider {shlex.quote(hint)}.",
+                None,
+                True,
+            )
+        if ref is None:
+            return (
+                f"Tracked instance '{instance_id}' uses direct Python provider {raw!r}, which "
+                f"could not be resolved. Pass the normalized path and class explicitly with "
+                f"--provider {shlex.quote(hint)}.",
+                None,
+                True,
+            )
+        return None, _make_python_approval(ref), True
+    try:
+        _resolved_key, entry = _resolve_provider(raw)
+    except Exception:
+        if definition_name_is_python(raw.strip()):
+            return (
+                f"Tracked instance '{instance_id}' uses Python provider {raw!r}, which could "
+                "not be resolved. Restore the provider definition or pass the normalized path "
+                f"and class explicitly with --provider {shlex.quote(raw)}.",
+                None,
+                True,
+            )
+        return None, None, False
+    if _entry_is_python(entry):
+        if (
+            explicit_approval is not None
+            and explicit_key == raw
+            and explicit_approval.ref.record_key == raw
+        ):
+            return None, explicit_approval, True
+        return None, _make_python_approval(entry), True
+    return None, None, False
+
+
+def _python_record_selected_error(
     record: Mapping[str, Any],
     *,
     explicit_key: str | None,
@@ -1032,13 +1276,6 @@ def _python_record_reuse_error(
         return None
     instance_id = str(record.get("instance_id") or "")
     if _is_direct_python_name(raw):
-        hint = _direct_python_hint(raw)
-        if explicit_key is None or not explicit_is_python or raw != explicit_key:
-            return (
-                f"Tracked instance '{instance_id}' uses direct Python provider {raw!r}, which is "
-                "not approved for loading from the state file. Pass the normalized path and "
-                f"class explicitly with --provider {shlex.quote(hint)}."
-            )
         return _python_record_common_error(record) if reject_api_key_env else None
     resolved_key = raw.strip()
     entry: Any = None
@@ -1055,11 +1292,10 @@ def _python_record_reuse_error(
             )
         return _python_record_common_error(record) if reject_api_key_env else None
     if resolution_failed and definition_name_is_python(raw.strip()):
-        hint = raw
         return (
             f"Tracked instance '{instance_id}' uses Python provider {raw!r}, which could not "
             "be resolved. Restore the provider definition or pass the normalized path and "
-            f"class explicitly with --provider {shlex.quote(hint)}."
+            f"class explicitly with --provider {shlex.quote(raw)}."
         )
     if explicit_is_python:
         if resolved_key == "endpoint" or raw.strip() == "endpoint":
@@ -1074,24 +1310,68 @@ def _python_record_reuse_error(
     return None
 
 
-def _reuse_python_validator(
-    args: argparse.Namespace,
-) -> Callable[[Mapping[str, Any]], str | None]:
-    explicit_key, explicit_is_python = _explicit_provider_info(args)
+def _python_record_reuse_error(
+    record: Mapping[str, Any],
+    *,
+    explicit_key: str | None,
+    explicit_is_python: bool,
+    reject_api_key_env: bool = True,
+) -> str | None:
+    error, _approval, is_python_record = _python_record_approval_decision(
+        record,
+        explicit_key=explicit_key,
+        explicit_is_python=explicit_is_python,
+        explicit_approval=None,
+    )
+    if error:
+        return error
+    if not is_python_record and not explicit_is_python:
+        return None
+    return _python_record_selected_error(
+        record,
+        explicit_key=explicit_key,
+        explicit_is_python=explicit_is_python,
+        reject_api_key_env=reject_api_key_env,
+    )
 
-    def _validate(record: Mapping[str, Any]) -> str | None:
-        return _python_record_reuse_error(
+
+def _reuse_python_validators(
+    args: argparse.Namespace,
+    approvals: dict[str, _PythonApproval],
+) -> tuple[
+    Callable[[Mapping[str, Any]], str | None],
+    Callable[[Mapping[str, Any]], str | None],
+]:
+    explicit_key, explicit_is_python, explicit_approval = _explicit_provider_context(args)
+
+    def _approval(record: Mapping[str, Any]) -> str | None:
+        error, approval, is_python_record = _python_record_approval_decision(
             record,
             explicit_key=explicit_key,
             explicit_is_python=explicit_is_python,
+            explicit_approval=explicit_approval,
+        )
+        if error:
+            return error
+        raw = record.get("provider")
+        if is_python_record and approval is not None and isinstance(raw, str):
+            approvals[raw] = approval
+        return None
+
+    def _selected(record: Mapping[str, Any]) -> str | None:
+        return _python_record_selected_error(
+            record,
+            explicit_key=explicit_key,
+            explicit_is_python=explicit_is_python,
+            reject_api_key_env=True,
         )
 
-    return _validate
+    return _approval, _selected
 
 
 def _args_provider_is_python(args: argparse.Namespace) -> bool:
-    _explicit_key, explicit_is_python = _explicit_provider_info(args)
-    if explicit_is_python:
+    _explicit_key, explicit_is_python, approval = _explicit_provider_context(args)
+    if explicit_is_python or approval is not None:
         return True
     provider_value = getattr(args, "provider", None)
     if not isinstance(provider_value, str):
@@ -1103,40 +1383,61 @@ def _args_provider_is_python(args: argparse.Namespace) -> bool:
     return _entry_is_python(entry) or _provider_is_python(entry)
 
 
+def _state_has_python_record(state: Mapping[str, Mapping[str, Any]]) -> bool:
+    return any(
+        _python_record_is_python(record) for record in state.values() if isinstance(record, Mapping)
+    )
+
+
+def _empty_id_targets_python(args: argparse.Namespace) -> bool:
+    _explicit_key, explicit_is_python, approval = _explicit_provider_context(args)
+    if explicit_is_python or approval is not None:
+        return True
+    state_file = Path(args.state_file)
+    try:
+        if not state_file.exists():
+            return False
+        state = _read_state_file_unlocked(state_file)
+    except (StateFileError, TimeoutError, OSError):
+        return False
+    return _state_has_python_record(state)
+
+
 def _approve_script_targets(
     target_ids: Sequence[str],
     state: Mapping[str, Mapping[str, Any]],
     args: argparse.Namespace,
+    approvals: dict[str, _PythonApproval] | None = None,
 ) -> list[str]:
-    from commandinfer.providers.loader import definition_name_is_python
-
-    explicit_key, explicit_is_python = _explicit_provider_info(args)
+    explicit_key, explicit_is_python, explicit_approval = _explicit_provider_context(args)
     errors: list[str] = []
     for pod_id in target_ids:
         if pod_id not in state:
             continue
         record = _child_record(state.get(pod_id, {}), pod_id)
-        raw = record.get("provider")
-        if not isinstance(raw, str) or not raw.strip():
+        error, approval, is_python_record = _python_record_approval_decision(
+            record,
+            explicit_key=explicit_key,
+            explicit_is_python=explicit_is_python,
+            explicit_approval=explicit_approval,
+        )
+        if error:
+            errors.append(error)
             continue
-        is_python_record = _is_direct_python_name(raw)
-        if not is_python_record:
-            try:
-                _key, entry = _resolve_provider(raw)
-            except Exception:
-                is_python_record = definition_name_is_python(raw.strip())
-            else:
-                is_python_record = _entry_is_python(entry)
         if not is_python_record:
             continue
-        error = _python_record_reuse_error(
+        selected_error = _python_record_selected_error(
             record,
             explicit_key=explicit_key,
             explicit_is_python=explicit_is_python,
             reject_api_key_env=False,
         )
-        if error:
-            errors.append(error)
+        if selected_error:
+            errors.append(selected_error)
+            continue
+        raw = record.get("provider")
+        if approvals is not None and approval is not None and isinstance(raw, str):
+            approvals[raw] = approval
     return errors
 
 
@@ -1145,16 +1446,34 @@ def _prepare_python_providers(
     plans: Sequence[tuple[str, dict[str, Any], str, Any]],
     args: argparse.Namespace,
     provider_factory: Callable[..., Any] | None,
+    approvals: Mapping[str, _PythonApproval] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], int | None]:
     python_classes: dict[str, Any] = {}
     python_instances: dict[str, Any] = {}
-    for _pod_id, _record, provider_name, entry in plans:
-        if not _entry_is_python(entry) or provider_name in python_instances:
+    handles: dict[str, _ProviderHandle] = {}
+    for _pod_id, record, provider_name, entry in plans:
+        if not _entry_is_python(entry) or provider_name in handles:
             continue
-        provider_cls, load_error = _load_handle_class(
-            command,
-            _ProviderHandle(provider_name, entry),
-        )
+        raw = record.get("provider") if isinstance(record, dict) else None
+        approval = approvals.get(raw) if approvals is not None and isinstance(raw, str) else None
+        if approval is not None:
+            handle = _ProviderHandle(
+                approval.ref.record_key,
+                approval.ref,
+                approval,
+                approval_raw=raw,
+            )
+        else:
+            handle = _ProviderHandle(provider_name, entry)
+        handles[provider_name] = handle
+        verify_error = _verify_handle_binding(command, handle)
+        if verify_error is not None:
+            return {}, {}, verify_error
+    for _pod_id, _record, provider_name, _entry in plans:
+        if provider_name not in handles or provider_name in python_instances:
+            continue
+        handle = handles[provider_name]
+        provider_cls, load_error = _load_handle_class(command, handle)
         if load_error is not None:
             return {}, {}, load_error
         provider, create_error = _python_create_provider(
@@ -1181,6 +1500,7 @@ def _claim_reuse_record(
     instance_id: str | None,
     command: str,
     approval_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
+    python_selected_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
     validate: Callable[[Mapping[str, Any]], str | None] | None = None,
     connection_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
 ) -> _ReuseClaim:
@@ -1198,10 +1518,23 @@ def _claim_reuse_record(
                 approval_error = approval_validator(existing)
                 if approval_error:
                     raise _ReuseSelectionError(approval_error)
+            record_is_python = (
+                _python_record_is_python(existing)
+                if python_selected_validator is not None
+                else False
+            )
+            if python_selected_validator is not None and record_is_python:
+                selected_error = python_selected_validator(existing)
+                if selected_error:
+                    raise _ReuseSelectionError(selected_error)
             if connection_validator is not None:
                 connection_error = connection_validator(existing)
                 if connection_error:
                     raise _ReuseSelectionError(connection_error)
+            if python_selected_validator is not None and not record_is_python:
+                selected_error = python_selected_validator(existing)
+                if selected_error:
+                    raise _ReuseSelectionError(selected_error)
             if validate is not None:
                 error = validate(existing)
                 if error:
@@ -1258,6 +1591,14 @@ def _claim_reuse_record(
                 unusable=unusable,
             )
         selected_id, selected_record = next(iter(usable.items()))
+        if python_selected_validator is not None:
+            selected_error = python_selected_validator(selected_record)
+            if selected_error:
+                raise _ReuseSelectionError(
+                    selected_error,
+                    excluded=excluded,
+                    unusable=unusable,
+                )
         if validate is not None:
             error = validate(selected_record)
             if error:
@@ -2032,7 +2373,7 @@ def cmd_exec(
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
-        and _args_provider_is_python(args)
+        and _empty_id_targets_python(args)
     ):
         print(
             "[exec] ERROR: --instance-id must be non-empty for Python providers.",
@@ -2044,11 +2385,17 @@ def cmd_exec(
     if args.reuse or args.instance_id:
         state_file = Path(args.state_file)
         try:
+            approvals_by_provider: dict[str, _PythonApproval] = {}
+            approval_validator, reuse_selected_validator = _reuse_python_validators(
+                args,
+                approvals_by_provider,
+            )
             claim = _claim_reuse_record(
                 state_file,
                 instance_id=args.instance_id,
                 command="exec",
-                approval_validator=_reuse_python_validator(args),
+                approval_validator=approval_validator,
+                python_selected_validator=reuse_selected_validator,
                 connection_validator=_command_record_connection_error,
             )
         except _ReuseSelectionError as exc:
@@ -2073,25 +2420,47 @@ def cmd_exec(
             from commandinfer.providers.base import ProviderConfigError
             from commandinfer.providers.registry import UnknownProviderError
 
-            try:
-                record_provider_raw = _record_provider_name(record)
-                record_provider, record_entry = _resolve_provider(record_provider_raw)
-            except (ProviderConfigError, UnknownProviderError) as exc:
-                print(
-                    f"[exec] ERROR: {exc} Restore the provider definition or remove the tracked "
-                    "record manually.",
-                    file=sys.stderr,
-                )
-                return 2
-            record_is_python = _entry_is_python(record_entry) or _provider_is_python(record_entry)
-            if record_is_python:
+            record_provider_raw = _record_provider_name(record)
+            approval_raw = (
+                record.get("provider")
+                if isinstance(record.get("provider"), str)
+                else record_provider_raw
+            )
+            approval = approvals_by_provider.get(approval_raw)
+            if approval is not None:
+                record_provider = approval.ref.record_key
                 record_provider_cls, load_error = _load_handle_class(
                     "exec",
-                    _ProviderHandle(record_provider, record_entry),
+                    _ProviderHandle(
+                        record_provider,
+                        approval.ref,
+                        approval,
+                        approval_raw=approval_raw,
+                    ),
                 )
                 if load_error is not None:
                     return load_error
+                record_is_python = True
             else:
+                try:
+                    record_provider, record_entry = _resolve_provider(record_provider_raw)
+                except (ProviderConfigError, UnknownProviderError) as exc:
+                    print(
+                        f"[exec] ERROR: {exc} Restore the provider definition or remove the tracked "
+                        "record manually.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                record_is_python = _entry_is_python(record_entry) or _provider_is_python(
+                    record_entry
+                )
+                if record_is_python:
+                    print(
+                        f"[exec] ERROR: Tracked Python provider record {approval_raw!r} has no "
+                        "approval; refusing to load.",
+                        file=sys.stderr,
+                    )
+                    return 2
                 record_provider_cls = record_entry
             if record_provider == "endpoint":
                 print(
@@ -2192,7 +2561,7 @@ def cmd_exec(
 
     # Normal on-demand mode: provision, run child, report cost to stderr, guarantee Terminate
     requested_provider = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
-    handle = _provider_handle(requested_provider)
+    handle = _args_provider_handle(args, requested_provider)
     provider_name = handle.key
     provider_key = handle.key
     is_endpoint = provider_name == "endpoint"
@@ -2368,8 +2737,12 @@ def cmd_exec(
             if is_python:
                 checked_ready = python_context.get("checked", {})
                 extra_secret_envs = tuple(checked_ready.get("secret_env_names", ()))
+                connection_base_url = str(checked_ready.get("openai_base_url") or "")
+                connection_api_key = checked_ready.get("api_key")
             else:
                 extra_secret_envs = _provider_secret_env_names(provider)
+                connection_base_url = instance.openai_base_url
+                connection_api_key = instance.api_key
             if is_endpoint:
                 served_name = _served_model_name_from_config(cfg) or ""
                 print(
@@ -2380,8 +2753,8 @@ def cmd_exec(
                 )
             child_env = build_exec_env(
                 cfg,
-                openai_base_url=instance.openai_base_url,
-                api_key=instance.api_key,
+                openai_base_url=connection_base_url,
+                api_key=connection_api_key,
                 context_reserve=args.context_reserve,
                 extra_secret_envs=extra_secret_envs,
             )
@@ -2460,7 +2833,7 @@ def cmd_batch(
     from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME
 
     requested_provider = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
-    handle = _provider_handle(requested_provider)
+    handle = _args_provider_handle(args, requested_provider)
     provider_name = handle.key
     provider_key = handle.key
     is_endpoint = provider_name == "endpoint"
@@ -2475,7 +2848,7 @@ def cmd_batch(
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
-        and _args_provider_is_python(args)
+        and _empty_id_targets_python(args)
     ):
         print(
             "[batch] ERROR: --instance-id must be non-empty for Python providers.",
@@ -2552,20 +2925,32 @@ def cmd_batch(
                     )
                 return None
             if _entry_is_python(resolved_entry) or _provider_is_python(resolved_entry):
-                if record.get("hourly_cost_usd") is None:
+                hourly_raw = record.get("hourly_cost_usd")
+                estimate = (
+                    _estimate_record_cost_usd(record)
+                    if isinstance(hourly_raw, (int, float)) and not isinstance(hourly_raw, bool)
+                    else None
+                )
+                if estimate is None or not math.isfinite(estimate) or estimate < 0:
                     return (
-                        "Python provider record has no known hourly cost; cannot enforce "
-                        "--max-budget-usd with --reuse. Use a provider with a known hourly "
-                        "rate or omit --max-budget-usd."
+                        "Python provider record has no usable hourly cost estimate; cannot "
+                        "enforce --max-budget-usd with --reuse. Check hourly_cost_usd and "
+                        "created_at or omit --max-budget-usd."
                     )
             return None
 
         try:
+            approvals_by_provider: dict[str, _PythonApproval] = {}
+            approval_validator, reuse_selected_validator = _reuse_python_validators(
+                args,
+                approvals_by_provider,
+            )
             claim = _claim_reuse_record(
                 state_file,
                 instance_id=args.instance_id,
                 command="batch",
-                approval_validator=_reuse_python_validator(args),
+                approval_validator=approval_validator,
+                python_selected_validator=reuse_selected_validator,
                 validate=_validate_batch_reuse,
                 connection_validator=_command_record_connection_error,
             )
@@ -2591,25 +2976,47 @@ def cmd_batch(
             from commandinfer.providers.base import ProviderConfigError
             from commandinfer.providers.registry import UnknownProviderError
 
-            try:
-                record_provider_raw = _record_provider_name(record)
-                record_provider, record_entry = _resolve_provider(record_provider_raw)
-            except (ProviderConfigError, UnknownProviderError) as exc:
-                print(
-                    f"[batch] ERROR: {exc} Restore the provider definition or remove the tracked "
-                    "record manually.",
-                    file=sys.stderr,
-                )
-                return 2
-            record_is_python = _entry_is_python(record_entry) or _provider_is_python(record_entry)
-            if record_is_python:
+            record_provider_raw = _record_provider_name(record)
+            approval_raw = (
+                record.get("provider")
+                if isinstance(record.get("provider"), str)
+                else record_provider_raw
+            )
+            approval = approvals_by_provider.get(approval_raw)
+            if approval is not None:
+                record_provider = approval.ref.record_key
                 record_provider_cls, load_error = _load_handle_class(
                     "batch",
-                    _ProviderHandle(record_provider, record_entry),
+                    _ProviderHandle(
+                        record_provider,
+                        approval.ref,
+                        approval,
+                        approval_raw=approval_raw,
+                    ),
                 )
                 if load_error is not None:
                     return load_error
+                record_is_python = True
             else:
+                try:
+                    record_provider, record_entry = _resolve_provider(record_provider_raw)
+                except (ProviderConfigError, UnknownProviderError) as exc:
+                    print(
+                        f"[batch] ERROR: {exc} Restore the provider definition or remove the tracked "
+                        "record manually.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                record_is_python = _entry_is_python(record_entry) or _provider_is_python(
+                    record_entry
+                )
+                if record_is_python:
+                    print(
+                        f"[batch] ERROR: Tracked Python provider record {approval_raw!r} has no "
+                        "approval; refusing to load.",
+                        file=sys.stderr,
+                    )
+                    return 2
                 record_provider_cls = record_entry
             if record_provider == "endpoint":
                 print(
@@ -2950,12 +3357,16 @@ def cmd_batch(
             if is_python:
                 checked_ready = python_context.get("checked", {})
                 extra_secret_envs = tuple(checked_ready.get("secret_env_names", ()))
+                connection_base_url = str(checked_ready.get("openai_base_url") or "")
+                connection_api_key = checked_ready.get("api_key")
             else:
                 extra_secret_envs = _provider_secret_env_names(provider)
+                connection_base_url = instance.openai_base_url
+                connection_api_key = instance.api_key
             base_exec_env = build_exec_env(
                 cfg,
-                openai_base_url=instance.openai_base_url,
-                api_key=instance.api_key,
+                openai_base_url=connection_base_url,
+                api_key=connection_api_key,
                 context_reserve=args.context_reserve,
                 extra_secret_envs=extra_secret_envs,
             )
@@ -2965,7 +3376,7 @@ def cmd_batch(
             if is_endpoint or is_user_defined:
                 from commandinfer.providers.endpoint import endpoint_allows_local_upstream
 
-                local_upstream = endpoint_allows_local_upstream(instance.openai_base_url)
+                local_upstream = endpoint_allows_local_upstream(connection_base_url)
                 endpoint_http_options = {
                     "trust_env": not local_upstream,
                     "follow_redirects": False,
@@ -2991,10 +3402,10 @@ def cmd_batch(
                 progress_interval=args.progress_interval,
                 cost_fn=lambda: provider.get_cost_estimate(instance.instance_id),
                 health_check_fn=lambda: batch.check_vllm_health(
-                    instance.openai_base_url, instance.api_key, **endpoint_http_options
+                    connection_base_url, connection_api_key, **endpoint_http_options
                 ),
                 metrics_fetch_fn=lambda: batch.fetch_vllm_metrics(
-                    instance.openai_base_url, instance.api_key, **endpoint_metrics_options
+                    connection_base_url, connection_api_key, **endpoint_metrics_options
                 ),
                 isolate_network=args.isolate_network,
                 proxy_image=args.proxy_image,
@@ -3008,7 +3419,7 @@ def cmd_batch(
                 allow_openai_api_key_fallback=(
                     provider_name == DEFAULT_PROVIDER_NAME and not is_user_defined
                 ),
-                endpoint_url=_safe_url_for_output(instance.openai_base_url),
+                endpoint_url=_safe_url_for_output(connection_base_url),
                 served_model_name=_served_model_name_from_config(cfg),
                 config_source=(
                     _config_source_payload(config_source) if config_source is not None else None
@@ -3058,6 +3469,27 @@ def cmd_batch(
     return exit_code
 
 
+def _python_up_stop_exit(
+    controller: Any,
+    instance_id: str,
+    provider_key: str,
+) -> int:
+    terminated, error = controller.wait_for_stop()
+    reason = controller.stop_reason or "provider stop started"
+    print(f"[up] ERROR: {reason}; instance {instance_id}", file=sys.stderr)
+    if not terminated:
+        if error is not None:
+            print(
+                f"[up] ERROR: Python provider failed ({type(error).__name__}).",
+                file=sys.stderr,
+            )
+        print(
+            f"[up] ERROR: {_python_manual_guidance(instance_id, provider_key)}",
+            file=sys.stderr,
+        )
+    return 1
+
+
 def _cmd_up_python(
     args: argparse.Namespace,
     provider: Any,
@@ -3103,11 +3535,15 @@ def _cmd_up_python(
         except Exception as exc:
             return _python_trace_failure("up", trace, exc, provider_key=provider_key)
         trace.provider_key = provider_key
-        trace.instance_id = instance.instance_id
-        controller.bind(instance)
         provisional = _python_provisional_record(instance, provider_key, in_use_by=None)
+        static_id = provisional.get("instance_id")
+        instance_id = (
+            static_id if isinstance(static_id, str) and static_id else instance.instance_id
+        )
+        trace.instance_id = instance_id
+        controller.bind(instance)
         try:
-            _save_provisioned_record(state_file, instance.instance_id, provisional, provider_key)
+            _save_provisioned_record(state_file, instance_id, provisional, provider_key)
         except _InstanceCollisionError as exc:
             controller.discard()
             print(
@@ -3122,7 +3558,7 @@ def _cmd_up_python(
         except Exception as exc:
             trace.record_error = exc
             raise _PythonRecordError(
-                f"Failed to record instance {instance.instance_id}: {_safe_exc_reason(exc)}"
+                f"Failed to record instance {instance_id}: {_safe_exc_reason(exc)}"
             ) from None
         record_saved = True
         rate_known = (
@@ -3136,8 +3572,7 @@ def _cmd_up_python(
             f"(gpu={instance.gpu_type}, rate={rate_label}). "
             f"Waiting up to {timeout}s for /v1/models..."
         )
-        _python_validate_inference_key(instance)
-        secret_names = _python_secret_env_names_checked(provider)
+        _python_snapshot_connection(provider, instance)
         capabilities = getattr(provider, "capabilities", None)
         if managed and getattr(capabilities, "billing", False):
             controller.arm(
@@ -3151,32 +3586,13 @@ def _cmd_up_python(
         except Exception:
             pass
         controller.reset_idle()
-        _python_validate_inference_key(instance)
-        secret_names = _python_secret_env_names_checked(provider)
+        if controller.stop_started:
+            return _python_up_stop_exit(controller, instance.instance_id, provider_key)
+        checked = _python_snapshot_connection(provider, instance)
         if not controller.release_for_handoff():
-            terminated, error = controller.wait_for_stop()
-            reason = controller.stop_reason or "provider stop started"
-            print(f"[up] ERROR: {reason}; instance {instance.instance_id}", file=sys.stderr)
-            if not terminated:
-                if error is not None:
-                    print(
-                        f"[up] ERROR: Python provider failed ({type(error).__name__}).",
-                        file=sys.stderr,
-                    )
-                print(
-                    f"[up] ERROR: {_python_manual_guidance(instance.instance_id, provider_key)}",
-                    file=sys.stderr,
-                )
-            return 1
-        checked = {
-            "api_key": instance.api_key,
-            "secret_env_names": secret_names,
-            "endpoint_url": ready_url,
-            "openai_base_url": instance.openai_base_url,
-        }
+            return _python_up_stop_exit(controller, instance.instance_id, provider_key)
         record = _python_ready_record(
-            instance,
-            provider_key,
+            provisional,
             checked,
             in_use_by=None,
             vllm_overrides=vllm_overrides,
@@ -3190,24 +3606,11 @@ def _cmd_up_python(
         try:
             update_state(state_file, _mutate)
         except _PythonStopBeforeReadyUpdate:
-            terminated, error = controller.wait_for_stop()
-            reason = controller.stop_reason or "provider stop started"
-            print(f"[up] ERROR: {reason}; instance {instance.instance_id}", file=sys.stderr)
-            if not terminated:
-                if error is not None:
-                    print(
-                        f"[up] ERROR: Python provider failed ({type(error).__name__}).",
-                        file=sys.stderr,
-                    )
-                print(
-                    f"[up] ERROR: {_python_manual_guidance(instance.instance_id, provider_key)}",
-                    file=sys.stderr,
-                )
-            return 1
+            return _python_up_stop_exit(controller, instance.instance_id, provider_key)
         print(f"[ready] instance_id    : {instance.instance_id}")
-        print(f"[ready] openai_base_url: {instance.openai_base_url}")
-        if instance.api_key:
-            print(f"[ready] api_key        : {instance.api_key}")
+        print(f"[ready] openai_base_url: {checked['openai_base_url']}")
+        if checked.get("api_key"):
+            print(f"[ready] api_key        : {checked['api_key']}")
         print(f"[ready] gpu_type       : {instance.gpu_type} ({rate_label})")
         terminate_cmd = (
             f"commandinfer down {instance.instance_id} --provider {shlex.quote(provider_key)}"
@@ -3264,7 +3667,7 @@ def cmd_up(
     from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME
 
     requested_provider = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
-    handle = _provider_handle(requested_provider)
+    handle = _args_provider_handle(args, requested_provider)
     provider_name = handle.key
     provider_key = handle.key
     is_python = handle.is_python
@@ -3558,14 +3961,41 @@ def _record_provider_plans(
     target_ids: Sequence[str],
     state: Mapping[str, Mapping[str, Any]],
     args: argparse.Namespace,
+    approvals: Mapping[str, _PythonApproval] | None = None,
 ) -> list[tuple[str, dict[str, Any], str, Any]]:
     from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME
 
     fallback_provider = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
+    binding = getattr(args, "provider_binding", None)
     plans: list[tuple[str, dict[str, Any], str, Any]] = []
     for pod_id in target_ids:
         record = _child_record(state.get(pod_id, {}), pod_id)
-        provider_name = _record_provider_name(record) if pod_id in state else fallback_provider
+        if pod_id in state:
+            raw = record.get("provider")
+            if approvals is not None and isinstance(raw, str) and raw in approvals:
+                approval = approvals[raw]
+                plans.append(
+                    (
+                        pod_id,
+                        record,
+                        approval.ref.record_key,
+                        approval.ref,
+                    )
+                )
+                continue
+            provider_name = _record_provider_name(record)
+        elif isinstance(binding, _PythonApproval) and fallback_provider == binding.ref.record_key:
+            plans.append(
+                (
+                    pod_id,
+                    record,
+                    binding.ref.record_key,
+                    binding.ref,
+                )
+            )
+            continue
+        else:
+            provider_name = fallback_provider
         provider_name, provider_cls = _resolve_provider(provider_name)
         plans.append((pod_id, record, provider_name, provider_cls))
     return plans
@@ -3594,6 +4024,16 @@ def cmd_status(
     except (StateFileError, TimeoutError, OSError) as exc:
         print(f"[status] ERROR: {_state_error_message(exc)}", file=sys.stderr)
         return 2
+    if (
+        isinstance(args.instance_id, str)
+        and args.instance_id == ""
+        and _state_has_python_record(state)
+    ):
+        print(
+            "[status] ERROR: instance_id must be non-empty for Python providers.",
+            file=sys.stderr,
+        )
+        return 2
 
     target_ids: list[str]
     if args.instance_id:
@@ -3605,13 +4045,14 @@ def cmd_status(
         print("No tracked instances found.")
         return 0
 
-    approval_errors = _approve_script_targets(target_ids, state, args)
+    approvals: dict[str, _PythonApproval] = {}
+    approval_errors = _approve_script_targets(target_ids, state, args, approvals)
     if approval_errors:
         for message in approval_errors:
             print(f"[status] ERROR: {message}", file=sys.stderr)
         return 2
     try:
-        plans = _record_provider_plans(target_ids, state, args)
+        plans = _record_provider_plans(target_ids, state, args, approvals)
     except (ProviderConfigError, UnknownProviderError) as exc:
         print(
             f"[status] ERROR: {exc} Restore the provider definition or remove the tracked "
@@ -3624,6 +4065,7 @@ def cmd_status(
         plans,
         args,
         provider_factory,
+        approvals,
     )
     if provider_error is not None:
         return provider_error
@@ -3705,6 +4147,16 @@ def cmd_down(
     except (StateFileError, TimeoutError, OSError) as exc:
         print(f"[down] ERROR: {_state_error_message(exc)}", file=sys.stderr)
         return 2
+    if (
+        isinstance(args.instance_id, str)
+        and args.instance_id == ""
+        and _state_has_python_record(state)
+    ):
+        print(
+            "[down] ERROR: instance_id must be non-empty for Python providers.",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.all:
         usable, excluded = _partition_in_use(state)
@@ -3735,13 +4187,14 @@ def cmd_down(
             return 2
         target_ids = sorted(usable.keys())
 
-    approval_errors = _approve_script_targets(target_ids, state, args)
+    approvals: dict[str, _PythonApproval] = {}
+    approval_errors = _approve_script_targets(target_ids, state, args, approvals)
     if approval_errors:
         for message in approval_errors:
             print(f"[down] ERROR: {message}", file=sys.stderr)
         return 2
     try:
-        plans = _record_provider_plans(target_ids, state, args)
+        plans = _record_provider_plans(target_ids, state, args, approvals)
     except (ProviderConfigError, UnknownProviderError) as exc:
         print(
             f"[down] ERROR: {exc} Restore the provider definition or remove the tracked "
@@ -3754,6 +4207,7 @@ def cmd_down(
         plans,
         args,
         provider_factory,
+        approvals,
     )
     if provider_error is not None:
         return provider_error
@@ -4602,9 +5056,13 @@ def main(
     except (UnknownProviderError, ValueError) as exc:
         print(f"[{subcommand or 'command'}] ERROR: {exc}", file=sys.stderr)
         return 2
+    provider_binding = (
+        _make_python_approval(provider_cls) if _entry_is_python(provider_cls) else None
+    )
 
     parser = build_parser(provider_key, provider_default=None)
     args, unknown = parser.parse_known_args(argv_list)
+    args.provider_binding = provider_binding
 
     if unknown:
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")

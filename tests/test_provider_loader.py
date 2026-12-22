@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import builtins
+import contextlib
 import json
 import os
 import re
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
+
+from collections.abc import Mapping
 
 from commandinfer import batch, cli
 from commandinfer.benchmarks import eval_throughput
@@ -151,6 +158,108 @@ def _direct_record(
     }
 
 
+def _write_raw_provider(path: Path, source: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(source), encoding="utf-8")
+    return path
+
+
+def _write_tasks_file(path: Path, marker: Path | None = None) -> Path:
+    script = f"open({str(marker)!r}, 'w').write('ran')" if marker is not None else "pass"
+    path.write_text(
+        json.dumps({"id": "t1", "cmd": [sys.executable, "-c", script]}) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _write_command_definition(
+    isolate_commandinfer_config_dir: Path,
+    name: str,
+    *,
+    extra: Mapping[str, Any] | None = None,
+) -> Path:
+    directory = isolate_commandinfer_config_dir / "providers"
+    directory.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {
+        "kind": "command",
+        "provision": [sys.executable, "-c", "print('{}')"],
+        "status": [
+            sys.executable,
+            "-c",
+            'import json; print(json.dumps({"status": "terminated"}))',
+        ],
+        "terminate": [sys.executable, "-c", "pass"],
+        "hourly_cost_usd": 1.0,
+    }
+    if extra:
+        data.update(dict(extra))
+    path = directory / f"{name}.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def _install_fake_timer(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fire_intervals: set[float] | None = None,
+) -> list[Any]:
+    instances: list[Any] = []
+
+    class FakeTimer:
+        def __init__(
+            self,
+            interval: float,
+            function: Any,
+            args: Any = None,
+            kwargs: Any = None,
+        ) -> None:
+            self.interval = float(interval)
+            self.function = function
+            self.args = tuple(args or ())
+            self.kwargs = dict(kwargs or {})
+            self.daemon = False
+            self.cancelled = False
+            self.started = False
+            instances.append(self)
+
+        def start(self) -> None:
+            self.started = True
+            if fire_intervals is not None and self.interval in fire_intervals:
+                self.function(*self.args, **self.kwargs)
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    monkeypatch.setattr(threading, "Timer", FakeTimer)
+    return instances
+
+
+def _benchmark_report(kwargs: Mapping[str, Any]) -> Any:
+    return eval_throughput.BenchmarkReport(
+        model=kwargs["model"],
+        base_url=kwargs["base_url"],
+        concurrency=kwargs["concurrency"],
+        num_requests=kwargs["num_requests"],
+        succeeded=kwargs["num_requests"],
+        failed=0,
+        wall_time_s=0.1,
+        cold_start_s=kwargs.get("cold_start_s"),
+        total_prompt_tokens=10,
+        total_completion_tokens=5,
+        completion_tps=50.0,
+        total_tps=150.0,
+        latency_p50_s=0.1,
+        latency_p95_s=0.1,
+        latency_max_s=0.1,
+        apc_hit_rate=None,
+        apc_cache_hit_tokens=None,
+        hourly_rate_usd=kwargs["hourly_rate_usd"],
+        batch_cost_usd=0.0,
+        cost_per_completed_task_usd=0.0,
+    )
+
+
 def test_direct_python_provider_exec_runs_and_cleans_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -285,6 +394,7 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
         "override_add_cli",
         "override_validate_cli",
         "override_managed_instance",
+        "override_internal_managed_instance",
         "inherited_endpoint",
     ],
 )
@@ -345,11 +455,17 @@ with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
         assert rc == 2
         assert "COMMANDINFER_" in capsys.readouterr().err
         assert _count_lines(counter) == 1
-    elif case in ("override_add_cli", "override_validate_cli", "override_managed_instance"):
+    elif case in (
+        "override_add_cli",
+        "override_validate_cli",
+        "override_managed_instance",
+        "override_internal_managed_instance",
+    ):
         method = {
             "override_add_cli": "@classmethod\ndef add_cli_arguments(cls, parser, subcommand):\n    pass",
             "override_validate_cli": "@classmethod\ndef validate_cli_args(cls, args, subcommand):\n    pass",
             "override_managed_instance": "def managed_instance(self, *args, **kwargs):\n    pass",
+            "override_internal_managed_instance": "def _python_managed_instance(self, *args, **kwargs):\n    pass",
         }[case]
         path = _write_provider(tmp_path / "p.py", class_members=method, top_level=top)
         rc = cli.main(["provider", "check", f"{path}:PyProvider"])
@@ -423,6 +539,10 @@ with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
         rc = cli.main(argv)
         assert rc == 2, argv
         capsys.readouterr()
+    assert _count_lines(counter) == 0
+    scanned = command_definition_secret_env_names(warn=True)
+    assert "X" in scanned
+    assert "COMMANDINFER_SECRET" in scanned
     assert _count_lines(counter) == 0
 
 
@@ -940,15 +1060,23 @@ def test_python_validation_failure_skips_or_terminates_by_management(
     provision_body = f"""
 from pathlib import Path
 Path({str(provision_log)!r}).open("a", encoding="utf-8").write("prov\\n")
-return InstanceInfo(
+self._simple_instance = InstanceInfo(
     instance_id="py-val-1",
     endpoint_url="https://fake.invalid/v1",
     provider=self.name,
     gpu_type=gpu_type,
     model_config=model_config,
     hourly_cost_usd=0.1,
-    api_key=os.environ["RUNPOD_API_KEY"],
+    api_key="ci-infer-key",
 )
+return self._simple_instance
+"""
+    secret_members = """
+def secret_env_names(self):
+    instance = getattr(self, "_simple_instance", None)
+    if instance is not None:
+        instance.api_key = os.environ["RUNPOD_API_KEY"]
+    return ()
 """
     wait_body = f"""
 from pathlib import Path
@@ -962,6 +1090,7 @@ Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\
     unmanaged = _write_provider(
         tmp_path / "unmanaged.py",
         capabilities="ProviderCapabilities(billing=False, managed_lifecycle=False, default_concurrency=2)",
+        class_members=secret_members,
         provision_body=provision_body,
         wait_body=wait_body,
         terminate_body=terminate_body,
@@ -985,12 +1114,13 @@ Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\
     assert "RUNPOD_API_KEY" in err
     assert "management-secret-value" not in err
     assert _count_lines(provision_log) == 1
-    assert _count_lines(wait_log) == 0
+    assert _count_lines(wait_log) == 1
     assert _count_lines(term_log) == 0
     assert cli.load_state(state) == {}
 
     managed = _write_provider(
         tmp_path / "managed.py",
+        class_members=secret_members,
         provision_body=provision_body,
         wait_body=wait_body,
         terminate_body=terminate_body,
@@ -1014,7 +1144,7 @@ Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\
     assert "RUNPOD_API_KEY" in err
     assert "management-secret-value" not in err
     assert _count_lines(term_log) == 1
-    assert _count_lines(wait_log) == 0
+    assert _count_lines(wait_log) == 2
     assert cli.load_state(state) == {}
 
 
@@ -1262,6 +1392,27 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
     assert rc_empty_id == 2
     capsys.readouterr()
 
+    loaded_before = _count_lines(counter)
+    marker = tmp_path / "empty_id_child.txt"
+    rc_empty_exec = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            key,
+            "--instance-id",
+            "",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+    )
+    assert rc_empty_exec == 2
+    assert _count_lines(counter) == loaded_before
+    assert not marker.exists()
+    capsys.readouterr()
+
     rc_down = cli.main(_state_args(state, "down", "--provider", key))
     assert rc_down == 0
     assert _count_lines(term_log) == 1
@@ -1325,15 +1476,31 @@ def test_python_timer_terminates_and_blocks_body(
     marker = tmp_path / "child_marker.txt"
     provider = _write_provider(
         tmp_path / "p.py",
-        wait_body=f"""
-import time
-deadline = time.monotonic() + 8
-while time.monotonic() < deadline:
-    if os.path.exists({str(term_log)!r}):
-        break
-    time.sleep(0.02)
-return "https://fake.invalid/v1"
+        class_members=f"""
+def secret_env_names(self):
+    import time
+    if not getattr(self, "_provisioned", False):
+        return ()
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if os.path.exists({str(term_log)!r}):
+            break
+        time.sleep(0.02)
+    return ()
 """,
+        provision_body="""
+self._provisioned = True
+return InstanceInfo(
+    instance_id="py-inst-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-infer-key",
+)
+""",
+        wait_body='return "https://fake.invalid/v1"',
         terminate_body=f"""
 from pathlib import Path
 with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
@@ -1696,7 +1863,20 @@ return InstanceInfo(instance_id="x", endpoint_url="https://fake.invalid/v1", pro
     assert _count_lines(provision_log) == 0
 
 
+@pytest.mark.parametrize(
+    "init_code,body,shown",
+    [
+        ('raise ProviderConfigError("provider-config-body")', "provider-config-body", True),
+        ('raise TypeError("type-body")', "type-body", False),
+        ('raise KeyError("key-body")', "key-body", False),
+    ],
+)
+@pytest.mark.parametrize("runpod_first", [False, True])
 def test_down_all_mixed_runpod_and_failing_python_init_stops_nothing(
+    init_code: str,
+    body: str,
+    shown: bool,
+    runpod_first: bool,
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1708,7 +1888,7 @@ def test_down_all_mixed_runpod_and_failing_python_init_stops_nothing(
     counter = tmp_path / "loaded.log"
     provider = _write_provider(
         tmp_path / "fail.py",
-        class_members='def __init__(self):\n    raise KeyError("init-secret-body")',
+        class_members=f"def __init__(self):\n    {init_code}",
         top_level=f"""
 from pathlib import Path
 with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
@@ -1723,10 +1903,16 @@ with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
         path=os.path.relpath(provider, yaml_dir),
     )
     state = tmp_path / "state.json"
-    original = {
-        "runpod-id": _direct_record("runpod", instance_id="runpod-id"),
-        "py-id": _direct_record("bad-py", instance_id="py-id"),
-    }
+    if runpod_first:
+        original = {
+            "a-runpod-id": _direct_record("runpod", instance_id="a-runpod-id"),
+            "z-py-id": _direct_record("bad-py", instance_id="z-py-id"),
+        }
+    else:
+        original = {
+            "runpod-id": _direct_record("runpod", instance_id="runpod-id"),
+            "py-id": _direct_record("bad-py", instance_id="py-id"),
+        }
     cli.save_state(state, original)
     terminated: list[str] = []
     monkeypatch.setattr(
@@ -1739,8 +1925,10 @@ with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
     assert terminated == []
     assert _count_lines(counter) == 1
     err = capsys.readouterr().err
-    assert "KeyError" in err
-    assert "init-secret-body" not in err
+    if shown:
+        assert body in err
+    else:
+        assert body not in err
     assert cli.load_state(state) == original
 
 
@@ -1806,7 +1994,10 @@ def test_docs_providers_contract_example_runs_in_separate_process(
 
     script = tmp_path / "contract_example.py"
     script.write_text(blocks[0], encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+    env = {
+        key: value for key, value in os.environ.items() if key not in {"RUNPOD_API_KEY", "HF_TOKEN"}
+    }
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
     result = subprocess.run(
         [sys.executable, str(script)],
         cwd=tmp_path,
@@ -1818,3 +2009,2657 @@ def test_docs_providers_contract_example_runs_in_separate_process(
     )
     assert result.returncode == 0, result.stderr + result.stdout
     assert "provider contract: passed" in result.stdout
+
+
+def test_python_timer_warning_output_failure_still_terminates_and_notifies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer.providers.base import InstanceInfo, PythonStopController
+
+    terminated: list[str] = []
+    hooks: list[str] = []
+
+    class _StopProvider:
+        name = "warning-test"
+
+        def terminate(self, instance_id: str) -> None:
+            terminated.append(instance_id)
+
+    controller = PythonStopController(
+        _StopProvider(),
+        on_terminated=lambda instance: hooks.append(instance.instance_id),
+    )
+    controller.bind(
+        InstanceInfo(
+            instance_id="warn-1",
+            endpoint_url="https://fake.invalid/v1",
+            provider="warning-test",
+            gpu_type="gpu",
+            model_config="qwen3.8-27b",
+        )
+    )
+    real_print = builtins.print
+
+    def _failing_print(*args: Any, **kwargs: Any) -> Any:
+        text = " ".join(str(arg) for arg in args)
+        if "WARNING:" in text and "terminating instance" in text:
+            raise BrokenPipeError("closed stderr")
+        return real_print(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "print", _failing_print)
+    controller._timer_fired("warn-1", "max_runtime_seconds exceeded")
+    assert terminated == ["warn-1"]
+    assert hooks == ["warn-1"]
+    assert controller.stop_started is True
+    assert controller.wait_for_stop() == (True, None)
+
+
+def test_python_base_managed_instance_ignores_internal_override() -> None:
+    from commandinfer.providers.base import (
+        ComputeProvider,
+        InstanceInfo,
+        InstanceStatus,
+        ProviderCapabilities,
+    )
+
+    provisioned: list[str] = []
+    body: list[str] = []
+    on_ready: list[str] = []
+    terminated: list[str] = []
+
+    class _Provider(ComputeProvider):
+        name = "base-internal-test"
+        capabilities = ProviderCapabilities(
+            billing=False,
+            managed_lifecycle=True,
+            default_concurrency=2,
+        )
+
+        def provision(self, gpu_type, model_config, volume_id=None, vllm_overrides=None):
+            provisioned.append("provision")
+            return InstanceInfo(
+                instance_id="real-id",
+                endpoint_url="https://fake.invalid/v1",
+                provider=self.name,
+                gpu_type=gpu_type,
+                model_config=model_config,
+                api_key="ci-key",
+                status=InstanceStatus.STARTING,
+            )
+
+        def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+            return "https://fake.invalid/v1"
+
+        def get_cost_estimate(self, instance_id: str) -> float:
+            return 0.0
+
+        def terminate(self, instance_id: str) -> None:
+            terminated.append(instance_id)
+
+        @contextlib.contextmanager
+        def _python_managed_instance(self, *args: Any, **kwargs: Any):
+            yield InstanceInfo(
+                instance_id="override-id",
+                endpoint_url="https://override.invalid/v1",
+                provider=self.name,
+                gpu_type="gpu",
+                model_config="model",
+            )
+
+    provider = _Provider()
+    python_config = {
+        "validate_ready": lambda instance: {
+            "api_key": "ci-key",
+            "secret_env_names": (),
+            "endpoint_url": instance.endpoint_url,
+            "openai_base_url": instance.openai_base_url,
+        },
+        "on_ready": lambda instance, checked, controller: on_ready.append(str(checked["api_key"])),
+        "max_runtime_seconds": None,
+        "idle_timeout_seconds": None,
+    }
+    with ComputeProvider.managed_instance(
+        provider,
+        "gpu",
+        "qwen3.8-27b",
+        python_config=python_config,
+        on_provisioned=lambda instance: provisioned.append(instance.instance_id),
+    ) as instance:
+        body.append(instance.instance_id)
+    assert provisioned == ["provision", "real-id"]
+    assert body == ["real-id"]
+    assert on_ready == ["ci-key"]
+    assert terminated == ["real-id"]
+
+
+@pytest.mark.parametrize("substitute_internal", [False, True])
+def test_python_instance_substituted_managed_methods_use_base_processing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    substitute_internal: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    class_members = """
+def __init__(self):
+    def _fake(*args, **kwargs):
+        raise AssertionError("substituted managed_instance")
+    self.managed_instance = _fake
+"""
+    if substitute_internal:
+        class_members += "    self._python_managed_instance = _fake\n"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members=class_members,
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        )
+    )
+    assert rc == 0
+    assert _count_lines(term_log) == 1
+    assert cli.load_state(state) == {}
+
+
+def test_python_substituted_managed_instance_still_records_on_stop_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members="""
+def __init__(self):
+    def _fake(*args, **kwargs):
+        raise AssertionError("substituted managed_instance")
+    self.managed_instance = _fake
+""",
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+raise RuntimeError("stop-body")
+""",
+    )
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        )
+    )
+    assert rc == 1
+    assert _count_lines(term_log) == 1
+    saved = cli.load_state(state)
+    assert "py-inst-1" in saved
+    assert saved["py-inst-1"]["provider"] == f"{provider.resolve()}:PyProvider"
+    assert "stop-body" not in capsys.readouterr().err
+
+
+def test_python_snapshot_copies_key_and_endpoint_after_user_methods_for_exec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    env_dump = tmp_path / "env.json"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members="""
+def secret_env_names(self):
+    instance = getattr(self, "_instance", None)
+    if instance is not None:
+        instance.api_key = "new-valid-key"
+        instance.endpoint_url = "https://mutated.invalid/v1"
+    return ()
+""",
+        provision_body="""
+self._instance = InstanceInfo(
+    instance_id="py-snap",
+    endpoint_url="https://old.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="old-key",
+)
+return self._instance
+""",
+        wait_body='return "https://ready.invalid/v1"',
+    )
+    script = (
+        "import json, os; "
+        f"open({str(env_dump)!r}, 'w', encoding='utf-8').write(json.dumps(dict("
+        "base_url=os.environ.get('COMMANDINFER_BASE_URL'), "
+        "api_key=os.environ.get('COMMANDINFER_API_KEY'))))"
+    )
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        )
+    )
+    assert rc == 0
+    assert json.loads(env_dump.read_text(encoding="utf-8")) == {
+        "base_url": "https://mutated.invalid/v1",
+        "api_key": "new-valid-key",
+    }
+    assert cli.load_state(state) == {}
+
+
+def test_python_snapshot_copies_key_and_endpoint_for_up_record_and_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members="""
+def secret_env_names(self):
+    instance = getattr(self, "_instance", None)
+    if instance is not None:
+        instance.api_key = "new-up-key"
+        instance.endpoint_url = "https://mutated.invalid/v1"
+    return ()
+""",
+        provision_body="""
+self._instance = InstanceInfo(
+    instance_id="py-up-snap",
+    endpoint_url="https://old.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="old-up-key",
+)
+return self._instance
+""",
+        wait_body='return "https://ready.invalid/v1"',
+    )
+    rc = cli.main(
+        _state_args(
+            state,
+            "up",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+        )
+    )
+    assert rc == 0
+    saved = cli.load_state(state)
+    record = saved["py-up-snap"]
+    assert record["api_key"] == "new-up-key"
+    assert record["endpoint_url"] == "https://mutated.invalid/v1"
+    assert record["openai_base_url"] == "https://mutated.invalid/v1"
+    out = capsys.readouterr().out
+    assert "[ready] openai_base_url: https://mutated.invalid/v1" in out
+    assert "[ready] api_key        : new-up-key" in out
+
+
+def test_python_key_changed_to_management_in_wait_is_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RUNPOD_API_KEY", "wait-management-secret")
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        provision_body="""
+self._instance = InstanceInfo(
+    instance_id="py-wait-key",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key=None,
+)
+return self._instance
+""",
+        wait_body="""
+self._instance.api_key = os.environ["RUNPOD_API_KEY"]
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+    )
+    assert rc == 2
+    assert not marker.exists()
+    assert _count_lines(term_log) == 1
+    assert cli.load_state(state) == {}
+    err = capsys.readouterr().err
+    assert "RUNPOD_API_KEY" in err
+    assert "wait-management-secret" not in err
+
+
+def test_python_provision_management_key_rejected_and_terminated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RUNPOD_API_KEY", "provision-management-secret")
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        provision_body="""
+return InstanceInfo(
+    instance_id="py-prov-key",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key=os.environ["RUNPOD_API_KEY"],
+)
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+    )
+    assert rc == 2
+    assert not marker.exists()
+    assert _count_lines(term_log) == 1
+    assert cli.load_state(state) == {}
+    err = capsys.readouterr().err
+    assert "RUNPOD_API_KEY" in err
+    assert "provision-management-secret" not in err
+
+
+@pytest.mark.parametrize("command", ["exec", "up"])
+def test_python_post_ready_reserved_secret_names_rejected(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members="""
+def secret_env_names(self):
+    if getattr(self, "_after_ready", False):
+        return ("COMMANDINFER_DYN",)
+    return ()
+""",
+        wait_body="""
+self._after_ready = True
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    args = ["--state-file", str(state), command, "--provider", f"{provider.resolve()}:PyProvider"]
+    if command == "exec":
+        args += [
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        ]
+    else:
+        args += ["--config", "qwen3.8-27b"]
+    rc = cli.main(args)
+    assert rc == 2
+    assert not marker.exists()
+    assert _count_lines(term_log) == 1
+    assert cli.load_state(state) == {}
+    captured = capsys.readouterr()
+    assert "COMMANDINFER_DYN" in captured.err
+    if command == "up":
+        assert "[ready]" not in captured.out
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+@pytest.mark.parametrize("swap_mode", ["symlink", "overwrite"])
+def test_python_reuse_rejects_target_changed_after_approval(
+    command: str,
+    swap_mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    new_counter = tmp_path / "new-loaded.log"
+    marker = tmp_path / "child_marker.txt"
+    provider = _write_provider(tmp_path / "provider.py")
+    new_provider = _write_provider(
+        tmp_path / "new_provider.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(new_counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    original = {"py-rec-1": _direct_record(key)}
+    cli.save_state(state, original)
+    original_claim = cli._claim_reuse_record
+
+    def _claim_then_swap(*args: Any, **kwargs: Any) -> Any:
+        claim = original_claim(*args, **kwargs)
+        if swap_mode == "symlink":
+            provider.unlink()
+            provider.symlink_to(new_provider)
+        else:
+            provider.write_text(new_provider.read_text(encoding="utf-8"), encoding="utf-8")
+        return claim
+
+    monkeypatch.setattr(cli, "_claim_reuse_record", _claim_then_swap)
+    if command == "exec":
+        rc = cli.main(
+            _state_args(
+                state,
+                "exec",
+                "--instance-id",
+                "py-rec-1",
+                "--provider",
+                key,
+                "--",
+                sys.executable,
+                "-c",
+                f"open({str(marker)!r}, 'w').write('ran')",
+            )
+        )
+    else:
+        tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+        rc = cli.main(
+            _state_args(
+                state,
+                "batch",
+                "--instance-id",
+                "py-rec-1",
+                "--provider",
+                key,
+                "--tasks",
+                str(tasks),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--concurrency",
+                "1",
+            )
+        )
+    assert rc == 2
+    assert _count_lines(new_counter) == 0
+    assert not marker.exists()
+    assert cli.load_state(state) == original
+
+
+@pytest.mark.parametrize("command", ["status", "down"])
+@pytest.mark.parametrize("swap_mode", ["symlink", "overwrite"])
+def test_python_status_down_reject_target_changed_after_approval(
+    command: str,
+    swap_mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    new_counter = tmp_path / "new-loaded.log"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(tmp_path / "provider.py")
+    new_provider = _write_provider(
+        tmp_path / "new_provider.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(new_counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    original = {"py-rec-1": _direct_record(key)}
+    cli.save_state(state, original)
+    original_approve = cli._approve_script_targets
+
+    def _approve_then_swap(*args: Any, **kwargs: Any) -> Any:
+        errors = original_approve(*args, **kwargs)
+        if swap_mode == "symlink":
+            provider.unlink()
+            provider.symlink_to(new_provider)
+        else:
+            provider.write_text(new_provider.read_text(encoding="utf-8"), encoding="utf-8")
+        return errors
+
+    monkeypatch.setattr(cli, "_approve_script_targets", _approve_then_swap)
+    rc = cli.main(_state_args(state, command, "--provider", key))
+    assert rc == 2
+    assert _count_lines(new_counter) == 0
+    assert _count_lines(term_log) == 0
+    assert cli.load_state(state) == original
+
+
+@pytest.mark.parametrize("command", ["up", "exec"])
+def test_python_collision_with_bad_info_property_does_not_terminate_or_touch_record(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    source = f"""
+import os
+from pathlib import Path
+from commandinfer.providers.base import (
+    ComputeProvider, InstanceInfo, ProviderCapabilities,
+)
+
+
+class _BadInfo(InstanceInfo):
+    @property
+    def openai_base_url(self):
+        raise RuntimeError("must not read connection info before ready")
+
+
+class PyProvider(ComputeProvider):
+    name = "bad-info-py"
+    capabilities = ProviderCapabilities(
+        billing=True, managed_lifecycle=True, default_concurrency=2
+    )
+
+    def provision(self, gpu_type, model_config, volume_id=None, vllm_overrides=None):
+        return _BadInfo(
+            instance_id="shared-id",
+            endpoint_url="https://fake.invalid/v1",
+            provider=self.name,
+            gpu_type=gpu_type,
+            model_config=model_config,
+            hourly_cost_usd=0.1,
+            api_key="ci-key",
+        )
+
+    def wait_until_ready(self, instance_id, timeout=180):
+        return "https://fake.invalid/v1"
+
+    def get_cost_estimate(self, instance_id):
+        return 0.01
+
+    def terminate(self, instance_id):
+        with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+            handle.write(str(instance_id) + "\\n")
+"""
+    provider = _write_raw_provider(tmp_path / "bad_info.py", source)
+    original = {"shared-id": _direct_record("runpod", instance_id="shared-id")}
+    cli.save_state(state, original)
+    key = f"{provider.resolve()}:PyProvider"
+    if command == "up":
+        args = ["--state-file", str(state), "up", "--provider", key, "--config", "qwen3.8-27b"]
+    else:
+        args = [
+            "--state-file",
+            str(state),
+            "exec",
+            "--provider",
+            key,
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    rc = cli.main(args)
+    assert rc == 2
+    assert _count_lines(term_log) == 0
+    assert cli.load_state(state) == original
+
+
+@pytest.mark.parametrize("command", ["exec", "batch", "up"])
+@pytest.mark.parametrize("mode", ["secret_exception", "reserved_secret", "invalid_key"])
+def test_python_collision_with_secret_or_key_failure_keeps_record(
+    command: str,
+    mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RUNPOD_API_KEY", "collision-management-secret")
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    class_members = """
+def secret_env_names(self):
+    if getattr(self, "_armed", False):
+"""
+    if mode == "secret_exception":
+        class_members += '        raise RuntimeError("secret-exception-body")\n'
+    elif mode == "reserved_secret":
+        class_members += '        return ("COMMANDINFER_COLLIDE",)\n'
+    else:
+        class_members += "        return ()\n"
+    class_members += "    return ()\n"
+    api_key = 'os.environ["RUNPOD_API_KEY"]' if mode == "invalid_key" else '"ci-infer-key"'
+    provision_body = f"""
+self._armed = True
+return InstanceInfo(
+    instance_id="shared-id",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key={api_key},
+)
+"""
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members=class_members,
+        provision_body=provision_body,
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    original = {"shared-id": _direct_record("runpod", instance_id="shared-id")}
+    cli.save_state(state, original)
+    key = f"{provider.resolve()}:PyProvider"
+    if command == "up":
+        args = ["--state-file", str(state), "up", "--provider", key, "--config", "qwen3.8-27b"]
+    elif command == "exec":
+        args = [
+            "--state-file",
+            str(state),
+            "exec",
+            "--provider",
+            key,
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    else:
+        tasks = _write_tasks_file(tmp_path / "tasks.jsonl")
+        args = [
+            "--state-file",
+            str(state),
+            "batch",
+            "--provider",
+            key,
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+        ]
+    rc = cli.main(args)
+    assert rc == 2
+    assert _count_lines(term_log) == 0
+    assert cli.load_state(state) == original
+
+
+def test_reuse_excludes_unusable_command_before_checks_python_provider_match(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    counter = tmp_path / "loaded.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    yaml_dir = isolate_commandinfer_config_dir / "providers"
+    yaml_dir.mkdir(parents=True, exist_ok=True)
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=os.path.relpath(provider, yaml_dir),
+    )
+    _write_command_definition(isolate_commandinfer_config_dir, "mycmd")
+    state = tmp_path / "state.json"
+    original = {
+        "cmd-rec": _direct_record("mycmd", instance_id="cmd-rec", openai_base_url=""),
+        "py-rec": _direct_record("my-py", instance_id="py-rec"),
+    }
+    cli.save_state(state, original)
+    env_dump = tmp_path / "reuse_env.json"
+    marker = tmp_path / "child.txt"
+    script = (
+        "import json, os; "
+        f"open({str(env_dump)!r}, 'w', encoding='utf-8').write(json.dumps(dict("
+        "base_url=os.environ.get('COMMANDINFER_BASE_URL'), "
+        "api_key=os.environ.get('COMMANDINFER_API_KEY')))); "
+        f"open({str(marker)!r}, 'w').write('ran')"
+    )
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--reuse",
+            "--provider",
+            "my-py",
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        )
+    )
+    assert rc == 0
+    assert marker.exists()
+    assert json.loads(env_dump.read_text(encoding="utf-8")) == {
+        "base_url": "https://fake.invalid/v1",
+        "api_key": "ci-reuse-key",
+    }
+    assert _count_lines(counter) == 1
+    assert cli.load_state(state) == original
+    err = capsys.readouterr().err
+    assert "WARNING: executing user Python code from" in err
+
+
+def test_python_timer_stopped_before_wait_returns_skips_post_ready_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members=f"""
+def secret_env_names(self):
+    if getattr(self, "_provisioned", False) and os.path.exists({str(term_log)!r}):
+        raise RuntimeError("called after stop")
+    return ()
+""",
+        provision_body="""
+self._provisioned = True
+return InstanceInfo(
+    instance_id="py-stop-wait",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-key",
+)
+""",
+        wait_body=f"""
+import time
+deadline = time.monotonic() + 8
+while time.monotonic() < deadline:
+    if os.path.exists({str(term_log)!r}):
+        break
+    time.sleep(0.02)
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+            "--max-runtime",
+            "1",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+    )
+    assert rc == 1
+    assert not marker.exists()
+    assert _count_lines(term_log) == 1
+    assert cli.load_state(state) == {}
+    err = capsys.readouterr().err
+    assert "max_runtime_seconds exceeded" in err
+    assert "called after stop" not in err
+
+
+def test_python_module_getattr_error_hides_body(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    provider = _write_raw_provider(
+        tmp_path / "getattr_provider.py",
+        """
+from commandinfer.providers.base import ProviderConfigError
+
+
+def __getattr__(name):
+    if name == "PyProvider":
+        raise ProviderConfigError("getattr-secret-body")
+    raise AttributeError(name)
+""",
+    )
+    rc = cli.main(["provider", "check", f"{provider.resolve()}:PyProvider"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "ProviderConfigError" in err
+    assert "getattr-secret-body" not in err
+
+
+@pytest.mark.parametrize("attr_name", ["name", "capabilities"])
+def test_python_class_attribute_descriptor_error_hides_body(
+    attr_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if attr_name == "name":
+        attr_line = "    name = _LeakyDescriptor()\n"
+        caps_line = "    capabilities = ProviderCapabilities()\n"
+    else:
+        attr_line = '    name = "descriptor-provider"\n'
+        caps_line = "    capabilities = _LeakyDescriptor()\n"
+    provider = _write_raw_provider(
+        tmp_path / "descriptor_provider.py",
+        f"""
+from commandinfer.providers.base import (
+    ComputeProvider, InstanceInfo, ProviderCapabilities, ProviderConfigError,
+)
+
+
+class _LeakyDescriptor:
+    def __get__(self, obj, owner=None):
+        raise ProviderConfigError("descriptor-secret-body")
+
+
+class PyProvider(ComputeProvider):
+{attr_line}{caps_line}
+    def provision(self, gpu_type, model_config, volume_id=None, vllm_overrides=None):
+        return InstanceInfo(
+            instance_id="x",
+            endpoint_url="https://fake.invalid/v1",
+            provider="descriptor-provider",
+            gpu_type=gpu_type,
+            model_config=model_config,
+        )
+
+    def wait_until_ready(self, instance_id, timeout=180):
+        return "https://fake.invalid/v1"
+
+    def get_cost_estimate(self, instance_id):
+        return 0.0
+
+    def terminate(self, instance_id):
+        return None
+""",
+    )
+    rc = cli.main(["provider", "check", f"{provider.resolve()}:PyProvider"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "ProviderConfigError" in err
+    assert "descriptor-secret-body" not in err
+
+
+def test_python_bench_base_url_without_provision_does_not_load_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    counter = tmp_path / "loaded.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        return _benchmark_report(kwargs)
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    rc = eval_throughput.main(
+        [
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--base-url",
+            "https://bench.invalid/v1",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    )
+    assert rc == 0
+    assert len(calls) == 1
+    assert calls[0]["base_url"] == "https://bench.invalid/v1"
+    assert _count_lines(counter) == 0
+    assert "WARNING: executing user Python code from" not in capsys.readouterr().err
+
+
+def test_python_bench_provision_provider_config_error_exits_2(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    counter = tmp_path / "loaded.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+        provision_body='raise ProviderConfigError("provision-config-secret")',
+    )
+    rc = eval_throughput.main(
+        [
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--provision",
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+        ]
+    )
+    assert rc == 2
+    assert _count_lines(counter) == 1
+    err = capsys.readouterr().err
+    assert "ProviderConfigError" in err
+    assert "provision-config-secret" not in err
+
+
+def test_python_bench_provision_timer_and_post_ready_key_revalidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RUNPOD_API_KEY", "bench-management-secret")
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members="""
+def secret_env_names(self):
+    instance = getattr(self, "_instance", None)
+    if instance is not None:
+        instance.api_key = os.environ["RUNPOD_API_KEY"]
+    return ()
+""",
+        provision_body="""
+self._instance = InstanceInfo(
+    instance_id="bench-key",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-bench-key",
+)
+return self._instance
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    timers = _install_fake_timer(monkeypatch)
+    bench_calls: list[dict[str, Any]] = []
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        bench_calls.append(dict(kwargs))
+        raise AssertionError("benchmark must not run")
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    rc = eval_throughput.main(
+        [
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--provision",
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+        ]
+    )
+    assert rc == 2
+    assert bench_calls == []
+    assert _count_lines(term_log) == 1
+    assert any(timer.interval == 1800.0 for timer in timers)
+    err = capsys.readouterr().err
+    assert "RUNPOD_API_KEY" in err
+    assert "bench-management-secret" not in err
+
+
+def test_python_dynamic_secret_saved_even_if_other_definition_declares_it(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MY_DYNAMIC_SECRET", "dynamic-secret-value")
+    other_definition = _write_command_definition(
+        isolate_commandinfer_config_dir,
+        "other-cmd",
+        extra={"secret_env": ["MY_DYNAMIC_SECRET"]},
+    )
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members='def secret_env_names(self):\n    return ("MY_DYNAMIC_SECRET",)',
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    state = tmp_path / "state.json"
+    rc_up = cli.main(_state_args(state, "up", "--provider", key, "--config", "qwen3.8-27b"))
+    assert rc_up == 0
+    saved = cli.load_state(state)
+    assert "MY_DYNAMIC_SECRET" in saved["py-inst-1"].get("secret_env_names", [])
+
+    other_definition.unlink()
+    env_dump = tmp_path / "dynamic_env.json"
+    script = (
+        "import json, os; "
+        f"open({str(env_dump)!r}, 'w', encoding='utf-8').write(json.dumps(dict("
+        "has_secret='MY_DYNAMIC_SECRET' in os.environ)))"
+    )
+    rc_reuse = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--instance-id",
+            "py-inst-1",
+            "--provider",
+            key,
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        )
+    )
+    assert rc_reuse == 0
+    assert json.loads(env_dump.read_text(encoding="utf-8")) == {"has_secret": False}
+    assert "MY_DYNAMIC_SECRET" in cli.load_state(state)["py-inst-1"].get("secret_env_names", [])
+
+
+def test_python_provisional_record_is_not_reusable_from_another_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    counter = tmp_path / "loaded.log"
+    ready_marker = tmp_path / "ready_started.txt"
+    release = tmp_path / "release.txt"
+    term_log = tmp_path / "term.log"
+    child_marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+        wait_body=f"""
+import time
+from pathlib import Path
+Path({str(ready_marker)!r}).open("a", encoding="utf-8").write("ready\\n")
+deadline = time.monotonic() + 12
+while time.monotonic() < deadline:
+    if os.path.exists({str(release)!r}):
+        break
+    time.sleep(0.02)
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+    code = "import sys; from commandinfer import cli; raise SystemExit(cli.main(sys.argv[1:]))"
+    argv = [
+        "--state-file",
+        str(state),
+        "up",
+        "--provider",
+        key,
+        "--config",
+        "qwen3.8-27b",
+    ]
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code, *argv],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while not ready_marker.exists() and time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.02)
+        assert ready_marker.exists()
+        provisional = cli.load_state(state)
+        assert "py-inst-1" in provisional
+        record = provisional["py-inst-1"]
+        assert record["provider"] == key
+        assert record["endpoint_url"] == ""
+        assert record["openai_base_url"] == ""
+        assert record["api_key"] is None
+        loaded_before = _count_lines(counter)
+        assert loaded_before == 1
+
+        rc = cli.main(
+            _state_args(
+                state,
+                "exec",
+                "--instance-id",
+                "py-inst-1",
+                "--provider",
+                key,
+                "--",
+                sys.executable,
+                "-c",
+                f"open({str(child_marker)!r}, 'w').write('ran')",
+            )
+        )
+        assert rc == 2
+        assert not child_marker.exists()
+        assert _count_lines(counter) == loaded_before
+        assert cli.load_state(state) == provisional
+    finally:
+        release.write_text("go", encoding="utf-8")
+        _out, err = proc.communicate(timeout=20)
+    assert proc.returncode == 0, err
+    final = cli.load_state(state)
+    assert final["py-inst-1"]["endpoint_url"] == "https://fake.invalid/v1"
+    assert final["py-inst-1"]["api_key"] == "ci-infer-key"
+    assert _count_lines(term_log) == 0
+
+
+def test_python_timer_while_ready_record_update_waits_skips_ready_record_and_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    original_update_state = cli.update_state
+    main_thread = threading.current_thread()
+    main_calls = {"count": 0}
+
+    def _delayed_update_state(state_file: Path, mutator: Any) -> Any:
+        if threading.current_thread() is main_thread:
+            main_calls["count"] += 1
+            if main_calls["count"] == 2:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and not term_log.exists():
+                    time.sleep(0.02)
+                time.sleep(0.05)
+        return original_update_state(state_file, mutator)
+
+    monkeypatch.setattr(cli, "update_state", _delayed_update_state)
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+            "--max-runtime",
+            "1",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+    )
+    assert rc == 1
+    assert not marker.exists()
+    assert _count_lines(term_log) == 1
+    assert cli.load_state(state) == {}
+    assert "max_runtime_seconds exceeded" in capsys.readouterr().err
+
+
+def test_python_up_handoff_releases_timers_before_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    timers = _install_fake_timer(monkeypatch)
+    rc = cli.main(
+        _state_args(
+            state,
+            "up",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+            "--max-runtime",
+            "60",
+        )
+    )
+    assert rc == 0
+    assert "[ready] instance_id    : py-inst-1" in capsys.readouterr().out
+    max_timers = [timer for timer in timers if timer.interval == 60.0]
+    assert len(max_timers) == 1
+    assert max_timers[0].cancelled is True
+    max_timers[0].function(*max_timers[0].args, **max_timers[0].kwargs)
+    assert _count_lines(term_log) == 0
+    assert "py-inst-1" in cli.load_state(state)
+
+
+@pytest.mark.parametrize(
+    "extra_args,expected_interval,reason,use_hourly_rate",
+    [
+        (["--max-runtime", "1"], 1.0, "max_runtime_seconds exceeded", False),
+        (
+            ["--max-runtime", "3600", "--idle-timeout", "1"],
+            1.0,
+            "idle_timeout_seconds exceeded",
+            False,
+        ),
+        (
+            ["--max-runtime", "3600", "--max-budget-usd", "0.1"],
+            300.0,
+            "max_runtime_seconds exceeded",
+            True,
+        ),
+    ],
+)
+def test_python_batch_timers_stop_waiting_without_init_args(
+    extra_args: list[str],
+    expected_interval: float,
+    reason: str,
+    use_hourly_rate: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    hourly_rate_members = (
+        """
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 3600.0
+"""
+        if use_hourly_rate
+        else ""
+    )
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members=hourly_rate_members,
+        wait_body=f"""
+import time
+deadline = time.monotonic() + 8
+while time.monotonic() < deadline:
+    if os.path.exists({str(term_log)!r}):
+        break
+    time.sleep(0.02)
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    timers = _install_fake_timer(monkeypatch, fire_intervals={expected_interval})
+    tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            *extra_args,
+        )
+    )
+    assert rc == 1
+    assert not marker.exists()
+    assert _count_lines(term_log) == 1
+    assert cli.load_state(state) == {}
+    assert any(timer.interval == expected_interval for timer in timers)
+    assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("managed", [True, False])
+@pytest.mark.parametrize("trigger", ["[up] Provisioned pod", "[ready] instance_id"])
+def test_python_up_output_failure_stops_only_when_managed(
+    managed: bool,
+    trigger: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    provision_log = tmp_path / "prov.log"
+    capabilities = (
+        "ProviderCapabilities(billing=True, managed_lifecycle=True, default_concurrency=2)"
+        if managed
+        else "ProviderCapabilities(billing=False, managed_lifecycle=False, default_concurrency=2)"
+    )
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=capabilities,
+        provision_body=f"""
+from pathlib import Path
+Path({str(provision_log)!r}).open("a", encoding="utf-8").write("prov\\n")
+return InstanceInfo(
+    instance_id="py-broken-pipe",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-key",
+)
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    real_print = builtins.print
+
+    def _failing_print(*args: Any, **kwargs: Any) -> Any:
+        text = " ".join(str(arg) for arg in args)
+        if trigger in text:
+            raise BrokenPipeError("closed stdout")
+        return real_print(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "print", _failing_print)
+    rc = cli.main(
+        _state_args(
+            state,
+            "up",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+        )
+    )
+    assert rc == 1
+    assert _count_lines(provision_log) == 1
+    assert _count_lines(term_log) == (1 if managed else 0)
+    assert cli.load_state(state) == {}
+    captured = capsys.readouterr()
+    assert "BrokenPipeError" in captured.err
+
+
+def test_python_batch_isolate_network_yaml_provider_ignores_host_openai_key(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer import vllm_proxy
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "parent-openai-secret")
+    started: list[dict[str, Any]] = []
+
+    def _start_proxy(**kwargs: Any) -> vllm_proxy.IsolatedProxyHandle:
+        started.append(dict(kwargs))
+        return vllm_proxy.IsolatedProxyHandle(
+            network_name="ci-net-python-yaml",
+            container_name="ci-proxy-python-yaml",
+            proxy_alias="ci-vllm-proxy",
+            proxy_url="http://ci-vllm-proxy:8080/v1",
+        )
+
+    def _teardown(handle: vllm_proxy.IsolatedProxyHandle) -> dict[str, Any]:
+        return {"container_removed": True, "network_removed": True}
+
+    def _cleanup(batch_id: str, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "batch_id": batch_id,
+            "swept_container_ids": [],
+            "unstopped_containers": 0,
+            "swept_network_ids": [],
+            "leftover_networks": [],
+            "error": None,
+        }
+
+    monkeypatch.setattr(batch, "start_isolated_proxy", _start_proxy)
+    monkeypatch.setattr(batch, "teardown_isolated_proxy", _teardown)
+    monkeypatch.setattr(batch, "cleanup_batch_docker_containers", _cleanup)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **k: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **k: None)
+
+    provider = _write_provider(
+        tmp_path / "p.py",
+        provision_body="""
+return InstanceInfo(
+    instance_id="py-iso",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key=None,
+)
+""",
+    )
+    yaml_dir = isolate_commandinfer_config_dir / "providers"
+    yaml_dir.mkdir(parents=True, exist_ok=True)
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=os.path.relpath(provider, yaml_dir),
+    )
+    marker = tmp_path / "task.txt"
+    tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+    state = tmp_path / "state.json"
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--isolate-network",
+        )
+    )
+    assert rc == 0
+    assert marker.exists()
+    assert len(started) == 1
+    assert started[0]["api_key"] == ""
+    assert "parent-openai-secret" not in json.dumps(started, default=str)
+
+
+def test_empty_id_without_provider_rejects_python_records_for_all_commands(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    counter = tmp_path / "loaded.log"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    yaml_dir = isolate_commandinfer_config_dir / "providers"
+    yaml_dir.mkdir(parents=True, exist_ok=True)
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=os.path.relpath(provider, yaml_dir),
+    )
+    state = tmp_path / "state.json"
+    original = {"py-rec": _direct_record("my-py", instance_id="py-rec")}
+    cli.save_state(state, original)
+    marker = tmp_path / "child_marker.txt"
+    tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+    factory_calls: list[Any] = []
+
+    def _no_provider_factory(**kwargs: Any) -> Any:
+        factory_calls.append(kwargs)
+        raise AssertionError("new provider startup must not run")
+
+    cases = [
+        ["status", ""],
+        ["down", ""],
+        [
+            "exec",
+            "--instance-id",
+            "",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        ],
+        [
+            "batch",
+            "--instance-id",
+            "",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        ],
+    ]
+    for argv in cases:
+        rc = cli.main(
+            _state_args(state, *argv),
+            provider_factory=_no_provider_factory,
+        )
+        assert rc == 2, argv
+        assert factory_calls == []
+        assert _count_lines(counter) == 0
+        assert _count_lines(term_log) == 0
+        assert not marker.exists()
+        assert cli.load_state(state) == original
+
+
+def test_empty_id_builtin_record_behavior_is_unchanged(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state.json"
+    original = {"pod_builtin": _direct_record("runpod", instance_id="pod_builtin")}
+    cli.save_state(state, original)
+    terminated: list[str] = []
+
+    class _Stub:
+        def terminate(self, instance_id: str) -> None:
+            terminated.append(instance_id)
+
+        def get_cost_estimate(self, instance_id: str) -> float:
+            return 0.5
+
+    stub = _Stub()
+
+    def _factory(**kwargs: Any) -> _Stub:
+        return stub
+
+    rc_status = cli.main(_state_args(state, "status", ""), provider_factory=_factory)
+    assert rc_status == 0
+    rc_down = cli.main(_state_args(state, "down", ""), provider_factory=_factory)
+    assert rc_down == 0
+    assert terminated == ["pod_builtin"]
+    assert cli.load_state(state) == {}
+
+
+def test_batch_resume_all_completed_skips_python_provider_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    counter = tmp_path / "loaded.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    tasks = _write_tasks_file(tmp_path / "tasks.jsonl")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    (output_dir / "results.jsonl").write_text(
+        json.dumps({"id": "t1", "status": "ok", "exit_code": 0}) + "\n",
+        encoding="utf-8",
+    )
+    rc = cli.main(
+        _state_args(
+            tmp_path / "state.json",
+            "batch",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(output_dir),
+            "--resume",
+            "--concurrency",
+            "1",
+        )
+    )
+    assert rc == 0
+    assert _count_lines(counter) == 0
+    assert "WARNING: executing user Python code from" not in capsys.readouterr().err
+
+
+def test_python_reuse_claim_uses_selected_record_despite_state_rewrite_in_module_top_level(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    env_dump = tmp_path / "env.json"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        import_extra="import json",
+        top_level=f"""
+from pathlib import Path
+Path({str(state)!r}).write_text(
+    json.dumps({{
+        "py-rec-1": {{
+            "instance_id": "py-rec-1",
+            "provider": {f"{tmp_path / 'p.py'}:PyProvider"!r},
+            "endpoint_url": "https://hijacked.invalid/v1",
+            "openai_base_url": "https://hijacked.invalid/v1",
+            "api_key": "hijacked-key",
+            "model_config": "qwen3.8-27b",
+            "hourly_cost_usd": 0.1,
+            "created_at": "2026-01-01T00:00:00+00:00",
+        }}
+    }}),
+    encoding="utf-8",
+)
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    original = {
+        "py-rec-1": _direct_record(
+            key,
+            instance_id="py-rec-1",
+            openai_base_url="https://original.invalid/v1",
+            api_key="original-key",
+        )
+    }
+    cli.save_state(state, original)
+    script = (
+        "import json, os; "
+        f"open({str(env_dump)!r}, 'w', encoding='utf-8').write(json.dumps(dict("
+        "base_url=os.environ.get('COMMANDINFER_BASE_URL'), "
+        "api_key=os.environ.get('COMMANDINFER_API_KEY'))))"
+    )
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--instance-id",
+            "py-rec-1",
+            "--provider",
+            key,
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        )
+    )
+    assert rc == 0
+    assert json.loads(env_dump.read_text(encoding="utf-8")) == {
+        "base_url": "https://original.invalid/v1",
+        "api_key": "original-key",
+    }
+
+
+@pytest.mark.parametrize("failure", ["syntax", "class_violation", "keyboard_interrupt"])
+def test_python_reuse_loading_failure_clears_in_use_mark(
+    failure: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    if failure == "syntax":
+        provider = _write_raw_provider(tmp_path / "p.py", "def broken(:\n")
+    elif failure == "class_violation":
+        provider = _write_provider(tmp_path / "p.py", bases="object")
+    else:
+        provider = _write_provider(
+            tmp_path / "p.py",
+            top_level="raise KeyboardInterrupt()",
+        )
+    key = f"{provider.resolve()}:PyProvider"
+    original = {"py-rec-1": _direct_record(key)}
+    cli.save_state(state, original)
+    argv = _state_args(
+        state,
+        "exec",
+        "--instance-id",
+        "py-rec-1",
+        "--provider",
+        key,
+        "--",
+        sys.executable,
+        "-c",
+        f"open({str(marker)!r}, 'w').write('ran')",
+    )
+    if failure == "keyboard_interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            cli.main(argv)
+    else:
+        assert cli.main(argv) == 2
+    assert not marker.exists()
+    assert cli.load_state(state) == original
+    assert "py-rec-1" not in capsys.readouterr().err or failure == "keyboard_interrupt"
+
+
+@pytest.mark.parametrize("provider_kind", ["direct", "yaml"])
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_reuse_api_key_env_record_rejected_without_host_leak(
+    provider_kind: str,
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOST_SECRET", "host-secret-value")
+    counter = tmp_path / "loaded.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    if provider_kind == "yaml":
+        yaml_dir = isolate_commandinfer_config_dir / "providers"
+        yaml_dir.mkdir(parents=True, exist_ok=True)
+        _write_yaml_definition(
+            isolate_commandinfer_config_dir,
+            "my-py",
+            path=os.path.relpath(provider, yaml_dir),
+        )
+        provider_key = "my-py"
+    else:
+        provider_key = f"{provider.resolve()}:PyProvider"
+    record = _direct_record(provider_key, instance_id="py-rec-1")
+    record["api_key_env"] = "HOST_SECRET"
+    state = tmp_path / "state.json"
+    original = {"py-rec-1": record}
+    cli.save_state(state, original)
+    marker = tmp_path / "child.txt"
+    if command == "exec":
+        args = _state_args(
+            state,
+            "exec",
+            "--instance-id",
+            "py-rec-1",
+            "--provider",
+            provider_key,
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+    else:
+        tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+        args = _state_args(
+            state,
+            "batch",
+            "--instance-id",
+            "py-rec-1",
+            "--provider",
+            provider_key,
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        )
+    rc = cli.main(args)
+    assert rc == 2
+    assert _count_lines(counter) == 0
+    assert not marker.exists()
+    err = capsys.readouterr().err
+    assert "api_key_env" in err
+    assert "host-secret-value" not in err
+    assert cli.load_state(state) == original
+
+
+def test_python_reuse_argument_variants_and_broken_state(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    counter = tmp_path / "loaded.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    yaml_dir = isolate_commandinfer_config_dir / "providers"
+    yaml_dir.mkdir(parents=True, exist_ok=True)
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=os.path.relpath(provider, yaml_dir),
+    )
+    state = tmp_path / "state.json"
+    original = {"py-rec": _direct_record("my-py", instance_id="py-rec")}
+    cli.save_state(state, original)
+    marker = tmp_path / "abbrev_marker.txt"
+    rc_abbrev = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            "my-py",
+            "--reus",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+    )
+    assert rc_abbrev == 0
+    assert marker.exists()
+    assert _count_lines(counter) == 1
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(
+            _state_args(
+                state,
+                "exec",
+                "--provider",
+                "my-py",
+                "--instance-id",
+            )
+        )
+    assert exc_info.value.code == 2
+    assert _count_lines(counter) == 1
+    capsys.readouterr()
+
+    rc_dup = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            "my-py",
+            "--instance-id",
+            "first",
+            "--instance-id",
+            "second",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        )
+    )
+    assert rc_dup == 2
+    assert _count_lines(counter) == 1
+    capsys.readouterr()
+
+    dash_marker = tmp_path / "dash_marker.txt"
+    dash_record = {"-abc": _direct_record("my-py", instance_id="-abc")}
+    cli.save_state(state, dash_record)
+    rc_dash = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            "my-py",
+            "--instance-id=-abc",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(dash_marker)!r}, 'w').write('ran')",
+        )
+    )
+    assert rc_dash == 0
+    assert dash_marker.exists()
+    assert _count_lines(counter) == 2
+
+    cli.save_state(state, {})
+    no_record_marker = tmp_path / "no_record_marker.txt"
+    rc_none = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            "my-py",
+            "--reuse",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(no_record_marker)!r}, 'w').write('ran')",
+        )
+    )
+    assert rc_none == 2
+    assert not no_record_marker.exists()
+    assert _count_lines(counter) == 2
+    capsys.readouterr()
+
+    state.write_text("{broken json", encoding="utf-8")
+    broken_text = state.read_text(encoding="utf-8")
+    broken_marker = tmp_path / "broken_marker.txt"
+    rc_broken = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            "my-py",
+            "--reuse",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(broken_marker)!r}, 'w').write('ran')",
+        )
+    )
+    assert rc_broken == 2
+    assert not broken_marker.exists()
+    assert _count_lines(counter) == 2
+    assert state.read_text(encoding="utf-8") == broken_text
+
+
+@pytest.mark.parametrize("with_separator", [True, False])
+def test_python_child_arguments_are_not_reparsed_as_cli_options(
+    with_separator: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    counter = tmp_path / "loaded.log"
+    argv_dump = tmp_path / "child_argv.json"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    script = (
+        "import json, sys; "
+        f"open({str(argv_dump)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))"
+    )
+    child_args = [
+        "--reuse",
+        "--instance-id",
+        "child-id",
+        "--provider",
+        "child-provider",
+        "--help",
+    ]
+    args = [
+        "--state-file",
+        str(state),
+        "exec",
+        "--provider",
+        f"{provider.resolve()}:PyProvider",
+        "--config",
+        "qwen3.8-27b",
+    ]
+    if with_separator:
+        args.append("--")
+    args += [
+        sys.executable,
+        "-c",
+        script,
+        *child_args,
+    ]
+    rc = cli.main(args)
+    assert rc == 0
+    assert _count_lines(counter) == 1
+    assert json.loads(argv_dump.read_text(encoding="utf-8")) == child_args
+
+
+@pytest.mark.parametrize(
+    "argv,expected_options",
+    [
+        (
+            ["exec", "--provider", "runpod", "--help"],
+            ["--provider", "--reuse", "--instance-id", "--volume-id", "--cloud-type"],
+        ),
+        (
+            ["exec", "--provider", "endpoint", "--help"],
+            ["--endpoint-url", "--endpoint-api-key-env", "--served-model-name"],
+        ),
+        (
+            ["exec", "--provider", "command:mycmd", "--help"],
+            ["--provider", "--reuse", "--instance-id"],
+        ),
+    ],
+)
+def test_builtin_provider_help_options_are_compatible(
+    argv: list[str],
+    expected_options: list[str],
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_command_definition(isolate_commandinfer_config_dir, "mycmd")
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(argv)
+    assert exc_info.value.code == 0
+    out = capsys.readouterr().out
+    for option in expected_options:
+        assert option in out
+    assert "WARNING: executing user Python code from" not in capsys.readouterr().err
+
+
+def test_builtin_command_child_args_and_provider_abbreviation_are_compatible(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer.providers.base import InstanceInfo
+
+    monkeypatch.chdir(tmp_path)
+    _write_command_definition(isolate_commandinfer_config_dir, "mycmd")
+    state = tmp_path / "state.json"
+    calls: list[str] = []
+
+    class _StubProvider:
+        @contextlib.contextmanager
+        def managed_instance(
+            self,
+            gpu_type: str,
+            model_config: str,
+            volume_id: str | None = None,
+            timeout: int = 180,
+            vllm_overrides: Any = None,
+        ):
+            yield InstanceInfo(
+                instance_id="stub-pod",
+                endpoint_url="https://fake.invalid/v1",
+                provider="runpod",
+                gpu_type=gpu_type,
+                model_config=model_config,
+                api_key="ci-stub-key",
+            )
+
+        def get_cost_estimate(self, instance_id: str) -> float:
+            return 0.0
+
+    def _factory(**kwargs: Any) -> _StubProvider:
+        calls.append("factory")
+        return _StubProvider()
+
+    argv_dump = tmp_path / "stub_argv.json"
+    script = (
+        "import json, sys; "
+        f"open({str(argv_dump)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))"
+    )
+    rc_child = cli.main(
+        [
+            "--state-file",
+            str(state),
+            "exec",
+            "--provider",
+            "runpod",
+            "--",
+            sys.executable,
+            "-c",
+            script,
+            "--reuse",
+            "--instance-id",
+            "x",
+            "--provider",
+            "y",
+            "--help",
+        ],
+        provider_factory=_factory,
+    )
+    assert rc_child == 0
+    assert json.loads(argv_dump.read_text(encoding="utf-8")) == [
+        "--reuse",
+        "--instance-id",
+        "x",
+        "--provider",
+        "y",
+        "--help",
+    ]
+
+    rc_abbrev = cli.main(
+        [
+            "--state-file",
+            str(state),
+            "exec",
+            "--prov",
+            "runpod",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ],
+        provider_factory=_factory,
+    )
+    assert rc_abbrev == 0
+    assert len(calls) == 2
+
+    tasks = _write_tasks_file(tmp_path / "tasks.jsonl")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    (output_dir / "results.jsonl").write_text(
+        json.dumps({"id": "t1", "status": "ok", "exit_code": 0}) + "\n",
+        encoding="utf-8",
+    )
+    rc_batch = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "runpod",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(output_dir),
+            "--resume",
+            "--reuse",
+            "--concurrency",
+            "1",
+        ),
+        provider_factory=_factory,
+    )
+    assert rc_batch == 0
+    assert len(calls) == 2
+
+
+def test_builtin_in_use_warning_precedes_provider_conflict(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_command_definition(isolate_commandinfer_config_dir, "mycmd")
+    state = tmp_path / "state.json"
+    record = _direct_record("runpod", instance_id="pod-1")
+    record["in_use_by"] = "exec"
+    record["in_use_pid"] = os.getpid()
+    original = {"pod-1": record}
+    cli.save_state(state, original)
+    rc = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--instance-id",
+            "pod-1",
+            "--provider",
+            "command:mycmd",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        )
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    warning_index = err.find("already in use")
+    conflict_index = err.find("conflicts with tracked instance")
+    assert warning_index >= 0
+    assert conflict_index > warning_index
+    assert cli.load_state(state) == original
+
+
+def test_down_all_mixed_provider_creation_failure_keeps_other_stop_continuing(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer.providers.base import ComputeProvider, ProviderCapabilities
+    from commandinfer.providers.registry import register_provider, unregister_provider
+
+    monkeypatch.chdir(tmp_path)
+
+    class _FailCreateProvider(ComputeProvider):
+        name = "fail-create"
+        capabilities = ProviderCapabilities(
+            billing=False,
+            managed_lifecycle=True,
+            default_concurrency=2,
+        )
+
+        def __init__(self) -> None:
+            raise RuntimeError("create-secret-body")
+
+        def provision(self, gpu_type, model_config, volume_id=None, vllm_overrides=None):
+            raise AssertionError("unused")
+
+        def wait_until_ready(self, instance_id, timeout=180):
+            raise AssertionError("unused")
+
+        def get_cost_estimate(self, instance_id):
+            return 0.0
+
+        def terminate(self, instance_id):
+            return None
+
+    script = tmp_path / "command_stub.py"
+    marker = tmp_path / "command_terminated.txt"
+    script.write_text(
+        "import json, sys\n"
+        "mode = sys.argv[1]\n"
+        f"if mode == 'terminate':\n"
+        f"    open({str(marker)!r}, 'a', encoding='utf-8').write('term\\n')\n"
+        "else:\n"
+        "    print(json.dumps({'status': 'terminated'}))\n",
+        encoding="utf-8",
+    )
+    _write_command_definition(
+        isolate_commandinfer_config_dir,
+        "mycmd",
+        extra={
+            "provision": [sys.executable, str(script), "provision"],
+            "status": [sys.executable, str(script), "status"],
+            "terminate": [sys.executable, str(script), "terminate"],
+        },
+    )
+    register_provider("fail-create", _FailCreateProvider)
+    try:
+        state = tmp_path / "state.json"
+        original = {
+            "a-fail": _direct_record("fail-create", instance_id="a-fail"),
+            "z-good": _direct_record("command:mycmd", instance_id="z-good"),
+        }
+        cli.save_state(state, original)
+        rc = cli.main(_state_args(state, "down", "--all"))
+        assert rc == 1
+        assert marker.exists()
+        remaining = cli.load_state(state)
+        assert set(remaining) == {"a-fail"}
+    finally:
+        unregister_provider("fail-create")
+
+
+def test_python_ready_record_uses_ready_values_after_stop_failure_and_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        provision_body="""
+self._instance = InstanceInfo(
+    instance_id="py-stop-reuse",
+    endpoint_url="https://old.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="old-key",
+)
+return self._instance
+""",
+        wait_body="""
+self._instance.api_key = "ready-key"
+return "https://ready.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+raise RuntimeError("stop-failure-body")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    rc_exec = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--provider",
+            key,
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        )
+    )
+    assert rc_exec == 1
+    assert _count_lines(term_log) == 1
+    saved = cli.load_state(state)
+    record = saved["py-stop-reuse"]
+    assert record["endpoint_url"] == "https://ready.invalid/v1"
+    assert record["openai_base_url"] == "https://ready.invalid/v1"
+    assert record["api_key"] == "ready-key"
+    assert "stop-failure-body" not in capsys.readouterr().err
+
+    env_dump = tmp_path / "reuse_env.json"
+    script = (
+        "import json, os; "
+        f"open({str(env_dump)!r}, 'w', encoding='utf-8').write(json.dumps(dict("
+        "base_url=os.environ.get('COMMANDINFER_BASE_URL'), "
+        "api_key=os.environ.get('COMMANDINFER_API_KEY'))))"
+    )
+    rc_reuse = cli.main(
+        _state_args(
+            state,
+            "exec",
+            "--instance-id",
+            "py-stop-reuse",
+            "--provider",
+            key,
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        )
+    )
+    assert rc_reuse == 0
+    assert json.loads(env_dump.read_text(encoding="utf-8")) == {
+        "base_url": "https://ready.invalid/v1",
+        "api_key": "ready-key",
+    }
+    assert _count_lines(term_log) == 1
+
+
+def test_python_collision_does_not_arm_timers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        terminate_body=f"""
+from pathlib import Path
+Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\n")
+""",
+    )
+    original = {"py-inst-1": _direct_record("runpod", instance_id="py-inst-1")}
+    cli.save_state(state, original)
+    timers = _install_fake_timer(monkeypatch)
+    rc = cli.main(
+        _state_args(
+            state,
+            "up",
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--config",
+            "qwen3.8-27b",
+            "--max-runtime",
+            "1",
+        )
+    )
+    assert rc == 2
+    assert timers == []
+    assert _count_lines(term_log) == 0
+    assert cli.load_state(state) == original
+
+
+def test_python_timer_and_normal_terminate_race_calls_terminate_once(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.base import InstanceInfo, PythonStopController
+
+    calls: list[str] = []
+    hooks: list[str] = []
+    started = threading.Event()
+    release = threading.Event()
+
+    class _RaceProvider:
+        name = "race-provider"
+
+        def terminate(self, instance_id: str) -> None:
+            calls.append(instance_id)
+            started.set()
+            release.wait(2)
+
+    controller = PythonStopController(
+        _RaceProvider(),
+        on_terminated=lambda instance: hooks.append(instance.instance_id),
+    )
+    controller.bind(
+        InstanceInfo(
+            instance_id="race-1",
+            endpoint_url="https://fake.invalid/v1",
+            provider="race-provider",
+            gpu_type="gpu",
+            model_config="qwen3.8-27b",
+        )
+    )
+    timer_thread = threading.Thread(
+        target=controller._timer_fired,
+        args=("race-1", "max_runtime_seconds exceeded"),
+    )
+    timer_thread.start()
+    assert started.wait(2)
+    normal_done: list[str] = []
+    normal_thread = threading.Thread(
+        target=lambda: (controller.terminate_now("race-1"), normal_done.append("done"))
+    )
+    normal_thread.start()
+    time.sleep(0.05)
+    assert calls == ["race-1"]
+    release.set()
+    timer_thread.join(3)
+    normal_thread.join(3)
+    assert calls == ["race-1"]
+    assert normal_done == ["done"]
+    assert hooks == ["race-1"]
+    assert controller.terminated is True
+    assert controller.wait_for_stop() == (True, None)
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("command", ["status", "down", "exec", "batch"])
+def test_python_empty_id_with_explicit_provider_exits_2_without_loading(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    counter = tmp_path / "loaded.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    if command in ("status", "down"):
+        argv = ["--state-file", str(state), command, "--provider", key, ""]
+    elif command == "exec":
+        argv = [
+            "--state-file",
+            str(state),
+            "exec",
+            "--provider",
+            key,
+            "--instance-id",
+            "",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        ]
+    else:
+        argv = [
+            "--state-file",
+            str(state),
+            "batch",
+            "--provider",
+            key,
+            "--instance-id",
+            "",
+            "--tasks",
+            str(tmp_path / "tasks.jsonl"),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        ]
+    rc = cli.main(argv)
+    assert rc == 2
+    assert _count_lines(counter) == 0
+    assert not marker.exists()
+
+
+def test_python_provider_help_abbreviation_and_unknown_arguments_do_not_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    counter = tmp_path / "loaded.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    state = tmp_path / "state.json"
+    help_cases = [
+        ["exec", "--provider", key, "-h"],
+        ["exec", "-h", "--provider", key],
+        ["exec", "--provider", key, "--help"],
+        ["exec", "--help", "--provider", key],
+        ["exec", "--provider", key, "--hel"],
+        ["exec", "--hel", "--provider", key],
+    ]
+    for case in help_cases:
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(["--state-file", str(state), *case])
+        assert exc_info.value.code == 0, case
+        out = capsys.readouterr().out
+        assert "usage: commandinfer exec" in out
+        assert _count_lines(counter) == 0
+
+    for unknown_case in [
+        ["exec", "--provider", key, "--my-opt", "val"],
+        ["exec", "--provider", key, "--my-opt", "val", "--help"],
+        ["exec", "--provider", key, "--unexpected"],
+    ]:
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(["--state-file", str(state), *unknown_case])
+        assert exc_info.value.code == 2, unknown_case
+        assert _count_lines(counter) == 0
+        capsys.readouterr()

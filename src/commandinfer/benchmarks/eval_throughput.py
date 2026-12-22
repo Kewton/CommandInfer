@@ -49,6 +49,7 @@ from commandinfer.providers.base import (
 from commandinfer.providers.loader import (
     PythonProviderRef,
     load_python_provider,
+    python_file_identity,
     reset_loaded_python_providers,
 )
 from commandinfer.providers.registry import (
@@ -585,17 +586,18 @@ def _python_validate_ready(
     provider: Any,
     instance: Any,
 ) -> dict[str, Any]:
-    try:
-        validate_inference_key_value(instance.api_key)
-    except ProviderConfigError as exc:
-        raise PythonProviderValidationError(str(exc)) from None
     names = _python_secret_env_names_checked(provider)
-    return {
+    snapshot: dict[str, Any] = {
         "api_key": instance.api_key,
         "secret_env_names": names,
         "endpoint_url": instance.endpoint_url,
         "openai_base_url": instance.openai_base_url,
     }
+    try:
+        validate_inference_key_value(snapshot["api_key"])
+    except ProviderConfigError as exc:
+        raise PythonProviderValidationError(str(exc)) from None
+    return snapshot
 
 
 def _python_manual_guidance(instance_id: str, provider_key: str | None) -> str:
@@ -628,6 +630,12 @@ def _python_creation_error(exc: BaseException) -> int:
 def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
     if isinstance(exc, PythonProviderValidationError):
         print(f"[bench] ERROR: {exc}", file=sys.stderr)
+        return 2
+    if isinstance(exc, ProviderConfigError):
+        print(
+            f"[bench] ERROR: Python provider failed ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
         return 2
     if isinstance(exc, PythonProviderStopError):
         print(f"[bench] ERROR: {exc}", file=sys.stderr)
@@ -820,11 +828,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     is_command_provider = getattr(provider_entry, "provider_kind", None) == "command"
     is_user_defined = is_python_provider or is_command_provider
     provider_cls: Any = None if is_python_provider else provider_entry
+    provider_identity = python_file_identity(provider_entry.path) if is_python_provider else None
 
     def _ensure_provider_class() -> int | None:
         nonlocal provider_cls
         if provider_cls is not None:
             return None
+        if (
+            provider_identity is None
+            or python_file_identity(provider_entry.path) != provider_identity
+        ):
+            print(
+                f"[bench] ERROR: Python provider {provider_entry.record_key} changed after "
+                "approval; refusing to load.",
+                file=sys.stderr,
+            )
+            return 2
         try:
             provider_cls = load_python_provider(provider_entry)
         except ProviderConfigError as exc:
@@ -856,11 +875,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg: dict[str, Any] = endpoint_settings.config
     else:
         if args.config is None:
-            if is_python_provider:
-                load_error = _ensure_provider_class()
-                if load_error is not None:
-                    return load_error
-            config_ref = str(getattr(provider_cls, "default_model_config", None) or "qwen3.8-27b")
+            if is_python_provider and not args.provision:
+                config_ref = "qwen3.8-27b"
+            else:
+                if is_python_provider:
+                    load_error = _ensure_provider_class()
+                    if load_error is not None:
+                        return load_error
+                config_ref = str(
+                    getattr(provider_cls, "default_model_config", None) or "qwen3.8-27b"
+                )
         else:
             config_ref = args.config
         try:
@@ -1046,6 +1070,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "confirmed": False,
         }
         python_config: dict[str, Any] | None = None
+        bench_context: dict[str, Any] = {}
         if is_python_provider:
             try:
                 _python_secret_env_names_checked(provider)
@@ -1068,7 +1093,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _python_validate_ready(provider, instance)
 
             def on_ready(instance: Any, checked: Mapping[str, Any], controller: Any) -> None:
-                return None
+                bench_context["checked"] = dict(checked)
 
             python_config = {
                 "validate_ready": validate_ready,
@@ -1097,6 +1122,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 managed_context = provider.managed_instance(**managed_kwargs)
             with managed_context as instance:
                 cold_start_s = time.monotonic() - t_boot
+                if is_python_provider:
+                    checked_ready = bench_context.get("checked", {})
+                    connection_base_url = str(checked_ready.get("openai_base_url") or "")
+                    connection_api_key = checked_ready.get("api_key")
+                else:
+                    connection_base_url = instance.openai_base_url
+                    connection_api_key = instance.api_key
                 rate_known = (
                     bool(instance.metadata.get("hourly_rate_known", True))
                     if isinstance(instance.metadata, Mapping)
@@ -1107,15 +1139,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if is_user_defined:
                     from commandinfer.providers.endpoint import endpoint_allows_local_upstream
 
-                    local_upstream = endpoint_allows_local_upstream(instance.openai_base_url)
+                    local_upstream = endpoint_allows_local_upstream(connection_base_url)
                     command_http_options = {
                         "trust_env": not local_upstream,
                         "follow_redirects": False,
                     }
                 reports = asyncio.run(
                     _execute(
-                        base_url=instance.openai_base_url,
-                        api_key=instance.api_key,
+                        base_url=connection_base_url,
+                        api_key=connection_api_key,
                         hourly_rate=provision_hourly_rate,
                         cold_start_s=cold_start_s,
                         http_options=command_http_options or None,

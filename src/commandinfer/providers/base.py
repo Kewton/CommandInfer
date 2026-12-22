@@ -393,10 +393,14 @@ class PythonStopController:
             self._stop_reason = reason
             self._stop_done = False
             self._cancel_timers_locked()
-        print(
-            f"[{self._label()}] WARNING: {reason}; terminating instance {instance_id}.",
-            file=sys.stderr,
-        )
+        try:
+            label = self._label()
+            print(
+                f"[{label}] WARNING: {reason}; terminating instance {instance_id}.",
+                file=sys.stderr,
+            )
+        except BaseException:
+            pass
         self._perform_terminate(instance_id)
 
     def _perform_terminate(self, instance_id: str) -> None:
@@ -597,12 +601,10 @@ class ComputeProvider(ABC):
                 except BaseException as exc:
                     if getattr(exc, "skip_termination", False):
                         controller.discard()
-                        discard = getattr(self, "discard_provisioned_instance", None)
-                        if callable(discard):
-                            try:
-                                discard(instance.instance_id)
-                            except Exception:
-                                pass
+                        try:
+                            ComputeProvider.discard_provisioned_instance(self, instance.instance_id)
+                        except Exception:
+                            pass
                     raise
             try:
                 validate_inference_key_value(instance.api_key)
@@ -617,6 +619,9 @@ class ComputeProvider(ABC):
             instance.endpoint_url = ready_url
             instance.status = InstanceStatus.READY
             controller.reset_idle()
+            if controller.stop_started:
+                reason = controller.stop_reason or "provider stop started"
+                raise PythonProviderStopError(f"{reason}; instance {instance.instance_id}")
             validate_ready = python_config.get("validate_ready")
             checked: dict[str, Any] = {}
             if callable(validate_ready):
@@ -625,10 +630,11 @@ class ComputeProvider(ABC):
                     checked = dict(raw_checked)
             if "api_key" in checked:
                 instance.api_key = checked["api_key"]
+            if "endpoint_url" in checked:
+                instance.endpoint_url = checked["endpoint_url"]
             on_ready = python_config.get("on_ready")
             if callable(on_ready):
                 on_ready(instance, checked, controller)
-            instance.endpoint_url = ready_url
             if controller.stop_started:
                 reason = controller.stop_reason or "provider stop started"
                 raise PythonProviderStopError(f"{reason}; instance {instance.instance_id}")
@@ -647,9 +653,9 @@ class ComputeProvider(ABC):
         lock = getattr(self, "_lock", None)
         if lock is not None and hasattr(lock, "__enter__"):
             with lock:
-                self._discard_provisioned_instance_unlocked(instance_id)
+                ComputeProvider._discard_provisioned_instance_unlocked(self, instance_id)
         else:
-            self._discard_provisioned_instance_unlocked(instance_id)
+            ComputeProvider._discard_provisioned_instance_unlocked(self, instance_id)
 
     def _discard_provisioned_instance_unlocked(self, instance_id: str) -> None:
         instances = getattr(self, "_instances", None)
@@ -689,7 +695,8 @@ class ComputeProvider(ABC):
         succeeds. Both hooks are optional for backward compatibility.
         """
         if python_config is not None:
-            with self._python_managed_instance(
+            with ComputeProvider._python_managed_instance(
+                self,
                 gpu_type,
                 model_config,
                 volume_id=volume_id,

@@ -202,22 +202,6 @@ def _definition_has_yml(name: str) -> bool:
         return False
 
 
-def _extract_python_secret_names(data: Mapping[str, Any]) -> tuple[str, ...]:
-    raw = data.get("secret_env")
-    if raw is None:
-        return ()
-    values = [raw] if isinstance(raw, str) else raw
-    if not isinstance(values, (list, tuple)):
-        return ()
-    names: list[str] = []
-    for item in values:
-        if isinstance(item, str):
-            candidate = item.strip()
-            if candidate and _ENV_NAME_PATTERN.fullmatch(candidate):
-                names.append(candidate)
-    return tuple(dict.fromkeys(names))
-
-
 def _extract_definition_secret_names(data: Mapping[str, Any]) -> tuple[str, ...]:
     names: list[str] = []
     for key in ("secret_env", "api_key_env"):
@@ -286,7 +270,7 @@ def command_definition_secret_env_names(*, warn: bool = True) -> tuple[str, ...]
                     + "; ".join(problems)
                     + "); its valid secret_env entries are still applied.",
                 )
-            names.extend(_extract_python_secret_names(data))
+            names.extend(_extract_definition_secret_names(data))
             continue
         allowed_keys = {
             "kind",

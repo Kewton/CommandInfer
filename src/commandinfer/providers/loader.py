@@ -22,7 +22,6 @@ from commandinfer.providers.base import (
     ComputeProvider,
     ProviderCapabilities,
     ProviderConfigError,
-    validate_provider_capabilities,
 )
 
 PYTHON_PROVIDER_KIND = "python"
@@ -44,7 +43,14 @@ _COMMAND_ONLY_KEYS = frozenset(
         "env",
     }
 )
-_FORBIDDEN_OVERRIDES = ("add_cli_arguments", "validate_cli_args", "managed_instance")
+_FORBIDDEN_OVERRIDES = (
+    "add_cli_arguments",
+    "validate_cli_args",
+    "managed_instance",
+    "_python_managed_instance",
+    "_discard_provisioned_instance_unlocked",
+)
+_MISSING = object()
 
 _LOAD_LOCK = threading.Lock()
 _LOADED_MODULES: dict[str, ModuleType] = {}
@@ -100,6 +106,25 @@ def reset_loaded_python_providers() -> None:
         _LOADED_CLASSES.clear()
         _USER_CLASS_IDS.clear()
         _MODULE_COUNTER = 0
+
+
+def python_file_identity(path: str | Path) -> tuple[str, int, int, int, int] | None:
+    """Return an identity fingerprint for a resolved Python provider file."""
+    try:
+        candidate = Path(path)
+        resolved = candidate.resolve(strict=True)
+        if resolved != candidate:
+            return None
+        file_stat = resolved.stat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return (
+        str(resolved),
+        int(file_stat.st_dev),
+        int(file_stat.st_ino),
+        int(file_stat.st_mtime_ns),
+        int(file_stat.st_size),
+    )
 
 
 def validate_definition_name(name: Any) -> str:
@@ -408,6 +433,25 @@ def _warn_user_code(path: Path, class_name: str) -> None:
     )
 
 
+def _safe_user_getattr(
+    target: Any,
+    name: str,
+    *,
+    label: str,
+    default: Any = _MISSING,
+) -> Any:
+    try:
+        if default is _MISSING:
+            return getattr(target, name)
+        return getattr(target, name, default)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
+        raise ProviderConfigError(
+            f"{label}: could not access attribute {name!r} ({type(exc).__name__})."
+        ) from None
+
+
 def _validate_provider_class(
     provider_cls: Any,
     *,
@@ -415,51 +459,144 @@ def _validate_provider_class(
     class_name: str,
 ) -> type[ComputeProvider]:
     label = f"Python provider {_display_path(path)}:{class_name}"
-    if not isinstance(provider_cls, type):
+    try:
+        is_type = isinstance(provider_cls, type)
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise ProviderConfigError(f"{label}: class check failed ({type(exc).__name__}).") from None
+    if not is_type:
         raise ProviderConfigError(f"{label}: attribute {class_name!r} is not a class.")
     if provider_cls is ComputeProvider:
         raise ProviderConfigError(f"{label}: ComputeProvider itself cannot be used as a provider.")
-    if not issubclass(provider_cls, ComputeProvider):
+    try:
+        is_subclass = issubclass(provider_cls, ComputeProvider)
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise ProviderConfigError(f"{label}: class check failed ({type(exc).__name__}).") from None
+    if not is_subclass:
         raise ProviderConfigError(f"{label}: {class_name!r} must subclass ComputeProvider.")
-    if inspect.isabstract(provider_cls) or getattr(provider_cls, "__abstractmethods__", None):
+    try:
+        is_abstract = inspect.isabstract(provider_cls) or bool(
+            getattr(provider_cls, "__abstractmethods__", None)
+        )
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise ProviderConfigError(f"{label}: class check failed ({type(exc).__name__}).") from None
+    if is_abstract:
         raise ProviderConfigError(f"{label}: {class_name!r} has unimplemented abstract method(s).")
-    provider_name = getattr(provider_cls, "name", None)
-    if not isinstance(provider_name, str) or not provider_name.strip():
+    provider_name = _safe_user_getattr(provider_cls, "name", default=None, label=label)
+    if not isinstance(provider_name, str):
+        raise ProviderConfigError(f"{label}: provider 'name' must be a non-empty string.")
+    try:
+        stripped_name = provider_name.strip()
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise ProviderConfigError(
+            f"{label}: provider 'name' could not be read ({type(exc).__name__})."
+        ) from None
+    if not stripped_name:
         raise ProviderConfigError(f"{label}: provider 'name' must be a non-empty string.")
     from commandinfer.providers.registry import builtin_provider_names
 
-    if provider_name.strip() in builtin_provider_names():
+    if stripped_name in builtin_provider_names():
         raise ProviderConfigError(
             f"{label}: provider name {provider_name!r} is reserved by a built-in provider."
         )
+    try:
+        mro = tuple(provider_cls.__mro__)
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise ProviderConfigError(f"{label}: class check failed ({type(exc).__name__}).") from None
     declared = False
-    for base in provider_cls.__mro__:
+    for base in mro:
         if base is ComputeProvider:
             break
-        if "capabilities" in base.__dict__:
+        try:
+            base_dict = base.__dict__
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            raise ProviderConfigError(
+                f"{label}: class check failed ({type(exc).__name__})."
+            ) from None
+        try:
+            has_capabilities = "capabilities" in base_dict
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            raise ProviderConfigError(
+                f"{label}: class check failed ({type(exc).__name__})."
+            ) from None
+        if has_capabilities:
             declared = True
             break
     if not declared:
         raise ProviderConfigError(
             f"{label}: provider must declare 'capabilities' explicitly on the class."
         )
-    capabilities = getattr(provider_cls, "capabilities", None)
-    validate_provider_capabilities(capabilities, provider_name=provider_name)
-    assert isinstance(capabilities, ProviderCapabilities)
-    reserved_secret = sorted(
-        name
-        for name in capabilities.secret_env
-        if isinstance(name, str) and name.startswith(_RESERVED_ENV_PREFIX)
+    capabilities = _safe_user_getattr(provider_cls, "capabilities", default=None, label=label)
+    if not isinstance(capabilities, ProviderCapabilities):
+        raise ProviderConfigError(
+            f"Provider {provider_name!r} does not declare ProviderCapabilities."
+        )
+    billing = _safe_user_getattr(capabilities, "billing", label=label)
+    managed_lifecycle = _safe_user_getattr(capabilities, "managed_lifecycle", label=label)
+    if billing and not managed_lifecycle:
+        raise ProviderConfigError(
+            f"Provider {provider_name!r} declares capabilities.billing=True with "
+            "managed_lifecycle=False; a billing provider must guarantee instance termination."
+        )
+    raw_secret_env = _safe_user_getattr(
+        capabilities,
+        "secret_env",
+        default=(),
+        label=label,
     )
+    try:
+        secret_env = tuple(raw_secret_env)
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise ProviderConfigError(
+            f"{label}: capabilities.secret_env could not be read ({type(exc).__name__})."
+        ) from None
+    try:
+        reserved_candidates = [
+            name
+            for name in secret_env
+            if isinstance(name, str) and str.startswith(name, _RESERVED_ENV_PREFIX)
+        ]
+        reserved_secret = sorted(reserved_candidates)
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise ProviderConfigError(
+            f"{label}: capabilities.secret_env could not be read ({type(exc).__name__})."
+        ) from None
     if reserved_secret:
         raise ProviderConfigError(
             f"{label}: capabilities.secret_env has reserved variable(s): {', '.join(reserved_secret)}."
         )
     for attr_name in _FORBIDDEN_OVERRIDES:
-        candidate = getattr(provider_cls, attr_name)
+        candidate = _safe_user_getattr(provider_cls, attr_name, label=label)
         base_attr = getattr(ComputeProvider, attr_name)
-        candidate_fn = getattr(candidate, "__func__", candidate)
-        base_fn = getattr(base_attr, "__func__", base_attr)
+        candidate_fn = _safe_user_getattr(
+            candidate,
+            "__func__",
+            default=candidate,
+            label=label,
+        )
+        base_fn = _safe_user_getattr(
+            base_attr,
+            "__func__",
+            default=base_attr,
+            label=label,
+        )
         if candidate_fn is not base_fn:
             raise ProviderConfigError(f"{label}: Python providers cannot override {attr_name}().")
     return provider_cls
@@ -522,7 +659,15 @@ def load_python_provider(ref: PythonProviderRef) -> type[ComputeProvider]:
         return cached
     module = _read_provider_file(ref.path, ref.class_name)
     missing = object()
-    provider_cls = getattr(module, ref.class_name, missing)
+    try:
+        provider_cls = getattr(module, ref.class_name, missing)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
+        raise ProviderConfigError(
+            f"Python provider {_display_path(ref.path)}:{ref.class_name}: "
+            f"class {ref.class_name!r} could not be accessed ({type(exc).__name__})."
+        ) from None
     if provider_cls is missing:
         raise ProviderConfigError(
             f"Python provider {_display_path(ref.path)}:{ref.class_name}: "
