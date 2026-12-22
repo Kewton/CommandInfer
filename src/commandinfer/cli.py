@@ -494,7 +494,10 @@ class _ProviderHandle:
                         f"Python provider {self.approval.ref.record_key}: "
                         "file changed since approval; refusing to load."
                     )
-                self._loaded = load_python_provider(self.approval.ref)
+                self._loaded = load_python_provider(
+                    self.approval.ref,
+                    expected_identity=self.approval.identity,
+                )
             return self._loaded
         return self.entry
 
@@ -665,6 +668,37 @@ def _python_validate_before_start(provider: Any) -> tuple[int, str] | None:
     return None
 
 
+def _python_hourly_cost_static(instance: InstanceInfo) -> Any:
+    data = _python_instance_dict(instance)
+    hourly = data.get("hourly_cost_usd")
+    metadata = data.get("metadata")
+    if isinstance(metadata, dict) and dict.get(metadata, "hourly_rate_known") is False:
+        return None
+    return hourly
+
+
+def _python_hourly_cost_value(instance: InstanceInfo) -> Any:
+    data = _python_instance_dict(instance)
+    hourly = data.get("hourly_cost_usd")
+    metadata = data.get("metadata")
+    if isinstance(metadata, Mapping) and metadata.get("hourly_rate_known") is False:
+        return None
+    return hourly
+
+
+def _python_validate_pre_ready(
+    provider: Any,
+    instance: InstanceInfo,
+) -> dict[str, Any]:
+    names = _python_secret_env_names_checked(provider)
+    api_key = instance.api_key
+    _python_validate_inference_key_value(api_key)
+    return {
+        "api_key": api_key,
+        "secret_env_names": names,
+    }
+
+
 def _python_snapshot_connection(
     provider: Any,
     instance: InstanceInfo,
@@ -675,6 +709,7 @@ def _python_snapshot_connection(
         "secret_env_names": names,
         "endpoint_url": instance.endpoint_url,
         "openai_base_url": instance.openai_base_url,
+        "hourly_cost_usd": _python_hourly_cost_value(instance),
     }
     _python_validate_inference_key_value(snapshot["api_key"])
     return snapshot
@@ -718,6 +753,24 @@ def _python_instance_dict(instance: Any) -> Mapping[str, Any]:
     return data if isinstance(data, Mapping) else {}
 
 
+def _python_static_instance_id(instance: Any) -> str:
+    value = _python_instance_dict(instance).get("instance_id")
+    if isinstance(value, str) and value:
+        return value
+    return instance.instance_id
+
+
+def _python_require_instance_id(instance: Any, expected_id: str) -> None:
+    current_id = _python_static_instance_id(instance)
+    if current_id != expected_id:
+        from commandinfer.providers.base import PythonProviderStopError
+
+        raise PythonProviderStopError(
+            "instance_id changed after provisioning "
+            f"(expected {expected_id!r}, got {current_id!r})."
+        )
+
+
 def _python_created_at_text(value: Any) -> str:
     if isinstance(value, datetime):
         try:
@@ -746,7 +799,7 @@ def _python_provisional_record(
         "provider": provider_key,
         "gpu_type": gpu_type if isinstance(gpu_type, str) else "",
         "model_config": model_config if isinstance(model_config, str) else "",
-        "hourly_cost_usd": data.get("hourly_cost_usd"),
+        "hourly_cost_usd": _python_hourly_cost_static(instance),
         "created_at": _python_created_at_text(data.get("created_at")),
         "volume_id": data.get("volume_id"),
         "api_key": None,
@@ -782,6 +835,8 @@ def _python_ready_record(
     record["api_key"] = checked.get("api_key")
     record["endpoint_url"] = str(checked.get("endpoint_url") or "")
     record["openai_base_url"] = str(checked.get("openai_base_url") or "")
+    if "hourly_cost_usd" in checked:
+        record["hourly_cost_usd"] = checked["hourly_cost_usd"]
     record.pop("api_key_env", None)
     if isinstance(vllm_overrides, Mapping) and vllm_overrides:
         record["vllm_overrides"] = dict(vllm_overrides)
@@ -863,10 +918,10 @@ def _python_lifecycle_callbacks(
     def on_provisioned(instance: InstanceInfo) -> None:
         trace.provider_key = provider_key
         record = _python_provisional_record(instance, provider_key, in_use_by=in_use_by)
-        instance_id = record.get("instance_id")
-        if not isinstance(instance_id, str) or not instance_id:
-            instance_id = instance.instance_id
+        instance_id = _python_static_instance_id(instance)
+        record["instance_id"] = instance_id
         trace.instance_id = instance_id
+        context["instance_id"] = instance_id
         if state_file is None:
             return
         context["provisional"] = record
@@ -886,9 +941,11 @@ def _python_lifecycle_callbacks(
         trace.terminated_confirmed = True
         if state_file is None:
             return
-        static_id = _python_instance_dict(instance).get("instance_id")
+        confirmed_id = context.get("instance_id")
         instance_id = (
-            static_id if isinstance(static_id, str) and static_id else instance.instance_id
+            confirmed_id
+            if isinstance(confirmed_id, str) and confirmed_id
+            else _python_static_instance_id(instance)
         )
         try:
             _remove_state_record(state_file, instance_id)
@@ -917,6 +974,12 @@ def _python_lifecycle_callbacks(
             raise _PythonRecordError(
                 f"Missing provisional record for instance {instance.instance_id}."
             )
+        confirmed_id = context.get("instance_id")
+        instance_id = (
+            confirmed_id
+            if isinstance(confirmed_id, str) and confirmed_id
+            else _python_static_instance_id(instance)
+        )
         record = _python_ready_record(
             provisional,
             checked,
@@ -927,7 +990,7 @@ def _python_lifecycle_callbacks(
         def _mutate(state: dict[str, dict[str, Any]]) -> None:
             if controller.stop_started:
                 raise _PythonStopBeforeReadyUpdate()
-            state[instance.instance_id] = record
+            state[instance_id] = record
 
         try:
             update_state(state_file, _mutate)
@@ -1390,9 +1453,12 @@ def _state_has_python_record(state: Mapping[str, Mapping[str, Any]]) -> bool:
 
 
 def _empty_id_targets_python(args: argparse.Namespace) -> bool:
+    explicit = getattr(args, "provider_explicit", None)
     _explicit_key, explicit_is_python, approval = _explicit_provider_context(args)
     if explicit_is_python or approval is not None:
         return True
+    if explicit is not None:
+        return False
     state_file = Path(args.state_file)
     try:
         if not state_file.exists():
@@ -2420,7 +2486,15 @@ def cmd_exec(
             from commandinfer.providers.base import ProviderConfigError
             from commandinfer.providers.registry import UnknownProviderError
 
-            record_provider_raw = _record_provider_name(record)
+            try:
+                record_provider_raw = _record_provider_name(record)
+            except (ProviderConfigError, UnknownProviderError) as exc:
+                print(
+                    f"[exec] ERROR: {exc} Restore the provider definition or remove the tracked "
+                    "record manually.",
+                    file=sys.stderr,
+                )
+                return 2
             approval_raw = (
                 record.get("provider")
                 if isinstance(record.get("provider"), str)
@@ -2976,7 +3050,15 @@ def cmd_batch(
             from commandinfer.providers.base import ProviderConfigError
             from commandinfer.providers.registry import UnknownProviderError
 
-            record_provider_raw = _record_provider_name(record)
+            try:
+                record_provider_raw = _record_provider_name(record)
+            except (ProviderConfigError, UnknownProviderError) as exc:
+                print(
+                    f"[batch] ERROR: {exc} Restore the provider definition or remove the tracked "
+                    "record manually.",
+                    file=sys.stderr,
+                )
+                return 2
             approval_raw = (
                 record.get("provider")
                 if isinstance(record.get("provider"), str)
@@ -3508,18 +3590,25 @@ def _cmd_up_python(
     managed = not _provider_is_unmanaged(provider)
     trace = _PythonTrace(managed=managed)
     record_saved = False
+    confirmed_id: str | None = None
+
+    def _target_instance_id(instance: Any) -> str:
+        if isinstance(confirmed_id, str) and confirmed_id:
+            return confirmed_id
+        return _python_static_instance_id(instance)
 
     def _on_terminated(instance: Any) -> None:
         trace.terminated_confirmed = True
+        target_id = _target_instance_id(instance)
         try:
-            _remove_state_record(state_file, instance.instance_id)
+            _remove_state_record(state_file, target_id)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
             trace.record_error = exc
             raise _PythonRecordError(
                 f"Failed to remove state record for terminated instance "
-                f"{instance.instance_id}: {_safe_exc_reason(exc)}"
+                f"{target_id}: {_safe_exc_reason(exc)}"
             ) from None
 
     controller = PythonStopController(
@@ -3536,12 +3625,11 @@ def _cmd_up_python(
             return _python_trace_failure("up", trace, exc, provider_key=provider_key)
         trace.provider_key = provider_key
         provisional = _python_provisional_record(instance, provider_key, in_use_by=None)
-        static_id = provisional.get("instance_id")
-        instance_id = (
-            static_id if isinstance(static_id, str) and static_id else instance.instance_id
-        )
+        instance_id = _python_static_instance_id(instance)
+        confirmed_id = instance_id
+        provisional["instance_id"] = instance_id
         trace.instance_id = instance_id
-        controller.bind(instance)
+        controller.bind(instance, instance_id=instance_id)
         try:
             _save_provisioned_record(state_file, instance_id, provisional, provider_key)
         except _InstanceCollisionError as exc:
@@ -3568,18 +3656,20 @@ def _cmd_up_python(
         )
         rate_label = f"${instance.hourly_cost_usd:.2f}/hr" if rate_known else "unknown/hr"
         print(
-            f"[up] Provisioned pod {instance.instance_id} "
+            f"[up] Provisioned pod {instance_id} "
             f"(gpu={instance.gpu_type}, rate={rate_label}). "
             f"Waiting up to {timeout}s for /v1/models..."
         )
-        _python_snapshot_connection(provider, instance)
+        _python_validate_pre_ready(provider, instance)
+        _python_require_instance_id(instance, instance_id)
         capabilities = getattr(provider, "capabilities", None)
         if managed and getattr(capabilities, "billing", False):
             controller.arm(
                 max_runtime_seconds=getattr(args, "max_runtime", None),
                 idle_timeout_seconds=getattr(args, "idle_timeout", None),
             )
-        ready_url = provider.wait_until_ready(instance.instance_id, timeout=timeout)
+        ready_url = provider.wait_until_ready(instance_id, timeout=timeout)
+        _python_require_instance_id(instance, instance_id)
         instance.endpoint_url = ready_url
         try:
             instance.status = InstanceStatus.READY
@@ -3587,10 +3677,11 @@ def _cmd_up_python(
             pass
         controller.reset_idle()
         if controller.stop_started:
-            return _python_up_stop_exit(controller, instance.instance_id, provider_key)
+            return _python_up_stop_exit(controller, instance_id, provider_key)
         checked = _python_snapshot_connection(provider, instance)
+        _python_require_instance_id(instance, instance_id)
         if not controller.release_for_handoff():
-            return _python_up_stop_exit(controller, instance.instance_id, provider_key)
+            return _python_up_stop_exit(controller, instance_id, provider_key)
         record = _python_ready_record(
             provisional,
             checked,
@@ -3601,31 +3692,30 @@ def _cmd_up_python(
         def _mutate(state: dict[str, dict[str, Any]]) -> None:
             if controller.stop_started:
                 raise _PythonStopBeforeReadyUpdate()
-            state[instance.instance_id] = record
+            state[instance_id] = record
 
         try:
             update_state(state_file, _mutate)
         except _PythonStopBeforeReadyUpdate:
-            return _python_up_stop_exit(controller, instance.instance_id, provider_key)
-        print(f"[ready] instance_id    : {instance.instance_id}")
+            return _python_up_stop_exit(controller, instance_id, provider_key)
+        print(f"[ready] instance_id    : {instance_id}")
         print(f"[ready] openai_base_url: {checked['openai_base_url']}")
         if checked.get("api_key"):
             print(f"[ready] api_key        : {checked['api_key']}")
         print(f"[ready] gpu_type       : {instance.gpu_type} ({rate_label})")
-        terminate_cmd = (
-            f"commandinfer down {instance.instance_id} --provider {shlex.quote(provider_key)}"
-        )
+        terminate_cmd = f"commandinfer down {instance_id} --provider {shlex.quote(provider_key)}"
         print(f"[ready] terminate cmd  : {terminate_cmd}")
         return 0
     except (KeyboardInterrupt, SystemExit):
         if instance is not None:
+            target_id = _target_instance_id(instance)
             if managed and not trace.terminated_confirmed:
                 try:
-                    controller.terminate_now(instance.instance_id)
+                    controller.terminate_now(target_id)
                 except BaseException as term_exc:
                     if not trace.terminated_confirmed:
                         print(
-                            f"[up] ERROR: {_python_manual_guidance(instance.instance_id, provider_key)}",
+                            f"[up] ERROR: {_python_manual_guidance(target_id, provider_key)}",
                             file=sys.stderr,
                         )
                         print(
@@ -3637,23 +3727,24 @@ def _cmd_up_python(
                 controller.discard()
                 if record_saved:
                     try:
-                        _remove_state_record(state_file, instance.instance_id)
+                        _remove_state_record(state_file, target_id)
                     except Exception:
                         pass
         raise
     except Exception as exc:
         failure: BaseException = exc
         if instance is not None:
+            target_id = _target_instance_id(instance)
             if managed and not trace.terminated_confirmed and not controller.discarded:
                 try:
-                    controller.terminate_now(instance.instance_id)
+                    controller.terminate_now(target_id)
                 except BaseException as term_exc:
                     failure = term_exc
             elif not managed:
                 controller.discard()
                 if record_saved:
                     try:
-                        _remove_state_record(state_file, instance.instance_id)
+                        _remove_state_record(state_file, target_id)
                     except Exception:
                         pass
         return _python_trace_failure("up", trace, failure, provider_key=provider_key)
@@ -4027,6 +4118,7 @@ def cmd_status(
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
+        and getattr(args, "provider_explicit", None) is None
         and _state_has_python_record(state)
     ):
         print(
@@ -4150,6 +4242,7 @@ def cmd_down(
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
+        and getattr(args, "provider_explicit", None) is None
         and _state_has_python_record(state)
     ):
         print(

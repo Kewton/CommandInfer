@@ -628,6 +628,24 @@ def _python_creation_error(exc: BaseException) -> int:
 
 
 def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
+    instance_id = trace.get("instance_id")
+    if instance_id and trace.get("managed") and not trace.get("confirmed"):
+        if isinstance(exc, (PythonProviderValidationError, PythonProviderStopError)):
+            print(f"[bench] ERROR: {exc}", file=sys.stderr)
+        else:
+            print(
+                f"[bench] ERROR: Python provider failed ({type(exc).__name__}).",
+                file=sys.stderr,
+            )
+        print(
+            f"[bench] ERROR: termination of instance {instance_id} could not be confirmed.",
+            file=sys.stderr,
+        )
+        print(
+            f"[bench] ERROR: {_python_manual_guidance(str(instance_id), trace.get('provider_key'))}",
+            file=sys.stderr,
+        )
+        return 1
     if isinstance(exc, PythonProviderValidationError):
         print(f"[bench] ERROR: {exc}", file=sys.stderr)
         return 2
@@ -642,16 +660,6 @@ def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
     else:
         print(
             f"[bench] ERROR: Python provider failed ({type(exc).__name__}).",
-            file=sys.stderr,
-        )
-    instance_id = trace.get("instance_id")
-    if instance_id and trace.get("managed") and not trace.get("confirmed"):
-        print(
-            f"[bench] ERROR: termination of instance {instance_id} could not be confirmed.",
-            file=sys.stderr,
-        )
-        print(
-            f"[bench] ERROR: {_python_manual_guidance(str(instance_id), trace.get('provider_key'))}",
             file=sys.stderr,
         )
     return 1
@@ -845,7 +853,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 2
         try:
-            provider_cls = load_python_provider(provider_entry)
+            provider_cls = load_python_provider(
+                provider_entry,
+                expected_identity=provider_identity,
+            )
         except ProviderConfigError as exc:
             print(f"[bench] ERROR: {exc}", file=sys.stderr)
             return 2
@@ -1084,7 +1095,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
             def on_provisioned(instance: Any) -> None:
-                python_trace["instance_id"] = instance.instance_id
+                try:
+                    data = object.__getattribute__(instance, "__dict__")
+                except BaseException:
+                    data = {}
+                static_id = data.get("instance_id") if isinstance(data, Mapping) else None
+                python_trace["instance_id"] = (
+                    static_id if isinstance(static_id, str) and static_id else instance.instance_id
+                )
 
             def on_terminated(instance: Any) -> None:
                 python_trace["confirmed"] = True

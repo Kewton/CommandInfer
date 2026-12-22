@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import keyword
+import os
 import re
 import stat
 import sys
@@ -54,7 +55,9 @@ _MISSING = object()
 
 _LOAD_LOCK = threading.Lock()
 _LOADED_MODULES: dict[str, ModuleType] = {}
+_LOADED_IDENTITIES: dict[str, tuple[str, int, int, int, int] | None] = {}
 _LOADED_CLASSES: dict[str, type[ComputeProvider]] = {}
+_LOADED_CLASS_IDENTITIES: dict[str, tuple[str, int, int, int, int] | None] = {}
 _REGISTERED_MODULE_NAMES: set[str] = set()
 _USER_CLASS_IDS: set[int] = set()
 _MODULE_COUNTER = 0
@@ -103,7 +106,9 @@ def reset_loaded_python_providers() -> None:
             sys.modules.pop(module_name, None)
         _REGISTERED_MODULE_NAMES.clear()
         _LOADED_MODULES.clear()
+        _LOADED_IDENTITIES.clear()
         _LOADED_CLASSES.clear()
+        _LOADED_CLASS_IDENTITIES.clear()
         _USER_CLASS_IDS.clear()
         _MODULE_COUNTER = 0
 
@@ -602,12 +607,91 @@ def _validate_provider_class(
     return provider_cls
 
 
-def _read_provider_file(path: Path, class_name: str) -> ModuleType:
+def _read_provider_source(
+    path: Path,
+    class_name: str,
+    expected_identity: tuple[str, int, int, int, int] | None,
+) -> tuple[bytes, tuple[str, int, int, int, int]]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ProviderConfigError(
+            f"Python provider {_display_path(path)}:{class_name}: "
+            f"file could not be opened ({type(exc).__name__})."
+        ) from None
+    try:
+        file_stat = os.fstat(fd)
+        actual_identity = (
+            str(path),
+            int(file_stat.st_dev),
+            int(file_stat.st_ino),
+            int(file_stat.st_mtime_ns),
+            int(file_stat.st_size),
+        )
+        if expected_identity is not None and actual_identity != expected_identity:
+            raise ProviderConfigError(
+                f"Python provider {_display_path(path)}:{class_name}: "
+                "file changed after approval; refusing to load."
+            )
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after_stat = os.fstat(fd)
+        after_identity = (
+            str(path),
+            int(after_stat.st_dev),
+            int(after_stat.st_ino),
+            int(after_stat.st_mtime_ns),
+            int(after_stat.st_size),
+        )
+        if expected_identity is not None and after_identity != expected_identity:
+            raise ProviderConfigError(
+                f"Python provider {_display_path(path)}:{class_name}: "
+                "file changed after approval; refusing to load."
+            )
+        if after_identity != actual_identity:
+            raise ProviderConfigError(
+                f"Python provider {_display_path(path)}:{class_name}: "
+                "file changed while reading; refusing to load."
+            )
+        return b"".join(chunks), after_identity
+    except ProviderConfigError:
+        raise
+    except OSError as exc:
+        raise ProviderConfigError(
+            f"Python provider {_display_path(path)}:{class_name}: "
+            f"file could not be read ({type(exc).__name__})."
+        ) from None
+    finally:
+        os.close(fd)
+
+
+def _read_provider_file(
+    path: Path,
+    class_name: str,
+    *,
+    expected_identity: tuple[str, int, int, int, int] | None = None,
+) -> ModuleType:
     key = str(path)
     with _LOAD_LOCK:
         cached = _LOADED_MODULES.get(key)
+        cached_identity = _LOADED_IDENTITIES.get(key)
     if cached is not None:
+        if expected_identity is not None and cached_identity != expected_identity:
+            raise ProviderConfigError(
+                f"Python provider {_display_path(path)}:{class_name}: "
+                "file changed after approval; refusing to load."
+            )
         return cached
+    source_bytes, actual_identity = _read_provider_source(
+        path,
+        class_name,
+        expected_identity,
+    )
     global _MODULE_COUNTER
     with _LOAD_LOCK:
         _MODULE_COUNTER += 1
@@ -619,12 +703,14 @@ def _read_provider_file(path: Path, class_name: str) -> ModuleType:
             f"Python provider {_display_path(path)}:{class_name}: cannot create an import spec."
         )
     module = importlib.util.module_from_spec(spec)
+    module.__file__ = str(path)
     sys.modules[module_name] = module
     with _LOAD_LOCK:
         _REGISTERED_MODULE_NAMES.add(module_name)
     _warn_user_code(path, class_name)
     try:
-        spec.loader.exec_module(module)
+        code = compile(source_bytes, str(path), "exec", dont_inherit=True)
+        exec(code, module.__dict__)
     except (KeyboardInterrupt, SystemExit):
         sys.modules.pop(module_name, None)
         with _LOAD_LOCK:
@@ -640,10 +726,15 @@ def _read_provider_file(path: Path, class_name: str) -> ModuleType:
         ) from None
     with _LOAD_LOCK:
         _LOADED_MODULES[key] = module
+        _LOADED_IDENTITIES[key] = actual_identity
     return module
 
 
-def load_python_provider(ref: PythonProviderRef) -> type[ComputeProvider]:
+def load_python_provider(
+    ref: PythonProviderRef,
+    *,
+    expected_identity: tuple[str, int, int, int, int] | None = None,
+) -> type[ComputeProvider]:
     """Import and validate the user provider class described by ``ref``."""
     if not isinstance(ref, PythonProviderRef):
         from commandinfer.providers.registry import get_provider_class
@@ -655,9 +746,19 @@ def load_python_provider(ref: PythonProviderRef) -> type[ComputeProvider]:
             return entry  # type: ignore[return-value]
     with _LOAD_LOCK:
         cached = _LOADED_CLASSES.get(ref.record_key)
+        cached_identity = _LOADED_CLASS_IDENTITIES.get(ref.record_key)
     if cached is not None:
+        if expected_identity is not None and cached_identity != expected_identity:
+            raise ProviderConfigError(
+                f"Python provider {_display_path(ref.path)}:{ref.class_name}: "
+                "file changed after approval; refusing to load."
+            )
         return cached
-    module = _read_provider_file(ref.path, ref.class_name)
+    module = _read_provider_file(
+        ref.path,
+        ref.class_name,
+        expected_identity=expected_identity,
+    )
     missing = object()
     try:
         provider_cls = getattr(module, ref.class_name, missing)
@@ -676,6 +777,9 @@ def load_python_provider(ref: PythonProviderRef) -> type[ComputeProvider]:
     validated = _validate_provider_class(provider_cls, path=ref.path, class_name=ref.class_name)
     with _LOAD_LOCK:
         _LOADED_CLASSES[ref.record_key] = validated
+        _LOADED_CLASS_IDENTITIES[ref.record_key] = expected_identity or _LOADED_IDENTITIES.get(
+            str(ref.path)
+        )
         _USER_CLASS_IDS.add(id(validated))
     return validated
 

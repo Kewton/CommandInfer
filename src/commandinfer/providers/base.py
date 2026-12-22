@@ -246,6 +246,17 @@ def build_vllm_args(
     return args
 
 
+def _instance_static_id(instance: InstanceInfo) -> str:
+    try:
+        data = object.__getattribute__(instance, "__dict__")
+    except BaseException:
+        data = {}
+    value = data.get("instance_id") if isinstance(data, Mapping) else None
+    if isinstance(value, str) and value:
+        return value
+    return instance.instance_id
+
+
 class PythonStopController:
     """Serialize termination, deadman timers, and stop confirmation for Python providers."""
 
@@ -258,6 +269,7 @@ class PythonStopController:
         self._provider = provider
         self._on_terminated = on_terminated
         self._instance: InstanceInfo | None = None
+        self._instance_id: str | None = None
         self._condition = threading.Condition(threading.RLock())
         self._max_timer: threading.Timer | None = None
         self._idle_timer: threading.Timer | None = None
@@ -272,9 +284,12 @@ class PythonStopController:
         self._hook_error: BaseException | None = None
         self._hook_called = False
 
-    def bind(self, instance: InstanceInfo) -> None:
+    def bind(self, instance: InstanceInfo, *, instance_id: str | None = None) -> None:
         with self._condition:
             self._instance = instance
+            self._instance_id = (
+                instance_id if isinstance(instance_id, str) and instance_id else None
+            )
 
     def discard(self) -> None:
         with self._condition:
@@ -336,7 +351,7 @@ class PythonStopController:
             instance = self._instance
             if instance is None or self._discarded or self._released or self._stop_started:
                 return
-            instance_id = instance.instance_id
+            instance_id = self._instance_id or _instance_static_id(instance)
             self._idle_timeout_seconds = idle_timeout_seconds
             if (
                 isinstance(max_runtime_seconds, (int, float))
@@ -383,7 +398,7 @@ class PythonStopController:
             instance = self._instance
             if instance is None or self._idle_timeout_seconds is None:
                 return
-            self._start_idle_timer_locked(instance.instance_id)
+            self._start_idle_timer_locked(self._instance_id or _instance_static_id(instance))
 
     def _timer_fired(self, instance_id: str, reason: str) -> None:
         with self._condition:
@@ -592,9 +607,11 @@ class ComputeProvider(ABC):
             provision_kwargs["vllm_overrides"] = vllm_overrides
         controller = PythonStopController(self, on_terminated=on_terminated)
         instance: InstanceInfo | None = None
+        confirmed_instance_id: str | None = None
         try:
             instance = self.provision(**provision_kwargs)
-            controller.bind(instance)
+            confirmed_instance_id = _instance_static_id(instance)
+            controller.bind(instance, instance_id=confirmed_instance_id)
             if on_provisioned is not None:
                 try:
                     on_provisioned(instance)
@@ -602,7 +619,9 @@ class ComputeProvider(ABC):
                     if getattr(exc, "skip_termination", False):
                         controller.discard()
                         try:
-                            ComputeProvider.discard_provisioned_instance(self, instance.instance_id)
+                            ComputeProvider.discard_provisioned_instance(
+                                self, confirmed_instance_id
+                            )
                         except Exception:
                             pass
                     raise
@@ -615,19 +634,31 @@ class ComputeProvider(ABC):
                     max_runtime_seconds=python_config.get("max_runtime_seconds"),
                     idle_timeout_seconds=python_config.get("idle_timeout_seconds"),
                 )
-            ready_url = self.wait_until_ready(instance.instance_id, timeout=timeout)
+            ready_url = self.wait_until_ready(confirmed_instance_id, timeout=timeout)
+            current_instance_id = _instance_static_id(instance)
+            if current_instance_id != confirmed_instance_id:
+                raise PythonProviderStopError(
+                    "instance_id changed after provisioning "
+                    f"(expected {confirmed_instance_id!r}, got {current_instance_id!r})."
+                )
             instance.endpoint_url = ready_url
             instance.status = InstanceStatus.READY
             controller.reset_idle()
             if controller.stop_started:
                 reason = controller.stop_reason or "provider stop started"
-                raise PythonProviderStopError(f"{reason}; instance {instance.instance_id}")
+                raise PythonProviderStopError(f"{reason}; instance {confirmed_instance_id}")
             validate_ready = python_config.get("validate_ready")
             checked: dict[str, Any] = {}
             if callable(validate_ready):
                 raw_checked = validate_ready(instance)
                 if isinstance(raw_checked, Mapping):
                     checked = dict(raw_checked)
+            current_instance_id = _instance_static_id(instance)
+            if current_instance_id != confirmed_instance_id:
+                raise PythonProviderStopError(
+                    "instance_id changed after provisioning "
+                    f"(expected {confirmed_instance_id!r}, got {current_instance_id!r})."
+                )
             if "api_key" in checked:
                 instance.api_key = checked["api_key"]
             if "endpoint_url" in checked:
@@ -635,18 +666,27 @@ class ComputeProvider(ABC):
             on_ready = python_config.get("on_ready")
             if callable(on_ready):
                 on_ready(instance, checked, controller)
+            current_instance_id = _instance_static_id(instance)
+            if current_instance_id != confirmed_instance_id:
+                raise PythonProviderStopError(
+                    "instance_id changed after provisioning "
+                    f"(expected {confirmed_instance_id!r}, got {current_instance_id!r})."
+                )
             if controller.stop_started:
                 reason = controller.stop_reason or "provider stop started"
-                raise PythonProviderStopError(f"{reason}; instance {instance.instance_id}")
+                raise PythonProviderStopError(f"{reason}; instance {confirmed_instance_id}")
             yield instance
         finally:
             if instance is not None:
-                if managed_lifecycle:
-                    if not controller.discarded:
-                        controller.terminate_now(instance.instance_id)
-                else:
-                    controller.discard()
-                controller.cancel_timers()
+                target_id = confirmed_instance_id or _instance_static_id(instance)
+                try:
+                    if managed_lifecycle:
+                        if not controller.discarded:
+                            controller.terminate_now(target_id)
+                    else:
+                        controller.discard()
+                finally:
+                    controller.cancel_timers()
 
     def discard_provisioned_instance(self, instance_id: str) -> None:
         """Remove an instance from in-memory tracking and timers without terminating it."""
