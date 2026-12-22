@@ -984,5 +984,312 @@ def test_run_git_uses_shell_false_stdin_and_sanitized_env(
     assert env["HOME"] == os.environ["HOME"]
 
 
+@pytest.mark.parametrize(
+    "separator",
+    ["\x0c", "\x0b", "\r", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
+)
+def test_inspect_patch_bytes_rejects_control_and_unicode_line_separators(
+    separator: str,
+) -> None:
+    patch = (
+        f"diff --git a/x b/x\n--- a/x\n+++ b/ok{separator}/../../evil.txt\n@@ -1 +1 @@\n-a\n+b\n"
+    ).encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(patch)
+
+
+def test_inspect_patch_bytes_handles_hunk_body_that_looks_like_headers() -> None:
+    patch = (
+        "diff --git a/tricky.txt b/tricky.txt\n"
+        "--- a/tricky.txt\n"
+        "+++ b/tricky.txt\n"
+        "@@ -1 +1 @@\n"
+        "--- ../../evil\n"
+        "+++ ../../evil\n"
+    ).encode("utf-8")
+    inspected = inspect_patch_bytes(patch)
+    assert set(inspected.paths) == {"tricky.txt"}
+
+    with_nested = (
+        "diff --git a/ok.txt b/ok.txt\n"
+        "--- a/ok.txt\n"
+        "+++ b/ok.txt\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+        "--- /etc/passwd\n"
+        "+++ /etc/passwd\n"
+    ).encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(with_nested)
+
+
+def test_inspect_patch_bytes_rejects_hunk_count_mismatch() -> None:
+    missing_new_line = ("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n").encode("utf-8")
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(missing_new_line)
+    extra_line = ("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n+extra\n").encode(
+        "utf-8"
+    )
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(extra_line)
+
+
+def test_inspect_patch_bytes_accepts_mixed_quoted_rename_and_timestamps() -> None:
+    mixed = (
+        'diff --git a/README.md "b/caf\\303\\251.md"\n'
+        "similarity index 100%\n"
+        "rename from README.md\n"
+        'rename to "caf\\303\\251.md"\n'
+    ).encode("utf-8")
+    inspected = inspect_patch_bytes(mixed)
+    assert set(inspected.paths) == {"README.md", "café.md"}
+
+    timestamped = (
+        'diff --git "a/caf\\303\\251.md" "b/caf\\303\\251.md"\n'
+        '--- "a/caf\\303\\251.md"\t2026-01-01 00:00:00 +0000\n'
+        '+++ "b/caf\\303\\251.md"\t2026-01-01 00:00:00 +0000\n'
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    ).encode("utf-8")
+    inspected_ts = inspect_patch_bytes(timestamped)
+    assert "café.md" in inspected_ts.paths
+
+    crlf = new_file_patch("crlf.txt", ("x",)).replace(b"\n", b"\r\n")
+    assert inspect_patch_bytes(crlf).sha256 == hashlib.sha256(crlf).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "index_line",
+    [
+        "index 1111111..2222222 100644 extra",
+        "index 1111111..2222222 10064",
+        "index 1111111..2222222 120000",
+        "index 1111111..2222222 100644x",
+        "index badref 100644",
+        "index 1111111..2222222 extra extra",
+        "index 1111111..2222222 100644 x",
+    ],
+)
+def test_inspect_patch_bytes_rejects_unexpected_index_mode_shape(index_line: str) -> None:
+    patch = (f"diff --git a/x b/x\n{index_line}\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n").encode(
+        "utf-8"
+    )
+    with pytest.raises(PatchInspectionError):
+        inspect_patch_bytes(patch)
+
+
+def test_inspect_patch_bytes_accepts_index_line_with_and_without_safe_mode() -> None:
+    for index_line in ("index 1111111..2222222", "index 1111111..2222222 100644"):
+        patch = (
+            f"diff --git a/x b/x\n{index_line}\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+        ).encode("utf-8")
+        assert inspect_patch_bytes(patch).paths
+
+
+def test_apply_verified_ready_requires_succeeded_attempt(env: ApplyEnv) -> None:
+    prepared = prepare_job(env, modify_readme_patch(), "verified_ready")
+    with env.store.write_transaction() as conn:
+        conn.execute(
+            "UPDATE job_attempts SET status = 'failed' WHERE job_id = ? AND attempt_no = 1",
+            (prepared.job_id,),
+        )
+    with pytest.raises(ApplyDeniedError):
+        apply_job(env.store, env.lock, prepared.job_id, in_place=True, now=ts(3))
+    assert env.store.get_job(prepared.job_id).status == "verified_ready"
+    assert (env.repo / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
+def test_create_branch_default_temp_root_is_cleaned(
+    env: ApplyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_mkdtemp = apply_module.tempfile.mkdtemp
+
+    def mkdtemp_under_tmp(*args: Any, **kwargs: Any) -> str:
+        kwargs.setdefault("dir", str(env.tmp_path))
+        return real_mkdtemp(*args, **kwargs)
+
+    monkeypatch.setattr(apply_module.tempfile, "mkdtemp", mkdtemp_under_tmp)
+    inspected = inspect_patch_bytes(new_file_patch("temp.txt", ("x",)))
+    result = apply_prepared_patch(
+        inspected,
+        repo_path=env.repo,
+        base_sha=env.base_sha,
+        create_branch="feature/temp-clean",
+    )
+    assert result.applied_commit is not None
+    assert (
+        run_git(
+            env.repo,
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/feature/temp-clean",
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert list(env.tmp_path.glob("commandinfer-apply-*")) == []
+
+    bad_context = (
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1 +1 @@\n"
+        "-not here\n"
+        "+bad\n"
+    ).encode("utf-8")
+    bad_inspected = inspect_patch_bytes(bad_context)
+    with pytest.raises(ApplyError):
+        apply_prepared_patch(
+            bad_inspected,
+            repo_path=env.repo,
+            base_sha=env.base_sha,
+            create_branch="feature/temp-fail",
+        )
+    assert list(env.tmp_path.glob("commandinfer-apply-*")) == []
+    assert (
+        run_git(
+            env.repo,
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/feature/temp-fail",
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert run_git(env.repo, "status", "--porcelain", "--untracked-files=all").stdout == ""
+
+
+def test_create_branch_cleans_up_when_git_call_raises(
+    env: ApplyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepared = prepare_job(env, new_file_patch("exception.txt", ("x",)), "verified_ready")
+    real_run_git = apply_module._run_git
+    seen: list[list[str]] = []
+
+    def raising_on_apply(args: list[str], **kwargs: Any) -> Any:
+        seen.append(list(args))
+        if args == ["apply", "-"]:
+            raise ApplyError("simulated git timeout")
+        return real_run_git(args, **kwargs)
+
+    monkeypatch.setattr(apply_module, "_run_git", raising_on_apply)
+    with pytest.raises(ApplyError, match="simulated git timeout"):
+        apply_job(
+            env.store,
+            env.lock,
+            prepared.job_id,
+            create_branch="feature/exc-apply",
+            now=ts(3),
+        )
+    assert ["apply", "-"] in seen
+    assert (
+        run_git(
+            env.repo,
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/feature/exc-apply",
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert list(env.paths.workspaces_dir.iterdir()) == []
+    assert run_git(env.repo, "status", "--porcelain", "--untracked-files=all").stdout == ""
+    assert run_git(env.repo, "rev-parse", "HEAD").stdout.strip() == env.base_sha
+    assert env.store.get_job(prepared.job_id).status == "verified_ready"
+
+    def raising_on_commit(args: list[str], **kwargs: Any) -> Any:
+        if args and args[0] == "commit":
+            raise ApplyError("simulated commit timeout")
+        return real_run_git(args, **kwargs)
+
+    second = prepare_job(env, new_file_patch("exception2.txt", ("y",)), "verified_ready")
+    monkeypatch.setattr(apply_module, "_run_git", raising_on_commit)
+    with pytest.raises(ApplyError, match="simulated commit timeout"):
+        apply_job(
+            env.store,
+            env.lock,
+            second.job_id,
+            create_branch="feature/exc-commit",
+            now=ts(3),
+        )
+    assert (
+        run_git(
+            env.repo,
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/feature/exc-commit",
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert list(env.paths.workspaces_dir.iterdir()) == []
+    assert run_git(env.repo, "status", "--porcelain", "--untracked-files=all").stdout == ""
+    assert env.store.get_job(second.job_id).status == "verified_ready"
+
+
+def test_worktree_cleans_up_when_git_call_raises(
+    env: ApplyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepared = prepare_job(env, new_file_patch("exception-wt.txt", ("x",)), "verified_ready")
+    target = env.tmp_path / "exception-worktree"
+    real_run_git = apply_module._run_git
+
+    def raising_on_apply(args: list[str], **kwargs: Any) -> Any:
+        if args == ["apply", "-"]:
+            raise ApplyError("simulated worktree git failure")
+        return real_run_git(args, **kwargs)
+
+    monkeypatch.setattr(apply_module, "_run_git", raising_on_apply)
+    with pytest.raises(ApplyError, match="simulated worktree git failure"):
+        apply_job(env.store, env.lock, prepared.job_id, worktree=target, now=ts(3))
+    assert not target.exists()
+    assert run_git(env.repo, "status", "--porcelain", "--untracked-files=all").stdout == ""
+    assert run_git(env.repo, "rev-parse", "HEAD").stdout.strip() == env.base_sha
+    assert env.store.get_job(prepared.job_id).status == "verified_ready"
+
+
+def test_concurrent_double_apply_is_exclusive(env: ApplyEnv) -> None:
+    prepared = prepare_job(env, new_file_patch("double-race.txt", ("once",)), "verified_ready")
+    barrier = threading.Barrier(2)
+    outcomes: list[tuple[str, Any]] = []
+    guard = threading.Lock()
+
+    def worker() -> None:
+        barrier.wait(timeout=10)
+        try:
+            result = apply_job(env.store, env.lock, prepared.job_id, in_place=True, now=ts(3))
+        except BaseException as exc:
+            with guard:
+                outcomes.append(("error", exc))
+        else:
+            with guard:
+                outcomes.append(("ok", result))
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert all(not thread.is_alive() for thread in threads)
+    assert len(outcomes) == 2
+    successes = [value for tag, value in outcomes if tag == "ok"]
+    errors = [value for tag, value in outcomes if tag == "error"]
+    assert len(successes) == 1
+    assert len(errors) == 1
+    assert isinstance(errors[0], ApplyDeniedError)
+    job = env.store.get_job(prepared.job_id)
+    assert job.status == "applied"
+    assert (env.repo / "double-race.txt").read_text(encoding="utf-8") == "once\n"
+    assert run_git(env.repo, "status", "--porcelain", "--untracked-files=all").stdout == (
+        "?? double-race.txt\n"
+    )
+
+
 def test_patch_inspection_constant_size() -> None:
     assert MAX_PATCH_BYTES == 10 * 1024 * 1024

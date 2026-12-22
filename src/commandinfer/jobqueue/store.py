@@ -633,7 +633,7 @@ class SqliteQueueStore:
             str(self.db_path),
             timeout=5.0,
             isolation_level=None,
-            check_same_thread=True,
+            check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
         try:
@@ -984,6 +984,8 @@ class SqliteQueueStore:
             raise InvalidTransitionError(
                 f"attempt_status must be one of {_ATTEMPT_FINISHED_STATUSES}"
             )
+        if target_status == "verified_ready" and attempt_status != "succeeded":
+            raise InvalidTransitionError("verified_ready requires attempt_status 'succeeded'")
         timestamp = now if now is not None else utc_now()
         _parse_timestamp(timestamp, "updated_at")
         parsed = _coerce_result(result)
@@ -1089,55 +1091,63 @@ class SqliteQueueStore:
                     verify_exit_code=verify_exit_code,
                     inference_requests=inference_requests,
                 )
-            updated_attempt = conn.execute(
-                "UPDATE job_attempts SET status = ?, finished_at = ?, patch_safety_passed = ?,"
-                " patch_sha256 = ?, patch_bytes = ?, result_path = ?, patch_path = ?,"
-                " verify_executed = ?, verify_passed = ?, verify_exit_code = ?,"
-                " inference_requests = ?, stop_reason = ?, stop_class = ?, retry_reason = ?"
-                " WHERE job_id = ? AND attempt_no = ? AND status = 'running'"
-                " AND finished_at IS NULL",
-                (
-                    attempt_status,
-                    timestamp,
-                    _bool_to_db(patch_safety_passed),
-                    patch_sha256,
-                    patch_bytes,
-                    result_path,
-                    patch_path,
-                    _bool_to_db(verify_executed),
-                    _bool_to_db(verify_passed),
-                    verify_exit_code,
-                    inference_requests,
-                    stop_reason,
-                    stop_class,
-                    retry_reason,
-                    job_id,
-                    attempt_no,
-                ),
-            )
+            try:
+                updated_attempt = conn.execute(
+                    "UPDATE job_attempts SET status = ?, finished_at = ?, exit_code = ?,"
+                    " patch_safety_passed = ?, patch_sha256 = ?, patch_bytes = ?,"
+                    " result_path = ?, patch_path = ?, verify_executed = ?, verify_passed = ?,"
+                    " verify_exit_code = ?, inference_requests = ?, stop_reason = ?,"
+                    " stop_class = ?, retry_reason = ?"
+                    " WHERE job_id = ? AND attempt_no = ? AND status = 'running'"
+                    " AND finished_at IS NULL",
+                    (
+                        attempt_status,
+                        timestamp,
+                        exit_code,
+                        _bool_to_db(patch_safety_passed),
+                        patch_sha256,
+                        patch_bytes,
+                        result_path,
+                        patch_path,
+                        _bool_to_db(verify_executed),
+                        _bool_to_db(verify_passed),
+                        verify_exit_code,
+                        inference_requests,
+                        stop_reason,
+                        stop_class,
+                        retry_reason,
+                        job_id,
+                        attempt_no,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise QueueStoreError(f"invalid attempt completion: {exc}") from exc
             if updated_attempt.rowcount != 1:
                 raise ConflictError("attempt completion lost a concurrent update")
-            updated_job = conn.execute(
-                "UPDATE jobs SET status = ?, current_drain_id = NULL, updated_at = ?,"
-                " result_json = ?, result_path = ?, patch_path = ?, patch_sha256 = ?,"
-                " patch_bytes = ?, last_error = ?, retry_meta_prompt = ?"
-                " WHERE id = ? AND status = 'running' AND current_drain_id = ?"
-                " AND attempt_count = ?",
-                (
-                    target_status,
-                    timestamp,
-                    result_json,
-                    result_path,
-                    patch_path,
-                    patch_sha256,
-                    patch_bytes,
-                    last_error,
-                    retry_meta_prompt,
-                    job_id,
-                    job.current_drain_id,
-                    attempt_no,
-                ),
-            )
+            try:
+                updated_job = conn.execute(
+                    "UPDATE jobs SET status = ?, current_drain_id = NULL, updated_at = ?,"
+                    " result_json = ?, result_path = ?, patch_path = ?, patch_sha256 = ?,"
+                    " patch_bytes = ?, last_error = ?, retry_meta_prompt = ?"
+                    " WHERE id = ? AND status = 'running' AND current_drain_id = ?"
+                    " AND attempt_count = ?",
+                    (
+                        target_status,
+                        timestamp,
+                        result_json,
+                        result_path,
+                        patch_path,
+                        patch_sha256,
+                        patch_bytes,
+                        last_error,
+                        retry_meta_prompt,
+                        job_id,
+                        job.current_drain_id,
+                        attempt_no,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise QueueStoreError(f"invalid job completion: {exc}") from exc
             if updated_job.rowcount != 1:
                 raise ConflictError("job completion lost a concurrent update")
             try:
@@ -1522,8 +1532,9 @@ class SqliteQueueStore:
                         failed_jobs.append(job.id)
                     conn.execute(
                         "UPDATE jobs SET status = ?, current_drain_id = NULL, last_error = ?,"
-                        " updated_at = ? WHERE id = ? AND status = 'running'"
-                        " AND attempt_count = ?",
+                        " updated_at = ?, result_json = NULL, result_path = NULL,"
+                        " patch_path = NULL, patch_sha256 = NULL, patch_bytes = NULL"
+                        " WHERE id = ? AND status = 'running' AND attempt_count = ?",
                         (
                             new_status,
                             RECONCILED_ORPHAN_RUNNING,

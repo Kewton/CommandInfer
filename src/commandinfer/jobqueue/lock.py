@@ -6,6 +6,7 @@ import errno
 import fcntl
 import json
 import os
+import secrets
 import socket
 import stat
 import subprocess
@@ -32,6 +33,16 @@ STATE_SUBDIRS = ("jobs", "workspaces", "drains")
 RUNNER_METADATA_HOST = "host"
 RUNNER_METADATA_PID = "pid"
 RUNNER_METADATA_START_TIME = "start_time"
+SECRET_ENV_KEYS = frozenset({"RUNPOD_API_KEY", "HF_TOKEN"})
+
+
+def sanitized_child_environment(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a child environment without provider secrets or GIT_* overrides."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key in list(env):
+        if key in SECRET_ENV_KEYS or key.startswith("GIT_"):
+            env.pop(key, None)
+    return env
 
 
 class QueueLockError(RuntimeError):
@@ -98,9 +109,17 @@ def _prepare_private_dir(path: Path, label: str, *, create: bool) -> None:
     if info is None:
         if not create:
             raise QueuePathError(f"{label} does not exist")
-        os.mkdir(path, 0o700)
-        os.chmod(path, 0o700)
-        return
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            info = _stat_no_symlink(path, label)
+            if info is None:
+                raise QueuePathError(f"{label} disappeared while being created") from None
+        except OSError as exc:
+            raise QueuePathError(f"{label}: cannot create directory: {exc.strerror}") from None
+        else:
+            os.chmod(path, 0o700)
+            return
     if not stat.S_ISDIR(info.st_mode):
         raise QueuePathError(f"{label} must be a directory")
     if info.st_mode & 0o077:
@@ -110,14 +129,25 @@ def _prepare_private_dir(path: Path, label: str, *, create: bool) -> None:
 def _prepare_state_root(state_root: Path, *, dedicated: bool) -> None:
     info = _stat_no_symlink(state_root, "queue state root")
     if info is None:
-        os.mkdir(state_root, 0o700)
-        os.chmod(state_root, 0o700)
-    elif not stat.S_ISDIR(info.st_mode):
-        raise QueuePathError("queue state root must be a directory")
-    elif dedicated and (info.st_mode & 0o077):
-        raise QueuePathError(
-            "dedicated queue state root must be private (0700); refusing to change permissions"
-        )
+        try:
+            os.mkdir(state_root, 0o700)
+        except FileExistsError:
+            info = _stat_no_symlink(state_root, "queue state root")
+            if info is None:
+                raise QueuePathError("queue state root disappeared while being created") from None
+        except OSError as exc:
+            raise QueuePathError(
+                f"queue state root: cannot create directory: {exc.strerror}"
+            ) from None
+        else:
+            os.chmod(state_root, 0o700)
+    if info is not None:
+        if not stat.S_ISDIR(info.st_mode):
+            raise QueuePathError("queue state root must be a directory")
+        if dedicated and (info.st_mode & 0o077):
+            raise QueuePathError(
+                "dedicated queue state root must be private (0700); refusing to change permissions"
+            )
     for name in STATE_SUBDIRS:
         _prepare_private_dir(state_root / name, f"queue state directory {name}", create=True)
 
@@ -149,8 +179,25 @@ def _check_identity(identity_path: Path, db_path: Path, st_dev: int, st_ino: int
         raise QueuePathError("state root already belongs to a different queue database")
     if identity["st_dev"] != st_dev or identity["st_ino"] != st_ino:
         raise QueuePathError("queue database inode changed; state root is stale")
-    if os.lstat(identity_path).st_nlink > 1:
-        raise QueuePathError("queue database identity hardlink alias is rejected")
+
+
+def _write_identity_temp(path: Path, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise QueuePathError(f"cannot create temporary identity file: {exc.strerror}") from None
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        raise QueuePathError(f"cannot write temporary identity file: {exc.strerror}") from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _ensure_identity(identity_path: Path, db_path: Path, st_dev: int, st_ino: int) -> None:
@@ -159,22 +206,25 @@ def _ensure_identity(identity_path: Path, db_path: Path, st_dev: int, st_ino: in
         _check_identity(identity_path, db_path, st_dev, st_ino)
         return
     payload = {"db_path": str(db_path), "st_dev": st_dev, "st_ino": st_ino}
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    data = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    temp_path = identity_path.parent / (
+        f".{IDENTITY_FILENAME}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    )
     try:
-        fd = os.open(identity_path, flags, 0o600)
-    except FileExistsError:
-        _check_identity(identity_path, db_path, st_dev, st_ino)
-        return
-    except OSError as exc:
-        raise QueuePathError(f"cannot create queue database identity: {exc.strerror}") from None
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, sort_keys=True)
-            handle.write("\n")
-    except OSError as exc:
-        raise QueuePathError(f"cannot write queue database identity: {exc.strerror}") from None
-    if os.lstat(identity_path).st_nlink > 1:
-        raise QueuePathError("queue database identity hardlink alias is rejected")
+        _write_identity_temp(temp_path, data)
+        try:
+            os.link(temp_path, identity_path)
+        except FileExistsError:
+            _check_identity(identity_path, db_path, st_dev, st_ino)
+        except OSError as exc:
+            raise QueuePathError(
+                f"cannot publish queue database identity: {exc.strerror}"
+            ) from None
+    finally:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
 
 
 def resolve_queue_paths(
@@ -373,6 +423,8 @@ def _read_process_start_time(pid: int) -> str | None:
             capture_output=True,
             text=True,
             check=False,
+            env=sanitized_child_environment(),
+            shell=False,
             timeout=5.0,
         )
     except (OSError, subprocess.SubprocessError):

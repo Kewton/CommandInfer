@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Any
@@ -412,6 +413,7 @@ def test_verified_ready_requires_all_conditions_and_separates_review_ready(
     assert attempt_row.verify_exit_code == 0
     assert attempt_row.patch_safety_passed == 1
     assert attempt_row.patch_sha256 == PATCH_SHA
+    assert attempt_row.exit_code == 0
 
     applied = store.mark_applied(
         job_id,
@@ -669,3 +671,113 @@ def test_begin_immediate_parallel_claims(tmp_path: Path, registry: Path) -> None
             attempts = check.list_attempts(job_id)
             assert len(attempts) == 1
             assert attempts[0].attempt_no == 1
+
+
+def test_complete_attempt_records_exit_code_on_attempt(store: SqliteQueueStore) -> None:
+    drain_id = new_drain(store)
+    job_id = create_job(store)
+    attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+    assert attempt is not None
+    store.complete_attempt(
+        job_id, 1, target_status="review_ready", result=result_doc(exit_code=1), now=ts(2)
+    )
+    row = store.get_attempt(job_id, 1)
+    assert row.exit_code == 1
+    assert row.status == "failed"
+
+
+@pytest.mark.parametrize("bad_attempt_status", ["failed", "aborted", "timed_out", "interrupted"])
+def test_verified_ready_rejects_non_succeeded_attempt_status(
+    store: SqliteQueueStore, bad_attempt_status: str
+) -> None:
+    drain_id = new_drain(store)
+    job_id = create_job(store, verify_cmd="pytest -q")
+    attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+    assert attempt is not None
+    with pytest.raises(InvalidTransitionError):
+        store.complete_attempt(
+            job_id,
+            1,
+            target_status="verified_ready",
+            result=result_doc(),
+            attempt_status=bad_attempt_status,
+            now=ts(2),
+        )
+    job = store.get_job(job_id)
+    assert job.status == "running"
+    assert job.result_json is None
+    assert job.patch_sha256 is None
+    row = store.get_attempt(job_id, 1)
+    assert row.status == "running"
+    assert row.finished_at is None
+    assert row.exit_code is None
+
+
+def test_complete_attempt_wraps_integrity_error_from_update(store: SqliteQueueStore) -> None:
+    drain_id = new_drain(store)
+    job_id = create_job(store, verify_cmd="pytest -q")
+    attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+    assert attempt is not None
+    with store.write_transaction() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_job_attempt_update BEFORE UPDATE ON job_attempts"
+            " BEGIN SELECT RAISE(ABORT, 'forced integrity'); END"
+        )
+    with pytest.raises(QueueStoreError):
+        store.complete_attempt(
+            job_id, 1, target_status="review_ready", result=result_doc(), now=ts(2)
+        )
+    job = store.get_job(job_id)
+    assert job.status == "running"
+    assert job.result_json is None
+    row = store.get_attempt(job_id, 1)
+    assert row.status == "running"
+    assert row.finished_at is None
+
+
+def test_single_store_shared_across_threads_and_closed(tmp_path: Path, registry: Path) -> None:
+    store = SqliteQueueStore(tmp_path / "shared.db")
+    try:
+        drain_id = new_drain(store)
+        job_ids = [create_job(store) for _ in range(8)]
+        claimed: list[int] = []
+        errors: list[BaseException] = []
+        guard = threading.Lock()
+        barrier = threading.Barrier(4)
+
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=10)
+                while True:
+                    attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+                    if attempt is None:
+                        break
+                    with guard:
+                        claimed.append(attempt.job_id)
+            except BaseException as exc:
+                with guard:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not errors
+        assert all(not thread.is_alive() for thread in threads)
+        assert sorted(claimed) == sorted(job_ids)
+        connections = list(store._connections)
+        assert len(connections) >= 2
+        store.close()
+        assert store._connections == []
+        for connection in connections:
+            try:
+                connection.execute("SELECT 1")
+            except sqlite3.ProgrammingError as exc:
+                assert "closed" in str(exc).lower()
+            else:
+                pytest.fail("connection remained usable after store.close()")
+        with pytest.raises(QueueStoreError):
+            store.get_job(1)
+    finally:
+        store.close()

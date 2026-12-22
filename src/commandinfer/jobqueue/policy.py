@@ -619,21 +619,19 @@ def verify_connection_target(
 
 def resolve_import_policy(input_policy: str | None = None, *, cli_policy: str | None = None) -> str:
     """Resolve the data policy for a task import; input cannot widen local_only."""
+    if cli_policy is not None and cli_policy not in DATA_POLICIES:
+        raise ValueError(f"cli_policy must be one of {DATA_POLICIES}")
+    if input_policy is not None:
+        if not isinstance(input_policy, str):
+            raise PolicyViolationError("input data_policy must be a string")
+        if input_policy.strip() != "local_only":
+            raise PolicyViolationError(
+                f"input line cannot widen data_policy to {input_policy!r}; only an explicit CLI"
+                " policy flag may widen it"
+            )
     if cli_policy is not None:
-        if cli_policy not in DATA_POLICIES:
-            raise ValueError(f"cli_policy must be one of {DATA_POLICIES}")
         return cli_policy
-    if input_policy is None:
-        return "local_only"
-    if not isinstance(input_policy, str):
-        raise PolicyViolationError("input data_policy must be a string")
-    normalized = input_policy.strip()
-    if normalized == "local_only":
-        return "local_only"
-    raise PolicyViolationError(
-        f"input line cannot widen data_policy to {input_policy!r}; only an explicit CLI policy"
-        " flag may widen it"
-    )
+    return "local_only"
 
 
 def kev_enabled_from_env(env: Mapping[str, str] | None = None) -> bool:

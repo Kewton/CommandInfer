@@ -6,24 +6,32 @@ import hashlib
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import tempfile
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from commandinfer.jobqueue.lock import QueueLock, QueueLockError, require_queue_lock
+from commandinfer.jobqueue.lock import (
+    SECRET_ENV_KEYS,
+    QueueLock,
+    QueueLockError,
+    require_queue_lock,
+    sanitized_child_environment,
+)
 from commandinfer.jobqueue.store import JobRecord, SqliteQueueStore
 
 MAX_PATCH_BYTES = 10 * 1024 * 1024
 SYMLINK_FILE_MODE = "120000"
 SAFE_FILE_MODES = frozenset({"100644", "100755"})
-SECRET_ENV_KEYS = frozenset({"RUNPOD_API_KEY", "HF_TOKEN"})
 
 _BINARY_FILES_RE = re.compile(r"^Binary files .* differ$")
-_INDEX_MODE_RE = re.compile(r"^index\s+[0-9a-fA-F]+\.\.[0-9a-fA-F]+(?:\s+(\d{6}))?\s*$")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:[ \t].*)?$")
+_INDEX_HASH_RE = re.compile(r"^[0-9a-fA-F]+\.\.[0-9a-fA-F]+$")
 _MODE_LINE_PREFIXES = (
     "new file mode ",
     "deleted file mode ",
@@ -272,8 +280,14 @@ def _validate_patch_path(path: str) -> str:
         raise PatchInspectionError("patch path is empty")
     if "\x00" in path or "\\" in path:
         raise PatchInspectionError("patch path contains a forbidden character")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in path):
-        raise PatchInspectionError("patch path contains a control character")
+    if any(
+        ord(ch) < 0x20
+        or ord(ch) == 0x7F
+        or 0xD800 <= ord(ch) <= 0xDFFF
+        or unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp")
+        for ch in path
+    ):
+        raise PatchInspectionError("patch path contains a control character or line separator")
     if path.startswith("/") or re.match(r"^[A-Za-z]:", path):
         raise PatchInspectionError("patch path must not be absolute")
     for part in path.split("/"):
@@ -295,9 +309,9 @@ def _parse_header_token(text: str, *, preferred_prefix: str | None = None) -> st
     if not stripped:
         raise PatchInspectionError("missing path in diff header")
     if stripped.startswith('"'):
-        decoded, end = _c_unquote(stripped, 0)
-        raw = decoded
-        if stripped[end:].strip() and not stripped[end:].lstrip().startswith("\t"):
+        raw, end = _c_unquote(stripped, 0)
+        trailing = stripped[end:]
+        if trailing and not trailing.startswith("\t"):
             raise PatchInspectionError("unexpected trailing data in quoted diff path")
     else:
         raw = stripped.split("\t", 1)[0].strip()
@@ -306,6 +320,18 @@ def _parse_header_token(text: str, *, preferred_prefix: str | None = None) -> st
     if preferred_prefix is not None:
         raw = _strip_prefix(raw, preferred_prefix)
     return _validate_patch_path(raw)
+
+
+def _find_diff_git_separator(rest: str) -> int | None:
+    position = 0
+    while True:
+        position = rest.find(" ", position)
+        if position == -1:
+            return None
+        remainder = rest[position + 1 :]
+        if remainder.startswith("b/") or remainder.startswith('"b/'):
+            return position
+        position += 1
 
 
 def _parse_diff_git_line(line: str) -> tuple[str, str]:
@@ -324,15 +350,21 @@ def _parse_diff_git_line(line: str) -> tuple[str, str]:
         else:
             new_raw = remainder.strip()
     else:
-        separator = rest.find(" b/")
-        if separator == -1:
+        separator = _find_diff_git_separator(rest)
+        if separator is None:
             pieces = rest.split(" ", 1)
             if len(pieces) != 2:
                 raise PatchInspectionError("diff --git line has one path only")
-            old_raw, new_raw = pieces
+            old_raw, remainder = pieces[0], pieces[1].lstrip()
         else:
             old_raw = rest[:separator]
-            new_raw = rest[separator + 1 :]
+            remainder = rest[separator + 1 :].lstrip()
+        if remainder.startswith('"'):
+            new_raw, end = _c_unquote(remainder, 0)
+            if remainder[end:].strip():
+                raise PatchInspectionError("unexpected trailing data in diff --git line")
+        else:
+            new_raw = remainder.strip()
     if not old_raw.startswith("a/") or not new_raw.startswith("b/"):
         raise PatchInspectionError("diff --git paths must use a/ and b/ prefixes")
     old_path = _validate_patch_path(old_raw[2:])
@@ -363,15 +395,52 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
     if b"\x00" in data:
         raise PatchInspectionError("patch contains a NUL byte")
     text = data.decode("utf-8", errors="surrogateescape")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
     paths: list[str] = []
     saw_file_header = False
     saw_change = False
+    old_left = 0
+    new_left = 0
 
     def record(path: str) -> None:
         if path != "/dev/null":
             paths.append(path)
 
-    for line in text.splitlines():
+    for raw_line in lines:
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if old_left > 0 or new_left > 0:
+            if line.startswith("+"):
+                new_left -= 1
+                if new_left < 0:
+                    raise PatchInspectionError("hunk line count mismatch")
+                continue
+            if line.startswith("-"):
+                old_left -= 1
+                if old_left < 0:
+                    raise PatchInspectionError("hunk line count mismatch")
+                continue
+            if line.startswith("\\"):
+                continue
+            if line == "" or line.startswith(" "):
+                old_left -= 1
+                new_left -= 1
+                if old_left < 0 or new_left < 0:
+                    raise PatchInspectionError("hunk line count mismatch")
+                continue
+            raise PatchInspectionError("invalid hunk body line")
+        if line.startswith("\\"):
+            continue
+        if line.startswith("@@"):
+            match = _HUNK_HEADER_RE.match(line)
+            if match is None:
+                raise PatchInspectionError("invalid hunk header")
+            old_left = int(match.group(2)) if match.group(2) is not None else 1
+            new_left = int(match.group(4)) if match.group(4) is not None else 1
+            saw_change = True
+            saw_file_header = True
+            continue
         if line.startswith("GIT binary patch"):
             raise PatchInspectionError("binary patches are rejected")
         if _BINARY_FILES_RE.match(line):
@@ -406,8 +475,9 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
         matched_mode = False
         for prefix in _MODE_LINE_PREFIXES:
             if line.startswith(prefix):
-                mode = line[len(prefix) :].strip().split(" ", 1)[0]
-                if mode not in SAFE_FILE_MODES:
+                mode_tokens = line[len(prefix) :].strip().split()
+                if len(mode_tokens) != 1 or mode_tokens[0] not in SAFE_FILE_MODES:
+                    mode = mode_tokens[0] if mode_tokens else ""
                     raise PatchInspectionError(f"unsafe file mode {mode!r} is rejected")
                 saw_change = True
                 matched_mode = True
@@ -415,17 +485,19 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
         if matched_mode:
             continue
         if line.startswith("index "):
-            match = _INDEX_MODE_RE.match(line)
-            if match:
-                mode = match.group(1)
-                if mode is not None and mode not in SAFE_FILE_MODES:
-                    raise PatchInspectionError(f"unsafe file mode {mode!r} is rejected")
+            tokens = line.split()
+            if len(tokens) not in (2, 3) or tokens[0] != "index":
+                raise PatchInspectionError("invalid index line")
+            if not _INDEX_HASH_RE.match(tokens[1]):
+                raise PatchInspectionError("invalid index hash pair")
+            if len(tokens) == 3 and tokens[2] not in SAFE_FILE_MODES:
+                raise PatchInspectionError(f"unsafe file mode {tokens[2]!r} is rejected")
             saw_file_header = True
             continue
-        if line.startswith("@@"):
-            saw_change = True
-            saw_file_header = True
-            continue
+        if line.startswith(("+", "-")):
+            raise PatchInspectionError("unexpected hunk line outside a hunk")
+    if old_left != 0 or new_left != 0:
+        raise PatchInspectionError("hunk line count mismatch")
     if not saw_file_header or not saw_change:
         raise PatchInspectionError("empty diff is rejected")
     digest = _sha256_bytes(data)
@@ -439,11 +511,7 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
 
 def git_environment(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return a git child environment without secrets or GIT_* overrides."""
-    env = dict(os.environ if base_env is None else base_env)
-    for key in list(env):
-        if key in SECRET_ENV_KEYS or key.startswith("GIT_"):
-            env.pop(key, None)
-    return env
+    return sanitized_child_environment(base_env)
 
 
 def _run_git(
@@ -476,16 +544,32 @@ def _stdout_text(result: subprocess.CompletedProcess[bytes]) -> str:
     return result.stdout.decode("utf-8", errors="replace").strip()
 
 
-def _cleanup_worktree(repo_path: Path, worktree_path: Path, branch: str | None) -> None:
+def _cleanup_worktree(
+    repo_path: Path,
+    worktree_path: Path,
+    branch: str | None,
+    *,
+    temp_root: Path | None = None,
+) -> None:
+    removed = False
     try:
-        _run_git(["worktree", "remove", "--force", str(worktree_path)], cwd=repo_path)
+        result = _run_git(["worktree", "remove", "--force", str(worktree_path)], cwd=repo_path)
+        removed = result.returncode == 0
     except Exception:
-        pass
+        removed = False
+    if not removed and worktree_path.exists():
+        shutil.rmtree(worktree_path, ignore_errors=True)
+        try:
+            _run_git(["worktree", "prune"], cwd=repo_path)
+        except Exception:
+            pass
     if branch is not None:
         try:
             _run_git(["branch", "-D", branch], cwd=repo_path)
         except Exception:
             pass
+    if temp_root is not None:
+        shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def _branch_exists(repo_path: Path, branch: str) -> bool:
@@ -537,12 +621,22 @@ def _require_git_repo(repo_path: Path) -> None:
 def _git_apply_bytes(
     target_dir: Path, data: bytes, *, cleanup: Callable[[], None] | None = None
 ) -> None:
-    check = _run_git(["apply", "--check", "-"], cwd=target_dir, input_bytes=data)
+    try:
+        check = _run_git(["apply", "--check", "-"], cwd=target_dir, input_bytes=data)
+    except BaseException:
+        if cleanup is not None:
+            cleanup()
+        raise
     if check.returncode != 0:
         if cleanup is not None:
             cleanup()
         raise ApplyError(f"git apply --check rejected the patch: {_stderr_text(check)}")
-    applied = _run_git(["apply", "-"], cwd=target_dir, input_bytes=data)
+    try:
+        applied = _run_git(["apply", "-"], cwd=target_dir, input_bytes=data)
+    except BaseException:
+        if cleanup is not None:
+            cleanup()
+        raise
     if applied.returncode != 0:
         if cleanup is not None:
             cleanup()
@@ -614,20 +708,32 @@ def apply_prepared_patch(
             raise ApplyPreconditionError(
                 f"worktree target parent {target_path.parent} is not a directory"
             )
-        added = _run_git(["worktree", "add", "--detach", str(target_path), base_commit], cwd=repo)
+
+        def cleanup_target() -> None:
+            _cleanup_worktree(repo, target_path, None)
+
+        try:
+            added = _run_git(
+                ["worktree", "add", "--detach", str(target_path), base_commit], cwd=repo
+            )
+        except BaseException:
+            cleanup_target()
+            raise
         if added.returncode != 0:
+            cleanup_target()
             raise ApplyPreconditionError(f"git worktree add failed: {_stderr_text(added)}")
-        _git_apply_bytes(
-            target_path,
-            data,
-            cleanup=lambda: _cleanup_worktree(repo, target_path, None),
-        )
+        try:
+            _git_apply_bytes(target_path, data, cleanup=cleanup_target)
+        except BaseException:
+            cleanup_target()
+            raise
         return AppliedTarget(target_mode="worktree", target=str(target_path), applied_commit=None)
 
     assert create_branch is not None
     branch = create_branch.strip()
     _validate_branch_name(repo, create_branch)
     _check_author_config(repo)
+    temp_root: Path | None = None
     if workspace_dir is not None:
         workspace = Path(workspace_dir).expanduser()
         workspace.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -635,23 +741,17 @@ def apply_prepared_patch(
     else:
         temp_root = Path(tempfile.mkdtemp(prefix="commandinfer-apply-"))
         temp_dir = temp_root / "worktree"
-    added = _run_git(["worktree", "add", "-b", branch, str(temp_dir), base_commit], cwd=repo)
-    if added.returncode != 0:
-        if _branch_exists(repo, branch):
-            try:
-                _run_git(["branch", "-D", branch], cwd=repo)
-            except Exception:
-                pass
-        raise ApplyPreconditionError(f"git worktree add failed: {_stderr_text(added)}")
+
+    def cleanup_branch() -> None:
+        _cleanup_worktree(repo, temp_dir, branch, temp_root=temp_root)
+
     try:
-        _git_apply_bytes(
-            temp_dir,
-            data,
-            cleanup=lambda: _cleanup_worktree(repo, temp_dir, branch),
-        )
+        added = _run_git(["worktree", "add", "-b", branch, str(temp_dir), base_commit], cwd=repo)
+        if added.returncode != 0:
+            raise ApplyPreconditionError(f"git worktree add failed: {_stderr_text(added)}")
+        _git_apply_bytes(temp_dir, data, cleanup=cleanup_branch)
         staged = _run_git(["add", "-A"], cwd=temp_dir)
         if staged.returncode != 0:
-            _cleanup_worktree(repo, temp_dir, branch)
             raise ApplyError(f"git add failed: {_stderr_text(staged)}")
         message = (
             f"Apply quarantined patch for job {job_id} attempt {attempt_no}"
@@ -660,23 +760,23 @@ def apply_prepared_patch(
         )
         committed = _run_git(["commit", "--no-verify", "-m", message], cwd=temp_dir)
         if committed.returncode != 0:
-            _cleanup_worktree(repo, temp_dir, branch)
             raise ApplyError(f"git commit failed: {_stderr_text(committed)}")
         head_result = _run_git(["rev-parse", "HEAD"], cwd=temp_dir)
         if head_result.returncode != 0:
-            _cleanup_worktree(repo, temp_dir, branch)
             raise ApplyError(f"git rev-parse failed: {_stderr_text(head_result)}")
         commit_sha = _stdout_text(head_result)
         if not commit_sha:
-            _cleanup_worktree(repo, temp_dir, branch)
             raise ApplyError("git commit produced no commit sha")
-    except ApplyError:
+        removed = _run_git(["worktree", "remove", "--force", str(temp_dir)], cwd=repo)
+        if removed.returncode != 0:
+            raise ApplyError(
+                f"git worktree remove failed after commit {commit_sha}: {_stderr_text(removed)}"
+            )
+    except BaseException:
+        cleanup_branch()
         raise
-    removed = _run_git(["worktree", "remove", "--force", str(temp_dir)], cwd=repo)
-    if removed.returncode != 0:
-        raise ApplyError(
-            f"git worktree remove failed after commit {commit_sha}: {_stderr_text(removed)}"
-        )
+    if temp_root is not None:
+        shutil.rmtree(temp_root, ignore_errors=True)
     return AppliedTarget(
         target_mode="branch",
         target=f"branch:{branch}",
@@ -751,6 +851,8 @@ def apply_job(
                 raise ApplyDeniedError("adopted attempt record is missing") from exc
             if attempt.status == "running":
                 raise ApplyDeniedError("adopted attempt is still running")
+            if job.status == "verified_ready" and attempt.status != "succeeded":
+                raise ApplyDeniedError("verified_ready attempt is not succeeded")
             if attempt.patch_safety_passed != 1:
                 raise ApplyDeniedError("adopted attempt did not pass patch safety inspection")
             if (

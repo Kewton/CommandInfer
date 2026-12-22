@@ -332,7 +332,11 @@ def test_import_policy_cannot_widen_local_only() -> None:
     for widening in ("approved_endpoints", "cloud_allowed", "", 1):
         with pytest.raises(PolicyViolationError):
             resolve_import_policy(widening)
-    assert resolve_import_policy("cloud_allowed", cli_policy="cloud_allowed") == "cloud_allowed"
+    with pytest.raises(PolicyViolationError):
+        resolve_import_policy("cloud_allowed", cli_policy="cloud_allowed")
+    with pytest.raises(PolicyViolationError):
+        resolve_import_policy("approved_endpoints", cli_policy="cloud_allowed")
+    assert resolve_import_policy(None, cli_policy="cloud_allowed") == "cloud_allowed"
     assert resolve_import_policy("local_only", cli_policy="approved_endpoints") == (
         "approved_endpoints"
     )

@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -42,8 +43,9 @@ CHILD_LOCK_SCRIPT = """
 import sys
 from commandinfer.jobqueue.lock import QueueLock, QueueLockError
 
+target = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] != "" else None
 try:
-    lock = QueueLock.for_database(sys.argv[1])
+    lock = QueueLock.for_database(target)
     lock.acquire()
 except QueueLockError as exc:
     print(f"lock_error:{exc.exit_code}")
@@ -111,11 +113,19 @@ def new_running_drain(store: SqliteQueueStore, **overrides: object) -> int:
     return store.record_drain_run(**fields)
 
 
-def _try_lock_in_child(arg: str, cwd: Path) -> str:
+def _try_lock_in_child(arg: str | None, cwd: Path, extra_env: dict[str, str] | None = None) -> str:
     env = os.environ.copy()
+    env.pop("COMMANDINFER_QUEUE_DB", None)
+    env.pop("RUNPOD_API_KEY", None)
+    env.pop("HF_TOKEN", None)
     env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    if extra_env:
+        env.update(extra_env)
+    command = [sys.executable, "-c", CHILD_LOCK_SCRIPT]
+    if arg is not None:
+        command.append(arg)
     completed = subprocess.run(
-        [sys.executable, "-c", CHILD_LOCK_SCRIPT, arg],
+        command,
         cwd=str(cwd),
         env=env,
         capture_output=True,
@@ -325,6 +335,12 @@ def test_reconcile_requires_lock_and_recovers_orphans_keeping_resources(
             ownership_ref="owner-cleanup",
             cleanup_error="terminate failed",
         )
+        terminating_drain = store.record_drain_run(
+            status="completed",
+            finished_at=ts(1),
+            resource_status="terminating",
+            ownership_ref="owner-terminating",
+        )
         terminated_drain = store.record_drain_run(
             status="completed",
             finished_at=ts(1),
@@ -364,8 +380,16 @@ def test_reconcile_requires_lock_and_recovers_orphans_keeping_resources(
     assert result.requeued_job_ids == (job_id,)
     assert result.failed_job_ids == ()
     assert result.unconfirmed_job_ids == ()
-    expected_unreclaimed = sorted([provisioning_drain, active_drain, cleanup_drain])
+    expected_unreclaimed = sorted(
+        [provisioning_drain, active_drain, cleanup_drain, terminating_drain]
+    )
     assert [item.id for item in result.unreclaimed_resources] == expected_unreclaimed
+    assert {item.resource_status for item in result.unreclaimed_resources} == {
+        "provisioning",
+        "active",
+        "terminating",
+        "cleanup_failed",
+    }
 
     with SqliteQueueStore(db_path) as store:
         job = store.get_job(job_id)
@@ -387,6 +411,7 @@ def test_reconcile_requires_lock_and_recovers_orphans_keeping_resources(
         assert prov.resource_status == "provisioning"
         assert store.get_drain_run(active_drain).resource_status == "active"
         assert store.get_drain_run(cleanup_drain).resource_status == "cleanup_failed"
+        assert store.get_drain_run(terminating_drain).resource_status == "terminating"
         assert store.get_drain_run(terminated_drain).resource_status == "terminated"
         assert [item.id for item in store.list_unreclaimed_resources()] == expected_unreclaimed
 
@@ -587,3 +612,205 @@ def test_reconcile_never_auto_loads_python_from_db_or_json(
     assert not marker.exists()
     assert "evil_autoload" not in sys.modules
     assert IDENTITY_FILENAME in {path.name for path in paths.state_root.iterdir()}
+
+
+def test_env_and_default_database_paths_share_the_same_lock(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    db_path = project / ".commandinfer" / "queue.db"
+    with SqliteQueueStore(db_path) as store:
+        new_running_drain(store)
+
+    default_paths = resolve_queue_paths(None, cwd=project, env={})
+    env_abs_paths = resolve_queue_paths(
+        None, cwd=tmp_path, env={"COMMANDINFER_QUEUE_DB": str(db_path)}
+    )
+    env_rel_paths = resolve_queue_paths(
+        None, cwd=project, env={"COMMANDINFER_QUEUE_DB": ".commandinfer/queue.db"}
+    )
+    for paths in (env_abs_paths, env_rel_paths):
+        assert paths.db_path == default_paths.db_path
+        assert paths.state_root == default_paths.state_root
+        assert paths.lock_path == default_paths.lock_path
+
+    lock = QueueLock(default_paths)
+    lock.acquire()
+    try:
+        with pytest.raises(QueueLockError) as excinfo:
+            QueueLock(env_abs_paths).acquire()
+        assert excinfo.value.exit_code == 3
+        with pytest.raises(QueueLockError) as rel_excinfo:
+            QueueLock(env_rel_paths).acquire()
+        assert rel_excinfo.value.exit_code == 3
+        assert _try_lock_in_child(None, project) == "lock_error:3"
+        assert (
+            _try_lock_in_child(None, tmp_path, {"COMMANDINFER_QUEUE_DB": str(db_path)})
+            == "lock_error:3"
+        )
+        assert (
+            _try_lock_in_child(
+                None, tmp_path, {"COMMANDINFER_QUEUE_DB": "project/.commandinfer/queue.db"}
+            )
+            == "lock_error:3"
+        )
+    finally:
+        lock.release()
+
+
+def test_ps_child_environment_strips_secrets_and_git_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout="Mon Jan  1 00:00:00 2026\n", stderr="")
+
+    monkeypatch.setattr(lock_module.subprocess, "run", fake_run)
+    monkeypatch.setenv("RUNPOD_API_KEY", "secret")
+    monkeypatch.setenv("HF_TOKEN", "token")
+    monkeypatch.setenv("GIT_DIR", "/bad")
+    monkeypatch.setenv("GIT_WORK_TREE", "/bad")
+    assert lock_module._read_process_start_time(123) == "Mon Jan 1 00:00:00 2026"
+    assert captured["cmd"][0] == "ps"
+    assert captured["shell"] is False
+    env = captured["env"]
+    assert "RUNPOD_API_KEY" not in env
+    assert "HF_TOKEN" not in env
+    assert "GIT_DIR" not in env
+    assert "GIT_WORK_TREE" not in env
+    assert env["HOME"] == os.environ["HOME"]
+
+
+def test_identity_file_is_published_atomically(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "atomic.db"
+    expected_db = Path(os.path.realpath(db_path))
+    expected_identity = expected_db.parent / "atomic.db.state" / IDENTITY_FILENAME
+    recorded: list[tuple[Path, Path, dict[str, Any]]] = []
+    real_link = os.link
+
+    def recording_link(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        source = Path(src)
+        destination = Path(dst)
+        payload = json.loads(source.read_text(encoding="utf-8"))
+        recorded.append((source, destination, payload))
+        return real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(lock_module.os, "link", recording_link)
+    paths = resolve_queue_paths(db_path)
+    assert len(recorded) == 1
+    assert recorded[0][0].parent == paths.state_root
+    assert recorded[0][1] == expected_identity
+    assert recorded[0][2]["db_path"] == str(expected_db)
+    assert {path.name for path in paths.state_root.iterdir()} == {
+        "jobs",
+        "workspaces",
+        "drains",
+        IDENTITY_FILENAME,
+    }
+
+
+def test_concurrent_first_startup_publishes_identity(tmp_path: Path, config_dir: Path) -> None:
+    db_path = tmp_path / "concurrent.db"
+    script = (
+        "import sys\n"
+        "from commandinfer.jobqueue.lock import resolve_queue_paths\n"
+        "paths = resolve_queue_paths(sys.argv[1])\n"
+        "print(paths.identity_path.name)\n"
+    )
+    env = os.environ.copy()
+    env.pop("COMMANDINFER_QUEUE_DB", None)
+    env.pop("RUNPOD_API_KEY", None)
+    env.pop("HF_TOKEN", None)
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(db_path)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    results = [process.communicate(timeout=30) for process in processes]
+    assert [process.returncode for process in processes] == [0, 0, 0, 0], results
+    assert all(stdout.strip() == IDENTITY_FILENAME for stdout, _stderr in results)
+
+
+def test_reconcile_failed_job_clears_stale_patch_artifacts(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    db_path = tmp_path / "queue.db"
+    old_sha = "d" * 64
+    old_result = {
+        "schema_version": "1.0",
+        "stop_reason": "completed",
+        "stop_class": "completed",
+        "summary": "old",
+        "notes": [],
+        "trusted": {
+            "exit_code": 1,
+            "patch_extracted": True,
+            "patch_bytes": 12,
+            "patch_sha256": old_sha,
+            "verify_executed": False,
+            "verify_passed": None,
+            "verify_exit_code": None,
+            "verify_start_failed": False,
+            "security_passed": True,
+            "security_violations": [],
+            "inference_requests": 1,
+            "agent_executed_after_last_edit": True,
+            "interrupted": False,
+            "deadline_exceeded": False,
+            "config_error": False,
+            "oom": False,
+        },
+    }
+    with SqliteQueueStore(db_path) as store:
+        drain_id = new_running_drain(store)
+        job_id = create_job(store, max_attempts=2)
+        first = store.claim_next_job(drain_id=drain_id, now=ts(1))
+        assert first is not None and first.job_id == job_id
+        store.complete_attempt(
+            job_id,
+            1,
+            target_status="failed",
+            result=old_result,
+            patch_path="drains/old.diff",
+            result_path="drains/old.json",
+            now=ts(2),
+        )
+        stale = store.get_job(job_id)
+        assert stale.patch_sha256 == old_sha
+        assert stale.patch_path == "drains/old.diff"
+        assert stale.result_json is not None
+        assert stale.result_path == "drains/old.json"
+        store.retry_job(job_id, extra_attempts=1, now=ts(3))
+        second = store.claim_next_job(drain_id=drain_id, now=ts(4))
+        assert second is not None and second.attempt_no == 2
+
+        paths = resolve_queue_paths(db_path)
+        with QueueLock(paths) as lock:
+            outcome = reconcile(
+                store, lock, process_probe=lambda metadata: PROCESS_STOPPED, now=ts(5)
+            )
+        assert outcome.failed_job_ids == (job_id,)
+        final = store.get_job(job_id)
+        assert final.status == "failed"
+        assert final.patch_sha256 is None
+        assert final.patch_path is None
+        assert final.patch_bytes is None
+        assert final.result_json is None
+        assert final.result_path is None
+        first_row = store.get_attempt(job_id, 1)
+        assert first_row.patch_sha256 == old_sha
+        assert first_row.patch_path == "drains/old.diff"
+        assert first_row.result_path == "drains/old.json"
