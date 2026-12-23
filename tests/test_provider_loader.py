@@ -7782,3 +7782,172 @@ def test_exclusive_temp_file_interrupt_after_create_removes_own_file(
     assert fired["done"]
     assert list(tmp_path.glob(".state.json.*")) == []
     assert not state.exists()
+
+
+# ---------------------------------------------------------------------------
+# Review 9: Python flows fix the state path before any user code runs; built-in and
+# command flows keep the path as given, as on main (a relative path follows a renamed
+# working directory), while each state operation fixes it for its own duration.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["module", "init", "secret_env_names"])
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_provider_chdir_before_provision_keeps_original_state_directory(
+    command: str,
+    where: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "state.json").write_text("{}\n", encoding="utf-8")
+    cli.save_state(
+        dir_b / "state.json",
+        {"py-1": {"instance_id": "py-1", "provider": "runpod", "api_key": "other-key"}},
+    )
+    b_before = (dir_b / "state.json").read_bytes()
+    marker = tmp_path / "child.txt"
+    term_log = tmp_path / "term.log"
+    _install_fake_timer(monkeypatch)
+    move = f"os.chdir({str(dir_b)!r})"
+    kwargs: dict[str, Any] = {}
+    if where == "module":
+        kwargs["top_level"] = move
+    elif where == "init":
+        kwargs["class_members"] = f"""
+def __init__(self):
+    {move}
+"""
+    else:
+        kwargs["class_members"] = f"""
+def secret_env_names(self):
+    {move}
+    return ()
+"""
+    provider = _write_provider(
+        tmp_path / f"p_{command}_{where}.py",
+        default_instance_id="py-1",
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+        **kwargs,
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(_python_command_args(command, Path("state.json"), key, tmp_path, marker))
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    assert marker.exists()
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(dir_a / "state.json") == {}
+    assert list(dir_a.glob(".state.json.*.tmp")) == []
+    assert (dir_b / "state.json").read_bytes() == b_before
+
+
+class _RenamingRunPod:
+    """A built-in-style fake whose terminate renames the working directory (no chdir)."""
+
+    def __init__(self, rename: Any) -> None:
+        self.rename = rename
+        self.terminated_ids: list[str] = []
+
+    def terminate(self, instance_id: str) -> None:
+        self.terminated_ids.append(instance_id)
+        self.rename()
+
+
+def _runpod_record(instance_id: str, api_key: str = "ci-key") -> dict[str, Any]:
+    return {
+        "instance_id": instance_id,
+        "provider": "runpod",
+        "endpoint_url": f"https://{instance_id}-8000.proxy.runpod.net",
+        "openai_base_url": f"https://{instance_id}-8000.proxy.runpod.net/v1",
+        "api_key": api_key,
+        "model_config": "qwen3.8-27b",
+        "gpu_type": "gpu-test",
+        "hourly_cost_usd": 0.1,
+        "created_at": "2026-12-23T00:00:00+00:00",
+    }
+
+
+@pytest.mark.parametrize("recreate_old_path", [False, True])
+def test_down_relative_state_follows_renamed_working_directory(
+    recreate_old_path: bool,
+    tmp_path: Path,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    cli.save_state(
+        dir_a / "state.json",
+        {"pod-1": _runpod_record("pod-1"), "pod-2": _runpod_record("pod-2")},
+    )
+    other_record = _runpod_record("pod-1", api_key="other-project-key")
+
+    def _rename() -> None:
+        # Another process renames the working directory while the stop is in flight.
+        os.rename(dir_a, dir_b)
+        if recreate_old_path:
+            dir_a.mkdir()
+            cli.save_state(dir_a / "state.json", {"pod-1": other_record})
+
+    fake = _RenamingRunPod(_rename)
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            ["--state-file", "state.json", "down", "pod-1"],
+            provider_factory=lambda **_: fake,
+        )
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    assert fake.terminated_ids == ["pod-1"]
+    assert cli.load_state(dir_b / "state.json") == {"pod-2": _runpod_record("pod-2")}
+    if recreate_old_path:
+        assert cli.load_state(dir_a / "state.json") == {"pod-1": other_record}
+        assert sorted(path.name for path in dir_a.iterdir()) == ["state.json", "state.json.lock"]
+    else:
+        assert not dir_a.exists()
+
+
+def test_exec_reuse_relative_state_follows_renamed_working_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    cli.save_state(dir_a / "state.json", {"pod-1": _runpod_record("pod-1")})
+    seen: dict[str, Any] = {}
+
+    def _child(cmd_argv: Any, child_env: Any) -> int:
+        # The claim is held while the child runs; then the working directory is renamed.
+        seen["claimed"] = cli.load_state(dir_a / "state.json")["pod-1"].get("in_use_by")
+        os.rename(dir_a, dir_b)
+        return 0
+
+    monkeypatch.setattr(cli, "_run_child_process", _child)
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            ["--state-file", "state.json", "exec", "--reuse", "--", "true"],
+            provider_factory=lambda **_: _RenamingRunPod(lambda: None),
+        )
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    assert seen["claimed"] == "exec"
+    record = cli.load_state(dir_b / "state.json")["pod-1"]
+    assert "in_use_by" not in record
+    assert "in_use_pid" not in record
+    assert not dir_a.exists()

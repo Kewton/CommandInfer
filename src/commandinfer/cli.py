@@ -1904,10 +1904,9 @@ def _claim_reuse_record(
     python_selected_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
     validate: Callable[[Mapping[str, Any]], str | None] | None = None,
     connection_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
-    display_path: Path | None = None,
 ) -> _ReuseClaim:
-    # Messages show the path as the user gave it; the file operations use one absolute path.
-    shown_path = state_file if display_path is None else display_path
+    # Messages show the path as given; the file operations use one absolute path.
+    shown_path = state_file
     state_file = _absolute_state_path(state_file)
     excluded: list[str] = []
     unusable: dict[str, str] = {}
@@ -2788,8 +2787,9 @@ def cmd_exec(
 
     # Reuse mode: inject env vars from an existing tracked instance without terminating on exit
     if args.reuse or args.instance_id:
-        state_display = Path(args.state_file)
-        state_file = _absolute_state_path(state_display)
+        # As given (a relative path follows a renamed working directory, as before);
+        # each state operation fixes it to an absolute path for its own duration.
+        state_file = Path(args.state_file)
         try:
             approvals_by_provider: dict[str, _PythonApproval] = {}
             approval_validator, reuse_selected_validator = _reuse_python_validators(
@@ -2800,7 +2800,6 @@ def cmd_exec(
                 state_file,
                 instance_id=args.instance_id,
                 command="exec",
-                display_path=state_display,
                 approval_validator=approval_validator,
                 python_selected_validator=reuse_selected_validator,
                 connection_validator=_command_record_connection_error,
@@ -2843,6 +2842,9 @@ def cmd_exec(
             )
             approval = approvals_by_provider.get(approval_raw)
             if approval is not None:
+                # A Python record: its code may change the working directory, so the
+                # path used to release the claim is fixed before the module is loaded.
+                state_file = _absolute_state_path(state_file)
                 record_provider = approval.ref.record_key
                 record_provider_cls, load_error = _load_handle_class(
                     "exec",
@@ -2983,8 +2985,13 @@ def cmd_exec(
     is_python = handle.is_python
     is_command = handle.is_command
     is_user_defined = handle.is_user_defined
+    # Python: fixed once, before the module is imported, the class created or
+    # secret_env_names() called, and used for every later state operation. Built-in and
+    # command providers run no user code here and keep the path as given.
+    state_file = Path(args.state_file)
     if is_python:
-        state_reason = _state_writable_reason(Path(args.state_file))
+        state_file = _absolute_state_path(state_file)
+        state_reason = _state_writable_reason(state_file)
         if state_reason is not None:
             print(
                 f"[exec] ERROR: state file is not writable ({state_reason}); refusing to start.",
@@ -3082,7 +3089,6 @@ def cmd_exec(
     if vllm_overrides:
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
-    state_file = _absolute_state_path(Path(args.state_file))
     managed_lifecycle = not _provider_is_unmanaged(provider)
     hooks_enabled = managed_lifecycle
     if hooks_enabled:
@@ -3324,8 +3330,9 @@ def cmd_batch(
 
     # 2. Reuse mode: use existing tracked instance without terminating on exit
     if args.reuse or args.instance_id:
-        state_display = Path(args.state_file)
-        state_file = _absolute_state_path(state_display)
+        # As given (a relative path follows a renamed working directory, as before);
+        # each state operation fixes it to an absolute path for its own duration.
+        state_file = Path(args.state_file)
         from commandinfer.providers.registry import UnknownProviderError
 
         def _validate_batch_reuse(record: Mapping[str, Any]) -> str | None:
@@ -3367,7 +3374,6 @@ def cmd_batch(
                 state_file,
                 instance_id=args.instance_id,
                 command="batch",
-                display_path=state_display,
                 approval_validator=approval_validator,
                 python_selected_validator=reuse_selected_validator,
                 validate=_validate_batch_reuse,
@@ -3411,6 +3417,9 @@ def cmd_batch(
             )
             approval = approvals_by_provider.get(approval_raw)
             if approval is not None:
+                # A Python record: its code may change the working directory, so the
+                # path used to release the claim is fixed before the module is loaded.
+                state_file = _absolute_state_path(state_file)
                 record_provider = approval.ref.record_key
                 record_provider_cls, load_error = _load_handle_class(
                     "batch",
@@ -3597,8 +3606,13 @@ def cmd_batch(
                 _clear_record_in_use(state_file, selected_id, "batch")
 
     # 3. On-demand mode: provision, wait for readiness, run pool, guarantee Terminate
+    # Python: fixed once, before the module is imported, the class created or
+    # secret_env_names() called, and used for every later state operation. Built-in and
+    # command providers run no user code here and keep the path as given.
+    state_file = Path(args.state_file)
     if is_python:
-        state_reason = _state_writable_reason(Path(args.state_file))
+        state_file = _absolute_state_path(state_file)
+        state_reason = _state_writable_reason(state_file)
         if state_reason is not None:
             print(
                 f"[batch] ERROR: state file is not writable ({state_reason}); refusing to start.",
@@ -3714,7 +3728,6 @@ def cmd_batch(
     if vllm_overrides:
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
-    state_file = _absolute_state_path(Path(args.state_file))
     managed_lifecycle = not _provider_is_unmanaged(provider)
     hooks_enabled = managed_lifecycle
     if hooks_enabled:
@@ -4141,7 +4154,10 @@ def cmd_up(
     is_python = handle.is_python
     is_command = handle.is_command
     is_user_defined = handle.is_user_defined
-    state_file = _absolute_state_path(Path(args.state_file))
+    state_file = Path(args.state_file)
+    if is_python:
+        # Fixed before the module is imported; built-in and command keep it as given.
+        state_file = _absolute_state_path(state_file)
     if is_user_defined:
         state_reason = _state_writable_reason(state_file)
         if state_reason is not None:
@@ -4476,7 +4492,8 @@ def cmd_status(
     from commandinfer.providers.base import ProviderConfigError, ProviderError
     from commandinfer.providers.registry import UnknownProviderError
 
-    state_file = _absolute_state_path(Path(args.state_file))
+    # Read once before any provider code runs; nothing is written later.
+    state_file = Path(args.state_file)
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
@@ -4600,7 +4617,9 @@ def cmd_down(
     from commandinfer.providers.base import ProviderConfigError, ProviderError
     from commandinfer.providers.registry import UnknownProviderError
 
-    state_file = _absolute_state_path(Path(args.state_file))
+    # As given (a relative path follows a renamed working directory, as before); fixed
+    # below only when a Python provider's code is about to run.
+    state_file = Path(args.state_file)
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
@@ -4672,6 +4691,10 @@ def cmd_down(
             file=sys.stderr,
         )
         return 2
+    if any(_entry_is_python(entry) for _pod_id, _record, _name, entry in plans):
+        # The targets are planned; a Python provider's module is imported next and its
+        # code may change the working directory, so every later removal uses this path.
+        state_file = _absolute_state_path(state_file)
     python_classes, python_instances, provider_error = _prepare_python_providers(
         "down",
         plans,
