@@ -9220,3 +9220,419 @@ def __init__(self):
         argv += ["--concurrency", "1"]
     assert cli.main(argv) == 0
     assert json.loads(dump.read_text(encoding="utf-8")) == [None, "plain-value"]
+
+
+# ---------------------------------------------------------------------------
+# Review 17 (design v20): decisions follow only the class check's values; the
+# instance is compared after user methods too; secret_env must be a tuple or a
+# list of non-empty strings; every declared secret name stays stripped.
+# ---------------------------------------------------------------------------
+
+_MANAGED_CAPS = "ProviderCapabilities(billing=True, managed_lifecycle=True)"
+_FREE_CAPS = "ProviderCapabilities(billing=False, managed_lifecycle=False)"
+
+
+def _logging_body(log: Path, text: str) -> str:
+    return f"""
+from pathlib import Path
+with Path({str(log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write({text} + "\\n")
+"""
+
+
+def _guarded_python_run(
+    command: str,
+    provider: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    marker: Path,
+) -> tuple[int, list[Any]]:
+    _install_fake_timer(monkeypatch)
+    bench_calls = _fake_benchmark_guard(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    key = f"{provider.resolve()}:PyProvider"
+    return _run_flagged_command(command, key, tmp_path, marker), bench_calls
+
+
+@pytest.mark.parametrize("command", ["check", "up", "exec", "batch", "bench"])
+def test_python_string_capability_secret_env_rejected_before_start(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # ("MY_CONTROL_TOKEN") without the trailing comma is a string, not a tuple.
+    prov_log = tmp_path / "prov.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=(
+            f"ProviderCapabilities(billing=True, managed_lifecycle=True, "
+            f"secret_env=({_CLASS_SECRET!r}))"
+        ),
+        provision_body=_logging_body(prov_log, '"prov"')
+        + 'raise AssertionError("provision must not run")\n',
+    )
+    if command == "check":
+        rc = cli.main(["provider", "check", f"{provider.resolve()}:PyProvider"])
+        bench_calls: list[Any] = []
+    else:
+        rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    assert rc == 2
+    assert "must be a tuple or a list" in capsys.readouterr().err
+    assert not prov_log.exists()
+    assert not marker.exists()
+    assert bench_calls == []
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [repr(_CLASS_SECRET), f'["", {_CLASS_SECRET!r}]', f"({_CLASS_SECRET!r}, 7)"],
+    ids=["string", "empty-item", "non-string-item"],
+)
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_secret_env_names_value_must_be_names_collection(
+    command: str,
+    returned: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prov_log = tmp_path / "prov.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members=f"def secret_env_names(self):\n    return {returned}",
+        provision_body=_logging_body(prov_log, '"prov"')
+        + 'raise AssertionError("provision must not run")\n',
+    )
+    rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "secret_env_names()" in err
+    assert not prov_log.exists()
+    assert not marker.exists()
+    assert bench_calls == []
+
+
+def _caps_changing_secret_names(new_caps: str, *, when: str) -> str:
+    """secret_env_names() that replaces capabilities at its first call ("first") or once
+    wait_until_ready() has run ("ready")."""
+    condition = (
+        'getattr(self, "_names_calls", 0) == 1'
+        if when == "first"
+        else 'getattr(self, "_ready", False)'
+    )
+    return f"""
+def secret_env_names(self):
+    self._names_calls = getattr(self, "_names_calls", 0) + 1
+    if {condition}:
+        self.capabilities = {new_caps}
+    return ()
+"""
+
+
+@pytest.mark.parametrize(
+    ("class_caps", "new_caps"),
+    [(_MANAGED_CAPS, _FREE_CAPS), (_FREE_CAPS, _MANAGED_CAPS)],
+    ids=["to-free-unmanaged", "to-billing-managed"],
+)
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_secret_names_cannot_change_lifecycle_before_provision(
+    command: str,
+    class_caps: str,
+    new_caps: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prov_log = tmp_path / "prov.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=class_caps,
+        class_members=_caps_changing_secret_names(new_caps, when="first"),
+        provision_body=_logging_body(prov_log, '"prov"')
+        + 'raise AssertionError("provision must not run")\n',
+    )
+    rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    assert rc == 2
+    assert "from the class declaration" in capsys.readouterr().err
+    assert not prov_log.exists()
+    assert not marker.exists()
+    assert bench_calls == []
+
+
+def _run_collision_with_lifecycle_change(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The change would turn off the record and the collision check, and the provider then
+    # returns an ID that is already tracked: it is never stopped and its record stays.
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    original = {"py-1": _foreign_record("py-1")}
+    cli.save_state(state, original)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=_MANAGED_CAPS,
+        default_instance_id="py-1",
+        class_members=_caps_changing_secret_names(_FREE_CAPS, when="first"),
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    rc, _bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    assert rc == 2
+    assert not term_log.exists()
+    assert cli.load_state(state) == original
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_secret_names_cannot_disable_collision_check(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _run_collision_with_lifecycle_change(command, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_secret_names_cannot_change_billing_at_readiness(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=_MANAGED_CAPS,
+        default_instance_id="py-1",
+        class_members=_caps_changing_secret_names(
+            "ProviderCapabilities(billing=False, managed_lifecycle=True)", when="ready"
+        ),
+        wait_body='self._ready = True\nreturn "https://fake.invalid/v1"\n',
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    assert rc == 2
+    assert "capabilities.billing from the class declaration" in capsys.readouterr().err
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert not marker.exists()
+    assert bench_calls == []
+    if command != "bench":
+        assert cli.load_state(tmp_path / "state.json") == {}
+
+
+def _env_switched_provider(
+    tmp_path: Path,
+    term_log: Path,
+    *,
+    class_caps: str,
+    switched_caps: str,
+    extra_members: str = "",
+) -> Path:
+    return _write_provider(
+        tmp_path / "p.py",
+        capabilities=class_caps,
+        default_instance_id="py-1",
+        class_members=f"""
+def __init__(self):
+    if os.environ.get("PY_CAPS_SWITCH") == "1":
+        self.capabilities = {switched_caps}
+{extra_members}
+""",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+
+
+@pytest.mark.parametrize("with_runpod", [False, True], ids=["one-id", "down-all-mixed"])
+@pytest.mark.parametrize(
+    ("class_caps", "switched_caps"),
+    [(_MANAGED_CAPS, _FREE_CAPS), (_FREE_CAPS, _MANAGED_CAPS)],
+    ids=["to-free-unmanaged", "to-billing-managed"],
+)
+def test_python_down_lifecycle_mismatch_never_forgets_running_instance(
+    class_caps: str,
+    switched_caps: str,
+    with_runpod: bool,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.runpod import RunPodProvider
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PY_CAPS_SWITCH", raising=False)
+    term_log = tmp_path / "term.log"
+    state = tmp_path / "state.json"
+    provider = _env_switched_provider(
+        tmp_path, term_log, class_caps=class_caps, switched_caps=switched_caps
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    assert "py-1" in cli.load_state(state)
+    if with_runpod:
+        saved = cli.load_state(state)
+        saved["a-runpod-id"] = _direct_record("runpod", instance_id="a-runpod-id")
+        cli.save_state(state, saved)
+    original = cli.load_state(state)
+    runpod_terminated: list[str] = []
+    monkeypatch.setattr(
+        RunPodProvider, "terminate", lambda self, iid: runpod_terminated.append(iid)
+    )
+    capsys.readouterr()
+    monkeypatch.setenv("PY_CAPS_SWITCH", "1")
+    argv = ["down", "--all"] if with_runpod else ["down", "py-1"]
+    rc = cli.main(_state_args(state, *argv))
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert cli.load_state(state) == original
+    assert not term_log.exists()
+    assert runpod_terminated == []
+    assert "Terminated pod" not in out
+    assert "from the class declaration" in err
+    assert "Nothing was terminated" in err
+
+
+@pytest.mark.parametrize("command", ["exec", "batch", "up-reuse"])
+def test_python_dynamic_secret_names_cannot_drop_boot_credentials(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A name declared before the start (MY_BOOT_TOKEN) stays stripped after the provider
+    # stops declaring it at readiness, and it is recorded for --reuse.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MY_BOOT_TOKEN", "boot-secret-value")
+    monkeypatch.setenv("MY_RUNTIME_TOKEN", "runtime-secret-value")
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    dump = tmp_path / "child-env.json"
+    state = tmp_path / "state.json"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=_MANAGED_CAPS,
+        default_instance_id="py-1",
+        class_members="""
+def secret_env_names(self):
+    if getattr(self, "_ready", False):
+        return ("MY_RUNTIME_TOKEN",)
+    return ("MY_BOOT_TOKEN",)
+""",
+        wait_body='self._ready = True\nreturn "https://fake.invalid/v1"\n',
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    script = (
+        "import json, os; "
+        f"open({str(dump)!r}, 'w').write(json.dumps("
+        "[os.environ.get('MY_BOOT_TOKEN'), os.environ.get('MY_RUNTIME_TOKEN')]))"
+    )
+    head = ["--state-file", str(state)]
+    if command == "up-reuse":
+        up_argv = [*head, "up", "--provider", key, "--config", "qwen3.8-27b"]
+        assert cli.main(up_argv) == 0
+        recorded = cli.load_state(state)["py-1"].get("secret_env_names", [])
+        assert {"MY_BOOT_TOKEN", "MY_RUNTIME_TOKEN"} <= set(recorded)
+        argv = [*head, "exec", "--instance-id", "py-1", "--provider", key]
+        argv += ["--", sys.executable, "-c", script]
+    elif command == "exec":
+        argv = [*head, "exec", "--provider", key, "--config", "qwen3.8-27b"]
+        argv += ["--", sys.executable, "-c", script]
+    else:
+        tasks = tmp_path / "tasks.jsonl"
+        tasks.write_text(
+            json.dumps({"id": "t1", "cmd": [sys.executable, "-c", script]}) + "\n",
+            encoding="utf-8",
+        )
+        argv = [*head, "batch", "--provider", key, "--config", "qwen3.8-27b"]
+        argv += ["--tasks", str(tasks), "--output-dir", str(tmp_path / "out")]
+        argv += ["--concurrency", "1"]
+    assert cli.main(argv) == 0
+    assert json.loads(dump.read_text(encoding="utf-8")) == [None, None]
+
+
+# Protective (pass before and after the review 17 fix).
+
+
+def test_python_up_collision_kept_when_secret_names_change_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # up already took these decisions from the class check (review 16).
+    _run_collision_with_lifecycle_change("up", tmp_path, monkeypatch)
+
+
+def test_python_down_still_stops_when_only_default_concurrency_differs(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PY_CAPS_SWITCH", raising=False)
+    term_log = tmp_path / "term.log"
+    state = tmp_path / "state.json"
+    provider = _env_switched_provider(
+        tmp_path,
+        term_log,
+        class_caps=_MANAGED_CAPS,
+        switched_caps="ProviderCapabilities(billing=True, managed_lifecycle=True, "
+        "default_concurrency=3)",
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    monkeypatch.setenv("PY_CAPS_SWITCH", "1")
+    assert cli.main(_state_args(state, "down", "py-1")) == 0
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_list_secret_names_added_at_readiness_are_stripped(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A name added later (a list value) is stripped too; nothing is rejected.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MY_RUNTIME_TOKEN", "runtime-secret-value")
+    monkeypatch.setenv(_PLAIN_VARIABLE, "plain-value")
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    dump = tmp_path / "child-env.json"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members="""
+def secret_env_names(self):
+    return ["MY_RUNTIME_TOKEN"] if getattr(self, "_ready", False) else []
+""",
+        wait_body='self._ready = True\nreturn "https://fake.invalid/v1"\n',
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    script = (
+        "import json, os; "
+        f"open({str(dump)!r}, 'w').write(json.dumps("
+        f"[os.environ.get('MY_RUNTIME_TOKEN'), os.environ.get({_PLAIN_VARIABLE!r})]))"
+    )
+    head = ["--state-file", str(tmp_path / "state.json")]
+    if command == "exec":
+        argv = [*head, "exec", "--provider", key, "--config", "qwen3.8-27b"]
+        argv += ["--", sys.executable, "-c", script]
+    else:
+        tasks = tmp_path / "tasks.jsonl"
+        tasks.write_text(
+            json.dumps({"id": "t1", "cmd": [sys.executable, "-c", script]}) + "\n",
+            encoding="utf-8",
+        )
+        argv = [*head, "batch", "--provider", key, "--config", "qwen3.8-27b"]
+        argv += ["--tasks", str(tasks), "--output-dir", str(tmp_path / "out")]
+        argv += ["--concurrency", "1"]
+    assert cli.main(argv) == 0
+    assert json.loads(dump.read_text(encoding="utf-8")) == [None, "plain-value"]

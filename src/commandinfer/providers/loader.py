@@ -10,7 +10,7 @@ import re
 import stat
 import sys
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +26,7 @@ from commandinfer.providers.base import (
     ProviderConfigError,
     PythonProviderValidationError,
     python_capability_secret_env,
+    python_secret_env_collection,
     restore_working_directory,
 )
 
@@ -602,15 +603,17 @@ def _validate_provider_class(
         default=(),
         label=label,
     )
-    if isinstance(raw_secret_env, Iterator):
-        # A generator or another one-time iterator would be used up here, and every later
-        # read (before the start, at readiness, secret_env_names()) would see no names.
-        raise ProviderConfigError(
-            f"{label}: capabilities.secret_env must be a reusable collection of environment "
-            "variable names (a tuple or a list), not a one-time iterator such as a generator."
-        )
+    # A tuple or a list of non-empty strings only: a string itself would be split into
+    # characters, and a one-time iterator would be used up here so that every later read
+    # (before the start, at readiness, secret_env_names()) would see no names.
     try:
-        secret_env = tuple(raw_secret_env)
+        secret_env = python_secret_env_collection(
+            raw_secret_env,
+            subject=f"{label}: capabilities.secret_env",
+            error_type=ProviderConfigError,
+        )
+    except ProviderConfigError:
+        raise
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
@@ -916,11 +919,11 @@ def check_python_instance_capabilities(
         raise PythonProviderValidationError(
             f"Python provider capabilities could not be read ({type(exc).__name__})."
         ) from None
-    # A one-time iterator is rejected before it is read.
-    raw_secret_env = python_capability_secret_env(capabilities)
+    # A tuple or a list of non-empty strings only (a string or a one-time iterator is
+    # rejected before it is read).
     try:
-        secret_env = tuple(raw_secret_env)
-    except (KeyboardInterrupt, SystemExit):
+        secret_env = python_capability_secret_env(capabilities)
+    except (KeyboardInterrupt, SystemExit, PythonProviderValidationError):
         raise
     except BaseException as exc:
         raise PythonProviderValidationError(
@@ -943,6 +946,55 @@ def check_python_instance_capabilities(
             "fixed by the class (other fields such as default_concurrency may differ)."
         )
     return expected
+
+
+def collect_python_secret_env_names(
+    provider: Any,
+    provider_cls: Any,
+    seen: dict[str, None] | None = None,
+) -> tuple[str, ...]:
+    """Check a Python provider instance and return the secret variable names to strip.
+
+    The instance must keep the class's billing, managed_lifecycle and secret_env, checked
+    both before and after ``secret_env_names()`` runs (the user method could change
+    them). The names are the class's checked ``secret_env`` plus what
+    ``secret_env_names()`` returns (a tuple or a list of non-empty strings). With ``seen``
+    (one dict per command), every name declared at any check stays in it, and the result
+    is all of them: a name declared before the start and dropped later is still stripped
+    and recorded (design v20). Raises ``PythonProviderValidationError``.
+    """
+    class_capabilities = check_python_instance_capabilities(provider, provider_cls)
+    names: list[str] = list(class_capabilities.secret_env)
+    get_names = getattr(provider, "secret_env_names", None)
+    if callable(get_names):
+        try:
+            # Read and checked inside the block, so any user code it runs is covered.
+            with restore_working_directory():
+                declared = python_secret_env_collection(
+                    get_names(),
+                    subject="Python provider secret_env_names()",
+                    error_type=PythonProviderValidationError,
+                )
+        except (KeyboardInterrupt, SystemExit, PythonProviderValidationError):
+            raise
+        except BaseException as exc:
+            raise PythonProviderValidationError(
+                f"Python provider secret_env_names() failed ({type(exc).__name__})."
+            ) from None
+        names.extend(declared)
+        # The user method ran: the three values must still be the class's.
+        check_python_instance_capabilities(provider, provider_cls)
+    ordered = tuple(dict.fromkeys(names))
+    reserved = [name for name in ordered if name.startswith(_RESERVED_ENV_PREFIX)]
+    if reserved:
+        raise PythonProviderValidationError(
+            "Python provider secret_env_names() must not declare COMMANDINFER_ variables: "
+            + ", ".join(reserved)
+        )
+    if seen is None:
+        return ordered
+    seen.update(dict.fromkeys(ordered))
+    return tuple(seen)
 
 
 def is_user_python_provider_class(value: Any) -> bool:

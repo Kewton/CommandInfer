@@ -458,22 +458,49 @@ def restore_working_directory(
         deferred.append(exc)
 
 
-def python_capability_secret_env(capabilities: Any) -> Any:
-    """``capabilities.secret_env`` of a Python provider instance, checked before it is read.
+def python_secret_env_collection(
+    raw: Any,
+    *,
+    subject: str,
+    error_type: type[Exception],
+) -> tuple[str, ...]:
+    """Check a Python provider's declared secret variable names and return them as a tuple.
 
-    A one-time iterator (a generator, ``iter([...])``) would be used up by the first read
-    and every later check would see no names, so it is rejected with
-    ``PythonProviderValidationError``. The caller turns the value into names. Built-in and
-    command providers do not use this check.
+    The value must be a tuple or a list whose items are non-empty strings. A string itself
+    (``("NAME")`` without the trailing comma) would be split into characters, and a
+    one-time iterator (a generator, ``iter([...])``) would be used up by the first read, so
+    both are rejected with ``error_type`` (``ProviderConfigError`` in the class check,
+    ``PythonProviderValidationError`` after the instance is created). Built-in and command
+    providers do not use this check.
     """
-    raw = getattr(capabilities, "secret_env", ())
     if isinstance(raw, Iterator):
-        raise PythonProviderValidationError(
-            "Python provider capabilities.secret_env must be a reusable collection of "
-            "environment variable names (a tuple or a list), not a one-time iterator such "
-            "as a generator."
+        raise error_type(
+            f"{subject} must be a reusable collection of environment variable names "
+            "(a tuple or a list), not a one-time iterator such as a generator."
         )
-    return raw
+    if not isinstance(raw, (tuple, list)):
+        raise error_type(
+            f"{subject} must be a tuple or a list of environment variable names, not "
+            f'{type(raw).__name__} (write one name as a one-item tuple: ("NAME",)).'
+        )
+    names = tuple(raw)
+    for name in names:
+        if not isinstance(name, str) or not name.strip():
+            raise error_type(
+                f"{subject} must contain only non-empty strings (environment variable names)."
+            )
+    return names
+
+
+def python_capability_secret_env(capabilities: Any) -> tuple[str, ...]:
+    """``capabilities.secret_env`` of a Python provider instance, checked before it is read
+    (see ``python_secret_env_collection``; raises ``PythonProviderValidationError``)."""
+    raw = getattr(capabilities, "secret_env", ())
+    return python_secret_env_collection(
+        raw,
+        subject="Python provider capabilities.secret_env",
+        error_type=PythonProviderValidationError,
+    )
 
 
 def raise_deferred(deferred: list[BaseException]) -> None:
@@ -882,6 +909,11 @@ class ComputeProvider(ABC):
                     f"(expected {confirmed_instance_id!r}, got {current_instance_id!r})."
                 )
 
+        check_capabilities = python_config.get("check_capabilities")
+        if callable(check_capabilities):
+            # Right before provision(): the instance still keeps the class's billing,
+            # managed_lifecycle and secret_env (nothing is provisioned otherwise).
+            check_capabilities()
         # An interrupt while the working directory is restored after provision() is held
         # until the instance is owned (ID confirmed, controller bound, provisional record
         # and collision check), then raised so the normal stop handles it.

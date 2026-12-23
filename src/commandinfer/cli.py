@@ -746,45 +746,27 @@ def _python_code(
     return python_code_guard(target, deferred=deferred)
 
 
-def _python_secret_env_names_checked(provider: Any, provider_cls: Any) -> tuple[str, ...]:
-    from commandinfer.providers.base import PythonProviderValidationError
+def _python_secret_env_names_checked(
+    provider: Any,
+    provider_cls: Any,
+    *,
+    seen: dict[str, None] | None,
+) -> tuple[str, ...]:
+    """The instance keeps the class's billing, managed_lifecycle and secret_env (checked
+    before and after ``secret_env_names()``); returns every secret name declared so far in
+    this command (``seen``), the class's checked ``secret_env`` included."""
+    from commandinfer.providers.loader import collect_python_secret_env_names
+
+    return collect_python_secret_env_names(provider, provider_cls, seen)
+
+
+def _python_check_capabilities(provider: Any, provider_cls: Any) -> None:
+    """Compare the instance's billing, managed_lifecycle and secret_env with the class's
+    (no ``secret_env_names()`` call); raises ``PythonProviderValidationError``."""
     from commandinfer.providers.loader import check_python_instance_capabilities
 
-    # billing, managed_lifecycle and secret_env must be the class's (design v19); the
-    # class's checked secret_env is what gets stripped.
-    class_capabilities = check_python_instance_capabilities(provider, provider_cls)
-    names: list[str] = list(_secret_names_from_value(class_capabilities.secret_env))
-    get_names = getattr(provider, "secret_env_names", None)
-    if callable(get_names):
-        one_time = False
-        try:
-            # Read and materialized inside the block, so any user code it runs is covered.
-            with _python_code(provider, python=True):
-                declared = get_names()
-                one_time = isinstance(declared, Iterator)
-                if not one_time:
-                    names.extend(_secret_names_from_value(declared))
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except BaseException as exc:
-            raise PythonProviderValidationError(
-                f"Python provider secret_env_names() failed ({type(exc).__name__})."
-            ) from None
-        if one_time:
-            # A one-time iterator could be used up by an earlier check and read as empty
-            # later; only a tuple or a list (read again at every check) is accepted.
-            raise PythonProviderValidationError(
-                "Python provider secret_env_names() must return a tuple or a list, "
-                "not a one-time iterator such as a generator."
-            )
-    ordered = tuple(dict.fromkeys(name for name in names if isinstance(name, str) and name))
-    reserved = [name for name in ordered if name.startswith("COMMANDINFER_")]
-    if reserved:
-        raise PythonProviderValidationError(
-            "Python provider secret_env_names() must not declare COMMANDINFER_ variables: "
-            + ", ".join(reserved)
-        )
-    return ordered
+    with _python_code(provider, python=True):
+        check_python_instance_capabilities(provider, provider_cls)
 
 
 def _python_validate_inference_key_value(value: Any) -> None:
@@ -804,11 +786,16 @@ def _python_validate_inference_key(instance: InstanceInfo) -> None:
     _python_validate_inference_key_value(instance.api_key)
 
 
-def _python_validate_before_start(provider: Any, provider_cls: Any) -> tuple[int, str] | None:
+def _python_validate_before_start(
+    provider: Any,
+    provider_cls: Any,
+    *,
+    seen: dict[str, None],
+) -> tuple[int, str] | None:
     from commandinfer.providers.base import PythonProviderValidationError
 
     try:
-        _python_secret_env_names_checked(provider, provider_cls)
+        _python_secret_env_names_checked(provider, provider_cls, seen=seen)
     except PythonProviderValidationError as exc:
         return 2, str(exc)
     return None
@@ -895,10 +882,14 @@ def _python_validate_pre_ready(
     provider: Any,
     provider_cls: Any,
     instance: InstanceInfo,
+    *,
+    seen: dict[str, None],
 ) -> dict[str, Any]:
-    names = _python_secret_env_names_checked(provider, provider_cls)
+    names = _python_secret_env_names_checked(provider, provider_cls, seen=seen)
     api_key = instance.api_key
     _python_validate_inference_key_value(api_key)
+    # Reading the instance may run user code: the three values must still be the class's.
+    _python_check_capabilities(provider, provider_cls)
     return {
         "api_key": api_key,
         "secret_env_names": names,
@@ -909,8 +900,10 @@ def _python_snapshot_connection(
     provider: Any,
     provider_cls: Any,
     instance: InstanceInfo,
+    *,
+    seen: dict[str, None],
 ) -> dict[str, Any]:
-    names = _python_secret_env_names_checked(provider, provider_cls)
+    names = _python_secret_env_names_checked(provider, provider_cls, seen=seen)
     snapshot: dict[str, Any] = {
         "api_key": instance.api_key,
         "secret_env_names": names,
@@ -923,6 +916,9 @@ def _python_snapshot_connection(
         "created_at": instance.created_at,
     }
     _python_validate_inference_key_value(snapshot["api_key"])
+    # Checked last, before the record is published: reading the instance may run user
+    # code, and the three values must still be the class's.
+    _python_check_capabilities(provider, provider_cls)
     return snapshot
 
 
@@ -930,8 +926,10 @@ def _python_validate_ready(
     provider: Any,
     provider_cls: Any,
     instance: InstanceInfo,
+    *,
+    seen: dict[str, None],
 ) -> dict[str, Any]:
-    return _python_snapshot_connection(provider, provider_cls, instance)
+    return _python_snapshot_connection(provider, provider_cls, instance, seen=seen)
 
 
 class _PythonTrace:
@@ -1352,8 +1350,13 @@ def _python_lifecycle_callbacks(
                 f"{instance_id}: {_safe_exc_reason(exc)}"
             ) from None
 
+    seen = context.setdefault("secret_names_seen", {})
+
     def validate_ready(instance: InstanceInfo) -> dict[str, Any]:
-        return _python_validate_ready(provider, provider_cls, instance)
+        return _python_validate_ready(provider, provider_cls, instance, seen=seen)
+
+    def check_capabilities() -> None:
+        _python_check_capabilities(provider, provider_cls)
 
     def on_ready(
         instance: InstanceInfo,
@@ -1392,6 +1395,8 @@ def _python_lifecycle_callbacks(
         "binding": binding,
         # The stop responsibility and the timers follow the class check's values.
         "class_capabilities": python_class_capabilities(provider_cls),
+        # Run right before provision(): the instance still keeps the class's values.
+        "check_capabilities": check_capabilities,
     }
     return on_provisioned, on_terminated, python_config
 
@@ -1945,6 +1950,26 @@ def _prepare_python_providers(
         )
         if create_error is not None:
             return {}, {}, create_error
+        if command == "down":
+            # Whether to stop follows the class check's values (design v20); an instance
+            # that changes them is refused before any stop, and every record is kept.
+            from commandinfer.providers.base import PythonProviderValidationError
+
+            try:
+                _python_check_capabilities(provider, provider_cls)
+            except PythonProviderValidationError as exc:
+                ids = ", ".join(
+                    pod_id for pod_id, _rec, name, _ent in plans if name == provider_name
+                )
+                print(f"[down] ERROR: {exc}", file=sys.stderr)
+                print(
+                    f"[down] ERROR: Nothing was terminated and the tracked record(s) were "
+                    f"kept. Check instance(s) {ids} of provider {provider_name!r} manually in "
+                    "your cloud provider, and make the provider instance keep the class's "
+                    "capabilities before running down again.",
+                    file=sys.stderr,
+                )
+                return {}, {}, 2
         python_classes[provider_name] = provider_cls
         python_instances[provider_name] = provider
     return python_classes, python_instances, None
@@ -2528,7 +2553,16 @@ def _provider_default_concurrency(provider_cls: Any) -> int:
     return 16
 
 
-def _provider_is_unmanaged(provider: Any) -> bool:
+def _provider_is_unmanaged(provider: Any, provider_cls: Any = None) -> bool:
+    from commandinfer.providers.loader import python_class_capabilities
+
+    # A Python provider: the class check's value only (design v20); the instance's value is
+    # used only to compare with it.
+    class_capabilities = python_class_capabilities(provider_cls)
+    if class_capabilities is None:
+        class_capabilities = python_class_capabilities(type(provider))
+    if class_capabilities is not None:
+        return class_capabilities.managed_lifecycle is False
     capabilities = _provider_capabilities_value(provider)
     return getattr(capabilities, "managed_lifecycle", None) is False
 
@@ -3154,8 +3188,13 @@ def cmd_exec(
     rejection = _reject_invalid_provider_capabilities("exec", provider)
     if rejection is not None:
         return rejection
+    # Every secret variable name declared during this command (design v20): a name
+    # declared before the start stays stripped and recorded even if dropped later.
+    python_secret_seen: dict[str, None] = {}
     if is_python:
-        secret_check = _python_validate_before_start(provider, provider_cls)
+        secret_check = _python_validate_before_start(
+            provider, provider_cls, seen=python_secret_seen
+        )
         if secret_check is not None:
             code, message = secret_check
             _python_print_validation_error("exec", message)
@@ -3170,7 +3209,7 @@ def cmd_exec(
     if vllm_overrides:
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
-    managed_lifecycle = not _provider_is_unmanaged(provider)
+    managed_lifecycle = not _provider_is_unmanaged(provider, provider_cls)
     hooks_enabled = managed_lifecycle
     if hooks_enabled:
         state_reason = _state_writable_reason(state_file)
@@ -3192,6 +3231,7 @@ def cmd_exec(
     python_context: dict[str, Any] = {
         "max_runtime_seconds": args.max_runtime,
         "idle_timeout_seconds": args.idle_timeout,
+        "secret_names_seen": python_secret_seen,
     }
     python_config: dict[str, Any] | None = None
     if is_python:
@@ -3278,7 +3318,7 @@ def cmd_exec(
                 try:
                     with _python_code(provider, python=is_python):
                         est_cost = provider.get_cost_estimate(tracked_instance_id)
-                    if _provider_is_unmanaged(provider):
+                    if _provider_is_unmanaged(provider, provider_cls):
                         print(
                             f"[exec] Estimated cost for endpoint: ${est_cost:.4f} USD "
                             "(external server; no termination).",
@@ -3292,7 +3332,7 @@ def cmd_exec(
                         )
                 except Exception as cost_exc:
                     shown = type(cost_exc).__name__ if is_python else cost_exc
-                    if _provider_is_unmanaged(provider):
+                    if _provider_is_unmanaged(provider, provider_cls):
                         print(
                             f"[exec] Estimated cost unavailable ({shown}); "
                             "external endpoint; no termination.",
@@ -3326,7 +3366,7 @@ def cmd_exec(
                 return 1
             raise
         if isinstance(exc, ProviderError):
-            if not entered and _provider_is_unmanaged(provider):
+            if not entered and _provider_is_unmanaged(provider, provider_cls):
                 print(f"[exec] ERROR: {exc}", file=sys.stderr)
                 return 1
             if is_command:
@@ -3809,8 +3849,13 @@ def cmd_batch(
     rejection = _reject_invalid_provider_capabilities("batch", provider)
     if rejection is not None:
         return rejection
+    # Every secret variable name declared during this command (design v20): a name
+    # declared before the start stays stripped and recorded even if dropped later.
+    python_secret_seen: dict[str, None] = {}
     if is_python:
-        secret_check = _python_validate_before_start(provider, provider_cls)
+        secret_check = _python_validate_before_start(
+            provider, provider_cls, seen=python_secret_seen
+        )
         if secret_check is not None:
             code, message = secret_check
             _python_print_validation_error("batch", message)
@@ -3825,7 +3870,7 @@ def cmd_batch(
     if vllm_overrides:
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
-    managed_lifecycle = not _provider_is_unmanaged(provider)
+    managed_lifecycle = not _provider_is_unmanaged(provider, provider_cls)
     hooks_enabled = managed_lifecycle
     if hooks_enabled:
         state_reason = _state_writable_reason(state_file)
@@ -3847,6 +3892,7 @@ def cmd_batch(
     python_context: dict[str, Any] = {
         "max_runtime_seconds": effective_max_runtime,
         "idle_timeout_seconds": args.idle_timeout,
+        "secret_names_seen": python_secret_seen,
     }
     python_config: dict[str, Any] | None = None
     if is_python:
@@ -3980,7 +4026,7 @@ def cmd_batch(
                     _config_source_payload(config_source) if config_source is not None else None
                 ),
             )
-            if _provider_is_unmanaged(provider):
+            if _provider_is_unmanaged(provider, provider_cls):
                 print(
                     f"[batch] {provider_name} batch finished (external server is not terminated).",
                     file=sys.stderr,
@@ -4015,7 +4061,7 @@ def cmd_batch(
                 return 1
             raise
         if isinstance(exc, ProviderError):
-            if not entered and _provider_is_unmanaged(provider):
+            if not entered and _provider_is_unmanaged(provider, provider_cls):
                 print(f"[batch] ERROR: {exc}", file=sys.stderr)
                 return 1
             if is_command:
@@ -4058,10 +4104,12 @@ def _cmd_up_python(
     timeout: int,
     vllm_overrides: Mapping[str, Any] | None,
     provision_kwargs: Mapping[str, Any],
+    secret_names_seen: dict[str, None],
 ) -> int:
     from commandinfer.providers.base import (
         InstanceStatus,
         PythonInvalidInstanceIdError,
+        PythonProviderValidationError,
         PythonStopController,
         python_confirm_instance_id,
         raise_deferred,
@@ -4076,7 +4124,7 @@ def _cmd_up_python(
         managed = class_capabilities.managed_lifecycle is not False
         class_billing = bool(class_capabilities.billing)
     else:
-        managed = not _provider_is_unmanaged(provider)
+        managed = not _provider_is_unmanaged(provider, provider_cls)
         class_billing = bool(getattr(getattr(provider, "capabilities", None), "billing", False))
     trace = _PythonTrace(managed=managed)
     record_saved = False
@@ -4111,6 +4159,12 @@ def _cmd_up_python(
         on_terminated=_on_terminated if managed else None,
     )
     instance: Any = None
+    try:
+        # Right before provision(): the instance still keeps the class's values.
+        _python_check_capabilities(provider, provider_cls)
+    except PythonProviderValidationError as exc:
+        _python_print_validation_error("up", str(exc))
+        return 2
     # An interrupt while the working directory is restored after provision() is held
     # until the instance is owned (ID confirmed, controller bound, provisional record and
     # collision check), then raised so the stop below handles it.
@@ -4176,7 +4230,7 @@ def _cmd_up_python(
             f"rate={_python_rate_label(provisional['hourly_cost_usd'])}). "
             f"Waiting up to {timeout}s for /v1/models..."
         )
-        _python_validate_pre_ready(provider, provider_cls, instance)
+        _python_validate_pre_ready(provider, provider_cls, instance, seen=secret_names_seen)
         _python_require_instance_id(instance, instance_id)
         if managed and class_billing:
             controller.arm(
@@ -4194,7 +4248,9 @@ def _cmd_up_python(
         controller.reset_idle()
         if controller.stop_started:
             return _python_up_stop_exit(controller, instance_id, provider_key)
-        checked = _python_snapshot_connection(provider, provider_cls, instance)
+        checked = _python_snapshot_connection(
+            provider, provider_cls, instance, seen=secret_names_seen
+        )
         _python_require_instance_id(instance, instance_id)
         if not controller.release_for_handoff():
             return _python_up_stop_exit(controller, instance_id, provider_key)
@@ -4356,8 +4412,13 @@ def cmd_up(
     rejection = _reject_invalid_provider_capabilities("up", provider)
     if rejection is not None:
         return rejection
+    # Every secret variable name declared during this command (design v20): a name
+    # declared before the start stays stripped and recorded even if dropped later.
+    python_secret_seen: dict[str, None] = {}
     if is_python:
-        secret_check = _python_validate_before_start(provider, provider_cls)
+        secret_check = _python_validate_before_start(
+            provider, provider_cls, seen=python_secret_seen
+        )
         if secret_check is not None:
             code, message = secret_check
             _python_print_validation_error("up", message)
@@ -4382,6 +4443,7 @@ def cmd_up(
             timeout,
             vllm_overrides,
             provision_kwargs,
+            python_secret_seen,
         )
 
     _configure_command_provision_hooks(provider, state_file, provider_key, in_use_by=None)
@@ -4870,7 +4932,7 @@ def cmd_down(
                 failed_ids.append(pod_id)
                 continue
             providers[provider_name] = provider
-        if is_python_provider and _provider_is_unmanaged(provider):
+        if is_python_provider and _provider_is_unmanaged(provider, provider_cls):
             pass
         else:
             try:

@@ -29,7 +29,7 @@ import shlex
 import statistics
 import sys
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -52,6 +52,7 @@ from commandinfer.providers.base import (
 from commandinfer.providers.loader import (
     PythonProviderRef,
     check_python_instance_capabilities,
+    collect_python_secret_env_names,
     load_python_provider,
     python_class_capabilities,
     python_code_guard,
@@ -549,50 +550,20 @@ def _scan_provider_argument(argv: Sequence[str]) -> tuple[str | None, str | None
 _UNSET = object()
 
 
-def _secret_names_from_value(value: Any) -> tuple[str, ...]:
-    if isinstance(value, str):
-        return (value,) if value else ()
-    try:
-        items = tuple(value)
-    except TypeError:
-        return ()
-    return tuple(name for name in items if isinstance(name, str) and name)
+def _python_secret_env_names_checked(
+    provider: Any,
+    provider_cls: Any,
+    *,
+    seen: dict[str, None] | None,
+) -> tuple[str, ...]:
+    # The instance keeps the class's billing, managed_lifecycle and secret_env (checked
+    # before and after secret_env_names()); every name declared so far is returned.
+    return collect_python_secret_env_names(provider, provider_cls, seen)
 
 
-def _python_secret_env_names_checked(provider: Any, provider_cls: Any) -> tuple[str, ...]:
-    # billing, managed_lifecycle and secret_env must be the class's (design v19); the
-    # class's checked secret_env is what gets stripped.
-    class_capabilities = check_python_instance_capabilities(provider, provider_cls)
-    names: list[str] = list(_secret_names_from_value(class_capabilities.secret_env))
-    get_names = getattr(provider, "secret_env_names", None)
-    if callable(get_names):
-        one_time = False
-        try:
-            # Read and materialized inside the block, so any user code it runs is covered.
-            with python_code_guard(provider):
-                declared = get_names()
-                one_time = isinstance(declared, Iterator)
-                if not one_time:
-                    names.extend(_secret_names_from_value(declared))
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except BaseException as exc:
-            raise PythonProviderValidationError(
-                f"Python provider secret_env_names() failed ({type(exc).__name__})."
-            ) from None
-        if one_time:
-            raise PythonProviderValidationError(
-                "Python provider secret_env_names() must return a tuple or a list, "
-                "not a one-time iterator such as a generator."
-            )
-    ordered = tuple(dict.fromkeys(name for name in names if isinstance(name, str) and name))
-    reserved = [name for name in ordered if name.startswith("COMMANDINFER_")]
-    if reserved:
-        raise PythonProviderValidationError(
-            "Python provider secret_env_names() must not declare COMMANDINFER_ variables: "
-            + ", ".join(reserved)
-        )
-    return ordered
+def _python_check_capabilities(provider: Any, provider_cls: Any) -> None:
+    with python_code_guard(provider):
+        check_python_instance_capabilities(provider, provider_cls)
 
 
 def _python_hourly_cost_value(instance: Any) -> float | None:
@@ -607,8 +578,10 @@ def _python_validate_ready(
     provider: Any,
     provider_cls: Any,
     instance: Any,
+    *,
+    seen: dict[str, None],
 ) -> dict[str, Any]:
-    names = _python_secret_env_names_checked(provider, provider_cls)
+    names = _python_secret_env_names_checked(provider, provider_cls, seen=seen)
     snapshot: dict[str, Any] = {
         "api_key": instance.api_key,
         "secret_env_names": names,
@@ -620,6 +593,8 @@ def _python_validate_ready(
         validate_inference_key_value(snapshot["api_key"])
     except ProviderConfigError as exc:
         raise PythonProviderValidationError(str(exc)) from None
+    # Checked last: reading the instance may run user code.
+    _python_check_capabilities(provider, provider_cls)
     return snapshot
 
 
@@ -963,8 +938,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 text = str(fallback)
                 if text not in candidates:
                     candidates.append(text)
-        capabilities = getattr(provider_cls, "capabilities", None)
-        billing = not (capabilities is not None and getattr(capabilities, "billing", True) is False)
+        checked_class = python_class_capabilities(provider_cls) if is_python_provider else None
+        if checked_class is not None:
+            # A Python provider: billing as its class check accepted it.
+            billing = checked_class.billing is not False
+        else:
+            capabilities = getattr(provider_cls, "capabilities", None)
+            billing = not (
+                capabilities is not None and getattr(capabilities, "billing", True) is False
+            )
         hourly_rate_fn = getattr(provider_cls, "hourly_rate", None)
         if (
             not is_command_provider
@@ -1129,8 +1111,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         python_config: dict[str, Any] | None = None
         bench_context: dict[str, Any] = {}
         if is_python_provider:
+            # Every secret name declared during this command stays stripped (design v20).
+            bench_secret_seen: dict[str, None] = {}
             try:
-                _python_secret_env_names_checked(provider, provider_cls)
+                _python_secret_env_names_checked(provider, provider_cls, seen=bench_secret_seen)
             except PythonProviderValidationError as exc:
                 print(f"[bench] ERROR: {exc}", file=sys.stderr)
                 return 2
@@ -1149,7 +1133,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 python_trace["confirmed"] = True
 
             def validate_ready(instance: Any) -> dict[str, Any]:
-                return _python_validate_ready(provider, provider_cls, instance)
+                return _python_validate_ready(
+                    provider, provider_cls, instance, seen=bench_secret_seen
+                )
+
+            def check_capabilities() -> None:
+                _python_check_capabilities(provider, provider_cls)
 
             def on_ready(instance: Any, checked: Mapping[str, Any], controller: Any) -> None:
                 bench_context["checked"] = dict(checked)
@@ -1161,6 +1150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "idle_timeout_seconds": None,
                 "binding": bench_binding,
                 "class_capabilities": class_capabilities,
+                "check_capabilities": check_capabilities,
             }
         t_boot = time.monotonic()
         try:
