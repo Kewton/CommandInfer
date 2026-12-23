@@ -727,13 +727,23 @@ def _python_yaml_secret_env_names() -> tuple[str, ...]:
     return command_definition_secret_env_names(warn=True)
 
 
-def _python_code(target: Any) -> AbstractContextManager[None]:
+def _python_code(
+    target: Any,
+    *,
+    python: bool = False,
+    deferred: list[BaseException] | None = None,
+) -> AbstractContextManager[None]:
     """Wrap a call into a user Python provider (``target`` is its class or instance): the
     working directory is restored when the call ends. Built-in and command providers get a
-    context that does nothing."""
+    context that does nothing. ``python=True`` is passed where the caller already knows
+    the provider is a Python one, so the object's own class is not consulted."""
+    if python:
+        from commandinfer.providers.base import restore_working_directory
+
+        return restore_working_directory(deferred=deferred)
     from commandinfer.providers.loader import python_code_guard
 
-    return python_code_guard(target)
+    return python_code_guard(target, deferred=deferred)
 
 
 def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
@@ -745,16 +755,27 @@ def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
         names.extend(_secret_names_from_value(getattr(capabilities, "secret_env", ())))
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
+        one_time = False
         try:
-            with _python_code(provider):
+            # Read and materialized inside the block, so any user code it runs is covered.
+            with _python_code(provider, python=True):
                 declared = get_names()
-            names.extend(_secret_names_from_value(declared))
+                one_time = isinstance(declared, Iterator)
+                if not one_time:
+                    names.extend(_secret_names_from_value(declared))
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
             raise PythonProviderValidationError(
                 f"Python provider secret_env_names() failed ({type(exc).__name__})."
             ) from None
+        if one_time:
+            # A one-time iterator could be used up by an earlier check and read as empty
+            # later; only a tuple or a list (read again at every check) is accepted.
+            raise PythonProviderValidationError(
+                "Python provider secret_env_names() must return a tuple or a list, "
+                "not a one-time iterator such as a generator."
+            )
     ordered = tuple(dict.fromkeys(name for name in names if isinstance(name, str) and name))
     reserved = [name for name in ordered if name.startswith("COMMANDINFER_")]
     if reserved:
@@ -2457,9 +2478,9 @@ def _provider_secret_env_names(provider: Any) -> tuple[str, ...]:
         names.extend(_secret_names_from_value(getattr(capabilities, "secret_env", ())))
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
+        # Materialized inside the block: a generator's body runs here, too.
         with _python_code(provider):
-            declared = get_names()
-        names.extend(_secret_names_from_value(declared))
+            names.extend(_secret_names_from_value(get_names()))
     return tuple(dict.fromkeys(names))
 
 
@@ -3227,7 +3248,7 @@ def cmd_exec(
                     python_instance_id if python_instance_id is not None else instance.instance_id
                 )
                 try:
-                    with _python_code(provider):
+                    with _python_code(provider, python=is_python):
                         est_cost = provider.get_cost_estimate(tracked_instance_id)
                     if _provider_is_unmanaged(provider):
                         print(
@@ -3885,7 +3906,7 @@ def cmd_batch(
 
             def _cost_fn() -> float:
                 if python_instance_id is not None:
-                    with _python_code(provider):
+                    with _python_code(provider, python=True):
                         return provider.get_cost_estimate(python_instance_id)
                 return provider.get_cost_estimate(instance.instance_id)
 
@@ -4013,6 +4034,7 @@ def _cmd_up_python(
         PythonInvalidInstanceIdError,
         PythonStopController,
         python_confirm_instance_id,
+        raise_deferred,
     )
 
     managed = not _provider_is_unmanaged(provider)
@@ -4049,9 +4071,13 @@ def _cmd_up_python(
         on_terminated=_on_terminated if managed else None,
     )
     instance: Any = None
+    # An interrupt while the working directory is restored after provision() is held
+    # until the instance is owned (ID confirmed, controller bound, provisional record and
+    # collision check), then raised so the stop below handles it.
+    interrupted: list[BaseException] = []
     try:
         try:
-            with _python_code(provider):
+            with _python_code(provider, python=True, deferred=interrupted):
                 instance = provider.provision(**dict(provision_kwargs))
         except (KeyboardInterrupt, SystemExit):
             raise
@@ -4063,6 +4089,7 @@ def _cmd_up_python(
         except PythonInvalidInstanceIdError:
             controller.discard()
             _python_report_invalid_instance_id("up", managed=managed)
+            raise_deferred(interrupted)
             return 1
         confirmed_id = instance_id
         trace.instance_id = instance_id
@@ -4083,16 +4110,19 @@ def _cmd_up_python(
                 "tracked instance manually before removing its record.",
                 file=sys.stderr,
             )
+            raise_deferred(interrupted)
             return 2
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
             trace.record_error = exc
+            raise_deferred(interrupted)
             raise _PythonRecordError(
                 f"Failed to record instance {instance_id}: {_safe_exc_reason(exc)}"
             ) from None
         record_saved = True
         own_record = provisional
+        raise_deferred(interrupted)
         print(
             f"[up] Provisioned pod {instance_id} "
             f"(gpu={provisional['gpu_type']}, "
@@ -4107,7 +4137,7 @@ def _cmd_up_python(
                 max_runtime_seconds=getattr(args, "max_runtime", None),
                 idle_timeout_seconds=getattr(args, "idle_timeout", None),
             )
-        with _python_code(provider):
+        with _python_code(provider, python=True):
             ready_url = provider.wait_until_ready(instance_id, timeout=timeout)
         _python_require_instance_id(instance, instance_id)
         instance.endpoint_url = ready_url
@@ -4797,7 +4827,7 @@ def cmd_down(
             pass
         else:
             try:
-                with _python_code(provider):
+                with _python_code(provider, python=is_python_provider):
                     provider.terminate(pod_id)
             except KeyboardInterrupt:
                 if is_python_provider:

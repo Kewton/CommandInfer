@@ -8525,3 +8525,320 @@ def test_restore_working_directory_warns_and_continues_when_return_fails(
     err = capsys.readouterr().err
     assert err.count("WARNING: could not return to the working directory") == 1
     assert "PermissionError" in err
+
+
+# ---------------------------------------------------------------------------
+# Review 14: an interrupt while the working directory is restored right after
+# provision() is held until the instance is owned, then the normal stop handles it; and
+# one-time iterators cannot hide declared secret variable names.
+# ---------------------------------------------------------------------------
+
+_FLAG_MODULE = "_commandinfer_test_provision_flag"
+
+
+def _interrupt_first_restore_after_provision(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    import types
+
+    flag: dict[str, Any] = {"provisioned": False, "fired": 0}
+    module = types.ModuleType(_FLAG_MODULE)
+    module.flag = flag  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, _FLAG_MODULE, module)
+    original_fchdir = os.fchdir
+
+    def _fchdir(fd: int) -> None:
+        if flag["provisioned"] and not flag["fired"]:
+            # The first restore after provision() returned: interrupt it once.
+            flag["fired"] += 1
+            raise KeyboardInterrupt
+        original_fchdir(fd)
+
+    monkeypatch.setattr(os, "fchdir", _fchdir)
+    return flag
+
+
+def _flagging_provider(tmp_path: Path, term_log: Path, wait_log: Path) -> Path:
+    return _write_provider(
+        tmp_path / "p.py",
+        provision_body=f"""
+import {_FLAG_MODULE} as _flag_module
+info = InstanceInfo(
+    instance_id="py-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-infer-key",
+    volume_id=volume_id,
+    status=InstanceStatus.STARTING,
+)
+_flag_module.flag["provisioned"] = True
+return info
+""",
+        wait_body=f"""
+from pathlib import Path
+Path({str(wait_log)!r}).open("a", encoding="utf-8").write("wait\\n")
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+
+
+def _run_flagged_command(command: str, key: str, tmp_path: Path, marker: Path) -> int:
+    if command == "bench":
+        return eval_throughput.main(
+            [
+                "--provider",
+                key,
+                "--provision",
+                "--config",
+                "qwen3.8-27b",
+                "--concurrency",
+                "1",
+                "--num-requests",
+                "1",
+            ]
+        )
+    return cli.main(_python_command_args(command, tmp_path / "state.json", key, tmp_path, marker))
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_interrupt_during_cwd_restore_after_provision_still_terminates(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    term_log = tmp_path / "term.log"
+    wait_log = tmp_path / "wait.log"
+    marker = tmp_path / "child.txt"
+    _install_fake_timer(monkeypatch)
+    bench_calls: list[Any] = []
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        bench_calls.append(kwargs)
+        raise AssertionError("benchmark must not run")
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    key = f"{_flagging_provider(tmp_path, term_log, wait_log).resolve()}:PyProvider"
+    flag = _interrupt_first_restore_after_provision(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        _run_flagged_command(command, key, tmp_path, marker)
+    assert flag["fired"] == 1
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert not wait_log.exists()
+    assert not marker.exists()
+    assert bench_calls == []
+    if command != "bench":
+        assert cli.load_state(tmp_path / "state.json") == {}
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch"])
+def test_python_interrupt_during_cwd_restore_after_provision_collision_never_stops(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    term_log = tmp_path / "term.log"
+    wait_log = tmp_path / "wait.log"
+    marker = tmp_path / "child.txt"
+    _install_fake_timer(monkeypatch)
+    state = tmp_path / "state.json"
+    cli.save_state(state, {"py-1": _runpod_record("py-1", api_key="other-key")})
+    before = state.read_bytes()
+    key = f"{_flagging_provider(tmp_path, term_log, wait_log).resolve()}:PyProvider"
+    flag = _interrupt_first_restore_after_provision(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        _run_flagged_command(command, key, tmp_path, marker)
+    assert flag["fired"] == 1
+    assert not term_log.exists()
+    assert not wait_log.exists()
+    assert not marker.exists()
+    assert state.read_bytes() == before
+
+
+_ITERATOR_SECRET = "MY_ITER_TOKEN"
+
+
+@pytest.mark.parametrize("command", ["check", "exec", "batch"])
+def test_python_iterator_capability_secrets_rejected_before_start(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prov_log = tmp_path / "prov.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=(
+            "ProviderCapabilities(billing=True, managed_lifecycle=True, "
+            f"secret_env=(name for name in [{_ITERATOR_SECRET!r}]))"
+        ),
+        provision_body=f"""
+from pathlib import Path
+Path({str(prov_log)!r}).open("a", encoding="utf-8").write("prov\\n")
+raise AssertionError("provision must not run")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    if command == "check":
+        rc = cli.main(["provider", "check", key])
+    else:
+        rc = cli.main(_python_command_args(command, tmp_path / "state.json", key, tmp_path, marker))
+    assert rc == 2
+    assert "one-time iterator" in capsys.readouterr().err
+    assert not prov_log.exists()
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("container", ["tuple", "list"])
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_collection_capability_secrets_are_stripped(
+    command: str,
+    container: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dump = tmp_path / "child-env.json"
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    monkeypatch.setenv(_ITERATOR_SECRET, "iter-secret-value")
+    monkeypatch.setenv(_PLAIN_VARIABLE, "plain-value")
+    names = f"({_ITERATOR_SECRET!r},)" if container == "tuple" else f"[{_ITERATOR_SECRET!r}]"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=(
+            f"ProviderCapabilities(billing=True, managed_lifecycle=True, secret_env={names})"
+        ),
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    script = (
+        "import json, os; "
+        f"open({str(dump)!r}, 'w').write(json.dumps("
+        f"[os.environ.get({_ITERATOR_SECRET!r}), os.environ.get({_PLAIN_VARIABLE!r})]))"
+    )
+    common = ["--state-file", str(tmp_path / "state.json"), command, "--provider", key]
+    common += ["--config", "qwen3.8-27b"]
+    if command == "exec":
+        argv = [*common, "--", sys.executable, "-c", script]
+    else:
+        tasks = tmp_path / "tasks.jsonl"
+        tasks.write_text(
+            json.dumps({"id": "t1", "cmd": [sys.executable, "-c", script]}) + "\n",
+            encoding="utf-8",
+        )
+        argv = [*common, "--tasks", str(tasks), "--output-dir", str(tmp_path / "out")]
+        argv += ["--concurrency", "1"]
+    assert cli.main(argv) == 0
+    assert json.loads(dump.read_text(encoding="utf-8")) == [None, "plain-value"]
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_one_time_iterator_from_secret_env_names_rejected_before_start(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    _install_fake_timer(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        class_members=f"""
+def secret_env_names(self):
+    yield {_ITERATOR_SECRET!r}
+""",
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    rc = cli.main(_python_command_args(command, tmp_path / "state.json", key, tmp_path, marker))
+    assert rc == 2
+    assert "one-time iterator" in capsys.readouterr().err
+    assert not marker.exists()
+
+
+def test_python_up_subclass_from_cli_args_still_restores_working_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    _install_fake_timer(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        class_members="""
+@classmethod
+def from_cli_args(cls, args, **common):
+    return _Moving()
+""",
+    )
+    # A subclass defined after the loaded class; from_cli_args returns an instance of it.
+    with provider.open("a", encoding="utf-8") as handle:
+        handle.write(
+            textwrap.dedent(
+                f"""
+                class _Moving(PyProvider):
+                    def wait_until_ready(self, instance_id, timeout=180):
+                        os.chdir({str(dir_b)!r})
+                        return "https://fake.invalid/v1"
+                """
+            )
+        )
+    key = f"{provider.resolve()}:PyProvider"
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            ["--state-file", "state.json", "up", "--provider", key, "--config", "qwen3.8-27b"]
+        )
+        cwd_after = os.getcwd()
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    assert _same_directory(cwd_after, dir_a)
+    assert cli.load_state(dir_a / "state.json")["py-1"]["endpoint_url"] == (
+        "https://fake.invalid/v1"
+    )
+
+
+def test_restore_working_directory_warns_when_directory_cannot_be_saved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers import base as base_module
+
+    def _fail_open(*args: Any, **kwargs: Any) -> int:
+        raise PermissionError(errno.EACCES, "denied")
+
+    def _fail_getcwd() -> str:
+        raise FileNotFoundError(errno.ENOENT, "gone")
+
+    ran: list[str] = []
+    original_cwd = os.getcwd()
+    try:
+        monkeypatch.setattr(base_module.os, "open", _fail_open)
+        monkeypatch.setattr(base_module.os, "getcwd", _fail_getcwd)
+        with base_module.restore_working_directory():
+            ran.append("code")
+    finally:
+        monkeypatch.undo()
+        os.chdir(original_cwd)
+    assert ran == ["code"]
+    err = capsys.readouterr().err
+    assert err.count("WARNING: could not save the working directory") == 1
+    assert "FileNotFoundError" in err

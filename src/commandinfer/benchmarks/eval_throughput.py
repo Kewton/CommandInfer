@@ -29,7 +29,7 @@ import shlex
 import statistics
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -568,16 +568,25 @@ def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
         names.extend(_secret_names_from_value(getattr(capabilities, "secret_env", ())))
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
+        one_time = False
         try:
+            # Read and materialized inside the block, so any user code it runs is covered.
             with python_code_guard(provider):
                 declared = get_names()
-            names.extend(_secret_names_from_value(declared))
+                one_time = isinstance(declared, Iterator)
+                if not one_time:
+                    names.extend(_secret_names_from_value(declared))
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
             raise PythonProviderValidationError(
                 f"Python provider secret_env_names() failed ({type(exc).__name__})."
             ) from None
+        if one_time:
+            raise PythonProviderValidationError(
+                "Python provider secret_env_names() must return a tuple or a list, "
+                "not a one-time iterator such as a generator."
+            )
     ordered = tuple(dict.fromkeys(name for name in names if isinstance(name, str) and name))
     reserved = [name for name in ordered if name.startswith("COMMANDINFER_")]
     if reserved:

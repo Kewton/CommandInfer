@@ -376,52 +376,86 @@ def python_static_instance_id(instance: Any) -> str | None:
 _CWD_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
+def _warn_working_directory(action: str, exc: BaseException) -> None:
+    try:
+        print(
+            f"[providers] WARNING: could not {action} the working directory "
+            f"{'before' if action == 'save' else 'after'} Python provider code "
+            f"({type(exc).__name__}); continuing.",
+            file=sys.stderr,
+        )
+    except Exception:
+        pass
+
+
+def _save_working_directory() -> tuple[int | None, str | None]:
+    try:
+        return os.open(".", _CWD_OPEN_FLAGS), None
+    except OSError:
+        pass
+    try:
+        return None, os.getcwd()
+    except OSError as exc:
+        _warn_working_directory("save", exc)
+        return None, None
+
+
+def _return_to_working_directory(saved_fd: int | None, saved_path: str | None) -> None:
+    try:
+        if saved_fd is not None:
+            os.fchdir(saved_fd)
+        elif saved_path is not None and os.getcwd() != saved_path:
+            os.chdir(saved_path)
+    except OSError as exc:
+        _warn_working_directory("return to", exc)
+    finally:
+        if saved_fd is not None:
+            try:
+                os.close(saved_fd)
+            except OSError:
+                pass
+
+
 @contextmanager
-def restore_working_directory() -> Iterator[None]:
+def restore_working_directory(
+    deferred: list[BaseException] | None = None,
+) -> Iterator[None]:
     """Run a Python provider's code, then return to the working directory it started in.
 
     Changing the working directory inside provider code is not supported (see
     ``docs/providers.md``); this keeps CommandInfer's own later steps (state files,
     control commands, child processes, batch tasks) in the folder they started in. The
     directory is held open while the code runs, and restored when the block exits,
-    including on an exception or ``KeyboardInterrupt``. When it cannot be restored (it
-    was removed from outside, for example) one warning line is printed and the caller
-    goes on, so a stop or a record update is never skipped because of it. The effect on
-    work running at the same time in other threads is not covered.
+    including on an exception or ``KeyboardInterrupt``. When it cannot be saved or
+    restored (it was removed from outside, for example) one warning line is printed and
+    the caller goes on, so a stop or a record update is never skipped because of it. The
+    effect on work running at the same time in other threads is not covered.
+
+    ``deferred``: when the code returned normally, a ``KeyboardInterrupt`` or
+    ``SystemExit`` raised while the directory is being restored is appended to this
+    list instead of being raised, so the caller can first take ownership of what the
+    code returned (``provision()``'s instance) and then raise it. Nothing is swallowed:
+    the caller must raise what it finds in the list.
     """
-    try:
-        saved_fd: int | None = os.open(".", _CWD_OPEN_FLAGS)
-    except OSError:
-        saved_fd = None
-    saved_path: str | None = None
-    if saved_fd is None:
-        try:
-            saved_path = os.getcwd()
-        except OSError:
-            saved_path = None
+    saved_fd, saved_path = _save_working_directory()
     try:
         yield
-    finally:
-        try:
-            if saved_fd is not None:
-                os.fchdir(saved_fd)
-            elif saved_path is not None and os.getcwd() != saved_path:
-                os.chdir(saved_path)
-        except OSError as exc:
-            try:
-                print(
-                    "[providers] WARNING: could not return to the working directory after "
-                    f"Python provider code ({type(exc).__name__}); continuing.",
-                    file=sys.stderr,
-                )
-            except BaseException:
-                pass
-        finally:
-            if saved_fd is not None:
-                try:
-                    os.close(saved_fd)
-                except OSError:
-                    pass
+    except BaseException:
+        _return_to_working_directory(saved_fd, saved_path)
+        raise
+    if deferred is None:
+        _return_to_working_directory(saved_fd, saved_path)
+        return
+    try:
+        _return_to_working_directory(saved_fd, saved_path)
+    except (KeyboardInterrupt, SystemExit) as exc:
+        deferred.append(exc)
+
+
+def raise_deferred(deferred: list[BaseException]) -> None:
+    """Raise the first interrupt kept by ``restore_working_directory(deferred=...)``."""
+    if deferred:
+        raise deferred[0]
 
 
 def python_confirm_instance_id(instance: Any) -> str:
@@ -818,28 +852,37 @@ class ComputeProvider(ABC):
                     f"(expected {confirmed_instance_id!r}, got {current_instance_id!r})."
                 )
 
+        # An interrupt while the working directory is restored after provision() is held
+        # until the instance is owned (ID confirmed, controller bound, provisional record
+        # and collision check), then raised so the normal stop handles it.
+        interrupted: list[BaseException] = []
         try:
-            with restore_working_directory():
+            with restore_working_directory(deferred=interrupted):
                 instance = self.provision(**provision_kwargs)
-            # Read and check the ID exactly once; every later step (records, timers, stop,
-            # guidance, cost queries) uses this value and never re-reads it.
-            confirmed_instance_id = python_confirm_instance_id(instance)
-            if binding is not None:
-                binding.instance_id = confirmed_instance_id
-            controller.bind(instance, instance_id=confirmed_instance_id)
-            if on_provisioned is not None:
-                try:
-                    on_provisioned(instance)
-                except BaseException as exc:
-                    if getattr(exc, "skip_termination", False):
-                        controller.discard()
-                        try:
-                            ComputeProvider.discard_provisioned_instance(
-                                self, confirmed_instance_id
-                            )
-                        except Exception:
-                            pass
-                    raise
+            try:
+                # Read and check the ID exactly once; every later step (records, timers,
+                # stop, guidance, cost queries) uses this value and never re-reads it.
+                confirmed_instance_id = python_confirm_instance_id(instance)
+                if binding is not None:
+                    binding.instance_id = confirmed_instance_id
+                controller.bind(instance, instance_id=confirmed_instance_id)
+                if on_provisioned is not None:
+                    try:
+                        on_provisioned(instance)
+                    except BaseException as exc:
+                        if getattr(exc, "skip_termination", False):
+                            controller.discard()
+                            try:
+                                ComputeProvider.discard_provisioned_instance(
+                                    self, confirmed_instance_id
+                                )
+                            except Exception:
+                                pass
+                        raise
+            except BaseException:
+                raise_deferred(interrupted)
+                raise
+            raise_deferred(interrupted)
             try:
                 validate_inference_key_value(instance.api_key)
             except ProviderConfigError as exc:

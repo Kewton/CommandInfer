@@ -10,7 +10,7 @@ import re
 import stat
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +28,8 @@ from commandinfer.providers.base import (
 )
 
 PYTHON_PROVIDER_KIND = "python"
+# The static ``__mro__`` of a class (a metaclass cannot replace this descriptor).
+_TYPE_MRO = type.__dict__["__mro__"]
 _PYTHON_SUFFIX = ".py"
 _RESERVED_ENV_PREFIX = "COMMANDINFER_"
 
@@ -581,6 +583,13 @@ def _validate_provider_class(
         default=(),
         label=label,
     )
+    if isinstance(raw_secret_env, Iterator):
+        # A generator or another one-time iterator would be used up here, and every later
+        # read (before the start, at readiness, secret_env_names()) would see no names.
+        raise ProviderConfigError(
+            f"{label}: capabilities.secret_env must be a reusable collection of environment "
+            "variable names (a tuple or a list), not a one-time iterator such as a generator."
+        )
     try:
         secret_env = tuple(raw_secret_env)
     except BaseException as exc:
@@ -821,13 +830,24 @@ def _load_and_validate(
     return validated
 
 
-def python_code_guard(target: Any) -> AbstractContextManager[None]:
+def python_code_guard(
+    target: Any,
+    *,
+    deferred: list[BaseException] | None = None,
+) -> AbstractContextManager[None]:
     """``restore_working_directory()`` when ``target`` (a class or an instance) comes from
-    a user Python provider file; otherwise a context that does nothing, so built-in and
-    command providers run exactly as before."""
+    a user Python provider file, or its class derives from one (``from_cli_args`` may
+    return a subclass); otherwise a context that does nothing, so built-in and command
+    providers run exactly as before."""
     cls = target if isinstance(target, type) else type(target)
-    if is_user_python_provider_class(cls):
-        return restore_working_directory()
+    try:
+        mro = _TYPE_MRO.__get__(cls, type)
+    except Exception:
+        mro = (cls,)
+    with _LOAD_LOCK:
+        is_user = any(id(item) in _USER_CLASS_IDS for item in mro)
+    if is_user:
+        return restore_working_directory(deferred=deferred)
     return nullcontext()
 
 
