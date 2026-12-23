@@ -1189,6 +1189,8 @@ def test_python_validation_failure_skips_or_terminates_by_management(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RUNPOD_API_KEY", "management-secret-value")
     state = tmp_path / "state.json"
@@ -1250,10 +1252,10 @@ Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\
     )
     assert rc == 2
     err = capsys.readouterr().err
-    assert "RUNPOD_API_KEY" in err
+    assert _OVERRIDE_REJECTED in err
     assert "management-secret-value" not in err
-    assert _count_lines(provision_log) == 1
-    assert _count_lines(wait_log) == 1
+    assert _count_lines(provision_log) == 0
+    assert _count_lines(wait_log) == 0
     assert _count_lines(term_log) == 0
     assert cli.load_state(state) == {}
 
@@ -1280,10 +1282,11 @@ Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\
     )
     assert rc == 2
     err = capsys.readouterr().err
-    assert "RUNPOD_API_KEY" in err
+    assert _OVERRIDE_REJECTED in err
     assert "management-secret-value" not in err
-    assert _count_lines(term_log) == 1
-    assert _count_lines(wait_log) == 2
+    assert _count_lines(provision_log) == 0
+    assert _count_lines(term_log) == 0
+    assert _count_lines(wait_log) == 0
     assert cli.load_state(state) == {}
 
 
@@ -1390,6 +1393,8 @@ def test_dynamic_secret_env_reserved_rejected_before_start(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     state = tmp_path / "state.json"
     provision_log = tmp_path / "prov.log"
@@ -1418,7 +1423,7 @@ return InstanceInfo(instance_id="x", endpoint_url="https://fake.invalid/v1", pro
     )
     assert rc == 2
     err = capsys.readouterr().err
-    assert "COMMANDINFER_BAD" in err
+    assert _OVERRIDE_REJECTED in err
     assert _count_lines(provision_log) == 0
 
 
@@ -1453,6 +1458,22 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
 """,
     )
     key = f"{provider.resolve()}:PyProvider"
+    # Review 18 (design v21): the secret_env_names() override is refused at the class
+    # check; nothing is provisioned or recorded.
+    rc_refused = cli.main(_state_args(state, "up", "--provider", key, "--config", "qwen3.8-27b"))
+    assert rc_refused == 2
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
+    assert cli.load_state(state) == {}
+    # The rest of the flow with the same class without the override (another file).
+    plain = tmp_path / "p2.py"
+    plain.write_text(
+        provider.read_text(encoding="utf-8").replace(
+            '    def secret_env_names(self):\n        return ("DYN_SECRET",)\n', ""
+        ),
+        encoding="utf-8",
+    )
+    assert "secret_env_names" not in plain.read_text(encoding="utf-8")
+    key = f"{plain.resolve()}:PyProvider"
     rc_up = cli.main(_state_args(state, "up", "--provider", key, "--config", "qwen3.8-27b"))
     assert rc_up == 0
     err_up = capsys.readouterr().err
@@ -1461,7 +1482,7 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
     record = saved["py-inst-1"]
     assert record["provider"] == key
     assert record["api_key"] == "ci-infer-key"
-    assert set(record.get("secret_env_names", [])) == {"CAP_SECRET", "DYN_SECRET"}
+    assert set(record.get("secret_env_names", [])) == {"CAP_SECRET"}
 
     env_dump = tmp_path / "reuse_env.json"
     script = (
@@ -1469,8 +1490,7 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
         f"open({str(env_dump)!r}, 'w', encoding='utf-8').write(json.dumps(dict("
         "base_url=os.environ.get('COMMANDINFER_BASE_URL'), "
         "api_key=os.environ.get('COMMANDINFER_API_KEY'), "
-        "has_cap='CAP_SECRET' in os.environ, "
-        "has_dyn='DYN_SECRET' in os.environ)))"
+        "has_cap='CAP_SECRET' in os.environ)))"
     )
     rc_reuse = cli.main(
         _state_args(
@@ -1492,7 +1512,6 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
         "base_url": "https://fake.invalid/v1",
         "api_key": "ci-infer-key",
         "has_cap": False,
-        "has_dyn": False,
     }
     assert _count_lines(term_log) == 0
     assert cli.load_state(state) == saved
@@ -1616,6 +1635,8 @@ def test_python_timer_terminates_and_blocks_body(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     state = tmp_path / "state.json"
     term_log = tmp_path / "term.log"
@@ -1663,16 +1684,13 @@ return InstanceInfo(
             f"open({str(marker)!r}, 'w').write('ran')",
         )
     )
-    assert rc == 1
+    assert rc == 2
     assert not marker.exists()
-    assert _count_lines(term_log) == 1
+    assert _count_lines(term_log) == 0
     assert cli.load_state(state) == {}
-    err = capsys.readouterr().err
-    assert "max_runtime_seconds exceeded" in err
-    # The timer fired while the post-ready check was running and the stop finished there.
-    sync.assert_stopped_during_wait()
-    assert sync.termination_ids == ["py-inst-1"]
-    assert [timer.interval for timer in timers if timer.interval == 1.0] == [1.0]
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
+    assert sync.termination_ids == []
+    assert timers == []
 
 
 def test_python_batch_smoke_reuse_and_unknown_rate_rejection(
@@ -2356,7 +2374,10 @@ raise RuntimeError("stop-body")
 def test_python_snapshot_copies_key_and_endpoint_after_user_methods_for_exec(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     state = tmp_path / "state.json"
     env_dump = tmp_path / "env.json"
@@ -2404,11 +2425,9 @@ return self._instance
             script,
         )
     )
-    assert rc == 0
-    assert json.loads(env_dump.read_text(encoding="utf-8")) == {
-        "base_url": "https://mutated.invalid/v1",
-        "api_key": "new-valid-key",
-    }
+    assert rc == 2
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
+    assert not env_dump.exists()
     assert cli.load_state(state) == {}
 
 
@@ -2417,6 +2436,8 @@ def test_python_snapshot_copies_key_and_endpoint_for_up_record_and_output(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     state = tmp_path / "state.json"
     provider = _write_provider(
@@ -2453,15 +2474,12 @@ return self._instance
             "qwen3.8-27b",
         )
     )
-    assert rc == 0
-    saved = cli.load_state(state)
-    record = saved["py-up-snap"]
-    assert record["api_key"] == "new-up-key"
-    assert record["endpoint_url"] == "https://mutated.invalid/v1"
-    assert record["openai_base_url"] == "https://mutated.invalid/v1"
-    out = capsys.readouterr().out
-    assert "[ready] openai_base_url: https://mutated.invalid/v1" in out
-    assert "[ready] api_key        : new-up-key" in out
+    assert rc == 2
+    assert cli.load_state(state) == {}
+    captured = capsys.readouterr()
+    assert _OVERRIDE_REJECTED in captured.err
+    assert "[ready]" not in captured.out
+    assert "new-up-key" not in captured.out
 
 
 def test_python_key_changed_to_management_in_wait_is_rejected(
@@ -2585,6 +2603,8 @@ def test_python_post_ready_reserved_secret_names_rejected(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     state = tmp_path / "state.json"
     term_log = tmp_path / "term.log"
@@ -2621,10 +2641,10 @@ Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\
     rc = cli.main(args)
     assert rc == 2
     assert not marker.exists()
-    assert _count_lines(term_log) == 1
+    assert _count_lines(term_log) == 0
     assert cli.load_state(state) == {}
     captured = capsys.readouterr()
-    assert "COMMANDINFER_DYN" in captured.err
+    assert _OVERRIDE_REJECTED in captured.err
     if command == "up":
         assert "[ready]" not in captured.out
 
@@ -2834,6 +2854,7 @@ def test_python_collision_with_secret_or_key_failure_keeps_record(
     mode: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RUNPOD_API_KEY", "collision-management-secret")
@@ -2850,6 +2871,11 @@ def secret_env_names(self):
     else:
         class_members += "        return ()\n"
     class_members += "    return ()\n"
+    if mode == "invalid_key":
+        # Review 18 (design v21): the key failure needs no secret_env_names() override
+        # (Python providers cannot override it); the other two modes are refused at the
+        # class check before anything runs.
+        class_members = ""
     api_key = 'os.environ["RUNPOD_API_KEY"]' if mode == "invalid_key" else '"ci-infer-key"'
     provision_body = f"""
 self._armed = True
@@ -2912,6 +2938,8 @@ Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\
     assert rc == 2
     assert _count_lines(term_log) == 0
     assert cli.load_state(state) == original
+    if mode != "invalid_key":
+        assert _OVERRIDE_REJECTED in capsys.readouterr().err
 
 
 def test_reuse_excludes_unusable_command_before_checks_python_provider_match(
@@ -2983,6 +3011,8 @@ def test_python_timer_stopped_before_wait_returns_skips_post_ready_validation(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     state = tmp_path / "state.json"
     term_log = tmp_path / "term.log"
@@ -3028,14 +3058,14 @@ return InstanceInfo(
             f"open({str(marker)!r}, 'w').write('ran')",
         )
     )
-    assert rc == 1
+    assert rc == 2
     assert not marker.exists()
-    assert _count_lines(term_log) == 1
+    assert _count_lines(term_log) == 0
     assert cli.load_state(state) == {}
     err = capsys.readouterr().err
-    assert "max_runtime_seconds exceeded" in err
+    assert _OVERRIDE_REJECTED in err
     assert "called after stop" not in err
-    sync.assert_stopped_during_wait()
+    assert sync.termination_ids == []
 
 
 def test_python_module_getattr_error_hides_body(
@@ -3198,6 +3228,8 @@ def test_python_bench_provision_timer_and_post_ready_key_revalidation(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RUNPOD_API_KEY", "bench-management-secret")
     term_log = tmp_path / "term.log"
@@ -3250,10 +3282,10 @@ Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\
     )
     assert rc == 2
     assert bench_calls == []
-    assert _count_lines(term_log) == 1
-    assert any(timer.interval == 1800.0 for timer in timers)
+    assert _count_lines(term_log) == 0
+    assert timers == []
     err = capsys.readouterr().err
-    assert "RUNPOD_API_KEY" in err
+    assert _OVERRIDE_REJECTED in err
     assert "bench-management-secret" not in err
 
 
@@ -3261,7 +3293,10 @@ def test_python_dynamic_secret_saved_even_if_other_definition_declares_it(
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MY_DYNAMIC_SECRET", "dynamic-secret-value")
     other_definition = _write_command_definition(
@@ -3276,34 +3311,10 @@ def test_python_dynamic_secret_saved_even_if_other_definition_declares_it(
     key = f"{provider.resolve()}:PyProvider"
     state = tmp_path / "state.json"
     rc_up = cli.main(_state_args(state, "up", "--provider", key, "--config", "qwen3.8-27b"))
-    assert rc_up == 0
-    saved = cli.load_state(state)
-    assert "MY_DYNAMIC_SECRET" in saved["py-inst-1"].get("secret_env_names", [])
-
-    other_definition.unlink()
-    env_dump = tmp_path / "dynamic_env.json"
-    script = (
-        "import json, os; "
-        f"open({str(env_dump)!r}, 'w', encoding='utf-8').write(json.dumps(dict("
-        "has_secret='MY_DYNAMIC_SECRET' in os.environ)))"
-    )
-    rc_reuse = cli.main(
-        _state_args(
-            state,
-            "exec",
-            "--instance-id",
-            "py-inst-1",
-            "--provider",
-            key,
-            "--",
-            sys.executable,
-            "-c",
-            script,
-        )
-    )
-    assert rc_reuse == 0
-    assert json.loads(env_dump.read_text(encoding="utf-8")) == {"has_secret": False}
-    assert "MY_DYNAMIC_SECRET" in cli.load_state(state)["py-inst-1"].get("secret_env_names", [])
+    assert rc_up == 2
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
+    assert other_definition.exists()
+    assert cli.load_state(state) == {}
 
 
 def test_python_provisional_record_is_not_reusable_from_another_cli(
@@ -5118,6 +5129,8 @@ def test_python_reserved_secret_names_rejected_before_start_all_commands(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     provision_log = tmp_path / "prov.log"
     marker = tmp_path / "child.txt"
@@ -5192,7 +5205,7 @@ return InstanceInfo(
     assert rc == 2
     assert _count_lines(provision_log) == 0
     assert not marker.exists()
-    assert "COMMANDINFER_BAD" in capsys.readouterr().err
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
     assert cli.load_state(state) == {}
 
 
@@ -5740,6 +5753,8 @@ def test_python_instance_id_change_in_post_ready_secret_is_rejected(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     monkeypatch.chdir(tmp_path)
     state = tmp_path / "state.json"
     term_log = tmp_path / "term.log"
@@ -5786,11 +5801,11 @@ Path({str(term_log)!r}).open("a", encoding="utf-8").write(str(instance_id) + "\\
             f"open({str(marker)!r}, 'w').write('ran')",
         )
     )
-    assert rc == 1
+    assert rc == 2
     assert not marker.exists()
-    assert term_log.read_text(encoding="utf-8").splitlines() == ["new-secret-id"]
+    assert not term_log.exists()
     assert cli.load_state(state) == original
-    assert "instance_id changed after provisioning" in capsys.readouterr().err
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -7844,9 +7859,16 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
         rc = cli.main(_python_command_args(command, Path("state.json"), key, tmp_path, marker))
     finally:
         os.chdir(original_cwd)
-    assert rc == 0
-    assert marker.exists()
-    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    if where == "secret_env_names":
+        # Review 18 (design v21): Python providers cannot override secret_env_names();
+        # the class is refused before any of its methods runs.
+        assert rc == 2
+        assert not marker.exists()
+        assert not term_log.exists()
+    else:
+        assert rc == 0
+        assert marker.exists()
+        assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
     assert cli.load_state(dir_a / "state.json") == {}
     assert list(dir_a.glob(".state.json.*.tmp")) == []
     assert (dir_b / "state.json").read_bytes() == b_before
@@ -8758,6 +8780,8 @@ def test_python_one_time_iterator_from_secret_env_names_rejected_before_start(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     term_log = tmp_path / "term.log"
     prov_log = tmp_path / "prov.log"
     marker = tmp_path / "child.txt"
@@ -8783,7 +8807,7 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
     key = f"{provider.resolve()}:PyProvider"
     rc = cli.main(_python_command_args(command, tmp_path / "state.json", key, tmp_path, marker))
     assert rc == 2
-    assert "one-time iterator" in capsys.readouterr().err
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
     assert not marker.exists()
     # Rejected before the start: nothing provisioned, nothing stopped.
     assert not prov_log.exists()
@@ -9229,6 +9253,7 @@ def __init__(self):
 # ---------------------------------------------------------------------------
 
 _MANAGED_CAPS = "ProviderCapabilities(billing=True, managed_lifecycle=True)"
+_OVERRIDE_REJECTED = "Python providers cannot override secret_env_names()."
 _FREE_CAPS = "ProviderCapabilities(billing=False, managed_lifecycle=False)"
 
 
@@ -9299,6 +9324,8 @@ def test_python_secret_env_names_value_must_be_names_collection(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     prov_log = tmp_path / "prov.log"
     marker = tmp_path / "child.txt"
     provider = _write_provider(
@@ -9310,7 +9337,7 @@ def test_python_secret_env_names_value_must_be_names_collection(
     rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
     assert rc == 2
     err = capsys.readouterr().err
-    assert "secret_env_names()" in err
+    assert _OVERRIDE_REJECTED in err
     assert not prov_log.exists()
     assert not marker.exists()
     assert bench_calls == []
@@ -9347,6 +9374,8 @@ def test_python_secret_names_cannot_change_lifecycle_before_provision(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     prov_log = tmp_path / "prov.log"
     marker = tmp_path / "child.txt"
     provider = _write_provider(
@@ -9358,7 +9387,7 @@ def test_python_secret_names_cannot_change_lifecycle_before_provision(
     )
     rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
     assert rc == 2
-    assert "from the class declaration" in capsys.readouterr().err
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
     assert not prov_log.exists()
     assert not marker.exists()
     assert bench_calls == []
@@ -9368,6 +9397,7 @@ def _run_collision_with_lifecycle_change(
     command: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     # The change would turn off the record and the collision check, and the provider then
     # returns an ID that is already tracked: it is never stopped and its record stays.
@@ -9385,6 +9415,9 @@ def _run_collision_with_lifecycle_change(
     )
     rc, _bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
     assert rc == 2
+    # Review 18 (design v21): the secret_env_names() override is refused at the class
+    # check, so the tracked ID is never stopped and its record stays.
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
     assert not term_log.exists()
     assert cli.load_state(state) == original
     assert not marker.exists()
@@ -9395,8 +9428,9 @@ def test_python_secret_names_cannot_disable_collision_check(
     command: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _run_collision_with_lifecycle_change(command, tmp_path, monkeypatch)
+    _run_collision_with_lifecycle_change(command, tmp_path, monkeypatch, capsys)
 
 
 @pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
@@ -9406,6 +9440,8 @@ def test_python_secret_names_cannot_change_billing_at_readiness(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     term_log = tmp_path / "term.log"
     marker = tmp_path / "child.txt"
     provider = _write_provider(
@@ -9420,8 +9456,8 @@ def test_python_secret_names_cannot_change_billing_at_readiness(
     )
     rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
     assert rc == 2
-    assert "capabilities.billing from the class declaration" in capsys.readouterr().err
-    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
+    assert not term_log.exists()
     assert not marker.exists()
     assert bench_calls == []
     if command != "bench":
@@ -9505,7 +9541,10 @@ def test_python_dynamic_secret_names_cannot_drop_boot_credentials(
     command: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     # A name declared before the start (MY_BOOT_TOKEN) stays stripped after the provider
     # stops declaring it at readiness, and it is recorded for --reuse.
     monkeypatch.chdir(tmp_path)
@@ -9537,11 +9576,7 @@ def secret_env_names(self):
     head = ["--state-file", str(state)]
     if command == "up-reuse":
         up_argv = [*head, "up", "--provider", key, "--config", "qwen3.8-27b"]
-        assert cli.main(up_argv) == 0
-        recorded = cli.load_state(state)["py-1"].get("secret_env_names", [])
-        assert {"MY_BOOT_TOKEN", "MY_RUNTIME_TOKEN"} <= set(recorded)
-        argv = [*head, "exec", "--instance-id", "py-1", "--provider", key]
-        argv += ["--", sys.executable, "-c", script]
+        argv = up_argv
     elif command == "exec":
         argv = [*head, "exec", "--provider", key, "--config", "qwen3.8-27b"]
         argv += ["--", sys.executable, "-c", script]
@@ -9554,8 +9589,10 @@ def secret_env_names(self):
         argv = [*head, "batch", "--provider", key, "--config", "qwen3.8-27b"]
         argv += ["--tasks", str(tasks), "--output-dir", str(tmp_path / "out")]
         argv += ["--concurrency", "1"]
-    assert cli.main(argv) == 0
-    assert json.loads(dump.read_text(encoding="utf-8")) == [None, None]
+    assert cli.main(argv) == 2
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
+    assert not dump.exists()
+    assert cli.load_state(state) == {}
 
 
 # Protective (pass before and after the review 17 fix).
@@ -9564,9 +9601,10 @@ def secret_env_names(self):
 def test_python_up_collision_kept_when_secret_names_change_lifecycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     # up already took these decisions from the class check (review 16).
-    _run_collision_with_lifecycle_change("up", tmp_path, monkeypatch)
+    _run_collision_with_lifecycle_change("up", tmp_path, monkeypatch, capsys)
 
 
 def test_python_down_still_stops_when_only_default_concurrency_differs(
@@ -9598,7 +9636,10 @@ def test_python_list_secret_names_added_at_readiness_are_stripped(
     command: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Review 18 (design v21): Python providers cannot override secret_env_names(), so
+    # this provider is refused at the class check (exit 2) and nothing runs.
     # A name added later (a list value) is stripped too; nothing is rejected.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MY_RUNTIME_TOKEN", "runtime-secret-value")
@@ -9634,5 +9675,380 @@ def secret_env_names(self):
         argv = [*head, "batch", "--provider", key, "--config", "qwen3.8-27b"]
         argv += ["--tasks", str(tasks), "--output-dir", str(tmp_path / "out")]
         argv += ["--concurrency", "1"]
-    assert cli.main(argv) == 0
-    assert json.loads(dump.read_text(encoding="utf-8")) == [None, "plain-value"]
+    assert cli.main(argv) == 2
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
+    assert not dump.exists()
+
+
+# ---------------------------------------------------------------------------
+# Review 18 (design v21): the three values are fixed in the class body and saved in
+# the record; secret_env_names() cannot be overridden; a provider's exception text
+# is never printed; the instance is compared right after provisioning too.
+# ---------------------------------------------------------------------------
+
+_SWITCHED_CAPS_SOURCE = """
+_PAID = os.environ.get("PY_PAID") == "1"
+"""
+
+
+def _env_declared_provider(tmp_path: Path, term_log: Path) -> Path:
+    # The class declaration itself depends on an environment variable (read at import).
+    return _write_provider(
+        tmp_path / "p.py",
+        top_level=_SWITCHED_CAPS_SOURCE,
+        capabilities="ProviderCapabilities(billing=_PAID, managed_lifecycle=_PAID)",
+        default_instance_id="py-1",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+
+
+def _up_with_declaration(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    paid_at_up: bool,
+) -> tuple[Path, Path]:
+    monkeypatch.chdir(tmp_path)
+    term_log = tmp_path / "term.log"
+    state = tmp_path / "state.json"
+    provider = _env_declared_provider(tmp_path, term_log)
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    if paid_at_up:
+        monkeypatch.setenv("PY_PAID", "1")
+    else:
+        monkeypatch.delenv("PY_PAID", raising=False)
+    up_argv = _state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")
+    assert cli.main(up_argv) == 0
+    record = cli.load_state(state)["py-1"]
+    assert record["managed_lifecycle"] is paid_at_up
+    assert record["billing"] is paid_at_up
+    # Switch the class declaration for the next command.
+    if paid_at_up:
+        monkeypatch.delenv("PY_PAID", raising=False)
+    else:
+        monkeypatch.setenv("PY_PAID", "1")
+    return state, term_log
+
+
+@pytest.mark.parametrize("with_runpod", [False, True], ids=["one-id", "down-all-mixed"])
+@pytest.mark.parametrize("paid_at_up", [True, False], ids=["paid-to-free", "free-to-paid"])
+def test_python_lifecycle_declaration_change_between_up_and_down_refuses_stop(
+    paid_at_up: bool,
+    with_runpod: bool,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.runpod import RunPodProvider
+
+    state, term_log = _up_with_declaration(
+        tmp_path, isolate_commandinfer_config_dir, monkeypatch, paid_at_up=paid_at_up
+    )
+    if with_runpod:
+        saved = cli.load_state(state)
+        saved["a-runpod-id"] = _direct_record("runpod", instance_id="a-runpod-id")
+        cli.save_state(state, saved)
+    original = cli.load_state(state)
+    runpod_terminated: list[str] = []
+    monkeypatch.setattr(
+        RunPodProvider, "terminate", lambda self, iid: runpod_terminated.append(iid)
+    )
+    capsys.readouterr()
+    argv = ["down", "--all"] if with_runpod else ["down", "py-1"]
+    rc = cli.main(_state_args(state, *argv))
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert cli.load_state(state) == original
+    assert not term_log.exists()
+    assert runpod_terminated == []
+    assert "Terminated pod" not in out
+    assert "capabilities changed since the instance was provisioned" in err
+    assert "Nothing was terminated" in err
+
+
+@pytest.mark.parametrize("command", ["status", "exec-reuse", "batch-reuse"])
+def test_python_lifecycle_declaration_change_refuses_status_and_reuse(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, term_log = _up_with_declaration(
+        tmp_path, isolate_commandinfer_config_dir, monkeypatch, paid_at_up=True
+    )
+    original = cli.load_state(state)
+    marker = tmp_path / "child.txt"
+    capsys.readouterr()
+    child = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]
+    if command == "status":
+        argv = _state_args(state, "status")
+    elif command == "exec-reuse":
+        argv = _state_args(state, "exec", "--instance-id", "py-1", "--", *child)
+    else:
+        tasks = tmp_path / "tasks.jsonl"
+        tasks.write_text(json.dumps({"id": "t1", "cmd": child}) + "\n", encoding="utf-8")
+        argv = _state_args(
+            state,
+            "batch",
+            "--instance-id",
+            "py-1",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        )
+    rc = cli.main(argv)
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "capabilities changed since the instance was provisioned" in err
+    assert cli.load_state(state) == original
+    assert not marker.exists()
+    assert not term_log.exists()
+
+
+@pytest.mark.parametrize("command", ["exec", "batch", "bench"])
+def test_python_exec_batch_bench_check_capabilities_after_provision(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # provision() changes billing; the check right after provisioning (before the wait)
+    # stops the instance it returned, and the wait never runs.
+    monkeypatch.chdir(tmp_path)
+    term_log = tmp_path / "term.log"
+    wait_log = tmp_path / "wait.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities="ProviderCapabilities(billing=False, managed_lifecycle=True)",
+        provision_body="""
+self.capabilities = ProviderCapabilities(billing=True, managed_lifecycle=True)
+return InstanceInfo(
+    instance_id="py-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-key",
+)
+""",
+        wait_body=_logging_body(wait_log, '"wait"') + 'raise AssertionError("no wait")\n',
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    assert rc == 2
+    assert "capabilities.billing from the class declaration" in capsys.readouterr().err
+    assert not wait_log.exists()
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert not marker.exists()
+    assert bench_calls == []
+    if command != "bench":
+        assert cli.load_state(tmp_path / "state.json") == {}
+
+
+@pytest.mark.parametrize(
+    ("billing", "managed"),
+    [
+        (value, "True") if field == "billing" else ("False", value)
+        for field in ("billing", "managed_lifecycle")
+        for value in ("0", "1", "None", '"true"')
+    ],
+    ids=[
+        f"{field}={value}"
+        for field in ("billing", "managed_lifecycle")
+        for value in ("0", "1", "None", "str")
+    ],
+)
+@pytest.mark.parametrize("command", ["check", "up", "exec", "batch", "bench"])
+def test_python_non_bool_lifecycle_flags_rejected_before_start(
+    command: str,
+    billing: str,
+    managed: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prov_log = tmp_path / "prov.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=f"ProviderCapabilities(billing={billing}, managed_lifecycle={managed})",
+        provision_body=_logging_body(prov_log, '"prov"')
+        + 'raise AssertionError("provision must not run")\n',
+    )
+    if command == "check":
+        rc = cli.main(["provider", "check", f"{provider.resolve()}:PyProvider"])
+        bench_calls: list[Any] = []
+    else:
+        rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    assert rc == 2
+    assert "must be True or False" in capsys.readouterr().err
+    assert not prov_log.exists()
+    assert not marker.exists()
+    assert bench_calls == []
+
+
+_ERROR_BODY_SECRET = "provider-error-secret-body"
+
+
+@pytest.mark.parametrize("where", ["provision", "wait"])
+@pytest.mark.parametrize("error_name", ["PythonProviderValidationError", "PythonProviderStopError"])
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_provider_error_body_never_printed(
+    command: str,
+    error_name: str,
+    where: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    raise_line = f"raise {error_name}({_ERROR_BODY_SECRET!r})\n"
+    kwargs: dict[str, Any] = {}
+    if where == "provision":
+        kwargs["provision_body"] = raise_line
+    else:
+        kwargs["wait_body"] = raise_line
+    provider = _write_provider(
+        tmp_path / "p.py",
+        import_extra=f"from commandinfer.providers.base import {error_name}",
+        default_instance_id="py-1",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+        **kwargs,
+    )
+    rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    out, err = capsys.readouterr()
+    assert rc in (1, 2)
+    assert _ERROR_BODY_SECRET not in out
+    assert _ERROR_BODY_SECRET not in err
+    assert f"Python provider failed ({error_name})" in err
+    assert not marker.exists()
+    assert bench_calls == []
+    if where == "wait":
+        assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    else:
+        assert not term_log.exists()
+
+
+@pytest.mark.parametrize("command", ["check", "up", "exec", "batch", "bench"])
+def test_python_secret_env_names_override_rejected(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prov_log = tmp_path / "prov.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members='def secret_env_names(self):\n    return ("MY_DYNAMIC_TOKEN",)',
+        provision_body=_logging_body(prov_log, '"prov"')
+        + 'raise AssertionError("provision must not run")\n',
+    )
+    if command == "check":
+        rc = cli.main(["provider", "check", f"{provider.resolve()}:PyProvider"])
+        bench_calls: list[Any] = []
+    else:
+        rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    assert rc == 2
+    assert _OVERRIDE_REJECTED in capsys.readouterr().err
+    assert not prov_log.exists()
+    assert not marker.exists()
+    assert bench_calls == []
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_instance_secret_env_names_attribute_is_never_called(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The names are fixed when the command starts (class secret_env and YAML only): a
+    # callable set on the instance is never called.
+    monkeypatch.chdir(tmp_path)
+    called = tmp_path / "called.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members=f"""
+def __init__(self):
+    def _names():
+        open({str(called)!r}, "a", encoding="utf-8").write("called\\n")
+        return ()
+    self.secret_env_names = _names
+""",
+    )
+
+    # The benchmark body is replaced by one that fails; the checks run before it.
+    _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    assert not called.exists()
+
+
+# Protective (pass before and after the review 18 fix).
+
+
+@pytest.mark.parametrize(
+    "caps",
+    [
+        "ProviderCapabilities(billing=True, managed_lifecycle=True)",
+        "ProviderCapabilities(billing=False, managed_lifecycle=True)",
+        "ProviderCapabilities(billing=False, managed_lifecycle=False)",
+    ],
+)
+def test_python_bool_lifecycle_flags_accepted(
+    caps: str,
+    tmp_path: Path,
+) -> None:
+    provider = _write_provider(tmp_path / "p.py", capabilities=caps)
+    assert cli.main(["provider", "check", f"{provider.resolve()}:PyProvider"]) == 0
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_capability_change_in_provision_on_tracked_id_never_stops_it(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The collision check runs first: an already tracked ID is never stopped.
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    wait_log = tmp_path / "wait.log"
+    marker = tmp_path / "child.txt"
+    original = {"py-1": _foreign_record("py-1")}
+    cli.save_state(state, original)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities="ProviderCapabilities(billing=False, managed_lifecycle=True)",
+        default_instance_id="py-1",
+        provision_body="""
+self.capabilities = ProviderCapabilities(billing=True, managed_lifecycle=True)
+return InstanceInfo(
+    instance_id="py-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-key",
+)
+""",
+        wait_body=_logging_body(wait_log, '"wait"') + 'raise AssertionError("no wait")\n',
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    rc, _bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    capsys.readouterr()
+    assert rc == 2
+    assert not term_log.exists()
+    assert not wait_log.exists()
+    assert cli.load_state(state) == original

@@ -24,6 +24,7 @@ from commandinfer.providers.base import (
     ComputeProvider,
     ProviderCapabilities,
     ProviderConfigError,
+    _PythonOwnValidationError,
     PythonProviderValidationError,
     python_capability_secret_env,
     python_secret_env_collection,
@@ -41,13 +42,15 @@ class PythonClassCapabilities:
     v19 section 9); cost limits, timers and secret stripping use these values.
     """
 
-    billing: Any
-    managed_lifecycle: Any
-    secret_env: tuple[Any, ...]
+    billing: bool
+    managed_lifecycle: bool
+    secret_env: tuple[str, ...]
 
 
 # The static ``__mro__`` of a class (a metaclass cannot replace this descriptor).
 _TYPE_MRO = type.__dict__["__mro__"]
+# The static ``__dict__`` of a class (the class body itself, never an inherited value).
+_TYPE_DICT = type.__dict__["__dict__"]
 _PYTHON_SUFFIX = ".py"
 _RESERVED_ENV_PREFIX = "COMMANDINFER_"
 
@@ -72,6 +75,9 @@ _FORBIDDEN_OVERRIDES = (
     "managed_instance",
     "_python_managed_instance",
     "_discard_provisioned_instance_unlocked",
+    # Secret variable names come only from the class's capabilities.secret_env and the
+    # YAML definitions, fixed when the command starts (design v21).
+    "secret_env_names",
 )
 _MISSING = object()
 
@@ -552,46 +558,54 @@ def _validate_provider_class(
         raise ProviderConfigError(
             f"{label}: provider name {provider_name!r} is reserved by a built-in provider."
         )
+    for attr_name in _FORBIDDEN_OVERRIDES:
+        candidate = _safe_user_getattr(provider_cls, attr_name, label=label)
+        base_attr = getattr(ComputeProvider, attr_name)
+        candidate_fn = _safe_user_getattr(
+            candidate,
+            "__func__",
+            default=candidate,
+            label=label,
+        )
+        base_fn = _safe_user_getattr(
+            base_attr,
+            "__func__",
+            default=base_attr,
+            label=label,
+        )
+        if candidate_fn is not base_fn:
+            raise ProviderConfigError(f"{label}: Python providers cannot override {attr_name}().")
+    # Only the value written directly in the class body is read (design v21): not one
+    # inherited from another class, and not through the class's attribute lookup.
     try:
-        mro = tuple(provider_cls.__mro__)
+        own_dict = _TYPE_DICT.__get__(provider_cls, type)
+        declared = "capabilities" in own_dict
+        capabilities = own_dict["capabilities"] if declared else None
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
         raise ProviderConfigError(f"{label}: class check failed ({type(exc).__name__}).") from None
-    declared = False
-    for base in mro:
-        if base is ComputeProvider:
-            break
-        try:
-            base_dict = base.__dict__
-        except BaseException as exc:
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
-            raise ProviderConfigError(
-                f"{label}: class check failed ({type(exc).__name__})."
-            ) from None
-        try:
-            has_capabilities = "capabilities" in base_dict
-        except BaseException as exc:
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
-            raise ProviderConfigError(
-                f"{label}: class check failed ({type(exc).__name__})."
-            ) from None
-        if has_capabilities:
-            declared = True
-            break
     if not declared:
         raise ProviderConfigError(
-            f"{label}: provider must declare 'capabilities' explicitly on the class."
+            f"{label}: provider must declare 'capabilities' explicitly in the class body "
+            "(capabilities = ProviderCapabilities(...)); an inherited value is not used."
         )
-    capabilities = _safe_user_getattr(provider_cls, "capabilities", default=None, label=label)
     if not isinstance(capabilities, ProviderCapabilities):
+        # A descriptor or another object is never used; reading it as an attribute keeps
+        # the type-only message for one whose access fails.
+        _safe_user_getattr(provider_cls, "capabilities", default=None, label=label)
         raise ProviderConfigError(
             f"Provider {provider_name!r} does not declare ProviderCapabilities."
         )
     billing = _safe_user_getattr(capabilities, "billing", label=label)
     managed_lifecycle = _safe_user_getattr(capabilities, "managed_lifecycle", label=label)
+    if type(billing) is not bool or type(managed_lifecycle) is not bool:
+        # 0, 1, None, "true" and the like could be read differently by different checks.
+        raise ProviderConfigError(
+            f"{label}: capabilities.billing and capabilities.managed_lifecycle must be "
+            f"True or False (got {type(billing).__name__} and "
+            f"{type(managed_lifecycle).__name__})."
+        )
     if billing and not managed_lifecycle:
         raise ProviderConfigError(
             f"Provider {provider_name!r} declares capabilities.billing=True with "
@@ -642,23 +656,6 @@ def _validate_provider_class(
         managed_lifecycle=managed_lifecycle,
         secret_env=secret_env,
     )
-    for attr_name in _FORBIDDEN_OVERRIDES:
-        candidate = _safe_user_getattr(provider_cls, attr_name, label=label)
-        base_attr = getattr(ComputeProvider, attr_name)
-        candidate_fn = _safe_user_getattr(
-            candidate,
-            "__func__",
-            default=candidate,
-            label=label,
-        )
-        base_fn = _safe_user_getattr(
-            base_attr,
-            "__func__",
-            default=base_attr,
-            label=label,
-        )
-        if candidate_fn is not base_fn:
-            raise ProviderConfigError(f"{label}: Python providers cannot override {attr_name}().")
     with _LOAD_LOCK:
         _USER_CLASS_CAPABILITIES[id(provider_cls)] = checked_capabilities
     return provider_cls
@@ -906,7 +903,7 @@ def check_python_instance_capabilities(
     """
     expected = python_class_capabilities(provider_cls)
     if expected is None:
-        raise PythonProviderValidationError(
+        raise _PythonOwnValidationError(
             "Python provider class was not checked; refusing to use its instance."
         )
     try:
@@ -916,7 +913,7 @@ def check_python_instance_capabilities(
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:
-        raise PythonProviderValidationError(
+        raise _PythonOwnValidationError(
             f"Python provider capabilities could not be read ({type(exc).__name__})."
         ) from None
     # A tuple or a list of non-empty strings only (a string or a one-time iterator is
@@ -926,7 +923,7 @@ def check_python_instance_capabilities(
     except (KeyboardInterrupt, SystemExit, PythonProviderValidationError):
         raise
     except BaseException as exc:
-        raise PythonProviderValidationError(
+        raise _PythonOwnValidationError(
             f"Python provider capabilities.secret_env could not be read ({type(exc).__name__})."
         ) from None
     changed = [
@@ -939,7 +936,7 @@ def check_python_instance_capabilities(
         if not _same_value(actual, declared)
     ]
     if changed:
-        raise PythonProviderValidationError(
+        raise _PythonOwnValidationError(
             "Python provider instance changed capabilities."
             + ", capabilities.".join(changed)
             + " from the class declaration; billing, managed_lifecycle and secret_env are "
@@ -955,45 +952,17 @@ def collect_python_secret_env_names(
 ) -> tuple[str, ...]:
     """Check a Python provider instance and return the secret variable names to strip.
 
-    The instance must keep the class's billing, managed_lifecycle and secret_env, checked
-    both before and after ``secret_env_names()`` runs (the user method could change
-    them). The names are the class's checked ``secret_env`` plus what
-    ``secret_env_names()`` returns (a tuple or a list of non-empty strings). With ``seen``
-    (one dict per command), every name declared at any check stays in it, and the result
-    is all of them: a name declared before the start and dropped later is still stripped
-    and recorded (design v20). Raises ``PythonProviderValidationError``.
+    The instance must keep the class's billing, managed_lifecycle and secret_env. The
+    names are the class's checked ``capabilities.secret_env`` only: a Python provider
+    cannot override ``secret_env_names()`` (design v21), and no method of the instance is
+    called here, so the names are fixed when the command starts. With ``seen`` (one dict
+    per command) the names are also kept there. Raises ``PythonProviderValidationError``.
     """
     class_capabilities = check_python_instance_capabilities(provider, provider_cls)
-    names: list[str] = list(class_capabilities.secret_env)
-    get_names = getattr(provider, "secret_env_names", None)
-    if callable(get_names):
-        try:
-            # Read and checked inside the block, so any user code it runs is covered.
-            with restore_working_directory():
-                declared = python_secret_env_collection(
-                    get_names(),
-                    subject="Python provider secret_env_names()",
-                    error_type=PythonProviderValidationError,
-                )
-        except (KeyboardInterrupt, SystemExit, PythonProviderValidationError):
-            raise
-        except BaseException as exc:
-            raise PythonProviderValidationError(
-                f"Python provider secret_env_names() failed ({type(exc).__name__})."
-            ) from None
-        names.extend(declared)
-        # The user method ran: the three values must still be the class's.
-        check_python_instance_capabilities(provider, provider_cls)
-    ordered = tuple(dict.fromkeys(names))
-    reserved = [name for name in ordered if name.startswith(_RESERVED_ENV_PREFIX)]
-    if reserved:
-        raise PythonProviderValidationError(
-            "Python provider secret_env_names() must not declare COMMANDINFER_ variables: "
-            + ", ".join(reserved)
-        )
+    names = tuple(dict.fromkeys(class_capabilities.secret_env))
     if seen is None:
-        return ordered
-    seen.update(dict.fromkeys(ordered))
+        return names
+    seen.update(dict.fromkeys(names))
     return tuple(seen)
 
 

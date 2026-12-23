@@ -42,10 +42,12 @@ from commandinfer.providers.base import (
     ProviderError,
     PythonInstanceBinding,
     PythonInvalidInstanceIdError,
+    _PythonOwnValidationError,
     PythonProviderStopError,
     PythonProviderValidationError,
     has_custom_hourly_rate,
     load_model_config,
+    python_error_text,
     python_hourly_rate_number,
     validate_inference_key_value,
 )
@@ -592,7 +594,7 @@ def _python_validate_ready(
     try:
         validate_inference_key_value(snapshot["api_key"])
     except ProviderConfigError as exc:
-        raise PythonProviderValidationError(str(exc)) from None
+        raise _PythonOwnValidationError(str(exc)) from None
     # Checked last: reading the instance may run user code.
     _python_check_capabilities(provider, provider_cls)
     return snapshot
@@ -663,7 +665,8 @@ def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
         )
         return 1
     if isinstance(exc, PythonProviderValidationError):
-        print(f"[bench] ERROR: {exc}", file=sys.stderr)
+        # CommandInfer's own check messages only; a provider's own text is never shown.
+        print(f"[bench] ERROR: {python_error_text(exc)}", file=sys.stderr)
         return 2
     if isinstance(exc, ProviderConfigError):
         print(
@@ -672,7 +675,7 @@ def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
         )
         return 2
     if isinstance(exc, PythonProviderStopError):
-        print(f"[bench] ERROR: {exc}", file=sys.stderr)
+        print(f"[bench] ERROR: {python_error_text(exc)}", file=sys.stderr)
     else:
         print(
             f"[bench] ERROR: Python provider failed ({type(exc).__name__}).",
@@ -1116,7 +1119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 _python_secret_env_names_checked(provider, provider_cls, seen=bench_secret_seen)
             except PythonProviderValidationError as exc:
-                print(f"[bench] ERROR: {exc}", file=sys.stderr)
+                print(f"[bench] ERROR: {python_error_text(exc)}", file=sys.stderr)
                 return 2
             class_capabilities = python_class_capabilities(provider_cls)
             python_trace["managed"] = (

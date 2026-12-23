@@ -772,14 +772,14 @@ def _python_check_capabilities(provider: Any, provider_cls: Any) -> None:
 def _python_validate_inference_key_value(value: Any) -> None:
     from commandinfer.providers.base import (
         ProviderConfigError,
-        PythonProviderValidationError,
+        _PythonOwnValidationError,
         validate_inference_key_value,
     )
 
     try:
         validate_inference_key_value(value)
     except ProviderConfigError as exc:
-        raise PythonProviderValidationError(str(exc)) from None
+        raise _PythonOwnValidationError(str(exc)) from None
 
 
 def _python_validate_inference_key(instance: InstanceInfo) -> None:
@@ -792,12 +792,12 @@ def _python_validate_before_start(
     *,
     seen: dict[str, None],
 ) -> tuple[int, str] | None:
-    from commandinfer.providers.base import PythonProviderValidationError
+    from commandinfer.providers.base import PythonProviderValidationError, python_error_text
 
     try:
         _python_secret_env_names_checked(provider, provider_cls, seen=seen)
     except PythonProviderValidationError as exc:
-        return 2, str(exc)
+        return 2, python_error_text(exc)
     return None
 
 
@@ -960,9 +960,9 @@ def _python_require_instance_id(instance: Any, expected_id: str) -> None:
 
     current_id = python_static_instance_id(instance)
     if current_id != expected_id:
-        from commandinfer.providers.base import PythonProviderStopError
+        from commandinfer.providers.base import _PythonOwnStopError
 
-        raise PythonProviderStopError(
+        raise _PythonOwnStopError(
             "instance_id changed after provisioning "
             f"(expected {expected_id!r}, got {current_id!r})."
         )
@@ -985,6 +985,8 @@ def _python_provisional_record(
     *,
     instance_id: str,
     in_use_by: str | None,
+    class_capabilities: Any = None,
+    secret_env_names: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Build the first record from static values only (no user method or property runs)."""
     from commandinfer.providers.base import python_static_attribute
@@ -1004,6 +1006,14 @@ def _python_provisional_record(
         "volume_id": _python_static_text(python_static_attribute(instance, "volume_id")),
         "api_key": None,
     }
+    if class_capabilities is not None:
+        # The class check's values at provisioning; down, status and --reuse compare them
+        # with the class as it is then (design v21), and never decide from them alone.
+        record[STATE_MANAGED_LIFECYCLE_KEY] = bool(class_capabilities.managed_lifecycle)
+        record[STATE_BILLING_KEY] = bool(class_capabilities.billing)
+    names = tuple(dict.fromkeys(name for name in secret_env_names if isinstance(name, str)))
+    if names:
+        record[STATE_SECRET_ENV_NAMES_KEY] = list(names)
     if in_use_by:
         record["in_use_by"] = in_use_by
         record["in_use_pid"] = os.getpid()
@@ -1096,6 +1106,7 @@ def _python_trace_failure(
         PythonInvalidInstanceIdError,
         PythonProviderStopError,
         PythonProviderValidationError,
+        python_error_text,
     )
 
     if isinstance(exc, PythonInvalidInstanceIdError) and not trace.instance_id:
@@ -1129,12 +1140,13 @@ def _python_trace_failure(
         )
         return 1
     if isinstance(exc, PythonProviderValidationError):
-        _python_print_validation_error(command, str(exc))
+        # CommandInfer's own check messages only; a provider's own text is never shown.
+        _python_print_validation_error(command, python_error_text(exc))
         return 2
     if isinstance(exc, _PythonRecordError):
         print(f"[{command}] ERROR: {exc}", file=sys.stderr)
     elif isinstance(exc, PythonProviderStopError):
-        print(f"[{command}] ERROR: {exc}", file=sys.stderr)
+        print(f"[{command}] ERROR: {python_error_text(exc)}", file=sys.stderr)
         if trace.instance_id and not trace.terminated_confirmed and trace.managed:
             print(
                 f"[{command}] ERROR: {_python_manual_guidance(trace.instance_id, provider_key)}",
@@ -1317,6 +1329,8 @@ def _python_lifecycle_callbacks(
             provider_key,
             instance_id=instance_id,
             in_use_by=in_use_by,
+            class_capabilities=python_class_capabilities(provider_cls),
+            secret_env_names=tuple(context.get("secret_names_seen") or ()),
         )
         if state_file is None:
             return
@@ -1937,6 +1951,23 @@ def _prepare_python_providers(
         provider_cls, load_error = _load_handle_class(command, handle)
         if load_error is not None:
             return {}, {}, load_error
+        # Each record's managed_lifecycle and billing from provisioning must still be the
+        # class's (design v21); otherwise nothing is stopped or shown from the class's
+        # decision, and every record is kept.
+        for pod_id, record, name, _ent in plans:
+            if name != provider_name:
+                continue
+            mismatch = _python_record_capability_mismatch(record, provider_cls)
+            if mismatch is not None:
+                done = "Nothing was terminated and the" if command == "down" else "The"
+                print(f"[{command}] ERROR: Instance {pod_id}: {mismatch}.", file=sys.stderr)
+                print(
+                    f"[{command}] ERROR: {done} tracked record(s) were kept. Check instance "
+                    f"{pod_id} of provider {provider_name!r} manually in your cloud provider "
+                    "before changing or removing its record.",
+                    file=sys.stderr,
+                )
+                return {}, {}, 2
         provider, create_error = _python_create_provider(
             command,
             provider_cls,
@@ -1958,10 +1989,12 @@ def _prepare_python_providers(
             try:
                 _python_check_capabilities(provider, provider_cls)
             except PythonProviderValidationError as exc:
+                from commandinfer.providers.base import python_error_text
+
                 ids = ", ".join(
                     pod_id for pod_id, _rec, name, _ent in plans if name == provider_name
                 )
-                print(f"[down] ERROR: {exc}", file=sys.stderr)
+                print(f"[down] ERROR: {python_error_text(exc)}", file=sys.stderr)
                 print(
                     f"[down] ERROR: Nothing was terminated and the tracked record(s) were "
                     f"kept. Check instance(s) {ids} of provider {provider_name!r} manually in "
@@ -2483,6 +2516,34 @@ def _endpoint_for_record(provider: Any, provider_cls: Any, record: Mapping[str, 
 
 
 STATE_SECRET_ENV_NAMES_KEY = "secret_env_names"
+# Python provider records: the class check's values at provisioning (design v21).
+STATE_MANAGED_LIFECYCLE_KEY = "managed_lifecycle"
+STATE_BILLING_KEY = "billing"
+
+
+def _python_record_capability_mismatch(record: Any, provider_cls: Any) -> str | None:
+    """Compare a Python record's saved managed_lifecycle and billing with the class check's
+    values now; return a description when they differ (``None`` when they match, or when
+    the record has no saved values, as older records do)."""
+    from commandinfer.providers.loader import python_class_capabilities
+
+    class_capabilities = python_class_capabilities(provider_cls)
+    if class_capabilities is None or not isinstance(record, Mapping):
+        return None
+    changed: list[str] = []
+    for key in (STATE_MANAGED_LIFECYCLE_KEY, STATE_BILLING_KEY):
+        if key not in record:
+            continue
+        saved = record.get(key)
+        current = getattr(class_capabilities, key)
+        if type(saved) is not bool or saved is not current:
+            changed.append(f"{key} (recorded {saved!r}, class now {current!r})")
+    if not changed:
+        return None
+    return (
+        "the provider class's capabilities changed since the instance was provisioned: "
+        + ", ".join(changed)
+    )
 
 
 def _provider_label(provider: Any) -> str:
@@ -2969,6 +3030,17 @@ def cmd_exec(
                 )
                 if load_error is not None:
                     return load_error
+                # The record's managed_lifecycle and billing from provisioning must still
+                # be the class's (design v21); the record is kept as it is.
+                mismatch = _python_record_capability_mismatch(record, record_provider_cls)
+                if mismatch is not None:
+                    print(
+                        f"[exec] ERROR: Instance {selected_id}: {mismatch}. The tracked "
+                        "record was kept; check the instance manually in your cloud "
+                        "provider before reusing, changing or removing it.",
+                        file=sys.stderr,
+                    )
+                    return 2
                 record_is_python = True
             else:
                 try:
@@ -3566,6 +3638,17 @@ def cmd_batch(
                 )
                 if load_error is not None:
                     return load_error
+                # The record's managed_lifecycle and billing from provisioning must still
+                # be the class's (design v21); the record is kept as it is.
+                mismatch = _python_record_capability_mismatch(record, record_provider_cls)
+                if mismatch is not None:
+                    print(
+                        f"[batch] ERROR: Instance {selected_id}: {mismatch}. The tracked "
+                        "record was kept; check the instance manually in your cloud "
+                        "provider before reusing, changing or removing it.",
+                        file=sys.stderr,
+                    )
+                    return 2
                 record_is_python = True
             else:
                 try:
@@ -4112,6 +4195,7 @@ def _cmd_up_python(
         PythonProviderValidationError,
         PythonStopController,
         python_confirm_instance_id,
+        python_error_text,
         raise_deferred,
     )
 
@@ -4163,7 +4247,7 @@ def _cmd_up_python(
         # Right before provision(): the instance still keeps the class's values.
         _python_check_capabilities(provider, provider_cls)
     except PythonProviderValidationError as exc:
-        _python_print_validation_error("up", str(exc))
+        _python_print_validation_error("up", python_error_text(exc))
         return 2
     # An interrupt while the working directory is restored after provision() is held
     # until the instance is owned (ID confirmed, controller bound, provisional record and
@@ -4200,6 +4284,8 @@ def _cmd_up_python(
             provider_key,
             instance_id=instance_id,
             in_use_by=None,
+            class_capabilities=class_capabilities,
+            secret_env_names=tuple(secret_names_seen),
         )
         try:
             _save_provisioned_record(state_file, instance_id, provisional, provider_key)

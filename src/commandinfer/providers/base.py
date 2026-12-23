@@ -55,6 +55,26 @@ class PythonProviderStopError(ProviderError):
     """Raised when a Python provider stop started before the body (exit 1)."""
 
 
+class _PythonOwnValidationError(PythonProviderValidationError):
+    """A ``PythonProviderValidationError`` raised by CommandInfer's own checks.
+
+    Only these messages are shown; the same exception types raised by a provider's code
+    are shown by type only (their text may hold a secret value).
+    """
+
+
+class _PythonOwnStopError(PythonProviderStopError):
+    """A ``PythonProviderStopError`` raised by CommandInfer itself (its message is shown)."""
+
+
+def python_error_text(exc: BaseException) -> str:
+    """The text to print for an exception from a Python provider's flow: CommandInfer's
+    own check messages as they are, anything a provider's code raised by type only."""
+    if isinstance(exc, (_PythonOwnValidationError, _PythonOwnStopError)):
+        return str(exc)
+    return f"Python provider failed ({type(exc).__name__})."
+
+
 class PythonInvalidInstanceIdError(ProviderError):
     """Raised when a Python provider's provision() returned no usable instance_id (exit 1).
 
@@ -499,7 +519,7 @@ def python_capability_secret_env(capabilities: Any) -> tuple[str, ...]:
     return python_secret_env_collection(
         raw,
         subject="Python provider capabilities.secret_env",
-        error_type=PythonProviderValidationError,
+        error_type=_PythonOwnValidationError,
     )
 
 
@@ -904,7 +924,7 @@ class ComputeProvider(ABC):
         def _require_confirmed_id() -> None:
             current_instance_id = python_static_instance_id(instance)
             if current_instance_id != confirmed_instance_id:
-                raise PythonProviderStopError(
+                raise _PythonOwnStopError(
                     "instance_id changed after provisioning "
                     f"(expected {confirmed_instance_id!r}, got {current_instance_id!r})."
                 )
@@ -955,10 +975,16 @@ class ComputeProvider(ABC):
                 raise_deferred(interrupted)
                 raise
             raise_deferred(interrupted)
+            if callable(check_capabilities):
+                # Right after provisioning (the provisional record and the collision check
+                # are done), before the timers and the wait: provision() must not have
+                # changed the class's billing, managed_lifecycle or secret_env. A mismatch
+                # stops the instance through the normal stop below.
+                check_capabilities()
             try:
                 validate_inference_key_value(instance.api_key)
             except ProviderConfigError as exc:
-                raise PythonProviderValidationError(str(exc)) from None
+                raise _PythonOwnValidationError(str(exc)) from None
             if managed_lifecycle and billing:
                 controller.arm(
                     max_runtime_seconds=python_config.get("max_runtime_seconds"),
@@ -972,7 +998,7 @@ class ComputeProvider(ABC):
             controller.reset_idle()
             if controller.stop_started:
                 reason = controller.stop_reason or "provider stop started"
-                raise PythonProviderStopError(f"{reason}; instance {confirmed_instance_id}")
+                raise _PythonOwnStopError(f"{reason}; instance {confirmed_instance_id}")
             validate_ready = python_config.get("validate_ready")
             checked: dict[str, Any] = {}
             if callable(validate_ready):
@@ -990,7 +1016,7 @@ class ComputeProvider(ABC):
             _require_confirmed_id()
             if controller.stop_started:
                 reason = controller.stop_reason or "provider stop started"
-                raise PythonProviderStopError(f"{reason}; instance {confirmed_instance_id}")
+                raise _PythonOwnStopError(f"{reason}; instance {confirmed_instance_id}")
             yield instance
         finally:
             if instance is not None:
