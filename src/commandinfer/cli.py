@@ -158,6 +158,19 @@ def _extract_vllm_overrides(args: argparse.Namespace) -> dict[str, int]:
     return overrides
 
 
+def _absolute_state_path(path: Path) -> Path:
+    """``path`` made absolute once, so a later change of the working directory (by a
+    Python provider or another thread) cannot redirect the lock, read, write or cleanup.
+
+    ``absolute()``, not ``resolve()``: symbolic links are kept as they are. When the
+    working directory itself is gone the path is returned unchanged, as before.
+    """
+    try:
+        return path.absolute()
+    except OSError:
+        return path
+
+
 @contextmanager
 def _state_lock(
     state_file: Path,
@@ -168,6 +181,7 @@ def _state_lock(
     """Acquire an exclusive advisory lock for ``state_file`` (reentrant per thread)."""
     import fcntl
 
+    state_file = _absolute_state_path(state_file)
     if timeout is None:
         timeout = STATE_LOCK_TIMEOUT_SECONDS
     key = os.path.abspath(str(state_file))
@@ -263,6 +277,7 @@ def _read_state_file_unlocked(state_file: Path) -> dict[str, dict[str, Any]]:
 
 
 def _write_state_file_unlocked(state_file: Path, state: dict[str, dict[str, Any]]) -> None:
+    state_file = _absolute_state_path(state_file)
     if not state:
         try:
             state_file.unlink()
@@ -289,7 +304,11 @@ _TEMP_NAME_ATTEMPTS = 100
 
 @dataclass
 class _TempFile:
-    """A temporary file next to the state file; removed on exit unless published."""
+    """A temporary file next to the state file; removed on exit unless published.
+
+    ``path`` is set only once this process has created the file (``os.open`` with
+    ``O_EXCL`` returned), so it never names a file someone else owns.
+    """
 
     path: Path | None = None
     fd: int | None = None
@@ -300,32 +319,42 @@ class _TempFile:
 def _exclusive_temp_file(parent: Path, prefix: str, suffix: str) -> Iterator[_TempFile]:
     """Create a new 0600 file in ``parent`` and guarantee its cleanup.
 
-    The path is known before the file is created, so an interrupt at any point after
-    creation still reaches the cleanup: an open descriptor is closed and the file is
-    removed unless the caller marked it ``published`` (moved into place).
+    ``parent`` is made absolute before any name is chosen, so the cleanup reaches the
+    same file after a change of the working directory. A candidate name is not owned:
+    only a file this call created is closed and removed on exit (unless the caller
+    marked it ``published``). A name that collided (``FileExistsError``), an open that
+    failed for another reason (``EMFILE`` ...) or an interrupt before ``os.open``
+    returned never removes the file of that name. When ``os.open`` returned a descriptor
+    but the path was not recorded yet, the held descriptor proves the creation, so that
+    candidate is removed.
     """
+    parent = _absolute_state_path(parent)
     temp = _TempFile()
+    candidate: Path | None = None
     try:
         for _ in range(_TEMP_NAME_ATTEMPTS):
-            temp.path = parent / f"{prefix}{secrets.token_hex(4)}{suffix}"
+            candidate = parent / f"{prefix}{secrets.token_hex(4)}{suffix}"
             try:
-                temp.fd = os.open(temp.path, _TEMP_FILE_FLAGS, 0o600)
+                temp.fd = os.open(candidate, _TEMP_FILE_FLAGS, 0o600)
             except FileExistsError:
-                temp.path = None
                 continue
+            temp.path = candidate
             break
         else:
             raise FileExistsError(errno.EEXIST, "No usable temporary file name found")
         yield temp
     finally:
+        owned = temp.path
+        if owned is None and temp.fd is not None:
+            owned = candidate
         if temp.fd is not None:
             try:
                 os.close(temp.fd)
             except OSError:
                 pass
             temp.fd = None
-        if temp.path is not None and not temp.published:
-            _discard_state_temp_file(temp.path)
+        if owned is not None and not temp.published:
+            _discard_state_temp_file(owned)
 
 
 @contextmanager
@@ -340,6 +369,7 @@ def _prepared_state_file_unlocked(
     interrupt. Only the write's ``OSError`` becomes ``StateFileError``; exceptions
     raised by the caller inside the block pass through unchanged.
     """
+    state_file = _absolute_state_path(state_file)
     parent = state_file.parent
     parent.mkdir(parents=True, exist_ok=True)
     with _exclusive_temp_file(parent, f".{state_file.name}.", ".tmp") as prepared:
@@ -381,6 +411,7 @@ def load_state(
     allow_unlocked_read: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Load tracked instances from the local JSON state file."""
+    state_file = _absolute_state_path(state_file)
     if not state_file.exists() and not state_file.parent.exists():
         return {}
     try:
@@ -401,6 +432,7 @@ def _state_error_message(exc: BaseException) -> str:
 
 def save_state(state_file: Path, state: dict[str, dict[str, Any]]) -> None:
     """Persist tracked instances atomically under an exclusive lock (0600 permissions)."""
+    state_file = _absolute_state_path(state_file)
     with _state_lock(state_file, create_parent=True):
         _write_state_file_unlocked(state_file, state)
 
@@ -410,6 +442,7 @@ def update_state(
     mutator: Callable[[dict[str, dict[str, Any]]], Any],
 ) -> Any:
     """Read-modify-write the state file under one lock, preserving other records."""
+    state_file = _absolute_state_path(state_file)
     with _state_lock(state_file, create_parent=True):
         state = load_state(state_file)
         result = mutator(state)
@@ -418,6 +451,7 @@ def update_state(
 
 
 def _state_writable_reason(state_file: Path) -> str | None:
+    state_file = _absolute_state_path(state_file)
     try:
         with _state_lock(state_file, create_parent=True):
             _read_state_file_unlocked(state_file)
@@ -1103,6 +1137,7 @@ def _python_remove_owned_record(
     sees an ownership update committed under the same lock. Returns ``"removed"``,
     ``"kept"`` (a different record is there now and was left in place) or ``"absent"``.
     """
+    state_file = _absolute_state_path(state_file)
     with _state_lock(state_file, create_parent=True):
         state = load_state(state_file)
         expected = own_record() if callable(own_record) else own_record
@@ -1133,6 +1168,8 @@ def _python_commit_owned_record(
     being written, and cannot start one between the last check and the publish. Raises
     ``_PythonRecordError`` when the tracked record is no longer this process's.
     """
+    # One absolute path for the lock, read, temporary file, publish and cleanup.
+    state_file = _absolute_state_path(state_file)
     with _state_lock(state_file, create_parent=True):
         if stop_started():
             return False
@@ -1209,6 +1246,9 @@ def _python_lifecycle_callbacks(
 
     binding = PythonInstanceBinding()
     context["binding"] = binding
+    if state_file is not None:
+        # The provider's code runs in this process and may change the working directory.
+        state_file = _absolute_state_path(state_file)
 
     def _confirmed_id() -> str:
         instance_id = binding.instance_id
@@ -1864,7 +1904,11 @@ def _claim_reuse_record(
     python_selected_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
     validate: Callable[[Mapping[str, Any]], str | None] | None = None,
     connection_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
+    display_path: Path | None = None,
 ) -> _ReuseClaim:
+    # Messages show the path as the user gave it; the file operations use one absolute path.
+    shown_path = state_file if display_path is None else display_path
+    state_file = _absolute_state_path(state_file)
     excluded: list[str] = []
     unusable: dict[str, str] = {}
     with _state_lock(state_file, create_parent=True):
@@ -1873,7 +1917,7 @@ def _claim_reuse_record(
         if instance_id:
             existing = state.get(instance_id)
             if existing is None:
-                raise _ReuseSelectionError(f"Instance '{instance_id}' not found in {state_file}.")
+                raise _ReuseSelectionError(f"Instance '{instance_id}' not found in {shown_path}.")
             selected_id = instance_id
             if approval_validator is not None:
                 approval_error = approval_validator(existing)
@@ -1946,7 +1990,7 @@ def _claim_reuse_record(
                     del usable[candidate_id]
         if len(usable) != 1:
             raise _ReuseSelectionError(
-                f"--reuse requires exactly 1 tracked instance in {state_file} "
+                f"--reuse requires exactly 1 tracked instance in {shown_path} "
                 f"(found {len(usable)}). Pass --instance-id <pod_id> explicitly.",
                 excluded=excluded,
                 unusable=unusable,
@@ -2744,7 +2788,8 @@ def cmd_exec(
 
     # Reuse mode: inject env vars from an existing tracked instance without terminating on exit
     if args.reuse or args.instance_id:
-        state_file = Path(args.state_file)
+        state_display = Path(args.state_file)
+        state_file = _absolute_state_path(state_display)
         try:
             approvals_by_provider: dict[str, _PythonApproval] = {}
             approval_validator, reuse_selected_validator = _reuse_python_validators(
@@ -2755,6 +2800,7 @@ def cmd_exec(
                 state_file,
                 instance_id=args.instance_id,
                 command="exec",
+                display_path=state_display,
                 approval_validator=approval_validator,
                 python_selected_validator=reuse_selected_validator,
                 connection_validator=_command_record_connection_error,
@@ -3036,7 +3082,7 @@ def cmd_exec(
     if vllm_overrides:
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
-    state_file = Path(args.state_file)
+    state_file = _absolute_state_path(Path(args.state_file))
     managed_lifecycle = not _provider_is_unmanaged(provider)
     hooks_enabled = managed_lifecycle
     if hooks_enabled:
@@ -3278,7 +3324,8 @@ def cmd_batch(
 
     # 2. Reuse mode: use existing tracked instance without terminating on exit
     if args.reuse or args.instance_id:
-        state_file = Path(args.state_file)
+        state_display = Path(args.state_file)
+        state_file = _absolute_state_path(state_display)
         from commandinfer.providers.registry import UnknownProviderError
 
         def _validate_batch_reuse(record: Mapping[str, Any]) -> str | None:
@@ -3320,6 +3367,7 @@ def cmd_batch(
                 state_file,
                 instance_id=args.instance_id,
                 command="batch",
+                display_path=state_display,
                 approval_validator=approval_validator,
                 python_selected_validator=reuse_selected_validator,
                 validate=_validate_batch_reuse,
@@ -3666,7 +3714,7 @@ def cmd_batch(
     if vllm_overrides:
         managed_kwargs["vllm_overrides"] = vllm_overrides
 
-    state_file = Path(args.state_file)
+    state_file = _absolute_state_path(Path(args.state_file))
     managed_lifecycle = not _provider_is_unmanaged(provider)
     hooks_enabled = managed_lifecycle
     if hooks_enabled:
@@ -4093,7 +4141,7 @@ def cmd_up(
     is_python = handle.is_python
     is_command = handle.is_command
     is_user_defined = handle.is_user_defined
-    state_file = Path(args.state_file)
+    state_file = _absolute_state_path(Path(args.state_file))
     if is_user_defined:
         state_reason = _state_writable_reason(state_file)
         if state_reason is not None:
@@ -4428,7 +4476,7 @@ def cmd_status(
     from commandinfer.providers.base import ProviderConfigError, ProviderError
     from commandinfer.providers.registry import UnknownProviderError
 
-    state_file = Path(args.state_file)
+    state_file = _absolute_state_path(Path(args.state_file))
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
@@ -4552,7 +4600,7 @@ def cmd_down(
     from commandinfer.providers.base import ProviderConfigError, ProviderError
     from commandinfer.providers.registry import UnknownProviderError
 
-    state_file = Path(args.state_file)
+    state_file = _absolute_state_path(Path(args.state_file))
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""

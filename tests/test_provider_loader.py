@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import textwrap
@@ -7452,3 +7453,332 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
     assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
     assert cli.load_state(state) == {}
     assert list(tmp_path.glob(".state.json.*.tmp")) == []
+
+
+# ---------------------------------------------------------------------------
+# Review 8: only a temporary file this process created is removed, and the state file
+# and its temporary files keep one absolute path when the working directory changes.
+# ---------------------------------------------------------------------------
+
+
+def _fixed_token_names(monkeypatch: pytest.MonkeyPatch, names: list[str]) -> list[str]:
+    """Make the temporary-name generator return ``names`` in order (then the last one)."""
+    import secrets as secrets_module
+
+    used: list[str] = []
+
+    def _token_hex(nbytes: int | None = None) -> str:
+        name = names[min(len(used), len(names) - 1)]
+        used.append(name)
+        return name
+
+    monkeypatch.setattr(secrets_module, "token_hex", _token_hex)
+    return used
+
+
+def _run_temp_file_user(kind: str, state: Path) -> Any:
+    if kind == "tmp":
+        return cli.save_state(state, {"a": {"instance_id": "a", "provider": "runpod"}})
+    return cli._state_writable_reason(state)
+
+
+@pytest.mark.parametrize("kind", ["tmp", "probe"])
+def test_exclusive_temp_file_open_failure_preserves_existing_candidate(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = tmp_path / "state.json"
+    existing = tmp_path / f".state.json.aaaaaaaa.{kind}"
+    existing.write_text("someone else's file\n", encoding="utf-8")
+    _fixed_token_names(monkeypatch, ["aaaaaaaa"])
+    original_open = os.open
+
+    def _open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path).name == existing.name:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _open)
+    if kind == "tmp":
+        with pytest.raises(OSError) as excinfo:
+            _run_temp_file_user(kind, state)
+        assert excinfo.value.errno == errno.EMFILE
+    else:
+        assert _run_temp_file_user(kind, state) == "Too many open files"
+    assert existing.read_text(encoding="utf-8") == "someone else's file\n"
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("kind", ["tmp", "probe"])
+def test_exclusive_temp_file_interrupt_on_collision_preserves_existing_candidate(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = tmp_path / "state.json"
+    existing = tmp_path / f".state.json.aaaaaaaa.{kind}"
+    existing.write_text("someone else's file\n", encoding="utf-8")
+    _fixed_token_names(monkeypatch, ["aaaaaaaa", "bbbbbbbb"])
+    target = cli._exclusive_temp_file.__wrapped__.__code__
+    fired = {"collided": False, "done": False}
+
+    def _local_trace(frame: Any, event: str, arg: Any) -> Any:
+        # Interrupt once, at the first line that runs while the collision is handled.
+        if event == "exception" and issubclass(arg[0], FileExistsError):
+            fired["collided"] = True
+        elif event == "line" and fired["collided"] and not fired["done"]:
+            fired["done"] = True
+            raise KeyboardInterrupt
+        return _local_trace
+
+    def _global_trace(frame: Any, event: str, arg: Any) -> Any:
+        if frame.f_code is target:
+            return _local_trace
+        return None
+
+    previous = sys.gettrace()
+    sys.settrace(_global_trace)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _run_temp_file_user(kind, state)
+    finally:
+        sys.settrace(previous)
+    assert fired["done"]
+    assert existing.read_text(encoding="utf-8") == "someone else's file\n"
+    assert sorted(path.name for path in tmp_path.glob(".state.json.*")) == [existing.name]
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("kind", ["tmp", "probe"])
+def test_exclusive_temp_file_collision_then_other_name_succeeds(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = tmp_path / "state.json"
+    existing = tmp_path / f".state.json.aaaaaaaa.{kind}"
+    existing.write_text("someone else's file\n", encoding="utf-8")
+    used = _fixed_token_names(monkeypatch, ["aaaaaaaa", "bbbbbbbb"])
+    result = _run_temp_file_user(kind, state)
+    assert used == ["aaaaaaaa", "bbbbbbbb"]
+    assert existing.read_text(encoding="utf-8") == "someone else's file\n"
+    assert not (tmp_path / f".state.json.bbbbbbbb.{kind}").exists()
+    if kind == "tmp":
+        assert result is None
+        assert cli.load_state(state) == {"a": {"instance_id": "a", "provider": "runpod"}}
+        assert stat.S_IMODE(state.stat().st_mode) == 0o600
+    else:
+        assert result is None
+        assert not state.exists()
+
+
+@pytest.mark.parametrize("kind", ["tmp", "probe"])
+def test_exclusive_temp_file_all_names_collide_preserves_existing(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = tmp_path / "state.json"
+    existing = tmp_path / f".state.json.aaaaaaaa.{kind}"
+    existing.write_text("someone else's file\n", encoding="utf-8")
+    used = _fixed_token_names(monkeypatch, ["aaaaaaaa"])
+    if kind == "tmp":
+        with pytest.raises(FileExistsError):
+            _run_temp_file_user(kind, state)
+    else:
+        assert _run_temp_file_user(kind, state) is not None
+    assert len(used) == cli._TEMP_NAME_ATTEMPTS
+    assert existing.read_text(encoding="utf-8") == "someone else's file\n"
+    assert not state.exists()
+
+
+def test_prepared_state_cleanup_uses_original_directory_after_chdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        relative_state = Path("state.json")
+        cli.save_state(relative_state, {"a": {"instance_id": "a", "provider": "runpod"}})
+        original_text = (dir_a / "state.json").read_text(encoding="utf-8")
+
+        def _move_then_interrupt(tmp_file: Path, state_file: Path) -> None:
+            # Prepared but not yet published: the working directory changes, then an
+            # interrupt arrives.
+            os.chdir(dir_b)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(cli, "_replace_state_file_unlocked", _move_then_interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            cli.save_state(
+                relative_state,
+                {
+                    "a": {"instance_id": "a", "provider": "runpod"},
+                    "b": {"instance_id": "b", "provider": "runpod", "api_key": "ci-key"},
+                },
+            )
+    finally:
+        os.chdir(original_cwd)
+    assert (dir_a / "state.json").read_text(encoding="utf-8") == original_text
+    assert list(dir_a.glob(".state.json.*.tmp")) == []
+    assert list(dir_b.iterdir()) == []
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_timer_cleanup_keeps_original_state_directory(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    marker = tmp_path / "child.txt"
+    sync = _install_provider_sync(monkeypatch)
+    sync.fail_termination = RuntimeError("private-term")
+    _install_fake_timer(monkeypatch, fire_intervals={1.0}, sync=sync)
+    in_commit = _track_ready_commit(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        terminate_body=f"""
+import os
+os.chdir({str(dir_b)!r})
+"""
+        + _sync_terminate_body(),
+    )
+    main_thread = threading.current_thread()
+    synced = {"done": False}
+    original_fsync = os.fsync
+
+    def _blocked_fsync(fd: int) -> None:
+        if threading.current_thread() is main_thread and in_commit["active"] and not synced["done"]:
+            # The ready record's temporary file is being synced: let the timer's stop
+            # (which changes the working directory, then fails) finish first.
+            synced["done"] = True
+            sync.wait_entered.set()
+            assert sync.timer_finished.wait(_WATCHDOG_SECONDS)
+        original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _blocked_fsync)
+    key = f"{provider.resolve()}:PyProvider"
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            _python_command_args(
+                command, Path("state.json"), key, tmp_path, marker, "--max-runtime", "1"
+            )
+        )
+        if not sync.wait_entered.is_set():
+            sync.wait_entered.set()
+        sync.join_timers()
+    finally:
+        os.chdir(original_cwd)
+    assert synced["done"]
+    assert not sync.worker_errors
+    assert rc == 1
+    assert not marker.exists()
+    assert sync.termination_ids == ["py-1"]
+    saved = cli.load_state(dir_a / "state.json")["py-1"]
+    assert saved["endpoint_url"] == ""
+    assert saved["api_key"] is None
+    assert list(dir_a.glob(".state.json.*.tmp")) == []
+    assert list(dir_b.iterdir()) == []
+
+
+@pytest.mark.parametrize("command", ["up", "exec"])
+def test_python_provider_chdir_keeps_state_in_original_directory(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    marker = tmp_path / "child.txt"
+    term_log = tmp_path / "term.log"
+    _install_fake_timer(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        wait_body=f"""
+import os
+os.chdir({str(dir_b)!r})
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        # The provisional record is written before the provider changes the working
+        # directory; the ready record and the removal after the stop come after it.
+        rc = cli.main(_python_command_args(command, Path("state.json"), key, tmp_path, marker))
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    assert list(dir_b.iterdir()) == []
+    assert list(dir_a.glob(".state.json.*.tmp")) == []
+    if command == "up":
+        saved = cli.load_state(dir_a / "state.json")["py-1"]
+        assert saved["endpoint_url"] == "https://fake.invalid/v1"
+        assert not term_log.exists()
+    else:
+        assert marker.exists()
+        assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+        assert cli.load_state(dir_a / "state.json") == {}
+
+
+@pytest.mark.parametrize("kind", ["tmp", "probe"])
+def test_exclusive_temp_file_interrupt_after_create_removes_own_file(
+    kind: str,
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state.json"
+    target = cli._exclusive_temp_file.__wrapped__.__code__
+    fired = {"done": False}
+
+    def _local_trace(frame: Any, event: str, arg: Any) -> Any:
+        # Interrupt at the first line after os.open returned the new file's descriptor,
+        # before its path is recorded as owned: the held descriptor proves the creation.
+        temp = frame.f_locals.get("temp")
+        if (
+            event == "line"
+            and not fired["done"]
+            and temp is not None
+            and temp.fd is not None
+            and temp.path is None
+        ):
+            fired["done"] = True
+            raise KeyboardInterrupt
+        return _local_trace
+
+    def _global_trace(frame: Any, event: str, arg: Any) -> Any:
+        if frame.f_code is target:
+            return _local_trace
+        return None
+
+    previous = sys.gettrace()
+    sys.settrace(_global_trace)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _run_temp_file_user(kind, state)
+    finally:
+        sys.settrace(previous)
+    assert fired["done"]
+    assert list(tmp_path.glob(".state.json.*")) == []
+    assert not state.exists()
