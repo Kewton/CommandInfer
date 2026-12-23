@@ -7951,3 +7951,117 @@ def test_exec_reuse_relative_state_follows_renamed_working_directory(
     assert "in_use_by" not in record
     assert "in_use_pid" not in record
     assert not dir_a.exists()
+
+
+# ---------------------------------------------------------------------------
+# Review 10: shared state operations use the path as given (as on main), so a lock that
+# was opened before a rename and the file read after it stay in the same directory.
+# ---------------------------------------------------------------------------
+
+
+def _rename_on_first_exclusive_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    renames: list[tuple[Path, Path]],
+) -> dict[str, int]:
+    """Run ``renames`` once, right before the first exclusive flock (the lock file is open)."""
+    import fcntl
+
+    original_flock = fcntl.flock
+    calls = {"exclusive": 0}
+
+    def _flock(fd: Any, operation: int) -> Any:
+        if operation & fcntl.LOCK_EX:
+            calls["exclusive"] += 1
+            if calls["exclusive"] == 1:
+                for source, target in renames:
+                    os.rename(source, target)
+        return original_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", _flock)
+    return calls
+
+
+def test_down_all_rename_while_waiting_for_state_lock_never_stops_other_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_c = tmp_path / "c"
+    dir_a.mkdir()
+    dir_c.mkdir()
+    cli.save_state(dir_a / "state.json", {"pod-A": _runpod_record("pod-A")})
+    cli.save_state(dir_c / "state.json", {"pod-C": _runpod_record("pod-C", api_key="c-key")})
+    c_before = (dir_c / "state.json").read_bytes()
+    calls = _rename_on_first_exclusive_lock(monkeypatch, [(dir_a, dir_b), (dir_c, dir_a)])
+    fake = _RenamingRunPod(lambda: None)
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            ["--state-file", "state.json", "down", "--all"],
+            provider_factory=lambda **_: fake,
+        )
+    finally:
+        os.chdir(original_cwd)
+    assert calls["exclusive"] >= 1
+    assert "pod-C" not in fake.terminated_ids
+    assert (dir_a / "state.json").read_bytes() == c_before
+    assert fake.terminated_ids == ["pod-A"]
+    assert rc == 0
+    assert cli.load_state(dir_b / "state.json") == {}
+
+
+def test_exec_reuse_rename_while_waiting_for_lock_never_claims_other_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_c = tmp_path / "c"
+    dir_a.mkdir()
+    dir_c.mkdir()
+    cli.save_state(dir_a / "state.json", {"pod-A": _runpod_record("pod-A", api_key="a-key")})
+    cli.save_state(dir_c / "state.json", {"pod-C": _runpod_record("pod-C", api_key="c-key")})
+    b_before = (dir_a / "state.json").read_bytes()
+    c_before = (dir_c / "state.json").read_bytes()
+    seen: dict[str, Any] = {}
+
+    def _child(cmd_argv: Any, child_env: Any) -> int:
+        seen["env"] = dict(child_env)
+        seen["claimed"] = cli.load_state(dir_b / "state.json")["pod-A"].get("in_use_by")
+        return 0
+
+    monkeypatch.setattr(cli, "_run_child_process", _child)
+    # After the rename the claim's nested state read can conflict only with the lock this
+    # process already holds (as on main); fail that attempt at once instead of after the
+    # 30-second limit. No other process takes the lock, so the result does not depend on
+    # timing.
+    monkeypatch.setattr(cli, "STATE_LOCK_TIMEOUT_SECONDS", 0.0)
+    calls = _rename_on_first_exclusive_lock(monkeypatch, [(dir_a, dir_b), (dir_c, dir_a)])
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            ["--state-file", "state.json", "exec", "--reuse", "--", "true"],
+            provider_factory=lambda **_: _RenamingRunPod(lambda: None),
+        )
+    finally:
+        os.chdir(original_cwd)
+    assert calls["exclusive"] >= 1
+    # The other project's record is never claimed and its endpoint and key never reach
+    # a child: either the original project is used or the command fails safely.
+    assert (dir_a / "state.json").read_bytes() == c_before
+    if "env" in seen:
+        values = list(seen["env"].values())
+        assert "c-key" not in values
+        assert not any("pod-C" in str(value) for value in values)
+        assert "a-key" in values
+        assert seen["claimed"] == "exec"
+        assert rc == 0
+        record = cli.load_state(dir_b / "state.json")["pod-A"]
+        assert "in_use_by" not in record
+        assert "in_use_pid" not in record
+    else:
+        assert rc == 2
+        assert (dir_b / "state.json").read_bytes() == b_before

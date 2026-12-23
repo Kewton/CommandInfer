@@ -159,8 +159,10 @@ def _extract_vllm_overrides(args: argparse.Namespace) -> dict[str, int]:
 
 
 def _absolute_state_path(path: Path) -> Path:
-    """``path`` made absolute once, so a later change of the working directory (by a
-    Python provider or another thread) cannot redirect the lock, read, write or cleanup.
+    """``path`` made absolute once, before a Python provider's code runs, so a change of
+    the working directory by that code cannot redirect later state operations. Shared
+    state operations take the path as given, as on main; temporary files fix their
+    parent folder (as mkstemp's absolute path did).
 
     ``absolute()``, not ``resolve()``: symbolic links are kept as they are. When the
     working directory itself is gone the path is returned unchanged, as before.
@@ -181,7 +183,6 @@ def _state_lock(
     """Acquire an exclusive advisory lock for ``state_file`` (reentrant per thread)."""
     import fcntl
 
-    state_file = _absolute_state_path(state_file)
     if timeout is None:
         timeout = STATE_LOCK_TIMEOUT_SECONDS
     key = os.path.abspath(str(state_file))
@@ -277,7 +278,6 @@ def _read_state_file_unlocked(state_file: Path) -> dict[str, dict[str, Any]]:
 
 
 def _write_state_file_unlocked(state_file: Path, state: dict[str, dict[str, Any]]) -> None:
-    state_file = _absolute_state_path(state_file)
     if not state:
         try:
             state_file.unlink()
@@ -369,7 +369,6 @@ def _prepared_state_file_unlocked(
     interrupt. Only the write's ``OSError`` becomes ``StateFileError``; exceptions
     raised by the caller inside the block pass through unchanged.
     """
-    state_file = _absolute_state_path(state_file)
     parent = state_file.parent
     parent.mkdir(parents=True, exist_ok=True)
     with _exclusive_temp_file(parent, f".{state_file.name}.", ".tmp") as prepared:
@@ -411,7 +410,6 @@ def load_state(
     allow_unlocked_read: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Load tracked instances from the local JSON state file."""
-    state_file = _absolute_state_path(state_file)
     if not state_file.exists() and not state_file.parent.exists():
         return {}
     try:
@@ -432,7 +430,6 @@ def _state_error_message(exc: BaseException) -> str:
 
 def save_state(state_file: Path, state: dict[str, dict[str, Any]]) -> None:
     """Persist tracked instances atomically under an exclusive lock (0600 permissions)."""
-    state_file = _absolute_state_path(state_file)
     with _state_lock(state_file, create_parent=True):
         _write_state_file_unlocked(state_file, state)
 
@@ -442,7 +439,6 @@ def update_state(
     mutator: Callable[[dict[str, dict[str, Any]]], Any],
 ) -> Any:
     """Read-modify-write the state file under one lock, preserving other records."""
-    state_file = _absolute_state_path(state_file)
     with _state_lock(state_file, create_parent=True):
         state = load_state(state_file)
         result = mutator(state)
@@ -451,7 +447,6 @@ def update_state(
 
 
 def _state_writable_reason(state_file: Path) -> str | None:
-    state_file = _absolute_state_path(state_file)
     try:
         with _state_lock(state_file, create_parent=True):
             _read_state_file_unlocked(state_file)
@@ -1905,9 +1900,6 @@ def _claim_reuse_record(
     validate: Callable[[Mapping[str, Any]], str | None] | None = None,
     connection_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
 ) -> _ReuseClaim:
-    # Messages show the path as given; the file operations use one absolute path.
-    shown_path = state_file
-    state_file = _absolute_state_path(state_file)
     excluded: list[str] = []
     unusable: dict[str, str] = {}
     with _state_lock(state_file, create_parent=True):
@@ -1916,7 +1908,7 @@ def _claim_reuse_record(
         if instance_id:
             existing = state.get(instance_id)
             if existing is None:
-                raise _ReuseSelectionError(f"Instance '{instance_id}' not found in {shown_path}.")
+                raise _ReuseSelectionError(f"Instance '{instance_id}' not found in {state_file}.")
             selected_id = instance_id
             if approval_validator is not None:
                 approval_error = approval_validator(existing)
@@ -1989,7 +1981,7 @@ def _claim_reuse_record(
                     del usable[candidate_id]
         if len(usable) != 1:
             raise _ReuseSelectionError(
-                f"--reuse requires exactly 1 tracked instance in {shown_path} "
+                f"--reuse requires exactly 1 tracked instance in {state_file} "
                 f"(found {len(usable)}). Pass --instance-id <pod_id> explicitly.",
                 excluded=excluded,
                 unusable=unusable,
