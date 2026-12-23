@@ -2779,8 +2779,9 @@ def cmd_exec(
 
     # Reuse mode: inject env vars from an existing tracked instance without terminating on exit
     if args.reuse or args.instance_id:
-        # As given (a relative path follows a renamed working directory, as before);
-        # each state operation fixes it to an absolute path for its own duration.
+        # As given (a relative path follows a renamed working directory, as before).
+        # Shared state operations take the path as given, as in a3b2e39; it is fixed
+        # to an absolute path only below, before a Python record's module is loaded.
         state_file = Path(args.state_file)
         try:
             approvals_by_provider: dict[str, _PythonApproval] = {}
@@ -3322,8 +3323,9 @@ def cmd_batch(
 
     # 2. Reuse mode: use existing tracked instance without terminating on exit
     if args.reuse or args.instance_id:
-        # As given (a relative path follows a renamed working directory, as before);
-        # each state operation fixes it to an absolute path for its own duration.
+        # As given (a relative path follows a renamed working directory, as before).
+        # Shared state operations take the path as given, as in a3b2e39; it is fixed
+        # to an absolute path only below, before a Python record's module is loaded.
         state_file = Path(args.state_file)
         from commandinfer.providers.registry import UnknownProviderError
 
