@@ -15,19 +15,20 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import argparse
+import errno
 import importlib
 import inspect
 import json
 import math
 import os
+import secrets
 import shlex
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -271,53 +272,100 @@ def _write_state_file_unlocked(state_file: Path, state: dict[str, dict[str, Any]
             reason = exc.strerror or type(exc).__name__
             raise StateFileError(f"Cannot remove empty state file: {reason}") from None
         return
-    tmp_path = _prepare_state_file_unlocked(state_file, state)
-    _replace_state_file_unlocked(tmp_path, state_file)
+    with _prepared_state_file_unlocked(state_file, state) as prepared:
+        _replace_state_file_unlocked(prepared.path, state_file)
+        prepared.published = True
 
 
-def _prepare_state_file_unlocked(state_file: Path, state: dict[str, dict[str, Any]]) -> Path:
-    """Write ``state`` to a new 0600 temporary file next to ``state_file`` (synced, closed).
+_TEMP_FILE_FLAGS = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_TEMP_NAME_ATTEMPTS = 100
 
-    The caller publishes it with ``_replace_state_file_unlocked`` or removes it.
+
+@dataclass
+class _TempFile:
+    """A temporary file next to the state file; removed on exit unless published."""
+
+    path: Path | None = None
+    fd: int | None = None
+    published: bool = False
+
+
+@contextmanager
+def _exclusive_temp_file(parent: Path, prefix: str, suffix: str) -> Iterator[_TempFile]:
+    """Create a new 0600 file in ``parent`` and guarantee its cleanup.
+
+    The path is known before the file is created, so an interrupt at any point after
+    creation still reaches the cleanup: an open descriptor is closed and the file is
+    removed unless the caller marked it ``published`` (moved into place).
+    """
+    temp = _TempFile()
+    try:
+        for _ in range(_TEMP_NAME_ATTEMPTS):
+            temp.path = parent / f"{prefix}{secrets.token_hex(4)}{suffix}"
+            try:
+                temp.fd = os.open(temp.path, _TEMP_FILE_FLAGS, 0o600)
+            except FileExistsError:
+                temp.path = None
+                continue
+            break
+        else:
+            raise FileExistsError(errno.EEXIST, "No usable temporary file name found")
+        yield temp
+    finally:
+        if temp.fd is not None:
+            try:
+                os.close(temp.fd)
+            except OSError:
+                pass
+            temp.fd = None
+        if temp.path is not None and not temp.published:
+            _discard_state_temp_file(temp.path)
+
+
+@contextmanager
+def _prepared_state_file_unlocked(
+    state_file: Path,
+    state: dict[str, dict[str, Any]],
+) -> Iterator[_TempFile]:
+    """Write ``state`` to a synced, closed 0600 temporary file next to ``state_file``.
+
+    The caller publishes it inside the ``with`` block (``_replace_state_file_unlocked``,
+    then ``published = True``); otherwise it is removed on exit, including on an
+    interrupt. Only the write's ``OSError`` becomes ``StateFileError``; exceptions
+    raised by the caller inside the block pass through unchanged.
     """
     parent = state_file.parent
     parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{state_file.name}.", suffix=".tmp", dir=str(parent))
-    tmp_path = Path(tmp_name)
-    fd_owned = True
-    try:
-        os.fchmod(fd, 0o600)
-        handle = os.fdopen(fd, "w", encoding="utf-8")
-        fd_owned = False
-        with handle:
-            json.dump(state, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-    except BaseException as exc:
-        if fd_owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        _discard_state_temp_file(tmp_path)
-        if isinstance(exc, OSError):
+    with _exclusive_temp_file(parent, f".{state_file.name}.", ".tmp") as prepared:
+        try:
+            assert prepared.fd is not None
+            os.fchmod(prepared.fd, 0o600)
+            handle = os.fdopen(prepared.fd, "w", encoding="utf-8")
+            prepared.fd = None
+            with handle:
+                json.dump(state, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
             reason = exc.strerror or type(exc).__name__
             raise StateFileError(f"Cannot write state file: {reason}") from None
-        raise
-    return tmp_path
+        yield prepared
 
 
 def _replace_state_file_unlocked(tmp_path: Path, state_file: Path) -> None:
-    """Publish a prepared temporary file as ``state_file``; remove it if that fails."""
+    """Publish a prepared temporary file as ``state_file``. Cleanup is the caller's."""
     try:
         os.replace(tmp_path, state_file)
-    except BaseException as exc:
-        _discard_state_temp_file(tmp_path)
-        if isinstance(exc, OSError):
-            reason = exc.strerror or type(exc).__name__
-            raise StateFileError(f"Cannot write state file: {reason}") from None
-        raise
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise StateFileError(f"Cannot write state file: {reason}") from None
 
 
 def _discard_state_temp_file(tmp_path: Path) -> None:
@@ -374,14 +422,10 @@ def _state_writable_reason(state_file: Path) -> str | None:
         with _state_lock(state_file, create_parent=True):
             _read_state_file_unlocked(state_file)
             parent = state_file.parent
-            fd, probe_name = tempfile.mkstemp(
-                prefix=f".{state_file.name}.", suffix=".probe", dir=str(parent)
-            )
-            os.close(fd)
-            try:
-                Path(probe_name).unlink()
-            except OSError:
-                pass
+            with _exclusive_temp_file(parent, f".{state_file.name}.", ".probe") as probe:
+                assert probe.fd is not None
+                fd, probe.fd = probe.fd, None
+                os.close(fd)
     except Exception as exc:
         if isinstance(exc, OSError):
             reason = exc.strerror or type(exc).__name__
@@ -1099,31 +1143,28 @@ def _python_commit_owned_record(
                 "another command; refusing to update it."
             )
         state[instance_id] = record
-        tmp_path = _prepare_state_file_unlocked(state_file, state)
-        replaced = False
+        # The temporary file is written and synced here, outside the stop lock. Its
+        # cleanup (when it was not published) runs when this block exits, also outside
+        # the stop lock, and covers an interrupt anywhere after it was created.
+        with _prepared_state_file_unlocked(state_file, state) as prepared:
 
-        def _publish() -> None:
-            nonlocal replaced
-            _replace_state_file_unlocked(tmp_path, state_file)
-            replaced = True
-            commit_owner(record)
+            def _publish() -> None:
+                # Under the stop lock: only os.replace and the ownership update.
+                _replace_state_file_unlocked(prepared.path, state_file)
+                prepared.published = True
+                commit_owner(record)
 
-        try:
-            if publish_unless_stopped is not None:
-                return publish_unless_stopped(_publish)
-            if stop_started():
-                return False
-            _publish()
-            return True
-        except BaseException:
-            # Still under the state lock: make the ownership value match the file.
-            _python_reconcile_committed_owner(state_file, instance_id, record, commit_owner)
-            raise
-        finally:
-            if not replaced:
-                # Not published (a stop started, or the publish failed): remove the
-                # temporary file. After a successful replace it no longer exists.
-                _discard_state_temp_file(tmp_path)
+            try:
+                if publish_unless_stopped is not None:
+                    return publish_unless_stopped(_publish)
+                if stop_started():
+                    return False
+                _publish()
+                return True
+            except BaseException:
+                # Still under the state lock: make the ownership value match the file.
+                _python_reconcile_committed_owner(state_file, instance_id, record, commit_owner)
+                raise
 
 
 def _python_reconcile_committed_owner(

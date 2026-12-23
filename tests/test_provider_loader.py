@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -7293,3 +7294,161 @@ return "https://fake.invalid/v1"
     assert rc == 0
     assert len(bench_calls) == 1
     assert bench_calls[0]["hourly_rate_usd"] is None
+
+
+# ---------------------------------------------------------------------------
+# Review 7: the cleanup of an unpublished temporary state file runs outside the stop lock
+# and is guaranteed from the moment the file exists, including on an interrupt.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_timer_can_terminate_during_failed_publish_cleanup(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    sync = _install_provider_sync(monkeypatch)
+    sync.fail_termination = RuntimeError("private-term")
+    _install_fake_timer(monkeypatch, fire_intervals={1.0}, sync=sync)
+    controllers = _capture_stop_controllers(monkeypatch)
+    in_commit = _track_ready_commit(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        terminate_body=_sync_terminate_body(),
+    )
+    main_thread = threading.current_thread()
+    state_flags: dict[str, Any] = {"replace_failed": False, "probed": False, "acquired": None}
+    original_replace = os.replace
+    original_discard = cli._discard_state_temp_file
+
+    def _failing_replace(src: Any, dst: Any) -> None:
+        if (
+            threading.current_thread() is main_thread
+            and in_commit["active"]
+            and not state_flags["replace_failed"]
+        ):
+            state_flags["replace_failed"] = True
+            raise OSError(errno.EIO, "simulated publish failure")
+        original_replace(src, dst)
+
+    def _probed_discard(path: Path) -> None:
+        if (
+            threading.current_thread() is main_thread
+            and in_commit["active"]
+            and not state_flags["probed"]
+            and Path(path).name.startswith(".state.json.")
+            and Path(path).name.endswith(".tmp")
+        ):
+            # The first cleanup of the unpublished ready file: the stop lock must be free.
+            state_flags["probed"] = True
+            assert len(controllers) == 1
+            state_flags["acquired"] = _try_stop_lock_from_other_thread(controllers[0])
+            if state_flags["acquired"]:
+                # Let the timer start its stop and wait until it has failed (a failed
+                # stop runs no removal hook, so it needs no lock this thread holds).
+                sync.wait_entered.set()
+                assert sync.timer_finished.wait(_WATCHDOG_SECONDS)
+        original_discard(path)
+
+    monkeypatch.setattr(os, "replace", _failing_replace)
+    monkeypatch.setattr(cli, "_discard_state_temp_file", _probed_discard)
+    key = f"{provider.resolve()}:PyProvider"
+    rc = cli.main(_python_command_args(command, state, key, tmp_path, marker, "--max-runtime", "1"))
+    if not sync.wait_entered.is_set():
+        sync.wait_entered.set()
+    sync.join_timers()
+    assert state_flags["replace_failed"]
+    assert state_flags["probed"]
+    assert state_flags["acquired"] is True
+    assert not sync.worker_errors
+    assert rc == 1
+    assert not marker.exists()
+    assert sync.termination_ids == ["py-1"]
+    saved = cli.load_state(state)["py-1"]
+    assert saved["endpoint_url"] == ""
+    assert saved["openai_base_url"] == ""
+    assert saved["api_key"] is None
+    assert list(tmp_path.glob(".state.json.*.tmp")) == []
+    err = capsys.readouterr().err
+    assert "termination of instance py-1 could not be confirmed" in err
+    assert "private-term" not in err
+
+
+def test_save_state_interrupt_before_replace_removes_prepared_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = tmp_path / "state.json"
+    cli.save_state(state, {"a": {"instance_id": "a", "provider": "runpod"}})
+    original_text = state.read_text(encoding="utf-8")
+
+    def _interrupt(tmp_file: Path, state_file: Path) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_replace_state_file_unlocked", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        cli.save_state(
+            state,
+            {
+                "a": {"instance_id": "a", "provider": "runpod"},
+                "b": {"instance_id": "b", "provider": "runpod", "api_key": "ci-key"},
+            },
+        )
+    assert state.read_text(encoding="utf-8") == original_text
+    assert list(tmp_path.glob(".state.json.*.tmp")) == []
+
+
+@pytest.mark.parametrize("command", ["up", "exec"])
+def test_python_interrupt_after_temp_prepare_before_publish_cleans_temp(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+    target = cli._python_commit_owned_record.__code__
+    fired = {"done": False}
+
+    def _local_trace(frame: Any, event: str, arg: Any) -> Any:
+        # The first line of the ready commit that runs once the prepared temporary file
+        # exists, i.e. right after it was handed back and before it is published.
+        if event == "line" and not fired["done"] and list(tmp_path.glob(".state.json.*.tmp")):
+            fired["done"] = True
+            raise KeyboardInterrupt
+        return _local_trace
+
+    def _global_trace(frame: Any, event: str, arg: Any) -> Any:
+        if frame.f_code is target:
+            return _local_trace
+        return None
+
+    key = f"{provider.resolve()}:PyProvider"
+    previous = sys.gettrace()
+    sys.settrace(_global_trace)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            cli.main(_python_command_args(command, state, key, tmp_path, marker))
+    finally:
+        sys.settrace(previous)
+    assert fired["done"]
+    assert not marker.exists()
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+    assert list(tmp_path.glob(".state.json.*.tmp")) == []
