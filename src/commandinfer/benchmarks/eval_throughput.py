@@ -40,6 +40,8 @@ from commandinfer.providers.base import (
     ComputeProvider,
     ProviderConfigError,
     ProviderError,
+    PythonInstanceBinding,
+    PythonInvalidInstanceIdError,
     PythonProviderStopError,
     PythonProviderValidationError,
     has_custom_hourly_rate,
@@ -582,6 +584,17 @@ def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
     return ordered
 
 
+def _python_hourly_cost_value(instance: Any) -> float | None:
+    """Hourly rate after readiness, read from the instance's actual attributes."""
+    metadata = instance.metadata
+    if isinstance(metadata, Mapping) and metadata.get("hourly_rate_known") is False:
+        return None
+    hourly = instance.hourly_cost_usd
+    if isinstance(hourly, bool) or not isinstance(hourly, (int, float)):
+        return None
+    return float(hourly)
+
+
 def _python_validate_ready(
     provider: Any,
     instance: Any,
@@ -592,6 +605,7 @@ def _python_validate_ready(
         "secret_env_names": names,
         "endpoint_url": instance.endpoint_url,
         "openai_base_url": instance.openai_base_url,
+        "hourly_cost_usd": _python_hourly_cost_value(instance),
     }
     try:
         validate_inference_key_value(snapshot["api_key"])
@@ -628,6 +642,19 @@ def _python_creation_error(exc: BaseException) -> int:
 
 
 def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
+    if isinstance(exc, PythonInvalidInstanceIdError):
+        print(
+            "[bench] ERROR: Python provider returned an invalid instance_id from provision(); "
+            "the instance cannot be identified, so nothing was terminated.",
+            file=sys.stderr,
+        )
+        if trace.get("managed"):
+            print(
+                "[bench] ERROR: termination could not be confirmed. Check your cloud provider "
+                "manually for an instance this provider may have created and delete it there.",
+                file=sys.stderr,
+            )
+        return 1
     instance_id = trace.get("instance_id")
     if instance_id and trace.get("managed") and not trace.get("confirmed"):
         if isinstance(exc, (PythonProviderValidationError, PythonProviderStopError)):
@@ -1094,15 +1121,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 and getattr(capabilities, "managed_lifecycle", True) is False
             )
 
+            bench_binding = PythonInstanceBinding()
+
             def on_provisioned(instance: Any) -> None:
-                try:
-                    data = object.__getattribute__(instance, "__dict__")
-                except BaseException:
-                    data = {}
-                static_id = data.get("instance_id") if isinstance(data, Mapping) else None
-                python_trace["instance_id"] = (
-                    static_id if isinstance(static_id, str) and static_id else instance.instance_id
-                )
+                # The ID confirmed once at provisioning; never re-read from the instance.
+                python_trace["instance_id"] = bench_binding.instance_id
 
             def on_terminated(instance: Any) -> None:
                 python_trace["confirmed"] = True
@@ -1118,6 +1141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "on_ready": on_ready,
                 "max_runtime_seconds": 1800,
                 "idle_timeout_seconds": None,
+                "binding": bench_binding,
             }
         t_boot = time.monotonic()
         try:
@@ -1147,12 +1171,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else:
                     connection_base_url = instance.openai_base_url
                     connection_api_key = instance.api_key
-                rate_known = (
-                    bool(instance.metadata.get("hourly_rate_known", True))
-                    if isinstance(instance.metadata, Mapping)
-                    else True
-                )
-                provision_hourly_rate = float(instance.hourly_cost_usd) if rate_known else None
+                if is_python_provider:
+                    provision_hourly_rate = checked_ready.get("hourly_cost_usd")
+                else:
+                    rate_known = (
+                        bool(instance.metadata.get("hourly_rate_known", True))
+                        if isinstance(instance.metadata, Mapping)
+                        else True
+                    )
+                    provision_hourly_rate = float(instance.hourly_cost_usd) if rate_known else None
                 command_http_options: dict[str, Any] = {}
                 if is_user_defined:
                     from commandinfer.providers.endpoint import endpoint_allows_local_upstream

@@ -98,12 +98,29 @@ def _display_path(path: Path) -> str:
         return shown
 
 
+def _remove_module_tree_unlocked(root: str) -> None:
+    """Drop a loader-only module and every submodule under it from ``sys.modules``.
+
+    The caller holds ``_LOAD_LOCK``. Only names under the loader's private prefix are passed.
+    """
+    prefix = root + "."
+    for name in tuple(sys.modules):
+        if name == root or name.startswith(prefix):
+            sys.modules.pop(name, None)
+
+
+def _discard_registered_module(module_name: str) -> None:
+    with _LOAD_LOCK:
+        _remove_module_tree_unlocked(module_name)
+        _REGISTERED_MODULE_NAMES.discard(module_name)
+
+
 def reset_loaded_python_providers() -> None:
     """Forget modules loaded during a previous CLI invocation."""
     global _MODULE_COUNTER
     with _LOAD_LOCK:
-        for module_name in list(_REGISTERED_MODULE_NAMES):
-            sys.modules.pop(module_name, None)
+        for module_name in tuple(_REGISTERED_MODULE_NAMES):
+            _remove_module_tree_unlocked(module_name)
         _REGISTERED_MODULE_NAMES.clear()
         _LOADED_MODULES.clear()
         _LOADED_IDENTITIES.clear()
@@ -612,7 +629,9 @@ def _read_provider_source(
     class_name: str,
     expected_identity: tuple[str, int, int, int, int] | None,
 ) -> tuple[bytes, tuple[str, int, int, int, int]]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    # Non-blocking so a path swapped for a FIFO cannot hang the open; the descriptor is
+    # checked to be a regular file before anything is read from it.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
@@ -622,6 +641,11 @@ def _read_provider_source(
         ) from None
     try:
         file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ProviderConfigError(
+                f"Python provider {_display_path(path)}:{class_name}: not a regular file; "
+                "refusing to load."
+            )
         actual_identity = (
             str(path),
             int(file_stat.st_dev),
@@ -704,22 +728,22 @@ def _read_provider_file(
         )
     module = importlib.util.module_from_spec(spec)
     module.__file__ = str(path)
-    sys.modules[module_name] = module
     with _LOAD_LOCK:
+        sys.modules[module_name] = module
         _REGISTERED_MODULE_NAMES.add(module_name)
-    _warn_user_code(path, class_name)
+    try:
+        _warn_user_code(path, class_name)
+    except BaseException:
+        _discard_registered_module(module_name)
+        raise
     try:
         code = compile(source_bytes, str(path), "exec", dont_inherit=True)
         exec(code, module.__dict__)
     except (KeyboardInterrupt, SystemExit):
-        sys.modules.pop(module_name, None)
-        with _LOAD_LOCK:
-            _REGISTERED_MODULE_NAMES.discard(module_name)
+        _discard_registered_module(module_name)
         raise
     except BaseException as exc:
-        sys.modules.pop(module_name, None)
-        with _LOAD_LOCK:
-            _REGISTERED_MODULE_NAMES.discard(module_name)
+        _discard_registered_module(module_name)
         raise ProviderConfigError(
             f"Python provider {_display_path(path)}:{class_name}: failed to load "
             f"({type(exc).__name__})."
