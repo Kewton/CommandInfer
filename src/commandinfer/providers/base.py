@@ -585,6 +585,18 @@ class PythonStopController:
         if error is not None:
             raise error
 
+    def publish_unless_stopped(self, publish: Callable[[], None]) -> bool:
+        """Run ``publish`` under the stop lock unless a stop already started.
+
+        A timer that fires meanwhile starts its stop only after ``publish`` returns, so it
+        sees what was published. ``publish`` must not wait for a stop to finish.
+        """
+        with self._condition:
+            if self._stop_started:
+                return False
+            publish()
+            return True
+
     def release_for_handoff(self) -> bool:
         with self._condition:
             if self._stop_started:

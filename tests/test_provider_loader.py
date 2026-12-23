@@ -6774,22 +6774,31 @@ return "https://fake.invalid/v1"
     removal_reached = threading.Event()
     original_save = cli.save_state
     original_remove = cli._python_remove_owned_record
+    original_commit = cli._python_commit_owned_record
 
     def _save_then_fire(state_file: Path, data: dict[str, dict[str, Any]]) -> None:
         original_save(state_file, data)
         record = data.get("py-commit-1", {})
         if threading.current_thread() is main_thread and record.get("created_at") == t1:
-            # The ready record is saved and the state lock is still held: let the timer
-            # fire now, and wait only until its stop hook reaches the removal (which then
-            # blocks on the lock). Waiting for the removal itself would deadlock.
+            # The ready record is saved and the state and stop locks are still held: let
+            # the timer fire now. Its stop can only start once the commit has finished,
+            # so nothing waits here (waiting would deadlock).
             sync.wait_entered.set()
+
+    def _commit_then_wait(*args: Any, **kwargs: Any) -> Any:
+        result = original_commit(*args, **kwargs)
+        if threading.current_thread() is main_thread:
+            # No lock is held any more: wait until the timer's stop hook reaches the
+            # removal before the command goes on.
             assert removal_reached.wait(_WATCHDOG_SECONDS)
+        return result
 
     def _observed_remove(*args: Any, **kwargs: Any) -> Any:
         removal_reached.set()
         return original_remove(*args, **kwargs)
 
     monkeypatch.setattr(cli, "save_state", _save_then_fire)
+    monkeypatch.setattr(cli, "_python_commit_owned_record", _commit_then_wait)
     monkeypatch.setattr(cli, "_python_remove_owned_record", _observed_remove)
     key = f"{provider.resolve()}:PyProvider"
     rc = cli.main(_python_command_args("exec", state, key, tmp_path, marker, "--max-runtime", "1"))
@@ -6841,3 +6850,260 @@ def test_python_termination_error_subtypes_keep_confirmed_id_guidance(
     assert "private-wait" not in err
     if command != "bench":
         assert "py-stop-sub" in cli.load_state(state)
+
+
+# ---------------------------------------------------------------------------
+# Review 5: the last stop check before the ready write, negative ready rates, and an
+# interrupt between the ready write and the ownership update.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_timer_stop_failure_during_ready_state_read_keeps_provisional_record(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    sync = _install_provider_sync(monkeypatch)
+    sync.fail_termination = RuntimeError("private-term")
+    _install_fake_timer(monkeypatch, fire_intervals={1.0}, sync=sync)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        terminate_body=_sync_terminate_body(),
+    )
+    main_thread = threading.current_thread()
+    in_commit = {"active": False, "fired": False}
+    original_commit = cli._python_commit_owned_record
+    original_load = cli.load_state
+
+    def _tracked_commit(*args: Any, **kwargs: Any) -> Any:
+        in_commit["active"] = True
+        try:
+            return original_commit(*args, **kwargs)
+        finally:
+            in_commit["active"] = False
+
+    def _load_then_fire(path: Path) -> Any:
+        result = original_load(path)
+        if (
+            threading.current_thread() is main_thread
+            and in_commit["active"]
+            and not in_commit["fired"]
+        ):
+            # The state was read inside the ready commit: let the timer fire and wait for
+            # its stop to fail. A failed stop runs no removal hook, so nothing here waits
+            # for a lock this thread holds.
+            in_commit["fired"] = True
+            sync.wait_entered.set()
+            assert sync.timer_finished.wait(_WATCHDOG_SECONDS)
+        return result
+
+    monkeypatch.setattr(cli, "_python_commit_owned_record", _tracked_commit)
+    monkeypatch.setattr(cli, "load_state", _load_then_fire)
+    key = f"{provider.resolve()}:PyProvider"
+    rc = cli.main(_python_command_args(command, state, key, tmp_path, marker, "--max-runtime", "1"))
+    sync.join_timers()
+    assert not sync.worker_errors
+    assert in_commit["fired"]
+    assert rc == 1
+    assert not marker.exists()
+    assert sync.termination_ids == ["py-1"]
+    saved = original_load(state)["py-1"]
+    assert saved["endpoint_url"] == ""
+    assert saved["openai_base_url"] == ""
+    assert saved["api_key"] is None
+    err = capsys.readouterr().err
+    assert "termination of instance py-1 could not be confirmed" in err
+    assert "Manually delete instance py-1" in err
+    assert "private-term" not in err
+
+
+def test_python_up_negative_ready_rate_is_recorded_as_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        provision_body="""
+self._instance = InstanceInfo(
+    instance_id="py-neg-rate",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.5,
+    api_key="ci-key",
+)
+return self._instance
+""",
+        wait_body="""
+self._instance.hourly_cost_usd = -1.0
+return "https://fake.invalid/v1"
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    rc = cli.main(_python_command_args("up", state, key, tmp_path, marker))
+    assert rc == 0
+    out = capsys.readouterr().out
+    saved = cli.load_state(state)
+    assert saved["py-neg-rate"]["hourly_cost_usd"] is None
+    ready_line = next(line for line in out.splitlines() if line.startswith("[ready] gpu_type"))
+    assert "unknown/hr" in ready_line
+    before = state.read_text(encoding="utf-8")
+    tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--instance-id",
+            "py-neg-rate",
+            "--provider",
+            key,
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+            "--max-budget-usd",
+            "1",
+        )
+    )
+    assert rc == 2
+    assert not marker.exists()
+    assert "--max-budget-usd" in capsys.readouterr().err
+    assert state.read_text(encoding="utf-8") == before
+
+
+def test_python_batch_reuse_rejects_negative_rate_even_when_estimate_is_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    counter = tmp_path / "loaded.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+from pathlib import Path
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+    )
+    fixed = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return fixed if tz is not None else fixed.replace(tzinfo=None)
+
+    key = f"{provider.resolve()}:PyProvider"
+    record = _direct_record(key, instance_id="py-neg-cost", hourly_cost_usd=-1.0)
+    record["created_at"] = fixed.isoformat()
+    monkeypatch.setattr(cli, "datetime", _FixedDateTime)
+    # With no elapsed time the estimate is -0.0, which is not below zero.
+    assert cli._estimate_record_cost_usd(record) == 0.0
+    state = tmp_path / "state.json"
+    cli.save_state(state, {"py-neg-cost": record})
+    original_text = state.read_text(encoding="utf-8")
+    tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--instance-id",
+            "py-neg-cost",
+            "--provider",
+            key,
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+            "--max-budget-usd",
+            "1",
+        )
+    )
+    assert rc == 2
+    assert _count_lines(counter) == 0
+    assert not marker.exists()
+    err = capsys.readouterr().err
+    assert "--max-budget-usd" in err
+    assert "hourly" in err
+    assert state.read_text(encoding="utf-8") == original_text
+
+
+@pytest.mark.parametrize("command", ["up", "exec"])
+def test_python_interrupt_after_ready_record_replace_cleans_confirmed_instance(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    term_log = tmp_path / "term.log"
+    t0 = "2026-01-01T00:00:00+00:00"
+    t1 = "2026-01-01T00:00:05+00:00"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        import_extra="from datetime import datetime",
+        provision_body=f"""
+self._instance = InstanceInfo(
+    instance_id="py-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    created_at=datetime.fromisoformat({t0!r}),
+    api_key="ci-key",
+)
+return self._instance
+""",
+        wait_body=f"""
+self._instance.created_at = datetime.fromisoformat({t1!r})
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+    main_thread = threading.current_thread()
+    interrupted = {"done": False}
+    original_save = cli.save_state
+
+    def _save_then_interrupt(path: Path, data: dict[str, dict[str, Any]]) -> None:
+        original_save(path, data)
+        record = data.get("py-1", {})
+        if (
+            threading.current_thread() is main_thread
+            and record.get("created_at") == t1
+            and not interrupted["done"]
+        ):
+            # The ready record really reached the file; interrupt once before the
+            # ownership value is updated.
+            interrupted["done"] = True
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "save_state", _save_then_interrupt)
+    key = f"{provider.resolve()}:PyProvider"
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(_python_command_args(command, state, key, tmp_path, marker))
+    assert interrupted["done"]
+    assert not marker.exists()
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}

@@ -669,12 +669,16 @@ def _python_validate_before_start(provider: Any) -> tuple[int, str] | None:
 
 
 def _python_rate_number(value: Any) -> float | None:
+    """Hourly rate after readiness: a negative, non-finite or unconvertible value is unknown."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
-        return float(value)
+        rate = float(value)
     except (OverflowError, ValueError, TypeError):
         return None
+    if not math.isfinite(rate) or rate < 0:
+        return None
+    return rate
 
 
 def _python_static_rate_number(value: Any) -> float | None:
@@ -1054,11 +1058,15 @@ def _python_commit_owned_record(
     expected_owner: Callable[[], Mapping[str, Any] | None],
     stop_started: Callable[[], bool],
     commit_owner: Callable[[dict[str, Any]], None],
+    publish_unless_stopped: Callable[[Callable[[], None]], bool] | None = None,
 ) -> bool:
     """Write the ready record and the new ownership value under one state lock.
 
-    Returns False (nothing written) when a stop already started. Raises
-    ``_PythonRecordError`` when the tracked record is no longer this process's.
+    Returns False (nothing written) when a stop already started, checked both before
+    the state is read and again right before it is written. ``publish_unless_stopped``
+    (the stop controller's) runs that last check and the write under the stop lock, so a
+    timer cannot start a stop between them. Raises ``_PythonRecordError`` when the
+    tracked record is no longer this process's.
     """
     with _state_lock(state_file, create_parent=True):
         if stop_started():
@@ -1070,9 +1078,41 @@ def _python_commit_owned_record(
                 "another command; refusing to update it."
             )
         state[instance_id] = record
-        save_state(state_file, state)
-        commit_owner(record)
-        return True
+
+        def _publish() -> None:
+            save_state(state_file, state)
+            commit_owner(record)
+
+        try:
+            if publish_unless_stopped is not None:
+                return publish_unless_stopped(_publish)
+            if stop_started():
+                return False
+            _publish()
+            return True
+        except BaseException:
+            # Still under the state lock: make the ownership value match the file.
+            _python_reconcile_committed_owner(state_file, instance_id, record, commit_owner)
+            raise
+
+
+def _python_reconcile_committed_owner(
+    state_file: Path,
+    instance_id: str,
+    record: dict[str, Any],
+    commit_owner: Callable[[dict[str, Any]], None],
+) -> None:
+    """After a failed or interrupted ready write, match the ownership value to the file.
+
+    Called with the state lock still held. When the ready record did reach the file, it
+    becomes the owner, so a later stop removes it; when it did not, the provisional owner
+    stays. A failure here is swallowed so the original exception is kept.
+    """
+    try:
+        if _python_record_owned(load_state(state_file), instance_id, record):
+            commit_owner(record)
+    except BaseException:
+        pass
 
 
 def _python_tracked_instance_id(context: Mapping[str, Any]) -> str:
@@ -1177,6 +1217,7 @@ def _python_lifecycle_callbacks(
             expected_owner=lambda: context.get("own_record"),
             stop_started=lambda: bool(controller.stop_started),
             commit_owner=lambda committed: context.__setitem__("own_record", committed),
+            publish_unless_stopped=controller.publish_unless_stopped,
         )
 
     python_config: dict[str, Any] = {
@@ -3186,12 +3227,10 @@ def cmd_batch(
                     )
                 return None
             if _entry_is_python(resolved_entry) or _provider_is_python(resolved_entry):
-                hourly_raw = record.get("hourly_cost_usd")
-                estimate = (
-                    _estimate_record_cost_usd(record)
-                    if isinstance(hourly_raw, (int, float)) and not isinstance(hourly_raw, bool)
-                    else None
-                )
+                # The stored rate itself must be usable (a known 0.0 is fine): a negative
+                # rate can round to an estimate of -0.0 that never reaches the budget.
+                hourly = _python_rate_number(record.get("hourly_cost_usd"))
+                estimate = _estimate_record_cost_usd(record) if hourly is not None else None
                 if estimate is None or not math.isfinite(estimate) or estimate < 0:
                     return (
                         "Python provider record has no usable hourly cost estimate; cannot "
@@ -3907,6 +3946,7 @@ def _cmd_up_python(
             expected_owner=_current_owner,
             stop_started=lambda: bool(controller.stop_started),
             commit_owner=_commit_owner,
+            publish_unless_stopped=controller.publish_unless_stopped,
         ):
             return _python_up_stop_exit(controller, instance_id, provider_key)
         print(f"[ready] instance_id    : {instance_id}")
