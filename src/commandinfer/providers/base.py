@@ -431,17 +431,23 @@ def restore_working_directory(
     the caller goes on, so a stop or a record update is never skipped because of it. The
     effect on work running at the same time in other threads is not covered.
 
-    ``deferred``: when the code returned normally, a ``KeyboardInterrupt`` or
-    ``SystemExit`` raised while the directory is being restored is appended to this
-    list instead of being raised, so the caller can first take ownership of what the
-    code returned (``provision()``'s instance) and then raise it. Nothing is swallowed:
-    the caller must raise what it finds in the list.
+    ``deferred``: a ``KeyboardInterrupt`` or ``SystemExit`` raised while the directory is
+    being restored is appended to this list instead of being raised (when the block
+    raised, its own exception goes on), so the caller can first take ownership of what
+    the code returned (``provision()``'s instance) and then raise it. Nothing is
+    swallowed: the caller must raise what it finds in the list.
     """
     saved_fd, saved_path = _save_working_directory()
     try:
         yield
     except BaseException:
-        _return_to_working_directory(saved_fd, saved_path)
+        if deferred is None:
+            _return_to_working_directory(saved_fd, saved_path)
+            raise
+        try:
+            _return_to_working_directory(saved_fd, saved_path)
+        except (KeyboardInterrupt, SystemExit) as exc:
+            deferred.append(exc)
         raise
     if deferred is None:
         _return_to_working_directory(saved_fd, saved_path)
@@ -450,6 +456,24 @@ def restore_working_directory(
         _return_to_working_directory(saved_fd, saved_path)
     except (KeyboardInterrupt, SystemExit) as exc:
         deferred.append(exc)
+
+
+def python_capability_secret_env(capabilities: Any) -> Any:
+    """``capabilities.secret_env`` of a Python provider instance, checked before it is read.
+
+    A one-time iterator (a generator, ``iter([...])``) would be used up by the first read
+    and every later check would see no names, so it is rejected with
+    ``PythonProviderValidationError``. The caller turns the value into names. Built-in and
+    command providers do not use this check.
+    """
+    raw = getattr(capabilities, "secret_env", ())
+    if isinstance(raw, Iterator):
+        raise PythonProviderValidationError(
+            "Python provider capabilities.secret_env must be a reusable collection of "
+            "environment variable names (a tuple or a list), not a one-time iterator such "
+            "as a generator."
+        )
+    return raw
 
 
 def raise_deferred(deferred: list[BaseException]) -> None:
@@ -857,15 +881,25 @@ class ComputeProvider(ABC):
         # and collision check), then raised so the normal stop handles it.
         interrupted: list[BaseException] = []
         try:
-            with restore_working_directory(deferred=interrupted):
-                instance = self.provision(**provision_kwargs)
             try:
-                # Read and check the ID exactly once; every later step (records, timers,
-                # stop, guidance, cost queries) uses this value and never re-reads it.
-                confirmed_instance_id = python_confirm_instance_id(instance)
-                if binding is not None:
-                    binding.instance_id = confirmed_instance_id
-                controller.bind(instance, instance_id=confirmed_instance_id)
+                with restore_working_directory(deferred=interrupted):
+                    instance = self.provision(**provision_kwargs)
+                    # Read and check the ID exactly once, before the working directory is
+                    # restored (a value changed meanwhile is never used); every later step
+                    # (records, timers, stop, guidance, cost queries) uses this value.
+                    confirmed_instance_id = python_confirm_instance_id(instance)
+                    if binding is not None:
+                        binding.instance_id = confirmed_instance_id
+                    controller.bind(instance, instance_id=confirmed_instance_id)
+            except BaseException as exc:
+                if interrupted:
+                    if isinstance(exc, PythonInvalidInstanceIdError):
+                        # The caller reports the invalid ID, then raises the interrupt.
+                        exc.deferred_interrupt = interrupted[0]  # type: ignore[attr-defined]
+                        raise
+                    raise_deferred(interrupted)
+                raise
+            try:
                 if on_provisioned is not None:
                     try:
                         on_provisioned(instance)

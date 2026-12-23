@@ -747,12 +747,15 @@ def _python_code(
 
 
 def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
-    from commandinfer.providers.base import PythonProviderValidationError
+    from commandinfer.providers.base import (
+        PythonProviderValidationError,
+        python_capability_secret_env,
+    )
 
     capabilities = _provider_capabilities_value(provider)
     names: list[str] = []
     if capabilities is not None:
-        names.extend(_secret_names_from_value(getattr(capabilities, "secret_env", ())))
+        names.extend(_secret_names_from_value(python_capability_secret_env(capabilities)))
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
         one_time = False
@@ -1098,6 +1101,11 @@ def _python_trace_failure(
 
     if isinstance(exc, PythonInvalidInstanceIdError) and not trace.instance_id:
         _python_report_invalid_instance_id(command, managed=trace.managed)
+        # An interrupt held while the working directory was restored after provision()
+        # is raised once the invalid ID has been reported.
+        deferred_interrupt = getattr(exc, "deferred_interrupt", None)
+        if isinstance(deferred_interrupt, BaseException):
+            raise deferred_interrupt
         return 1
     if trace.instance_id and trace.managed and not trace.terminated_confirmed:
         # An instance was provisioned under a confirmed ID and its stop is not confirmed:
@@ -4076,30 +4084,37 @@ def _cmd_up_python(
     # collision check), then raised so the stop below handles it.
     interrupted: list[BaseException] = []
     try:
+        invalid_id = False
         try:
             with _python_code(provider, python=True, deferred=interrupted):
                 instance = provider.provision(**dict(provision_kwargs))
+                # The ID is read and the controller bound before the working directory
+                # is restored, so a value changed meanwhile is never used.
+                try:
+                    instance_id = python_confirm_instance_id(instance)
+                except PythonInvalidInstanceIdError:
+                    invalid_id = True
+                else:
+                    confirmed_id = instance_id
+                    trace.instance_id = instance_id
+                    controller.bind(instance, instance_id=instance_id)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
+            raise_deferred(interrupted)
             return _python_trace_failure("up", trace, exc, provider_key=provider_key)
         trace.provider_key = provider_key
-        try:
-            instance_id = python_confirm_instance_id(instance)
-        except PythonInvalidInstanceIdError:
+        if invalid_id:
             controller.discard()
             _python_report_invalid_instance_id("up", managed=managed)
             raise_deferred(interrupted)
             return 1
-        confirmed_id = instance_id
-        trace.instance_id = instance_id
         provisional = _python_provisional_record(
             instance,
             provider_key,
             instance_id=instance_id,
             in_use_by=None,
         )
-        controller.bind(instance, instance_id=instance_id)
         try:
             _save_provisioned_record(state_file, instance_id, provisional, provider_key)
         except _InstanceCollisionError as exc:

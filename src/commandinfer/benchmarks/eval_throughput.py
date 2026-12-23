@@ -46,6 +46,7 @@ from commandinfer.providers.base import (
     PythonProviderValidationError,
     has_custom_hourly_rate,
     load_model_config,
+    python_capability_secret_env,
     python_hourly_rate_number,
     validate_inference_key_value,
 )
@@ -565,7 +566,7 @@ def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
         capabilities = None
     names: list[str] = []
     if capabilities is not None:
-        names.extend(_secret_names_from_value(getattr(capabilities, "secret_env", ())))
+        names.extend(_secret_names_from_value(python_capability_secret_env(capabilities)))
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
         one_time = False
@@ -666,6 +667,11 @@ def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
                 "manually for an instance this provider may have created and delete it there.",
                 file=sys.stderr,
             )
+        # An interrupt held while the working directory was restored after provision()
+        # is raised once the invalid ID has been reported.
+        deferred_interrupt = getattr(exc, "deferred_interrupt", None)
+        if isinstance(deferred_interrupt, BaseException):
+            raise deferred_interrupt
         return 1
     instance_id = trace.get("instance_id")
     if instance_id and trace.get("managed") and not trace.get("confirmed"):

@@ -8536,10 +8536,14 @@ def test_restore_working_directory_warns_and_continues_when_return_fails(
 _FLAG_MODULE = "_commandinfer_test_provision_flag"
 
 
-def _interrupt_first_restore_after_provision(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def _interrupt_first_restore_after_provision(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    change_id_to: str | None = None,
+) -> dict[str, Any]:
     import types
 
-    flag: dict[str, Any] = {"provisioned": False, "fired": 0}
+    flag: dict[str, Any] = {"provisioned": False, "fired": 0, "info": None}
     module = types.ModuleType(_FLAG_MODULE)
     module.flag = flag  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, _FLAG_MODULE, module)
@@ -8547,8 +8551,11 @@ def _interrupt_first_restore_after_provision(monkeypatch: pytest.MonkeyPatch) ->
 
     def _fchdir(fd: int) -> None:
         if flag["provisioned"] and not flag["fired"]:
-            # The first restore after provision() returned: interrupt it once.
+            # The first restore after provision() returned: interrupt it once, after the
+            # provider changed the returned instance's ID (when asked to).
             flag["fired"] += 1
+            if change_id_to is not None:
+                flag["info"].instance_id = change_id_to
             raise KeyboardInterrupt
         original_fchdir(fd)
 
@@ -8556,13 +8563,18 @@ def _interrupt_first_restore_after_provision(monkeypatch: pytest.MonkeyPatch) ->
     return flag
 
 
-def _flagging_provider(tmp_path: Path, term_log: Path, wait_log: Path) -> Path:
+def _flagging_provider(
+    tmp_path: Path,
+    term_log: Path,
+    wait_log: Path,
+    instance_id: str = "py-1",
+) -> Path:
     return _write_provider(
         tmp_path / "p.py",
         provision_body=f"""
 import {_FLAG_MODULE} as _flag_module
 info = InstanceInfo(
-    instance_id="py-1",
+    instance_id={instance_id!r},
     endpoint_url="https://fake.invalid/v1",
     provider=self.name,
     gpu_type=gpu_type,
@@ -8572,6 +8584,7 @@ info = InstanceInfo(
     volume_id=volume_id,
     status=InstanceStatus.STARTING,
 )
+_flag_module.flag["info"] = info
 _flag_module.flag["provisioned"] = True
 return info
 """,
@@ -8746,6 +8759,7 @@ def test_python_one_time_iterator_from_secret_env_names_rejected_before_start(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     term_log = tmp_path / "term.log"
+    prov_log = tmp_path / "prov.log"
     marker = tmp_path / "child.txt"
     _install_fake_timer(monkeypatch)
     provider = _write_provider(
@@ -8754,6 +8768,11 @@ def test_python_one_time_iterator_from_secret_env_names_rejected_before_start(
         class_members=f"""
 def secret_env_names(self):
     yield {_ITERATOR_SECRET!r}
+""",
+        provision_body=f"""
+from pathlib import Path
+Path({str(prov_log)!r}).open("a", encoding="utf-8").write("prov\\n")
+raise AssertionError("provision must not run")
 """,
         terminate_body=f"""
 from pathlib import Path
@@ -8766,6 +8785,9 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
     assert rc == 2
     assert "one-time iterator" in capsys.readouterr().err
     assert not marker.exists()
+    # Rejected before the start: nothing provisioned, nothing stopped.
+    assert not prov_log.exists()
+    assert not term_log.exists()
 
 
 def test_python_up_subclass_from_cli_args_still_restores_working_directory(
@@ -8842,3 +8864,167 @@ def test_restore_working_directory_warns_when_directory_cannot_be_saved(
     err = capsys.readouterr().err
     assert err.count("WARNING: could not save the working directory") == 1
     assert "FileNotFoundError" in err
+
+
+# ---------------------------------------------------------------------------
+# Review 15: the provisioning ID is read and bound before the working directory is
+# restored; a Python instance's own capabilities.secret_env cannot be a one-time
+# iterator either.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "variant"),
+    [
+        (command, variant)
+        for command in ("up", "exec", "batch", "bench")
+        for variant in ("other-id", "empty-id", "other-id-tracked")
+        if not (command == "bench" and variant == "other-id-tracked")
+    ],
+)
+def test_python_id_change_during_cwd_restore_stops_original_instance(
+    command: str,
+    variant: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    term_log = tmp_path / "term.log"
+    wait_log = tmp_path / "wait.log"
+    marker = tmp_path / "child.txt"
+    state = tmp_path / "state.json"
+    _install_fake_timer(monkeypatch)
+    bench_calls: list[Any] = []
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        bench_calls.append(kwargs)
+        raise AssertionError("benchmark must not run")
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    other_record = _runpod_record("gpu-B", api_key="other-key")
+    if variant == "other-id-tracked":
+        cli.save_state(state, {"gpu-B": other_record})
+    provider = _flagging_provider(tmp_path, term_log, wait_log, instance_id="gpu-A")
+    key = f"{provider.resolve()}:PyProvider"
+    flag = _interrupt_first_restore_after_provision(
+        monkeypatch,
+        change_id_to="" if variant == "empty-id" else "gpu-B",
+    )
+    with pytest.raises(KeyboardInterrupt):
+        _run_flagged_command(command, key, tmp_path, marker)
+    assert flag["fired"] == 1
+    # The instance provisioned as gpu-A is stopped once; gpu-B is never stopped.
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["gpu-A"]
+    assert not wait_log.exists()
+    assert not marker.exists()
+    assert bench_calls == []
+    if command != "bench":
+        expected = {"gpu-B": other_record} if variant == "other-id-tracked" else {}
+        assert cli.load_state(state) == expected
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_invalid_id_with_interrupt_during_cwd_restore_reports_before_raising(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    term_log = tmp_path / "term.log"
+    wait_log = tmp_path / "wait.log"
+    marker = tmp_path / "child.txt"
+    _install_fake_timer(monkeypatch)
+    provider = _flagging_provider(tmp_path, term_log, wait_log, instance_id="")
+    key = f"{provider.resolve()}:PyProvider"
+    flag = _interrupt_first_restore_after_provision(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        _run_flagged_command(command, key, tmp_path, marker)
+    assert flag["fired"] == 1
+    err = capsys.readouterr().err
+    assert "invalid instance_id" in err
+    assert "Check your cloud provider manually" in err
+    assert not term_log.exists()
+    assert not wait_log.exists()
+    assert not marker.exists()
+
+
+_INSTANCE_ITERATOR_CAPABILITIES = f"""
+self.capabilities = ProviderCapabilities(
+    billing=True,
+    managed_lifecycle=True,
+    secret_env=iter([{_ITERATOR_SECRET!r}]),
+)
+"""
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_instance_iterator_capability_secrets_rejected_before_start(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prov_log = tmp_path / "prov.log"
+    marker = tmp_path / "child.txt"
+    bench_calls: list[Any] = []
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        bench_calls.append(kwargs)
+        raise AssertionError("benchmark must not run")
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members="def __init__(self):\n"
+        + textwrap.indent(_INSTANCE_ITERATOR_CAPABILITIES, "    "),
+        provision_body=f"""
+from pathlib import Path
+Path({str(prov_log)!r}).open("a", encoding="utf-8").write("prov\\n")
+raise AssertionError("provision must not run")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    rc = _run_flagged_command(command, key, tmp_path, marker)
+    assert rc == 2
+    assert "one-time iterator" in capsys.readouterr().err
+    assert not prov_log.exists()
+    assert not marker.exists()
+    assert bench_calls == []
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_instance_iterator_capability_secrets_after_wait_stops(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    _install_fake_timer(monkeypatch)
+    bench_calls: list[Any] = []
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        bench_calls.append(kwargs)
+        raise AssertionError("benchmark must not run")
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    monkeypatch.setenv(_ITERATOR_SECRET, "iter-secret-value")
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        wait_body=_INSTANCE_ITERATOR_CAPABILITIES + 'return "https://fake.invalid/v1"\n',
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    rc = _run_flagged_command(command, key, tmp_path, marker)
+    assert rc == 2
+    assert "one-time iterator" in capsys.readouterr().err
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert not marker.exists()
+    assert bench_calls == []
+    if command != "bench":
+        assert cli.load_state(tmp_path / "state.json") == {}
