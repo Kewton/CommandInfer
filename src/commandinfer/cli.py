@@ -712,6 +712,21 @@ def _python_create_provider(
         return None, 2
 
 
+def _python_yaml_secret_env_names() -> tuple[str, ...]:
+    """Secret variable names declared by every provider definition YAML, read before a
+    Python provider's code runs.
+
+    The configuration folder may be given as a relative path, and the provider's code may
+    change the working directory, after which a later scan would look in the wrong folder.
+    The names are kept for the command and stripped again when a child environment is
+    built, together with ``child_secret_env_names()``; they are never saved to the state
+    file.
+    """
+    from commandinfer.providers.registry import command_definition_secret_env_names
+
+    return command_definition_secret_env_names(warn=True)
+
+
 def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
     from commandinfer.providers.base import PythonProviderValidationError
 
@@ -2834,10 +2849,13 @@ def cmd_exec(
                 else record_provider_raw
             )
             approval = approvals_by_provider.get(approval_raw)
+            python_yaml_secret_names: tuple[str, ...] = ()
             if approval is not None:
                 # A Python record: its code may change the working directory, so the
-                # path used to release the claim is fixed before the module is loaded.
+                # path used to release the claim and the YAML secret_env names are
+                # fixed before the module is loaded.
                 state_file = _absolute_state_path(state_file)
+                python_yaml_secret_names = _python_yaml_secret_env_names()
                 record_provider = approval.ref.record_key
                 record_provider_cls, load_error = _load_handle_class(
                     "exec",
@@ -2941,6 +2959,7 @@ def cmd_exec(
             if rejection is not None:
                 return rejection
             secret_env_parts = [
+                *python_yaml_secret_names,
                 *_provider_class_secret_env_names(record_provider_cls),
                 *_record_secret_env_names(record),
             ]
@@ -2991,6 +3010,8 @@ def cmd_exec(
                 file=sys.stderr,
             )
             return 2
+        # Read before the module is imported (see _python_yaml_secret_env_names).
+        python_yaml_secret_names = _python_yaml_secret_env_names()
         provider_cls, load_error = _load_handle_class("exec", handle)
         if load_error is not None:
             return load_error
@@ -3150,7 +3171,14 @@ def cmd_exec(
             entered = True
             if is_python:
                 checked_ready = python_context.get("checked", {})
-                extra_secret_envs = tuple(checked_ready.get("secret_env_names", ()))
+                extra_secret_envs = tuple(
+                    dict.fromkeys(
+                        (
+                            *python_yaml_secret_names,
+                            *checked_ready.get("secret_env_names", ()),
+                        )
+                    )
+                )
                 connection_base_url = str(checked_ready.get("openai_base_url") or "")
                 connection_api_key = checked_ready.get("api_key")
             else:
@@ -3410,10 +3438,13 @@ def cmd_batch(
                 else record_provider_raw
             )
             approval = approvals_by_provider.get(approval_raw)
+            python_yaml_secret_names: tuple[str, ...] = ()
             if approval is not None:
                 # A Python record: its code may change the working directory, so the
-                # path used to release the claim is fixed before the module is loaded.
+                # path used to release the claim and the YAML secret_env names are
+                # fixed before the module is loaded.
                 state_file = _absolute_state_path(state_file)
+                python_yaml_secret_names = _python_yaml_secret_env_names()
                 record_provider = approval.ref.record_key
                 record_provider_cls, load_error = _load_handle_class(
                     "batch",
@@ -3519,6 +3550,7 @@ def cmd_batch(
             if rejection is not None:
                 return rejection
             secret_env_parts = [
+                *python_yaml_secret_names,
                 *_provider_class_secret_env_names(record_provider_cls),
                 *_record_secret_env_names(record),
             ]
@@ -3613,6 +3645,8 @@ def cmd_batch(
                 file=sys.stderr,
             )
             return 2
+        # Read before the module is imported (see _python_yaml_secret_env_names).
+        python_yaml_secret_names = _python_yaml_secret_env_names()
         provider_cls, load_error = _load_handle_class("batch", handle)
         if load_error is not None:
             return load_error
@@ -3790,7 +3824,14 @@ def cmd_batch(
             entered = True
             if is_python:
                 checked_ready = python_context.get("checked", {})
-                extra_secret_envs = tuple(checked_ready.get("secret_env_names", ()))
+                extra_secret_envs = tuple(
+                    dict.fromkeys(
+                        (
+                            *python_yaml_secret_names,
+                            *checked_ready.get("secret_env_names", ()),
+                        )
+                    )
+                )
                 connection_base_url = str(checked_ready.get("openai_base_url") or "")
                 connection_api_key = checked_ready.get("api_key")
             else:

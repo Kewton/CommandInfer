@@ -7787,7 +7787,7 @@ def test_exclusive_temp_file_interrupt_after_create_removes_own_file(
 # ---------------------------------------------------------------------------
 # Review 9: Python flows fix the state path before any user code runs; built-in and
 # command flows keep the path as given, as on main (a relative path follows a renamed
-# working directory), while each state operation fixes it for its own duration.
+# working directory); since review 10 the shared state operations also take it as given.
 # ---------------------------------------------------------------------------
 
 
@@ -8065,3 +8065,163 @@ def test_exec_reuse_rename_while_waiting_for_lock_never_claims_other_project(
     else:
         assert rc == 2
         assert (dir_b / "state.json").read_bytes() == b_before
+
+
+# ---------------------------------------------------------------------------
+# Review 12: with a relative COMMANDINFER_CONFIG_DIR, the secret_env names declared only
+# in provider definition YAML are read before a Python provider's code runs, so a
+# working-directory change by that code cannot drop them from the child environment.
+# ---------------------------------------------------------------------------
+
+_YAML_ONLY_SECRET = "MY_CONTROL_TOKEN"
+_PLAIN_VARIABLE = "MY_PLAIN_SETTING"
+
+
+def _relative_config_with_yaml_secret(
+    dir_a: Path,
+    provider: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_dir = dir_a / "cfg"
+    yaml_dir = config_dir / "providers"
+    yaml_dir.mkdir(parents=True)
+    _write_yaml_definition(
+        config_dir,
+        "my-py",
+        path=str(provider),
+        extra_yaml=f"secret_env:\n  - {_YAML_ONLY_SECRET}\n",
+    )
+    # Relative to the working directory A; the provider's code later moves to B.
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", "cfg")
+    monkeypatch.setenv(_YAML_ONLY_SECRET, "yaml-only-secret-value")
+    monkeypatch.setenv(_PLAIN_VARIABLE, "plain-value")
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+
+
+def _env_dump_args(command: str, tmp_path: Path, dump: Path, *head: str) -> list[str]:
+    script = (
+        "import json, os; "
+        f"open({str(dump)!r}, 'w').write(json.dumps("
+        f"{{k: os.environ.get(k) for k in ({_YAML_ONLY_SECRET!r}, {_PLAIN_VARIABLE!r})}}))"
+    )
+    if command == "exec":
+        return [*head, "--", sys.executable, "-c", script]
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text(
+        json.dumps({"id": "t1", "cmd": [sys.executable, "-c", script]}) + "\n",
+        encoding="utf-8",
+    )
+    return [
+        *head,
+        "--tasks",
+        str(tasks),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--concurrency",
+        "1",
+    ]
+
+
+def _assert_yaml_secret_stripped(dump: Path) -> None:
+    seen = json.loads(dump.read_text(encoding="utf-8"))
+    assert seen[_YAML_ONLY_SECRET] is None
+    assert seen[_PLAIN_VARIABLE] == "plain-value"
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_chdir_preserves_yaml_secret_env_with_relative_config_dir(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    dump = tmp_path / "child-env.json"
+    term_log = tmp_path / "term.log"
+    _install_fake_timer(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        wait_body=f"""
+import os
+os.chdir({str(dir_b)!r})
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+    _relative_config_with_yaml_secret(dir_a, provider, monkeypatch)
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            _env_dump_args(
+                command,
+                tmp_path,
+                dump,
+                "--state-file",
+                "state.json",
+                command,
+                "--provider",
+                "my-py",
+                "--config",
+                "qwen3.8-27b",
+            )
+        )
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    _assert_yaml_secret_stripped(dump)
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(dir_a / "state.json") == {}
+    assert list(dir_a.glob(".state.json.*.tmp")) == []
+    assert list(dir_b.iterdir()) == []
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_reuse_chdir_preserves_yaml_secret_env_with_relative_config_dir(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    dump = tmp_path / "child-env.json"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"os.chdir({str(dir_b)!r})",
+    )
+    _relative_config_with_yaml_secret(dir_a, provider, monkeypatch)
+    cli.save_state(dir_a / "state.json", {"py-rec-1": _direct_record("my-py")})
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            _env_dump_args(
+                command,
+                tmp_path,
+                dump,
+                "--state-file",
+                "state.json",
+                command,
+                "--reuse",
+                "--provider",
+                "my-py",
+            )
+        )
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    _assert_yaml_secret_stripped(dump)
+    record = cli.load_state(dir_a / "state.json")["py-rec-1"]
+    assert "in_use_by" not in record
+    assert "in_use_pid" not in record
+    assert list(dir_b.iterdir()) == []
