@@ -271,6 +271,15 @@ def _write_state_file_unlocked(state_file: Path, state: dict[str, dict[str, Any]
             reason = exc.strerror or type(exc).__name__
             raise StateFileError(f"Cannot remove empty state file: {reason}") from None
         return
+    tmp_path = _prepare_state_file_unlocked(state_file, state)
+    _replace_state_file_unlocked(tmp_path, state_file)
+
+
+def _prepare_state_file_unlocked(state_file: Path, state: dict[str, dict[str, Any]]) -> Path:
+    """Write ``state`` to a new 0600 temporary file next to ``state_file`` (synced, closed).
+
+    The caller publishes it with ``_replace_state_file_unlocked`` or removes it.
+    """
     parent = state_file.parent
     parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{state_file.name}.", suffix=".tmp", dir=str(parent))
@@ -285,21 +294,37 @@ def _write_state_file_unlocked(state_file: Path, state: dict[str, dict[str, Any]
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, state_file)
     except BaseException as exc:
         if fd_owned:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
+        _discard_state_temp_file(tmp_path)
         if isinstance(exc, OSError):
             reason = exc.strerror or type(exc).__name__
             raise StateFileError(f"Cannot write state file: {reason}") from None
         raise
+    return tmp_path
+
+
+def _replace_state_file_unlocked(tmp_path: Path, state_file: Path) -> None:
+    """Publish a prepared temporary file as ``state_file``; remove it if that fails."""
+    try:
+        os.replace(tmp_path, state_file)
+    except BaseException as exc:
+        _discard_state_temp_file(tmp_path)
+        if isinstance(exc, OSError):
+            reason = exc.strerror or type(exc).__name__
+            raise StateFileError(f"Cannot write state file: {reason}") from None
+        raise
+
+
+def _discard_state_temp_file(tmp_path: Path) -> None:
+    try:
+        tmp_path.unlink()
+    except OSError:
+        pass
 
 
 def load_state(
@@ -670,15 +695,9 @@ def _python_validate_before_start(provider: Any) -> tuple[int, str] | None:
 
 def _python_rate_number(value: Any) -> float | None:
     """Hourly rate after readiness: a negative, non-finite or unconvertible value is unknown."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        rate = float(value)
-    except (OverflowError, ValueError, TypeError):
-        return None
-    if not math.isfinite(rate) or rate < 0:
-        return None
-    return rate
+    from commandinfer.providers.base import python_hourly_rate_number
+
+    return python_hourly_rate_number(value)
 
 
 def _python_static_rate_number(value: Any) -> float | None:
@@ -1063,10 +1082,12 @@ def _python_commit_owned_record(
     """Write the ready record and the new ownership value under one state lock.
 
     Returns False (nothing written) when a stop already started, checked both before
-    the state is read and again right before it is written. ``publish_unless_stopped``
-    (the stop controller's) runs that last check and the write under the stop lock, so a
-    timer cannot start a stop between them. Raises ``_PythonRecordError`` when the
-    tracked record is no longer this process's.
+    the state is read and again right before the record is published. The temporary
+    file is written and synced under the state lock only; ``publish_unless_stopped``
+    (the stop controller's) runs just the last check, ``os.replace`` and the ownership
+    update under the stop lock, so a timer can always start its stop while the data is
+    being written, and cannot start one between the last check and the publish. Raises
+    ``_PythonRecordError`` when the tracked record is no longer this process's.
     """
     with _state_lock(state_file, create_parent=True):
         if stop_started():
@@ -1078,9 +1099,13 @@ def _python_commit_owned_record(
                 "another command; refusing to update it."
             )
         state[instance_id] = record
+        tmp_path = _prepare_state_file_unlocked(state_file, state)
+        replaced = False
 
         def _publish() -> None:
-            save_state(state_file, state)
+            nonlocal replaced
+            _replace_state_file_unlocked(tmp_path, state_file)
+            replaced = True
             commit_owner(record)
 
         try:
@@ -1094,6 +1119,11 @@ def _python_commit_owned_record(
             # Still under the state lock: make the ownership value match the file.
             _python_reconcile_committed_owner(state_file, instance_id, record, commit_owner)
             raise
+        finally:
+            if not replaced:
+                # Not published (a stop started, or the publish failed): remove the
+                # temporary file. After a successful replace it no longer exists.
+                _discard_state_temp_file(tmp_path)
 
 
 def _python_reconcile_committed_owner(

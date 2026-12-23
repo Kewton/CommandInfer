@@ -46,6 +46,7 @@ from commandinfer.providers.base import (
     PythonProviderValidationError,
     has_custom_hourly_rate,
     load_model_config,
+    python_hourly_rate_number,
     validate_inference_key_value,
 )
 from commandinfer.providers.loader import (
@@ -589,10 +590,7 @@ def _python_hourly_cost_value(instance: Any) -> float | None:
     metadata = instance.metadata
     if isinstance(metadata, Mapping) and metadata.get("hourly_rate_known") is False:
         return None
-    hourly = instance.hourly_cost_usd
-    if isinstance(hourly, bool) or not isinstance(hourly, (int, float)):
-        return None
-    return float(hourly)
+    return python_hourly_rate_number(instance.hourly_cost_usd)
 
 
 def _python_validate_ready(

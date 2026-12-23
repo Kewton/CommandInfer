@@ -6772,17 +6772,17 @@ return "https://fake.invalid/v1"
     )
     main_thread = threading.current_thread()
     removal_reached = threading.Event()
-    original_save = cli.save_state
+    original_replace = cli._replace_state_file_unlocked
     original_remove = cli._python_remove_owned_record
     original_commit = cli._python_commit_owned_record
 
-    def _save_then_fire(state_file: Path, data: dict[str, dict[str, Any]]) -> None:
-        original_save(state_file, data)
-        record = data.get("py-commit-1", {})
+    def _replace_then_fire(tmp_file: Path, state_file: Path) -> None:
+        original_replace(tmp_file, state_file)
+        record = cli._read_state_file_unlocked(state_file).get("py-commit-1", {})
         if threading.current_thread() is main_thread and record.get("created_at") == t1:
-            # The ready record is saved and the state and stop locks are still held: let
-            # the timer fire now. Its stop can only start once the commit has finished,
-            # so nothing waits here (waiting would deadlock).
+            # The ready record is published and the state and stop locks are still held:
+            # let the timer fire now. Its stop can only start once the commit has
+            # finished, so nothing waits here (waiting would deadlock).
             sync.wait_entered.set()
 
     def _commit_then_wait(*args: Any, **kwargs: Any) -> Any:
@@ -6797,7 +6797,7 @@ return "https://fake.invalid/v1"
         removal_reached.set()
         return original_remove(*args, **kwargs)
 
-    monkeypatch.setattr(cli, "save_state", _save_then_fire)
+    monkeypatch.setattr(cli, "_replace_state_file_unlocked", _replace_then_fire)
     monkeypatch.setattr(cli, "_python_commit_owned_record", _commit_then_wait)
     monkeypatch.setattr(cli, "_python_remove_owned_record", _observed_remove)
     key = f"{provider.resolve()}:PyProvider"
@@ -7084,22 +7084,22 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
     )
     main_thread = threading.current_thread()
     interrupted = {"done": False}
-    original_save = cli.save_state
+    original_replace = cli._replace_state_file_unlocked
 
-    def _save_then_interrupt(path: Path, data: dict[str, dict[str, Any]]) -> None:
-        original_save(path, data)
-        record = data.get("py-1", {})
+    def _replace_then_interrupt(tmp_file: Path, state_file: Path) -> None:
+        original_replace(tmp_file, state_file)
+        record = cli._read_state_file_unlocked(state_file).get("py-1", {})
         if (
             threading.current_thread() is main_thread
             and record.get("created_at") == t1
             and not interrupted["done"]
         ):
-            # The ready record really reached the file; interrupt once before the
-            # ownership value is updated.
+            # The ready record really reached the file (os.replace done); interrupt
+            # once before the ownership value is updated.
             interrupted["done"] = True
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli, "save_state", _save_then_interrupt)
+    monkeypatch.setattr(cli, "_replace_state_file_unlocked", _replace_then_interrupt)
     key = f"{provider.resolve()}:PyProvider"
     with pytest.raises(KeyboardInterrupt):
         cli.main(_python_command_args(command, state, key, tmp_path, marker))
@@ -7107,3 +7107,189 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
     assert not marker.exists()
     assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
     assert cli.load_state(state) == {}
+
+
+# ---------------------------------------------------------------------------
+# Review 6: the stop lock covers only the last check and the publish of the ready record,
+# never the temporary file's write and sync; bench rates use the shared rate check.
+# ---------------------------------------------------------------------------
+
+
+def _capture_stop_controllers(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    from commandinfer.providers import base as base_module
+
+    controllers: list[Any] = []
+    original_init = base_module.PythonStopController.__init__
+
+    def _init(self: Any, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        controllers.append(self)
+
+    monkeypatch.setattr(base_module.PythonStopController, "__init__", _init)
+    return controllers
+
+
+def _try_stop_lock_from_other_thread(controller: Any) -> bool:
+    """Try the stop lock without blocking from another thread (it is reentrant)."""
+    result: dict[str, bool] = {}
+    checked = threading.Event()
+
+    def _probe() -> None:
+        try:
+            acquired = controller._condition.acquire(blocking=False)
+            if acquired:
+                controller._condition.release()
+            result["acquired"] = acquired
+        finally:
+            checked.set()
+
+    thread = threading.Thread(target=_probe, daemon=True)
+    thread.start()
+    assert checked.wait(_WATCHDOG_SECONDS)
+    thread.join(_WATCHDOG_SECONDS)
+    return result.get("acquired", False)
+
+
+def _track_ready_commit(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
+    flags = {"active": False}
+    original_commit = cli._python_commit_owned_record
+
+    def _tracked(*args: Any, **kwargs: Any) -> Any:
+        flags["active"] = True
+        try:
+            return original_commit(*args, **kwargs)
+        finally:
+            flags["active"] = False
+
+    monkeypatch.setattr(cli, "_python_commit_owned_record", _tracked)
+    return flags
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_timer_can_terminate_while_ready_fsync_is_blocked(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    sync = _install_provider_sync(monkeypatch)
+    sync.fail_termination = RuntimeError("private-term")
+    _install_fake_timer(monkeypatch, fire_intervals={1.0}, sync=sync)
+    controllers = _capture_stop_controllers(monkeypatch)
+    in_commit = _track_ready_commit(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        terminate_body=_sync_terminate_body(),
+    )
+    main_thread = threading.current_thread()
+    probe: dict[str, Any] = {"done": False, "acquired": None}
+    original_fsync = os.fsync
+
+    def _blocked_fsync(fd: int) -> None:
+        if threading.current_thread() is main_thread and in_commit["active"] and not probe["done"]:
+            # The ready record's temporary file is being synced (the provisional save
+            # is not inside the commit). The stop lock must be free now.
+            probe["done"] = True
+            assert len(controllers) == 1
+            probe["acquired"] = _try_stop_lock_from_other_thread(controllers[0])
+            if probe["acquired"]:
+                # Let the timer start its stop and wait until it has failed (a failed
+                # stop runs no removal hook, so it needs no lock this thread holds).
+                sync.wait_entered.set()
+                assert sync.timer_finished.wait(_WATCHDOG_SECONDS)
+        original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _blocked_fsync)
+    key = f"{provider.resolve()}:PyProvider"
+    rc = cli.main(_python_command_args(command, state, key, tmp_path, marker, "--max-runtime", "1"))
+    if not sync.wait_entered.is_set():
+        sync.wait_entered.set()
+    sync.join_timers()
+    assert probe["done"]
+    assert probe["acquired"] is True
+    assert not sync.worker_errors
+    assert rc == 1
+    assert not marker.exists()
+    assert sync.termination_ids == ["py-1"]
+    saved = cli.load_state(state)["py-1"]
+    assert saved["endpoint_url"] == ""
+    assert saved["openai_base_url"] == ""
+    assert saved["api_key"] is None
+    assert list(tmp_path.glob(".state.json.*.tmp")) == []
+    err = capsys.readouterr().err
+    assert "termination of instance py-1 could not be confirmed" in err
+    assert "private-term" not in err
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_ready_publish_serializes_stop_at_replace(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    _install_fake_timer(monkeypatch)
+    controllers = _capture_stop_controllers(monkeypatch)
+    in_commit = _track_ready_commit(monkeypatch)
+    provider = _write_provider(tmp_path / "p.py", default_instance_id="py-1")
+    main_thread = threading.current_thread()
+    probe: dict[str, Any] = {"done": False, "acquired": None}
+    original_replace = os.replace
+
+    def _probed_replace(src: Any, dst: Any) -> None:
+        if threading.current_thread() is main_thread and in_commit["active"] and not probe["done"]:
+            # Right before the ready record is published: the stop lock must be held,
+            # so a timer cannot start a stop between the last check and the publish.
+            probe["done"] = True
+            assert len(controllers) == 1
+            probe["acquired"] = _try_stop_lock_from_other_thread(controllers[0])
+        original_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _probed_replace)
+    key = f"{provider.resolve()}:PyProvider"
+    rc = cli.main(_python_command_args(command, state, key, tmp_path, marker, "--max-runtime", "1"))
+    assert probe["done"]
+    assert probe["acquired"] is False
+    assert rc == 0
+    assert marker.exists()
+    assert list(tmp_path.glob(".state.json.*.tmp")) == []
+
+
+def test_python_bench_negative_ready_rate_reports_no_cost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        provision_body="""
+self._instance = InstanceInfo(
+    instance_id="py-bench-rate",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.5,
+    api_key="ci-key",
+)
+return self._instance
+""",
+        wait_body="""
+self._instance.hourly_cost_usd = -1.0
+return "https://fake.invalid/v1"
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    bench_calls: list[dict[str, Any]] = []
+    rc = _run_python_command(
+        "bench", tmp_path / "state.json", key, tmp_path, tmp_path / "m", monkeypatch, bench_calls
+    )
+    assert rc == 0
+    assert len(bench_calls) == 1
+    assert bench_calls[0]["hourly_rate_usd"] is None

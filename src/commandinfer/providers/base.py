@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import math
 import types
 import os
 import sys
@@ -338,6 +339,23 @@ def python_static_attribute(instance: Any, name: str, default: Any = None) -> An
     if class_attr is _STATIC_MISSING or _type_defines(type(class_attr), "__get__"):
         return default
     return class_attr
+
+
+def python_hourly_rate_number(value: Any) -> float | None:
+    """A Python provider's hourly rate as a float, or None when it is unknown.
+
+    A bool, a non-number, a value that does not convert to a float, a non-finite value
+    and a negative value are all unknown. Shared by the CLI and ``bench``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        rate = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(rate) or rate < 0:
+        return None
+    return rate
 
 
 def python_static_instance_id(instance: Any) -> str | None:
