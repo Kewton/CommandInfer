@@ -510,6 +510,7 @@ def compute_effective_max_runtime(
     from commandinfer.providers.loader import (
         PythonProviderRef,
         is_user_python_provider_class,
+        python_class_capabilities,
         python_code_guard,
     )
 
@@ -520,9 +521,16 @@ def compute_effective_max_runtime(
             "compute_effective_max_runtime()."
         )
     is_user_python = is_user_python_provider_class(rate_source)
-    capabilities = getattr(rate_source, "capabilities", None)
-    if capabilities is not None and getattr(capabilities, "billing", True) is False:
-        return max_runtime
+    class_capabilities = python_class_capabilities(rate_source) if is_user_python else None
+    if class_capabilities is not None:
+        # A Python provider: billing as its class check accepted it (the instance must
+        # keep it, design v19).
+        if class_capabilities.billing is False:
+            return max_runtime
+    else:
+        capabilities = getattr(rate_source, "capabilities", None)
+        if capabilities is not None and getattr(capabilities, "billing", True) is False:
+            return max_runtime
     if getattr(rate_source, "provider_kind", None) == "command":
         definition = getattr(rate_source, "definition", None)
         if definition is not None and getattr(definition, "hourly_cost_usd", None) is None:

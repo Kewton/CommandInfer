@@ -855,6 +855,12 @@ class ComputeProvider(ABC):
         assert isinstance(entry_capabilities, ProviderCapabilities)
         managed_lifecycle = bool(entry_capabilities.managed_lifecycle)
         billing = bool(entry_capabilities.billing)
+        class_capabilities = python_config.get("class_capabilities")
+        if class_capabilities is not None:
+            # The stop responsibility and the timers follow the values the class check
+            # accepted (the instance was checked to keep them before the start).
+            managed_lifecycle = bool(class_capabilities.managed_lifecycle)
+            billing = bool(class_capabilities.billing)
         provision_kwargs: dict[str, Any] = {
             "gpu_type": gpu_type,
             "model_config": model_config,

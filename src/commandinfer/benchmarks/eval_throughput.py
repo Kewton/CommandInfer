@@ -46,13 +46,14 @@ from commandinfer.providers.base import (
     PythonProviderValidationError,
     has_custom_hourly_rate,
     load_model_config,
-    python_capability_secret_env,
     python_hourly_rate_number,
     validate_inference_key_value,
 )
 from commandinfer.providers.loader import (
     PythonProviderRef,
+    check_python_instance_capabilities,
     load_python_provider,
+    python_class_capabilities,
     python_code_guard,
     python_file_identity,
     reset_loaded_python_providers,
@@ -558,15 +559,11 @@ def _secret_names_from_value(value: Any) -> tuple[str, ...]:
     return tuple(name for name in items if isinstance(name, str) and name)
 
 
-def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
-    capabilities = None
-    try:
-        capabilities = getattr(provider, "capabilities")
-    except Exception:
-        capabilities = None
-    names: list[str] = []
-    if capabilities is not None:
-        names.extend(_secret_names_from_value(python_capability_secret_env(capabilities)))
+def _python_secret_env_names_checked(provider: Any, provider_cls: Any) -> tuple[str, ...]:
+    # billing, managed_lifecycle and secret_env must be the class's (design v19); the
+    # class's checked secret_env is what gets stripped.
+    class_capabilities = check_python_instance_capabilities(provider, provider_cls)
+    names: list[str] = list(_secret_names_from_value(class_capabilities.secret_env))
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
         one_time = False
@@ -608,9 +605,10 @@ def _python_hourly_cost_value(instance: Any) -> float | None:
 
 def _python_validate_ready(
     provider: Any,
+    provider_cls: Any,
     instance: Any,
 ) -> dict[str, Any]:
-    names = _python_secret_env_names_checked(provider)
+    names = _python_secret_env_names_checked(provider, provider_cls)
     snapshot: dict[str, Any] = {
         "api_key": instance.api_key,
         "secret_env_names": names,
@@ -1132,14 +1130,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         bench_context: dict[str, Any] = {}
         if is_python_provider:
             try:
-                _python_secret_env_names_checked(provider)
+                _python_secret_env_names_checked(provider, provider_cls)
             except PythonProviderValidationError as exc:
                 print(f"[bench] ERROR: {exc}", file=sys.stderr)
                 return 2
-            capabilities = getattr(provider, "capabilities", None)
-            python_trace["managed"] = not (
-                capabilities is not None
-                and getattr(capabilities, "managed_lifecycle", True) is False
+            class_capabilities = python_class_capabilities(provider_cls)
+            python_trace["managed"] = (
+                class_capabilities is None or class_capabilities.managed_lifecycle is not False
             )
 
             bench_binding = PythonInstanceBinding()
@@ -1152,7 +1149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 python_trace["confirmed"] = True
 
             def validate_ready(instance: Any) -> dict[str, Any]:
-                return _python_validate_ready(provider, instance)
+                return _python_validate_ready(provider, provider_cls, instance)
 
             def on_ready(instance: Any, checked: Mapping[str, Any], controller: Any) -> None:
                 bench_context["checked"] = dict(checked)
@@ -1163,6 +1160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "max_runtime_seconds": 1800,
                 "idle_timeout_seconds": None,
                 "binding": bench_binding,
+                "class_capabilities": class_capabilities,
             }
         t_boot = time.monotonic()
         try:

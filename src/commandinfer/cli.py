@@ -746,16 +746,14 @@ def _python_code(
     return python_code_guard(target, deferred=deferred)
 
 
-def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
-    from commandinfer.providers.base import (
-        PythonProviderValidationError,
-        python_capability_secret_env,
-    )
+def _python_secret_env_names_checked(provider: Any, provider_cls: Any) -> tuple[str, ...]:
+    from commandinfer.providers.base import PythonProviderValidationError
+    from commandinfer.providers.loader import check_python_instance_capabilities
 
-    capabilities = _provider_capabilities_value(provider)
-    names: list[str] = []
-    if capabilities is not None:
-        names.extend(_secret_names_from_value(python_capability_secret_env(capabilities)))
+    # billing, managed_lifecycle and secret_env must be the class's (design v19); the
+    # class's checked secret_env is what gets stripped.
+    class_capabilities = check_python_instance_capabilities(provider, provider_cls)
+    names: list[str] = list(_secret_names_from_value(class_capabilities.secret_env))
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
         one_time = False
@@ -806,11 +804,11 @@ def _python_validate_inference_key(instance: InstanceInfo) -> None:
     _python_validate_inference_key_value(instance.api_key)
 
 
-def _python_validate_before_start(provider: Any) -> tuple[int, str] | None:
+def _python_validate_before_start(provider: Any, provider_cls: Any) -> tuple[int, str] | None:
     from commandinfer.providers.base import PythonProviderValidationError
 
     try:
-        _python_secret_env_names_checked(provider)
+        _python_secret_env_names_checked(provider, provider_cls)
     except PythonProviderValidationError as exc:
         return 2, str(exc)
     return None
@@ -895,9 +893,10 @@ def _python_rate_label(hourly: Any) -> str:
 
 def _python_validate_pre_ready(
     provider: Any,
+    provider_cls: Any,
     instance: InstanceInfo,
 ) -> dict[str, Any]:
-    names = _python_secret_env_names_checked(provider)
+    names = _python_secret_env_names_checked(provider, provider_cls)
     api_key = instance.api_key
     _python_validate_inference_key_value(api_key)
     return {
@@ -908,9 +907,10 @@ def _python_validate_pre_ready(
 
 def _python_snapshot_connection(
     provider: Any,
+    provider_cls: Any,
     instance: InstanceInfo,
 ) -> dict[str, Any]:
-    names = _python_secret_env_names_checked(provider)
+    names = _python_secret_env_names_checked(provider, provider_cls)
     snapshot: dict[str, Any] = {
         "api_key": instance.api_key,
         "secret_env_names": names,
@@ -928,9 +928,10 @@ def _python_snapshot_connection(
 
 def _python_validate_ready(
     provider: Any,
+    provider_cls: Any,
     instance: InstanceInfo,
 ) -> dict[str, Any]:
-    return _python_snapshot_connection(provider, instance)
+    return _python_snapshot_connection(provider, provider_cls, instance)
 
 
 class _PythonTrace:
@@ -1287,12 +1288,14 @@ def _python_lifecycle_callbacks(
     state_file: Path | None,
     provider_key: str,
     provider: Any,
+    provider_cls: Any,
     trace: _PythonTrace,
     context: dict[str, Any],
     in_use_by: str | None = None,
     vllm_overrides: Mapping[str, Any] | None = None,
 ) -> tuple[Callable[[InstanceInfo], None], Callable[[InstanceInfo], None], dict[str, Any]]:
     from commandinfer.providers.base import PythonInstanceBinding
+    from commandinfer.providers.loader import python_class_capabilities
 
     binding = PythonInstanceBinding()
     context["binding"] = binding
@@ -1350,7 +1353,7 @@ def _python_lifecycle_callbacks(
             ) from None
 
     def validate_ready(instance: InstanceInfo) -> dict[str, Any]:
-        return _python_validate_ready(provider, instance)
+        return _python_validate_ready(provider, provider_cls, instance)
 
     def on_ready(
         instance: InstanceInfo,
@@ -1387,6 +1390,8 @@ def _python_lifecycle_callbacks(
         "max_runtime_seconds": context.get("max_runtime_seconds"),
         "idle_timeout_seconds": context.get("idle_timeout_seconds"),
         "binding": binding,
+        # The stop responsibility and the timers follow the class check's values.
+        "class_capabilities": python_class_capabilities(provider_cls),
     }
     return on_provisioned, on_terminated, python_config
 
@@ -2493,6 +2498,12 @@ def _provider_secret_env_names(provider: Any) -> tuple[str, ...]:
 
 
 def _provider_class_secret_env_names(provider_cls: Any) -> tuple[str, ...]:
+    from commandinfer.providers.loader import python_class_capabilities
+
+    class_capabilities = python_class_capabilities(provider_cls)
+    if class_capabilities is not None:
+        # A Python provider class: the names its class check accepted.
+        return _secret_names_from_value(class_capabilities.secret_env)
     capabilities = _provider_capabilities_value(provider_cls)
     if capabilities is None:
         return ()
@@ -2764,9 +2775,17 @@ def _preflight_hourly_rates(
                 )
                 return 2
         return None
-    capabilities = getattr(provider_cls, "capabilities", None)
-    if capabilities is not None and getattr(capabilities, "billing", True) is False:
-        return None
+    from commandinfer.providers.loader import python_class_capabilities
+
+    class_capabilities = python_class_capabilities(provider_cls) if is_python_provider else None
+    if class_capabilities is not None:
+        # A Python provider: billing as its class check accepted it.
+        if class_capabilities.billing is False:
+            return None
+    else:
+        capabilities = getattr(provider_cls, "capabilities", None)
+        if capabilities is not None and getattr(capabilities, "billing", True) is False:
+            return None
     hourly_rate_fn = getattr(provider_cls, "hourly_rate", None)
     if not callable(hourly_rate_fn):
         return None
@@ -3136,7 +3155,7 @@ def cmd_exec(
     if rejection is not None:
         return rejection
     if is_python:
-        secret_check = _python_validate_before_start(provider)
+        secret_check = _python_validate_before_start(provider, provider_cls)
         if secret_check is not None:
             code, message = secret_check
             _python_print_validation_error("exec", message)
@@ -3180,6 +3199,7 @@ def cmd_exec(
             state_file=state_file if hooks_enabled else None,
             provider_key=provider_key,
             provider=provider,
+            provider_cls=provider_cls,
             trace=python_trace,
             context=python_context,
             in_use_by="exec",
@@ -3790,7 +3810,7 @@ def cmd_batch(
     if rejection is not None:
         return rejection
     if is_python:
-        secret_check = _python_validate_before_start(provider)
+        secret_check = _python_validate_before_start(provider, provider_cls)
         if secret_check is not None:
             code, message = secret_check
             _python_print_validation_error("batch", message)
@@ -3834,6 +3854,7 @@ def cmd_batch(
             state_file=state_file if hooks_enabled else None,
             provider_key=provider_key,
             provider=provider,
+            provider_cls=provider_cls,
             trace=python_trace,
             context=python_context,
             in_use_by="batch",
@@ -4030,6 +4051,7 @@ def _python_up_stop_exit(
 def _cmd_up_python(
     args: argparse.Namespace,
     provider: Any,
+    provider_cls: Any,
     provider_key: str,
     state_file: Path,
     gpu_type: str,
@@ -4045,7 +4067,17 @@ def _cmd_up_python(
         raise_deferred,
     )
 
-    managed = not _provider_is_unmanaged(provider)
+    from commandinfer.providers.loader import python_class_capabilities
+
+    # The stop responsibility and the timers follow the class check's values (the
+    # instance was checked to keep them before this point).
+    class_capabilities = python_class_capabilities(provider_cls)
+    if class_capabilities is not None:
+        managed = class_capabilities.managed_lifecycle is not False
+        class_billing = bool(class_capabilities.billing)
+    else:
+        managed = not _provider_is_unmanaged(provider)
+        class_billing = bool(getattr(getattr(provider, "capabilities", None), "billing", False))
     trace = _PythonTrace(managed=managed)
     record_saved = False
     # The ID confirmed right after provision(); records, timers and stops use only this.
@@ -4144,10 +4176,9 @@ def _cmd_up_python(
             f"rate={_python_rate_label(provisional['hourly_cost_usd'])}). "
             f"Waiting up to {timeout}s for /v1/models..."
         )
-        _python_validate_pre_ready(provider, instance)
+        _python_validate_pre_ready(provider, provider_cls, instance)
         _python_require_instance_id(instance, instance_id)
-        capabilities = getattr(provider, "capabilities", None)
-        if managed and getattr(capabilities, "billing", False):
+        if managed and class_billing:
             controller.arm(
                 max_runtime_seconds=getattr(args, "max_runtime", None),
                 idle_timeout_seconds=getattr(args, "idle_timeout", None),
@@ -4163,7 +4194,7 @@ def _cmd_up_python(
         controller.reset_idle()
         if controller.stop_started:
             return _python_up_stop_exit(controller, instance_id, provider_key)
-        checked = _python_snapshot_connection(provider, instance)
+        checked = _python_snapshot_connection(provider, provider_cls, instance)
         _python_require_instance_id(instance, instance_id)
         if not controller.release_for_handoff():
             return _python_up_stop_exit(controller, instance_id, provider_key)
@@ -4326,7 +4357,7 @@ def cmd_up(
     if rejection is not None:
         return rejection
     if is_python:
-        secret_check = _python_validate_before_start(provider)
+        secret_check = _python_validate_before_start(provider, provider_cls)
         if secret_check is not None:
             code, message = secret_check
             _python_print_validation_error("up", message)
@@ -4344,6 +4375,7 @@ def cmd_up(
         return _cmd_up_python(
             args,
             provider,
+            provider_cls,
             provider_key,
             state_file,
             gpu_type,

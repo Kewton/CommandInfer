@@ -24,10 +24,27 @@ from commandinfer.providers.base import (
     ComputeProvider,
     ProviderCapabilities,
     ProviderConfigError,
+    PythonProviderValidationError,
+    python_capability_secret_env,
     restore_working_directory,
 )
 
 PYTHON_PROVIDER_KIND = "python"
+
+
+@dataclass(frozen=True)
+class PythonClassCapabilities:
+    """The capabilities values the class check accepted for a Python provider class.
+
+    A Python provider's instance must keep these three as the class declares them (design
+    v19 section 9); cost limits, timers and secret stripping use these values.
+    """
+
+    billing: Any
+    managed_lifecycle: Any
+    secret_env: tuple[Any, ...]
+
+
 # The static ``__mro__`` of a class (a metaclass cannot replace this descriptor).
 _TYPE_MRO = type.__dict__["__mro__"]
 _PYTHON_SUFFIX = ".py"
@@ -64,6 +81,7 @@ _LOADED_CLASSES: dict[str, type[ComputeProvider]] = {}
 _LOADED_CLASS_IDENTITIES: dict[str, tuple[str, int, int, int, int] | None] = {}
 _REGISTERED_MODULE_NAMES: set[str] = set()
 _USER_CLASS_IDS: set[int] = set()
+_USER_CLASS_CAPABILITIES: dict[int, PythonClassCapabilities] = {}
 _MODULE_COUNTER = 0
 
 
@@ -131,6 +149,7 @@ def reset_loaded_python_providers() -> None:
         _LOADED_CLASSES.clear()
         _LOADED_CLASS_IDENTITIES.clear()
         _USER_CLASS_IDS.clear()
+        _USER_CLASS_CAPABILITIES.clear()
         _MODULE_COUNTER = 0
 
 
@@ -615,6 +634,11 @@ def _validate_provider_class(
         raise ProviderConfigError(
             f"{label}: capabilities.secret_env has reserved variable(s): {', '.join(reserved_secret)}."
         )
+    checked_capabilities = PythonClassCapabilities(
+        billing=billing,
+        managed_lifecycle=managed_lifecycle,
+        secret_env=secret_env,
+    )
     for attr_name in _FORBIDDEN_OVERRIDES:
         candidate = _safe_user_getattr(provider_cls, attr_name, label=label)
         base_attr = getattr(ComputeProvider, attr_name)
@@ -632,6 +656,8 @@ def _validate_provider_class(
         )
         if candidate_fn is not base_fn:
             raise ProviderConfigError(f"{label}: Python providers cannot override {attr_name}().")
+    with _LOAD_LOCK:
+        _USER_CLASS_CAPABILITIES[id(provider_cls)] = checked_capabilities
     return provider_cls
 
 
@@ -849,6 +875,74 @@ def python_code_guard(
     if is_user:
         return restore_working_directory(deferred=deferred)
     return nullcontext()
+
+
+def python_class_capabilities(provider_cls: Any) -> PythonClassCapabilities | None:
+    """The values the class check accepted for a loaded user Python provider class."""
+    if not isinstance(provider_cls, type):
+        return None
+    with _LOAD_LOCK:
+        if id(provider_cls) not in _USER_CLASS_IDS:
+            return None
+        return _USER_CLASS_CAPABILITIES.get(id(provider_cls))
+
+
+def _same_value(left: Any, right: Any) -> bool:
+    return type(left) is type(right) and left == right
+
+
+def check_python_instance_capabilities(
+    provider: Any,
+    provider_cls: Any,
+) -> PythonClassCapabilities:
+    """Check that a Python provider instance keeps the class's billing, managed_lifecycle
+    and secret_env; return the class's values.
+
+    Other capabilities fields (``default_concurrency`` and so on) may differ. Raises
+    ``PythonProviderValidationError`` (exit 2; after the start, the stop runs first).
+    """
+    expected = python_class_capabilities(provider_cls)
+    if expected is None:
+        raise PythonProviderValidationError(
+            "Python provider class was not checked; refusing to use its instance."
+        )
+    try:
+        capabilities = getattr(provider, "capabilities")
+        billing = getattr(capabilities, "billing", None)
+        managed_lifecycle = getattr(capabilities, "managed_lifecycle", None)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
+        raise PythonProviderValidationError(
+            f"Python provider capabilities could not be read ({type(exc).__name__})."
+        ) from None
+    # A one-time iterator is rejected before it is read.
+    raw_secret_env = python_capability_secret_env(capabilities)
+    try:
+        secret_env = tuple(raw_secret_env)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
+        raise PythonProviderValidationError(
+            f"Python provider capabilities.secret_env could not be read ({type(exc).__name__})."
+        ) from None
+    changed = [
+        field
+        for field, actual, declared in (
+            ("billing", billing, expected.billing),
+            ("managed_lifecycle", managed_lifecycle, expected.managed_lifecycle),
+            ("secret_env", secret_env, expected.secret_env),
+        )
+        if not _same_value(actual, declared)
+    ]
+    if changed:
+        raise PythonProviderValidationError(
+            "Python provider instance changed capabilities."
+            + ", capabilities.".join(changed)
+            + " from the class declaration; billing, managed_lifecycle and secret_env are "
+            "fixed by the class (other fields such as default_concurrency may differ)."
+        )
+    return expected
 
 
 def is_user_python_provider_class(value: Any) -> bool:

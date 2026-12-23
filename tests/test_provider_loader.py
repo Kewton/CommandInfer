@@ -9028,3 +9028,195 @@ with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
     assert bench_calls == []
     if command != "bench":
         assert cli.load_state(tmp_path / "state.json") == {}
+
+
+# ---------------------------------------------------------------------------
+# Review 16 (design v19): a Python provider instance keeps the class's billing,
+# managed_lifecycle and secret_env; other capabilities fields may differ.
+# ---------------------------------------------------------------------------
+
+_CLASS_SECRET = "MY_CONTROL_TOKEN"
+_CLASS_CAPABILITIES_WITH_SECRET = (
+    "ProviderCapabilities(billing=True, managed_lifecycle=True, "
+    f"default_concurrency=2, secret_env=({_CLASS_SECRET!r},))"
+)
+_REPLACED_CAPABILITIES = """
+self.capabilities = ProviderCapabilities(
+    billing=True,
+    managed_lifecycle=True,
+    default_concurrency=2,
+    secret_env=("MY_REGION_TOKEN",),
+)
+"""
+
+
+def _fake_benchmark_guard(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    calls: list[Any] = []
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        raise AssertionError("benchmark must not run")
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    return calls
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_class_secrets_survive_instance_capability_replacement(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Replacing capabilities.secret_env in __init__ is rejected before the start.
+    prov_log = tmp_path / "prov.log"
+    marker = tmp_path / "child.txt"
+    bench_calls = _fake_benchmark_guard(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=_CLASS_CAPABILITIES_WITH_SECRET,
+        class_members="def __init__(self):\n" + textwrap.indent(_REPLACED_CAPABILITIES, "    "),
+        provision_body=f"""
+from pathlib import Path
+Path({str(prov_log)!r}).open("a", encoding="utf-8").write("prov\\n")
+raise AssertionError("provision must not run")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    rc = _run_flagged_command(command, key, tmp_path, marker)
+    assert rc == 2
+    assert "capabilities.secret_env from the class declaration" in capsys.readouterr().err
+    assert not prov_log.exists()
+    assert not marker.exists()
+    assert bench_calls == []
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch", "bench"])
+def test_python_initial_secrets_survive_wait_capability_replacement(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Replacing capabilities.secret_env in wait_until_ready is rejected after the start:
+    # the instance is stopped and no child runs (so the secret reaches no child).
+    term_log = tmp_path / "term.log"
+    dump = tmp_path / "child-env.json"
+    _install_fake_timer(monkeypatch)
+    bench_calls = _fake_benchmark_guard(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    monkeypatch.setenv(_CLASS_SECRET, "class-secret-value")
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=_CLASS_CAPABILITIES_WITH_SECRET,
+        default_instance_id="py-1",
+        wait_body=_REPLACED_CAPABILITIES + 'return "https://fake.invalid/v1"\n',
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    rc = _run_flagged_command(command, key, tmp_path, dump)
+    assert rc == 2
+    assert "capabilities.secret_env from the class declaration" in capsys.readouterr().err
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert not dump.exists()
+    assert bench_calls == []
+    if command != "bench":
+        assert cli.load_state(tmp_path / "state.json") == {}
+
+
+def test_python_batch_rejects_billing_change_before_provision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prov_log = tmp_path / "prov.log"
+    marker = tmp_path / "child.txt"
+    timers = _install_fake_timer(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities="ProviderCapabilities(billing=False, managed_lifecycle=True)",
+        class_members="""
+def __init__(self):
+    self.capabilities = ProviderCapabilities(billing=True, managed_lifecycle=True)
+
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 10.0
+""",
+        provision_body=f"""
+from pathlib import Path
+Path({str(prov_log)!r}).open("a", encoding="utf-8").write("prov\\n")
+raise AssertionError("provision must not run")
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    rc = cli.main(
+        _python_command_args(
+            "batch",
+            tmp_path / "state.json",
+            key,
+            tmp_path,
+            marker,
+            "--max-runtime",
+            "3600",
+            "--max-budget-usd",
+            "0.1",
+        )
+    )
+    assert rc == 2
+    assert "capabilities.billing from the class declaration" in capsys.readouterr().err
+    assert not prov_log.exists()
+    assert timers == []
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_instance_may_change_default_concurrency(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dump = tmp_path / "child-env.json"
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    monkeypatch.setenv(_CLASS_SECRET, "class-secret-value")
+    monkeypatch.setenv(_PLAIN_VARIABLE, "plain-value")
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=_CLASS_CAPABILITIES_WITH_SECRET,
+        class_members=f"""
+def __init__(self):
+    self.capabilities = ProviderCapabilities(
+        billing=True,
+        managed_lifecycle=True,
+        default_concurrency=5,
+        secret_env=({_CLASS_SECRET!r},),
+    )
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    script = (
+        "import json, os; "
+        f"open({str(dump)!r}, 'w').write(json.dumps("
+        f"[os.environ.get({_CLASS_SECRET!r}), os.environ.get({_PLAIN_VARIABLE!r})]))"
+    )
+    common = ["--state-file", str(tmp_path / "state.json"), command, "--provider", key]
+    common += ["--config", "qwen3.8-27b"]
+    if command == "exec":
+        argv = [*common, "--", sys.executable, "-c", script]
+    else:
+        tasks = tmp_path / "tasks.jsonl"
+        tasks.write_text(
+            json.dumps({"id": "t1", "cmd": [sys.executable, "-c", script]}) + "\n",
+            encoding="utf-8",
+        )
+        argv = [*common, "--tasks", str(tasks), "--output-dir", str(tmp_path / "out")]
+        argv += ["--concurrency", "1"]
+    assert cli.main(argv) == 0
+    assert json.loads(dump.read_text(encoding="utf-8")) == [None, "plain-value"]
