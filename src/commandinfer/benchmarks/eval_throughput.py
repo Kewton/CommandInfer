@@ -642,7 +642,9 @@ def _python_creation_error(exc: BaseException) -> int:
 
 
 def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
-    if isinstance(exc, PythonInvalidInstanceIdError):
+    # An invalid ID is reported as such only when no ID was confirmed at provisioning;
+    # otherwise the unconfirmed-stop guidance below (ID and manual deletion) wins.
+    if isinstance(exc, PythonInvalidInstanceIdError) and not trace.get("instance_id"):
         print(
             "[bench] ERROR: Python provider returned an invalid instance_id from provision(); "
             "the instance cannot be identified, so nothing was terminated.",
@@ -657,13 +659,11 @@ def _python_failure(trace: Mapping[str, Any], exc: BaseException) -> int:
         return 1
     instance_id = trace.get("instance_id")
     if instance_id and trace.get("managed") and not trace.get("confirmed"):
-        if isinstance(exc, (PythonProviderValidationError, PythonProviderStopError)):
-            print(f"[bench] ERROR: {exc}", file=sys.stderr)
-        else:
-            print(
-                f"[bench] ERROR: Python provider failed ({type(exc).__name__}).",
-                file=sys.stderr,
-            )
+        # The exception here normally comes from the provider's terminate(): type only.
+        print(
+            f"[bench] ERROR: Python provider failed ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
         print(
             f"[bench] ERROR: termination of instance {instance_id} could not be confirmed.",
             file=sys.stderr,

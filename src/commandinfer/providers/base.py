@@ -178,6 +178,10 @@ class InstanceInfo:
         return normalize_openai_base_url(self.endpoint_url)
 
 
+# The built-in instance-dictionary descriptor of InstanceInfo (never a subclass override).
+_INSTANCE_INFO_DICT = vars(InstanceInfo)["__dict__"]
+
+
 def normalize_openai_base_url(endpoint_url: str) -> str:
     """Append ``/v1`` unless the normalized endpoint already ends with ``/v1``."""
     stripped = endpoint_url.rstrip("/")
@@ -262,56 +266,74 @@ def build_vllm_args(
 
 
 _STATIC_MISSING = object()
+# Built-in descriptors only: reading through them never runs a user-defined ``__mro__``,
+# ``__dict__`` or ``__class__`` (a subclass or metaclass may override any of these).
+_TYPE_MRO = type.__dict__["__mro__"]
+_TYPE_DICT = type.__dict__["__dict__"]
+
+
+def _static_mro(cls: type) -> tuple[type, ...]:
+    return _TYPE_MRO.__get__(cls, type)
+
+
+def _static_class_namespace(klass: type) -> Mapping[str, Any]:
+    return _TYPE_DICT.__get__(klass, type)
 
 
 def _type_defines(cls: type, name: str) -> bool:
     try:
-        mro = type.__getattribute__(cls, "__mro__")
-    except BaseException:
+        mro = _static_mro(cls)
+    except Exception:
         return True
     for klass in mro:
         try:
-            if name in type.__getattribute__(klass, "__dict__"):
+            if name in _static_class_namespace(klass):
                 return True
-        except BaseException:
+        except Exception:
             return True
     return False
 
 
 def python_static_attribute(instance: Any, name: str, default: Any = None) -> Any:
-    """Read ``name`` from ``instance`` without running user-defined properties.
+    """Read ``name`` from an ``InstanceInfo`` without running user-defined code.
 
-    Instance ``__dict__`` entries and ``__slots__`` members are read; a property or any other
-    user descriptor is never called and yields ``default``.
+    The class is ``type(instance)`` and the instance dictionary is read through
+    ``InstanceInfo``'s built-in ``__dict__`` descriptor, so a user ``__class__`` or ``__dict__``
+    property is never called. Instance dictionary entries and ``__slots__`` members are read;
+    a property or any other user descriptor is never called and yields ``default``. A value
+    that is not an ``InstanceInfo`` cannot be read safely and yields ``default``.
+    ``KeyboardInterrupt`` and ``SystemExit`` are never turned into a missing value.
     """
+    cls = type(instance)
     try:
-        cls = object.__getattribute__(instance, "__class__")
-        mro = type.__getattribute__(cls, "__mro__")
-    except BaseException:
+        mro = _static_mro(cls)
+    except Exception:
+        return default
+    if InstanceInfo not in mro:
         return default
     class_attr: Any = _STATIC_MISSING
     for klass in mro:
         try:
-            namespace = type.__getattribute__(klass, "__dict__")
-        except BaseException:
-            continue
+            namespace = _static_class_namespace(klass)
+        except Exception:
+            return default
         if name in namespace:
             class_attr = namespace[name]
             break
-    if isinstance(class_attr, types.MemberDescriptorType):
+    if type(class_attr) is types.MemberDescriptorType:
         try:
             return class_attr.__get__(instance, cls)
-        except BaseException:
+        except Exception:
             return default
     if class_attr is not _STATIC_MISSING:
         class_type = type(class_attr)
         if _type_defines(class_type, "__set__") or _type_defines(class_type, "__delete__"):
             return default
     try:
-        data = object.__getattribute__(instance, "__dict__")
-    except BaseException:
+        data = _INSTANCE_INFO_DICT.__get__(instance, cls)
+    except Exception:
         data = None
-    if isinstance(data, dict) and name in data:
+    if data is not None and issubclass(type(data), dict) and dict.__contains__(data, name):
         return dict.__getitem__(data, name)
     if class_attr is _STATIC_MISSING or _type_defines(type(class_attr), "__get__"):
         return default
@@ -319,11 +341,18 @@ def python_static_attribute(instance: Any, name: str, default: Any = None) -> An
 
 
 def python_static_instance_id(instance: Any) -> str | None:
-    """Return the statically readable, valid instance_id of ``instance`` or None."""
+    """Return the statically readable, valid instance_id of ``instance`` or None.
+
+    Only the built-in ``str`` methods are used on the value, and a ``str`` subclass is
+    returned as a plain ``str`` with the same characters.
+    """
     value = python_static_attribute(instance, "instance_id")
-    if isinstance(value, str) and value.strip():
-        return value
-    return None
+    if not issubclass(type(value), str):
+        return None
+    text = str.__str__(value)
+    if not str.strip(text):
+        return None
+    return text
 
 
 def python_confirm_instance_id(instance: Any) -> str:

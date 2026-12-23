@@ -671,7 +671,50 @@ def _python_validate_before_start(provider: Any) -> tuple[int, str] | None:
 def _python_rate_number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        return float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+
+
+def _python_static_rate_number(value: Any) -> float | None:
+    """Rate for the provisional record: built-in int/float only, no user ``__float__``.
+
+    A value that cannot be converted (for example an int too large for a float) is unknown.
+    """
+    if type(value) not in (int, float):
+        return None
+    try:
+        rate = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(rate) or rate < 0:
+        return None
+    return rate
+
+
+def _python_static_text(value: Any) -> str | None:
+    if not issubclass(type(value), str):
+        return None
+    return str.__str__(value)
+
+
+def _python_static_created_at(value: Any) -> str | None:
+    """Creation time for the provisional record without running user code.
+
+    A datetime is formatted only when it is naive or uses the built-in ``timezone``; a
+    user ``tzinfo`` could run code, so that value is treated as unreadable here.
+    """
+    if issubclass(type(value), datetime):
+        tzinfo = datetime.__dict__["tzinfo"].__get__(value, datetime)
+        if tzinfo is not None and type(tzinfo) is not timezone:
+            return None
+        try:
+            return datetime.isoformat(value)
+        except Exception:
+            return None
+    text = _python_static_text(value)
+    return text if text else None
 
 
 def _python_hourly_cost_static(instance: InstanceInfo) -> float | None:
@@ -682,11 +725,11 @@ def _python_hourly_cost_static(instance: InstanceInfo) -> float | None:
     from commandinfer.providers.base import python_static_attribute
 
     metadata = python_static_attribute(instance, "metadata")
-    if not isinstance(metadata, dict):
+    if not issubclass(type(metadata), dict):
         return None
     if dict.get(metadata, "hourly_rate_known") is False:
         return None
-    return _python_rate_number(python_static_attribute(instance, "hourly_cost_usd"))
+    return _python_static_rate_number(python_static_attribute(instance, "hourly_cost_usd"))
 
 
 def _python_hourly_cost_value(instance: InstanceInfo) -> float | None:
@@ -791,13 +834,6 @@ def _python_created_at_value(value: Any) -> str | None:
     return None
 
 
-def _python_created_at_text(value: Any) -> str:
-    text = _python_created_at_value(value)
-    if text is not None:
-        return text
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _python_provisional_record(
     instance: InstanceInfo,
     provider_key: str,
@@ -808,19 +844,19 @@ def _python_provisional_record(
     """Build the first record from static values only (no user method or property runs)."""
     from commandinfer.providers.base import python_static_attribute
 
-    gpu_type = python_static_attribute(instance, "gpu_type", "")
-    model_config = python_static_attribute(instance, "model_config", "")
-    volume_id = python_static_attribute(instance, "volume_id")
+    created_at = _python_static_created_at(python_static_attribute(instance, "created_at"))
     record: dict[str, Any] = {
         "instance_id": instance_id,
         "endpoint_url": "",
         "openai_base_url": "",
         "provider": provider_key,
-        "gpu_type": gpu_type if isinstance(gpu_type, str) else "",
-        "model_config": model_config if isinstance(model_config, str) else "",
+        "gpu_type": _python_static_text(python_static_attribute(instance, "gpu_type")) or "",
+        "model_config": (
+            _python_static_text(python_static_attribute(instance, "model_config")) or ""
+        ),
         "hourly_cost_usd": _python_hourly_cost_static(instance),
-        "created_at": _python_created_at_text(python_static_attribute(instance, "created_at")),
-        "volume_id": volume_id if isinstance(volume_id, str) else None,
+        "created_at": created_at or datetime.now(timezone.utc).isoformat(),
+        "volume_id": _python_static_text(python_static_attribute(instance, "volume_id")),
         "api_key": None,
     }
     if in_use_by:
@@ -917,8 +953,30 @@ def _python_trace_failure(
         PythonProviderValidationError,
     )
 
-    if isinstance(exc, PythonInvalidInstanceIdError):
+    if isinstance(exc, PythonInvalidInstanceIdError) and not trace.instance_id:
         _python_report_invalid_instance_id(command, managed=trace.managed)
+        return 1
+    if trace.instance_id and trace.managed and not trace.terminated_confirmed:
+        # An instance was provisioned under a confirmed ID and its stop is not confirmed:
+        # this guidance wins over every error classification (exit 1, record kept).
+        # Here the exception normally comes from the provider's terminate(); only messages
+        # this CLI wrote itself are shown, anything else by type only.
+        if isinstance(exc, _PythonRecordError):
+            print(f"[{command}] ERROR: {exc}", file=sys.stderr)
+        else:
+            print(
+                f"[{command}] ERROR: Python provider failed ({type(exc).__name__}).",
+                file=sys.stderr,
+            )
+        print(
+            f"[{command}] ERROR: termination of instance {trace.instance_id} could not be "
+            "confirmed.",
+            file=sys.stderr,
+        )
+        print(
+            f"[{command}] ERROR: {_python_manual_guidance(trace.instance_id, provider_key)}",
+            file=sys.stderr,
+        )
         return 1
     if isinstance(exc, PythonProviderValidationError):
         _python_print_validation_error(command, str(exc))
@@ -951,10 +1009,6 @@ def _python_trace_failure(
     return 1
 
 
-class _PythonStopBeforeReadyUpdate(RuntimeError):
-    """Internal signal to skip the reusable record update when a stop already started."""
-
-
 def _python_record_owned(
     state: Mapping[str, Any],
     instance_id: str,
@@ -974,13 +1028,51 @@ def _python_record_owned(
 def _python_remove_owned_record(
     state_file: Path,
     instance_id: str,
-    own_record: Mapping[str, Any] | None,
-) -> None:
-    def _mutate(state: dict[str, dict[str, Any]]) -> None:
-        if _python_record_owned(state, instance_id, own_record):
-            state.pop(instance_id, None)
+    own_record: Mapping[str, Any] | Callable[[], Mapping[str, Any] | None] | None,
+) -> str:
+    """Remove ``state[instance_id]`` only while it is still this process's record.
 
-    update_state(state_file, _mutate)
+    ``own_record`` may be a callable; it is evaluated after the state lock is taken, so it
+    sees an ownership update committed under the same lock. Returns ``"removed"``,
+    ``"kept"`` (a different record is there now and was left in place) or ``"absent"``.
+    """
+    with _state_lock(state_file, create_parent=True):
+        state = load_state(state_file)
+        expected = own_record() if callable(own_record) else own_record
+        if _python_record_owned(state, instance_id, expected):
+            state.pop(instance_id, None)
+            save_state(state_file, state)
+            return "removed"
+        return "kept" if instance_id in state else "absent"
+
+
+def _python_commit_owned_record(
+    state_file: Path,
+    instance_id: str,
+    record: dict[str, Any],
+    *,
+    expected_owner: Callable[[], Mapping[str, Any] | None],
+    stop_started: Callable[[], bool],
+    commit_owner: Callable[[dict[str, Any]], None],
+) -> bool:
+    """Write the ready record and the new ownership value under one state lock.
+
+    Returns False (nothing written) when a stop already started. Raises
+    ``_PythonRecordError`` when the tracked record is no longer this process's.
+    """
+    with _state_lock(state_file, create_parent=True):
+        if stop_started():
+            return False
+        state = load_state(state_file)
+        if not _python_record_owned(state, instance_id, expected_owner()):
+            raise _PythonRecordError(
+                f"Tracked record for instance {instance_id} was replaced or removed by "
+                "another command; refusing to update it."
+            )
+        state[instance_id] = record
+        save_state(state_file, state)
+        commit_owner(record)
+        return True
 
 
 def _python_tracked_instance_id(context: Mapping[str, Any]) -> str:
@@ -1016,14 +1108,14 @@ def _python_lifecycle_callbacks(
     def on_provisioned(instance: InstanceInfo) -> None:
         trace.provider_key = provider_key
         instance_id = _confirmed_id()
+        trace.instance_id = instance_id
+        context["instance_id"] = instance_id
         record = _python_provisional_record(
             instance,
             provider_key,
             instance_id=instance_id,
             in_use_by=in_use_by,
         )
-        trace.instance_id = instance_id
-        context["instance_id"] = instance_id
         if state_file is None:
             return
         context["provisional"] = record
@@ -1046,7 +1138,7 @@ def _python_lifecycle_callbacks(
             return
         instance_id = _confirmed_id()
         try:
-            _python_remove_owned_record(state_file, instance_id, context.get("own_record"))
+            _python_remove_owned_record(state_file, instance_id, lambda: context.get("own_record"))
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
@@ -1078,21 +1170,14 @@ def _python_lifecycle_callbacks(
             vllm_overrides=vllm_overrides,
         )
 
-        def _mutate(state: dict[str, dict[str, Any]]) -> None:
-            if controller.stop_started:
-                raise _PythonStopBeforeReadyUpdate()
-            if not _python_record_owned(state, instance_id, context.get("own_record")):
-                raise _PythonRecordError(
-                    f"Tracked record for instance {instance_id} was replaced or removed by "
-                    "another command; refusing to update it."
-                )
-            state[instance_id] = record
-
-        try:
-            update_state(state_file, _mutate)
-        except _PythonStopBeforeReadyUpdate:
-            return
-        context["own_record"] = record
+        _python_commit_owned_record(
+            state_file,
+            instance_id,
+            record,
+            expected_owner=lambda: context.get("own_record"),
+            stop_started=lambda: bool(controller.stop_started),
+            commit_owner=lambda committed: context.__setitem__("own_record", committed),
+        )
 
     python_config: dict[str, Any] = {
         "validate_ready": validate_ready,
@@ -3710,12 +3795,19 @@ def _cmd_up_python(
     confirmed_id: str | None = None
     own_record: dict[str, Any] | None = None
 
+    def _current_owner() -> dict[str, Any] | None:
+        return own_record
+
+    def _commit_owner(record: dict[str, Any]) -> None:
+        nonlocal own_record
+        own_record = record
+
     def _on_terminated(instance: Any) -> None:
         trace.terminated_confirmed = True
         if confirmed_id is None:
             return
         try:
-            _python_remove_owned_record(state_file, confirmed_id, own_record)
+            _python_remove_owned_record(state_file, confirmed_id, _current_owner)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
@@ -3745,13 +3837,13 @@ def _cmd_up_python(
             _python_report_invalid_instance_id("up", managed=managed)
             return 1
         confirmed_id = instance_id
+        trace.instance_id = instance_id
         provisional = _python_provisional_record(
             instance,
             provider_key,
             instance_id=instance_id,
             in_use_by=None,
         )
-        trace.instance_id = instance_id
         controller.bind(instance, instance_id=instance_id)
         try:
             _save_provisioned_record(state_file, instance_id, provisional, provider_key)
@@ -3808,21 +3900,15 @@ def _cmd_up_python(
             vllm_overrides=vllm_overrides,
         )
 
-        def _mutate(state: dict[str, dict[str, Any]]) -> None:
-            if controller.stop_started:
-                raise _PythonStopBeforeReadyUpdate()
-            if not _python_record_owned(state, instance_id, own_record):
-                raise _PythonRecordError(
-                    f"Tracked record for instance {instance_id} was replaced or removed by "
-                    "another command; refusing to update it."
-                )
-            state[instance_id] = record
-
-        try:
-            update_state(state_file, _mutate)
-        except _PythonStopBeforeReadyUpdate:
+        if not _python_commit_owned_record(
+            state_file,
+            instance_id,
+            record,
+            expected_owner=_current_owner,
+            stop_started=lambda: bool(controller.stop_started),
+            commit_owner=_commit_owner,
+        ):
             return _python_up_stop_exit(controller, instance_id, provider_key)
-        own_record = record
         print(f"[ready] instance_id    : {instance_id}")
         print(f"[ready] openai_base_url: {checked['openai_base_url']}")
         if checked.get("api_key"):
@@ -3855,7 +3941,7 @@ def _cmd_up_python(
                 controller.discard()
                 if record_saved:
                     try:
-                        _python_remove_owned_record(state_file, target_id, own_record)
+                        _python_remove_owned_record(state_file, target_id, _current_owner)
                     except Exception:
                         pass
         elif instance is not None:
@@ -3874,7 +3960,7 @@ def _cmd_up_python(
                 controller.discard()
                 if record_saved:
                     try:
-                        _python_remove_owned_record(state_file, target_id, own_record)
+                        _python_remove_owned_record(state_file, target_id, _current_owner)
                     except Exception:
                         pass
         elif instance is not None:
@@ -4437,6 +4523,7 @@ def cmd_down(
     if provider_error is not None:
         return provider_error
     providers: dict[str, Any] = dict(python_instances)
+    record_existed = {pod_id: pod_id in state for pod_id in target_ids}
     terminated_ids: list[str] = []
     failed_ids: list[str] = []
     record_cleanup_failed_ids: list[str] = []
@@ -4528,8 +4615,19 @@ def cmd_down(
                     )
                 failed_ids.append(pod_id)
                 continue
+        removal = "removed"
         try:
-            _remove_state_record(state_file, pod_id)
+            if is_python_provider:
+                # Remove only the record approved above; a record that another command saved
+                # under the same ID while this stop ran (or that did not exist at approval)
+                # is left in place.
+                removal = _python_remove_owned_record(
+                    state_file,
+                    pod_id,
+                    _rec if record_existed.get(pod_id) else None,
+                )
+            else:
+                _remove_state_record(state_file, pod_id)
         except (StateFileError, TimeoutError, OSError) as remove_exc:
             print(
                 f"[down] ERROR: Terminated pod {pod_id} but failed to remove its state record: "
@@ -4548,6 +4646,13 @@ def cmd_down(
             continue
         terminated_ids.append(pod_id)
         print(f"[down] Terminated pod {pod_id}")
+        if removal == "kept":
+            print(
+                f"[down] WARNING: Terminated pod {pod_id}, but its tracked record now belongs "
+                "to another command (it was replaced while stopping); the record was left in "
+                "place. Check it before removing it.",
+                file=sys.stderr,
+            )
 
     if failed_ids or record_cleanup_failed_ids:
         print(

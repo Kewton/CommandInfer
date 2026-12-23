@@ -3423,20 +3423,19 @@ def test_python_timer_while_ready_record_update_waits_skips_ready_record_and_chi
         tmp_path / "p.py",
         terminate_body=_sync_terminate_body(term_log),
     )
-    original_update_state = cli.update_state
+    original_commit = cli._python_commit_owned_record
     main_thread = threading.current_thread()
     main_calls = {"count": 0}
 
-    def _delayed_update_state(state_file: Path, mutator: Any) -> Any:
+    def _delayed_commit(*args: Any, **kwargs: Any) -> Any:
         if threading.current_thread() is main_thread:
             main_calls["count"] += 1
-            if main_calls["count"] == 2:
-                # Right before the ready-record update: let the timer stop the instance
-                # and wait here until that stop has finished.
-                sync.enter_wait()
-        return original_update_state(state_file, mutator)
+            # Right before the ready-record update: let the timer stop the instance and
+            # wait here until that stop has finished.
+            sync.enter_wait()
+        return original_commit(*args, **kwargs)
 
-    monkeypatch.setattr(cli, "update_state", _delayed_update_state)
+    monkeypatch.setattr(cli, "_python_commit_owned_record", _delayed_commit)
     rc = cli.main(
         _state_args(
             state,
@@ -3459,7 +3458,7 @@ def test_python_timer_while_ready_record_update_waits_skips_ready_record_and_chi
     assert cli.load_state(state) == {}
     assert "max_runtime_seconds exceeded" in capsys.readouterr().err
     sync.assert_stopped_during_wait()
-    assert main_calls["count"] >= 2
+    assert main_calls["count"] == 1
 
 
 def test_python_up_handoff_releases_timers_before_ready(
@@ -6514,3 +6513,331 @@ def test_python_failed_package_import_removes_children(
     assert cli.main(["provider", "check", f"{ok_init.resolve()}:PyProvider"]) == 0
     assert "name=provider-ok" in capsys.readouterr().out
     assert _count_lines(ok_counter) == 1
+
+
+# ---------------------------------------------------------------------------
+# Review 4 (Issue #46): static reads, collision before conversion, down ownership,
+# atomic ready commit, and unconfirmed-stop guidance precedence.
+# ---------------------------------------------------------------------------
+
+
+def _run_python_command(
+    command: str,
+    state: Path,
+    key: str,
+    tmp_path: Path,
+    marker: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bench_calls: list[dict[str, Any]],
+) -> int:
+    if command != "bench":
+        return cli.main(_python_command_args(command, state, key, tmp_path, marker))
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        bench_calls.append(dict(kwargs))
+        return _benchmark_report(kwargs)
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    return eval_throughput.main(
+        [
+            "--provider",
+            key,
+            "--provision",
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+        ]
+    )
+
+
+@pytest.mark.parametrize("command", ["exec", "up", "batch", "bench"])
+def test_python_static_id_does_not_invoke_class_or_dict_properties(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    sync = _install_provider_sync(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+{_SYNC_IMPORT}
+
+class CustomInfo(InstanceInfo):
+    @property
+    def __class__(self):
+        _sync_module.sync.record("class-property")
+        return type(self)
+
+    @property
+    def __dict__(self):
+        _sync_module.sync.record("dict-property")
+        return {{"instance_id": "B", "hourly_cost_usd": 0.0}}
+""",
+        provision_body="""
+return CustomInfo(
+    instance_id="A",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-key",
+)
+""",
+        wait_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.record("wait:" + str(instance_id))
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.record("terminate:" + str(instance_id))
+""",
+        cost_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.record("cost:" + str(instance_id))
+return 0.01
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    original = {"B": _direct_record("runpod", instance_id="B")}
+    cli.save_state(state, original)
+    rc = _run_python_command(command, state, key, tmp_path, marker, monkeypatch, [])
+    assert rc == 0
+    assert "class-property" not in sync.events
+    assert "dict-property" not in sync.events
+    targeted = [event for event in sync.events if event.split(":", 1)[0] in {"wait", "cost"}]
+    assert targeted and all(event.endswith(":A") for event in targeted)
+    terminations = [event for event in sync.events if event.startswith("terminate:")]
+    saved = cli.load_state(state)
+    if command == "up":
+        assert terminations == []
+        assert saved["B"] == original["B"]
+        assert saved["A"]["provider"] == key
+    else:
+        assert terminations == ["terminate:A"]
+        assert saved == original
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("rate", ["float-subclass", "huge-int"])
+@pytest.mark.parametrize("command", ["exec", "batch", "up"])
+def test_python_collision_precedes_failing_hourly_conversion(
+    command: str,
+    rate: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    sync = _install_provider_sync(monkeypatch)
+    rate_source = "BadRate(0.5)" if rate == "float-subclass" else "10**400"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+{_SYNC_IMPORT}
+
+class BadRate(float):
+    def __float__(self):
+        _sync_module.sync.record("float-called")
+        raise RuntimeError("private-rate")
+""",
+        default_instance_id="shared-id",
+        hourly_cost=rate_source,
+        wait_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.record("wait")
+return "https://fake.invalid/v1"
+""",
+        terminate_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.record("terminate:" + str(instance_id))
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    original = {"shared-id": _direct_record("runpod", instance_id="shared-id")}
+    cli.save_state(state, original)
+    rc = cli.main(_python_command_args(command, state, key, tmp_path, marker))
+    assert rc == 2
+    assert sync.events == []
+    assert not marker.exists()
+    assert cli.load_state(state) == original
+    err = capsys.readouterr().err
+    assert "already tracked" in err
+    assert "private-rate" not in err
+
+
+def _python_down_args(state: Path, key: str, mode: str) -> list[str]:
+    if mode == "all":
+        return _state_args(state, "down", "--all", "--provider", key)
+    target = "py-down-missing" if mode == "missing" else "py-down-1"
+    return _state_args(state, "down", target, "--provider", key)
+
+
+@pytest.mark.parametrize("mode", ["id", "all", "missing"])
+def test_python_down_does_not_remove_record_replaced_during_terminate(
+    mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    sync = _install_provider_sync(monkeypatch)
+    target = "py-down-missing" if mode == "missing" else "py-down-1"
+    foreign = _foreign_record(target)
+
+    def _replace(instance_id: str) -> None:
+        sync.record("terminate:" + instance_id)
+        cli.update_state(state, lambda data: data.__setitem__(instance_id, dict(foreign)))
+
+    sync.on_terminate = _replace  # type: ignore[attr-defined]
+    provider = _write_provider(
+        tmp_path / "p.py",
+        terminate_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.on_terminate(instance_id)
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    if mode != "missing":
+        cli.save_state(state, {target: _direct_record(key, instance_id=target)})
+    rc = cli.main(_python_down_args(state, key, mode))
+    assert rc == 0
+    assert sync.events == ["terminate:" + target]
+    assert cli.load_state(state) == {target: foreign}
+    captured = capsys.readouterr()
+    assert f"Terminated pod {target}" in captured.out
+    assert "record was left in place" in captured.err
+
+
+def test_python_down_removes_own_record_after_terminate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    provider = _write_provider(tmp_path / "p.py")
+    key = f"{provider.resolve()}:PyProvider"
+    other = _foreign_record("other-id")
+    cli.save_state(
+        state, {"py-down-1": _direct_record(key, instance_id="py-down-1"), "other-id": other}
+    )
+    assert cli.main(_state_args(state, "down", "py-down-1", "--provider", key)) == 0
+    assert cli.load_state(state) == {"other-id": other}
+
+
+def test_python_timer_cleanup_uses_ready_created_at_during_record_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    t0 = "2026-01-01T00:00:00+00:00"
+    t1 = "2026-01-01T00:00:05+00:00"
+    sync = _install_provider_sync(monkeypatch)
+    timers = _install_fake_timer(monkeypatch, fire_intervals={1.0}, sync=sync)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        import_extra="from datetime import datetime",
+        provision_body=f"""
+self._instance = InstanceInfo(
+    instance_id="py-commit-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    created_at=datetime.fromisoformat({t0!r}),
+    api_key="ci-key",
+)
+return self._instance
+""",
+        wait_body=f"""
+self._instance.created_at = datetime.fromisoformat({t1!r})
+return "https://fake.invalid/v1"
+""",
+        terminate_body=_sync_terminate_body(),
+    )
+    main_thread = threading.current_thread()
+    removal_reached = threading.Event()
+    original_save = cli.save_state
+    original_remove = cli._python_remove_owned_record
+
+    def _save_then_fire(state_file: Path, data: dict[str, dict[str, Any]]) -> None:
+        original_save(state_file, data)
+        record = data.get("py-commit-1", {})
+        if threading.current_thread() is main_thread and record.get("created_at") == t1:
+            # The ready record is saved and the state lock is still held: let the timer
+            # fire now, and wait only until its stop hook reaches the removal (which then
+            # blocks on the lock). Waiting for the removal itself would deadlock.
+            sync.wait_entered.set()
+            assert removal_reached.wait(_WATCHDOG_SECONDS)
+
+    def _observed_remove(*args: Any, **kwargs: Any) -> Any:
+        removal_reached.set()
+        return original_remove(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "save_state", _save_then_fire)
+    monkeypatch.setattr(cli, "_python_remove_owned_record", _observed_remove)
+    key = f"{provider.resolve()}:PyProvider"
+    rc = cli.main(_python_command_args("exec", state, key, tmp_path, marker, "--max-runtime", "1"))
+    sync.join_timers()
+    assert not sync.worker_errors
+    assert rc == 1
+    assert not marker.exists()
+    assert sync.termination_ids == ["py-commit-1"]
+    assert [timer.interval for timer in timers if timer.interval == 1.0] == [1.0]
+    assert cli.load_state(state) == {}
+    assert "max_runtime_seconds exceeded" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "error_name", ["PythonInvalidInstanceIdError", "PythonProviderValidationError"]
+)
+@pytest.mark.parametrize("command", ["exec", "batch", "up", "bench"])
+def test_python_termination_error_subtypes_keep_confirmed_id_guidance(
+    command: str,
+    error_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    wait_body = (
+        'raise RuntimeError("private-wait")'
+        if command == "up"
+        else 'return "https://fake.invalid/v1"'
+    )
+    provider = _write_provider(
+        tmp_path / "p.py",
+        import_extra=f"from commandinfer.providers.base import {error_name}",
+        default_instance_id="py-stop-sub",
+        wait_body=wait_body,
+        terminate_body=f'raise {error_name}("private-stop")',
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    bench_calls: list[dict[str, Any]] = []
+    rc = _run_python_command(command, state, key, tmp_path, marker, monkeypatch, bench_calls)
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "termination of instance py-stop-sub could not be confirmed" in err
+    assert "Manually delete instance py-stop-sub" in err
+    assert "invalid instance_id" not in err
+    assert "private-stop" not in err
+    assert "private-wait" not in err
+    if command != "bench":
+        assert "py-stop-sub" in cli.load_state(state)
