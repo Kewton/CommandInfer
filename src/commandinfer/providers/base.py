@@ -373,6 +373,57 @@ def python_static_instance_id(instance: Any) -> str | None:
     return text
 
 
+_CWD_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+@contextmanager
+def restore_working_directory() -> Iterator[None]:
+    """Run a Python provider's code, then return to the working directory it started in.
+
+    Changing the working directory inside provider code is not supported (see
+    ``docs/providers.md``); this keeps CommandInfer's own later steps (state files,
+    control commands, child processes, batch tasks) in the folder they started in. The
+    directory is held open while the code runs, and restored when the block exits,
+    including on an exception or ``KeyboardInterrupt``. When it cannot be restored (it
+    was removed from outside, for example) one warning line is printed and the caller
+    goes on, so a stop or a record update is never skipped because of it. The effect on
+    work running at the same time in other threads is not covered.
+    """
+    try:
+        saved_fd: int | None = os.open(".", _CWD_OPEN_FLAGS)
+    except OSError:
+        saved_fd = None
+    saved_path: str | None = None
+    if saved_fd is None:
+        try:
+            saved_path = os.getcwd()
+        except OSError:
+            saved_path = None
+    try:
+        yield
+    finally:
+        try:
+            if saved_fd is not None:
+                os.fchdir(saved_fd)
+            elif saved_path is not None and os.getcwd() != saved_path:
+                os.chdir(saved_path)
+        except OSError as exc:
+            try:
+                print(
+                    "[providers] WARNING: could not return to the working directory after "
+                    f"Python provider code ({type(exc).__name__}); continuing.",
+                    file=sys.stderr,
+                )
+            except BaseException:
+                pass
+        finally:
+            if saved_fd is not None:
+                try:
+                    os.close(saved_fd)
+                except OSError:
+                    pass
+
+
 def python_confirm_instance_id(instance: Any) -> str:
     """Read the provisioned instance_id once, statically, and require a non-blank string."""
     value = python_static_instance_id(instance)
@@ -555,7 +606,8 @@ class PythonStopController:
 
     def _perform_terminate(self, instance_id: str) -> None:
         try:
-            self._provider.terminate(instance_id)
+            with restore_working_directory():
+                self._provider.terminate(instance_id)
         except BaseException as exc:
             with self._condition:
                 self._termination_error = exc
@@ -767,7 +819,8 @@ class ComputeProvider(ABC):
                 )
 
         try:
-            instance = self.provision(**provision_kwargs)
+            with restore_working_directory():
+                instance = self.provision(**provision_kwargs)
             # Read and check the ID exactly once; every later step (records, timers, stop,
             # guidance, cost queries) uses this value and never re-reads it.
             confirmed_instance_id = python_confirm_instance_id(instance)
@@ -796,7 +849,8 @@ class ComputeProvider(ABC):
                     max_runtime_seconds=python_config.get("max_runtime_seconds"),
                     idle_timeout_seconds=python_config.get("idle_timeout_seconds"),
                 )
-            ready_url = self.wait_until_ready(confirmed_instance_id, timeout=timeout)
+            with restore_working_directory():
+                ready_url = self.wait_until_ready(confirmed_instance_id, timeout=timeout)
             _require_confirmed_id()
             instance.endpoint_url = ready_url
             instance.status = InstanceStatus.READY

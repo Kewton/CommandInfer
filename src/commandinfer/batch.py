@@ -510,6 +510,7 @@ def compute_effective_max_runtime(
     from commandinfer.providers.loader import (
         PythonProviderRef,
         is_user_python_provider_class,
+        python_code_guard,
     )
 
     if isinstance(rate_source, PythonProviderRef):
@@ -539,7 +540,9 @@ def compute_effective_max_runtime(
 
     def _resolve_rate(candidate: str) -> float:
         try:
-            rate = float(hourly_rate_fn(candidate, cloud_type=cloud_type))
+            with python_code_guard(rate_source):
+                raw_rate = hourly_rate_fn(candidate, cloud_type=cloud_type)
+            rate = float(raw_rate)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:

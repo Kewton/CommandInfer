@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -727,6 +727,15 @@ def _python_yaml_secret_env_names() -> tuple[str, ...]:
     return command_definition_secret_env_names(warn=True)
 
 
+def _python_code(target: Any) -> AbstractContextManager[None]:
+    """Wrap a call into a user Python provider (``target`` is its class or instance): the
+    working directory is restored when the call ends. Built-in and command providers get a
+    context that does nothing."""
+    from commandinfer.providers.loader import python_code_guard
+
+    return python_code_guard(target)
+
+
 def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
     from commandinfer.providers.base import PythonProviderValidationError
 
@@ -737,7 +746,9 @@ def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
         try:
-            names.extend(_secret_names_from_value(get_names()))
+            with _python_code(provider):
+                declared = get_names()
+            names.extend(_secret_names_from_value(declared))
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
@@ -2391,9 +2402,11 @@ def _create_provider(
         return provider_factory(**hook_kwargs)
     from_cli_args = getattr(provider_cls, "from_cli_args", None)
     if callable(from_cli_args):
-        return from_cli_args(args, **common)
+        with _python_code(provider_cls):
+            return from_cli_args(args, **common)
     if callable(provider_cls):
-        return provider_cls(**common)
+        with _python_code(provider_cls):
+            return provider_cls(**common)
     from commandinfer.providers.base import ProviderError
 
     raise ProviderError(f"Provider for {subcommand!r} cannot be instantiated.")
@@ -2404,7 +2417,9 @@ def _endpoint_for_record(provider: Any, provider_cls: Any, record: Mapping[str, 
     if not callable(endpoint_fn):
         endpoint_fn = getattr(provider_cls, "endpoint_for_record", None)
     if callable(endpoint_fn):
-        return str(endpoint_fn(record))
+        with _python_code(provider_cls if provider is None else provider):
+            endpoint = endpoint_fn(record)
+        return str(endpoint)
     return str(record.get("openai_base_url") or record.get("endpoint_url") or "")
 
 
@@ -2442,7 +2457,9 @@ def _provider_secret_env_names(provider: Any) -> tuple[str, ...]:
         names.extend(_secret_names_from_value(getattr(capabilities, "secret_env", ())))
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
-        names.extend(_secret_names_from_value(get_names()))
+        with _python_code(provider):
+            declared = get_names()
+        names.extend(_secret_names_from_value(declared))
     return tuple(dict.fromkeys(names))
 
 
@@ -2733,7 +2750,9 @@ def _preflight_hourly_rates(
             continue
         checked.append(candidate)
         try:
-            rate = float(hourly_rate_fn(candidate, cloud_type=cloud_type))
+            with _python_code(provider_cls):
+                raw_rate = hourly_rate_fn(candidate, cloud_type=cloud_type)
+            rate = float(raw_rate)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
@@ -3208,7 +3227,8 @@ def cmd_exec(
                     python_instance_id if python_instance_id is not None else instance.instance_id
                 )
                 try:
-                    est_cost = provider.get_cost_estimate(tracked_instance_id)
+                    with _python_code(provider):
+                        est_cost = provider.get_cost_estimate(tracked_instance_id)
                     if _provider_is_unmanaged(provider):
                         print(
                             f"[exec] Estimated cost for endpoint: ${est_cost:.4f} USD "
@@ -3865,7 +3885,8 @@ def cmd_batch(
 
             def _cost_fn() -> float:
                 if python_instance_id is not None:
-                    return provider.get_cost_estimate(python_instance_id)
+                    with _python_code(provider):
+                        return provider.get_cost_estimate(python_instance_id)
                 return provider.get_cost_estimate(instance.instance_id)
 
             exit_code, _summary = batch.run_batch_pool(
@@ -4030,7 +4051,8 @@ def _cmd_up_python(
     instance: Any = None
     try:
         try:
-            instance = provider.provision(**dict(provision_kwargs))
+            with _python_code(provider):
+                instance = provider.provision(**dict(provision_kwargs))
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
@@ -4085,7 +4107,8 @@ def _cmd_up_python(
                 max_runtime_seconds=getattr(args, "max_runtime", None),
                 idle_timeout_seconds=getattr(args, "idle_timeout", None),
             )
-        ready_url = provider.wait_until_ready(instance_id, timeout=timeout)
+        with _python_code(provider):
+            ready_url = provider.wait_until_ready(instance_id, timeout=timeout)
         _python_require_instance_id(instance, instance_id)
         instance.endpoint_url = ready_url
         try:
@@ -4774,7 +4797,8 @@ def cmd_down(
             pass
         else:
             try:
-                provider.terminate(pod_id)
+                with _python_code(provider):
+                    provider.terminate(pod_id)
             except KeyboardInterrupt:
                 if is_python_provider:
                     raise

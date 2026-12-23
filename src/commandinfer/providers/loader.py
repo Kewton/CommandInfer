@@ -11,6 +11,7 @@ import stat
 import sys
 import threading
 from collections.abc import Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -23,6 +24,7 @@ from commandinfer.providers.base import (
     ComputeProvider,
     ProviderCapabilities,
     ProviderConfigError,
+    restore_working_directory,
 )
 
 PYTHON_PROVIDER_KIND = "python"
@@ -778,6 +780,17 @@ def load_python_provider(
                 "file changed after approval; refusing to load."
             )
         return cached
+    # The module, the class lookup and the class checks run user code: the working
+    # directory is restored after them (see restore_working_directory).
+    with restore_working_directory():
+        return _load_and_validate(ref, expected_identity=expected_identity)
+
+
+def _load_and_validate(
+    ref: PythonProviderRef,
+    *,
+    expected_identity: tuple[str, int, int, int, int] | None,
+) -> type[ComputeProvider]:
     module = _read_provider_file(
         ref.path,
         ref.class_name,
@@ -806,6 +819,16 @@ def load_python_provider(
         )
         _USER_CLASS_IDS.add(id(validated))
     return validated
+
+
+def python_code_guard(target: Any) -> AbstractContextManager[None]:
+    """``restore_working_directory()`` when ``target`` (a class or an instance) comes from
+    a user Python provider file; otherwise a context that does nothing, so built-in and
+    command providers run exactly as before."""
+    cls = target if isinstance(target, type) else type(target)
+    if is_user_python_provider_class(cls):
+        return restore_working_directory()
+    return nullcontext()
 
 
 def is_user_python_provider_class(value: Any) -> bool:

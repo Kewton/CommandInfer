@@ -8225,3 +8225,303 @@ def test_python_reuse_chdir_preserves_yaml_secret_env_with_relative_config_dir(
     assert "in_use_by" not in record
     assert "in_use_pid" not in record
     assert list(dir_b.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# Review 13: moving the working directory inside provider code is not supported (design
+# v18 section 9), and CommandInfer returns to the original folder after every call into
+# a Python provider's code, including when the call raises.
+# ---------------------------------------------------------------------------
+
+
+def _same_directory(left: str | Path, right: Path) -> bool:
+    return os.path.samefile(left, right)
+
+
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("where", ["module", "provision", "wait_until_ready", "terminate"])
+def test_python_provider_chdir_is_restored_after_each_call(
+    where: str,
+    raises: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    child_cwd = tmp_path / "child-cwd.txt"
+    term_log = tmp_path / "term.log"
+    _install_fake_timer(monkeypatch)
+    move = f"os.chdir({str(dir_b)!r})"
+    if raises:
+        move += "\nraise RuntimeError('provider failure')"
+    log_stop = f"""
+from pathlib import Path
+with Path({str(term_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+"""
+    kwargs: dict[str, Any] = {"default_instance_id": "py-1", "terminate_body": log_stop}
+    if where == "module":
+        kwargs["top_level"] = move
+    elif where == "provision":
+        kwargs["provision_body"] = (
+            move
+            + """
+return InstanceInfo(
+    instance_id="py-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-infer-key",
+    volume_id=volume_id,
+    status=InstanceStatus.STARTING,
+)"""
+        )
+    elif where == "wait_until_ready":
+        kwargs["wait_body"] = move + '\nreturn "https://fake.invalid/v1"'
+    else:
+        kwargs["terminate_body"] = log_stop + move
+    provider = _write_provider(tmp_path / f"p_{where}_{raises}.py", **kwargs)
+    key = f"{provider.resolve()}:PyProvider"
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            [
+                "--state-file",
+                "state.json",
+                "exec",
+                "--provider",
+                key,
+                "--config",
+                "qwen3.8-27b",
+                "--",
+                sys.executable,
+                "-c",
+                f"import os; open({str(child_cwd)!r}, 'w').write(os.getcwd())",
+            ]
+        )
+        # Checked before the test restores the working directory itself.
+        cwd_after = os.getcwd()
+    finally:
+        os.chdir(original_cwd)
+    assert _same_directory(cwd_after, dir_a)
+    assert list(dir_b.iterdir()) == []
+    if where == "module" and raises:
+        assert rc == 2
+        assert not child_cwd.exists()
+        assert not term_log.exists()
+        return
+    if where == "provision" and raises:
+        assert rc != 0
+        assert not child_cwd.exists()
+        assert not term_log.exists()
+        return
+    # A provisioned instance is always stopped once.
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    if where == "wait_until_ready" and raises:
+        assert rc != 0
+        assert not child_cwd.exists()
+        assert cli.load_state(dir_a / "state.json") == {}
+        return
+    # The child command runs in the original folder.
+    assert _same_directory(child_cwd.read_text(encoding="utf-8"), dir_a)
+    if where == "terminate" and raises:
+        assert rc == 1
+        assert set(cli.load_state(dir_a / "state.json")) == {"py-1"}
+    else:
+        assert rc == 0
+        assert cli.load_state(dir_a / "state.json") == {}
+
+
+def test_mixed_down_all_chdir_uses_original_control_command_directory(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    a_log = tmp_path / "a-control.log"
+    b_log = tmp_path / "b-control.log"
+    py_log = tmp_path / "py-term.log"
+    for directory, log, status in ((dir_a, a_log, "terminated"), (dir_b, b_log, "not_found")):
+        (directory / "control.py").write_text(
+            "import json, sys\n"
+            f"open({str(log)!r}, 'a', encoding='utf-8').write(sys.argv[1] + '\\n')\n"
+            "if sys.argv[1] == 'status':\n"
+            f"    print(json.dumps({{'status': {status!r}}}))\n",
+            encoding="utf-8",
+        )
+    # A relative control script: it is found through the working directory.
+    _write_command_definition(
+        isolate_commandinfer_config_dir,
+        "mycmd",
+        extra={
+            "provision": [sys.executable, "control.py", "provision"],
+            "status": [sys.executable, "control.py", "status"],
+            "terminate": [sys.executable, "control.py", "terminate"],
+        },
+    )
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"os.chdir({str(dir_b)!r})",
+        terminate_body=f"""
+from pathlib import Path
+with Path({str(py_log)!r}).open("a", encoding="utf-8") as handle:
+    handle.write(str(instance_id) + "\\n")
+""",
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    cli.save_state(
+        dir_a / "state.json",
+        {
+            "c-1": _direct_record("command:mycmd", instance_id="c-1"),
+            "py-1": _direct_record("my-py", instance_id="py-1"),
+        },
+    )
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(["--state-file", "state.json", "down", "--all"])
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    assert a_log.read_text(encoding="utf-8").splitlines().count("terminate") == 1
+    assert not b_log.exists()
+    assert py_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(dir_a / "state.json") == {}
+
+
+@pytest.mark.parametrize("where", ["provision", "wait_until_ready"])
+def test_python_up_chdir_is_restored_after_provider_calls(
+    where: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    _install_fake_timer(monkeypatch)
+    move = f"os.chdir({str(dir_b)!r})"
+    kwargs: dict[str, Any] = {"default_instance_id": "py-1"}
+    if where == "provision":
+        kwargs["provision_body"] = (
+            move
+            + """
+return InstanceInfo(
+    instance_id="py-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-infer-key",
+    volume_id=volume_id,
+    status=InstanceStatus.STARTING,
+)"""
+        )
+    else:
+        kwargs["wait_body"] = move + '\nreturn "https://fake.invalid/v1"'
+    provider = _write_provider(tmp_path / f"p_up_{where}.py", **kwargs)
+    key = f"{provider.resolve()}:PyProvider"
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(
+            ["--state-file", "state.json", "up", "--provider", key, "--config", "qwen3.8-27b"]
+        )
+        cwd_after = os.getcwd()
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    assert _same_directory(cwd_after, dir_a)
+    assert list(dir_b.iterdir()) == []
+    saved = cli.load_state(dir_a / "state.json")["py-1"]
+    assert saved["endpoint_url"] == "https://fake.invalid/v1"
+
+
+def test_mixed_down_all_chdir_strips_other_yaml_secrets_from_control_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    dump = tmp_path / "control-env.jsonl"
+    script = tmp_path / "control.py"
+    script.write_text(
+        "import json, os, sys\n"
+        f"open({str(dump)!r}, 'a', encoding='utf-8').write(json.dumps([sys.argv[1], "
+        f"os.environ.get({_YAML_ONLY_SECRET!r}), os.environ.get({_PLAIN_VARIABLE!r})]) + '\\n')\n"
+        "if sys.argv[1] == 'status':\n"
+        "    print(json.dumps({'status': 'terminated'}))\n",
+        encoding="utf-8",
+    )
+    provider = _write_provider(tmp_path / "p.py", top_level=f"os.chdir({str(dir_b)!r})")
+    # my-py.yaml (relative config folder) declares the secret; mycmd.yaml does not.
+    _relative_config_with_yaml_secret(dir_a, provider, monkeypatch)
+    _write_command_definition(
+        dir_a / "cfg",
+        "mycmd",
+        extra={
+            "provision": [sys.executable, str(script), "provision"],
+            "status": [sys.executable, str(script), "status"],
+            "terminate": [sys.executable, str(script), "terminate"],
+        },
+    )
+    cli.save_state(
+        dir_a / "state.json",
+        {
+            "c-1": _direct_record("command:mycmd", instance_id="c-1"),
+            "py-1": _direct_record("my-py", instance_id="py-1"),
+        },
+    )
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        rc = cli.main(["--state-file", "state.json", "down", "--all"])
+    finally:
+        os.chdir(original_cwd)
+    assert rc == 0
+    rows = [json.loads(line) for line in dump.read_text(encoding="utf-8").splitlines()]
+    assert [row[0] for row in rows] == ["terminate", "status"]
+    assert all(row[1] is None and row[2] == "plain-value" for row in rows)
+    assert cli.load_state(dir_a / "state.json") == {}
+    assert list(dir_b.iterdir()) == []
+
+
+def test_restore_working_directory_warns_and_continues_when_return_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers import base as base_module
+
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    def _fail_fchdir(fd: int) -> None:
+        raise PermissionError(errno.EACCES, "denied")
+
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(dir_a)
+        monkeypatch.setattr(base_module.os, "fchdir", _fail_fchdir)
+        with base_module.restore_working_directory():
+            os.chdir(dir_b)
+        cwd_after = os.getcwd()
+    finally:
+        monkeypatch.undo()
+        os.chdir(original_cwd)
+    assert _same_directory(cwd_after, dir_b)
+    err = capsys.readouterr().err
+    assert err.count("WARNING: could not return to the working directory") == 1
+    assert "PermissionError" in err

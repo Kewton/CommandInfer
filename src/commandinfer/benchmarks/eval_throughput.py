@@ -52,6 +52,7 @@ from commandinfer.providers.base import (
 from commandinfer.providers.loader import (
     PythonProviderRef,
     load_python_provider,
+    python_code_guard,
     python_file_identity,
     reset_loaded_python_providers,
 )
@@ -568,7 +569,9 @@ def _python_secret_env_names_checked(provider: Any) -> tuple[str, ...]:
     get_names = getattr(provider, "secret_env_names", None)
     if callable(get_names):
         try:
-            names.extend(_secret_names_from_value(get_names()))
+            with python_code_guard(provider):
+                declared = get_names()
+            names.extend(_secret_names_from_value(declared))
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
@@ -958,7 +961,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ):
             for candidate in candidates:
                 try:
-                    rate = float(hourly_rate_fn(candidate, cloud_type="SECURE"))
+                    with python_code_guard(provider_cls):
+                        raw_rate = hourly_rate_fn(candidate, cloud_type="SECURE")
+                    rate = float(raw_rate)
                 except (KeyboardInterrupt, SystemExit):
                     raise
                 except Exception as exc:
@@ -1086,11 +1091,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         timeout = int(cfg.get("runtime", {}).get("startup_timeout_seconds", 240))
         from_cli_args = getattr(provider_cls, "from_cli_args", None)
         try:
-            if callable(from_cli_args):
-                provider = from_cli_args(args, max_runtime_seconds=1800)
-            elif callable(provider_cls):
-                provider = provider_cls(max_runtime_seconds=1800)
-            else:
+            with python_code_guard(provider_cls):
+                if callable(from_cli_args):
+                    provider = from_cli_args(args, max_runtime_seconds=1800)
+                elif callable(provider_cls):
+                    provider = provider_cls(max_runtime_seconds=1800)
+                else:
+                    provider = None
+            if provider is None:
                 print("[bench] ERROR: Provider cannot be instantiated.", file=sys.stderr)
                 return 2
         except (KeyboardInterrupt, SystemExit):
