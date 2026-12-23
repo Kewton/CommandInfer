@@ -9687,16 +9687,44 @@ def secret_env_names(self):
 # ---------------------------------------------------------------------------
 
 _SWITCHED_CAPS_SOURCE = """
-_PAID = os.environ.get("PY_PAID") == "1"
+_BILLING = os.environ.get("PY_BILLING") == "1"
+_MANAGED = os.environ.get("PY_MANAGED") == "1"
 """
+
+# (billing, managed_lifecycle) at up -> at the next command. The first two change both,
+# the others change only one value.
+_DECLARATION_CHANGES = [
+    ((True, True), (False, False)),
+    ((False, False), (True, True)),
+    ((True, True), (False, True)),
+    ((False, True), (True, True)),
+    ((False, True), (False, False)),
+    ((False, False), (False, True)),
+]
+_DECLARATION_IDS = [
+    "paid-to-free",
+    "free-to-paid",
+    "billing-only-off",
+    "billing-only-on",
+    "managed-only-off",
+    "managed-only-on",
+]
+
+
+def _set_declaration(monkeypatch: pytest.MonkeyPatch, flags: tuple[bool, bool]) -> None:
+    for name, value in zip(("PY_BILLING", "PY_MANAGED"), flags, strict=True):
+        if value:
+            monkeypatch.setenv(name, "1")
+        else:
+            monkeypatch.delenv(name, raising=False)
 
 
 def _env_declared_provider(tmp_path: Path, term_log: Path) -> Path:
-    # The class declaration itself depends on an environment variable (read at import).
+    # The class declaration itself depends on environment variables (read at import).
     return _write_provider(
         tmp_path / "p.py",
         top_level=_SWITCHED_CAPS_SOURCE,
-        capabilities="ProviderCapabilities(billing=_PAID, managed_lifecycle=_PAID)",
+        capabilities="ProviderCapabilities(billing=_BILLING, managed_lifecycle=_MANAGED)",
         default_instance_id="py-1",
         terminate_body=_logging_body(term_log, "str(instance_id)"),
     )
@@ -9707,34 +9735,46 @@ def _up_with_declaration(
     isolate_commandinfer_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    paid_at_up: bool,
+    at_up: tuple[bool, bool],
+    at_next: tuple[bool, bool],
 ) -> tuple[Path, Path]:
     monkeypatch.chdir(tmp_path)
     term_log = tmp_path / "term.log"
     state = tmp_path / "state.json"
     provider = _env_declared_provider(tmp_path, term_log)
     _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
-    if paid_at_up:
-        monkeypatch.setenv("PY_PAID", "1")
-    else:
-        monkeypatch.delenv("PY_PAID", raising=False)
+    _set_declaration(monkeypatch, at_up)
     up_argv = _state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")
     assert cli.main(up_argv) == 0
-    record = cli.load_state(state)["py-1"]
-    assert record["managed_lifecycle"] is paid_at_up
-    assert record["billing"] is paid_at_up
+    assert "py-1" in cli.load_state(state)
     # Switch the class declaration for the next command.
-    if paid_at_up:
-        monkeypatch.delenv("PY_PAID", raising=False)
-    else:
-        monkeypatch.setenv("PY_PAID", "1")
+    _set_declaration(monkeypatch, at_next)
     return state, term_log
 
 
+@pytest.mark.parametrize("flags", [(True, True), (False, True), (False, False)])
+def test_python_records_keep_lifecycle_flags_and_kind(
+    flags: tuple[bool, bool],
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Saving the values (the comparison is checked separately below).
+    state, _term_log = _up_with_declaration(
+        tmp_path, isolate_commandinfer_config_dir, monkeypatch, at_up=flags, at_next=flags
+    )
+    record = cli.load_state(state)["py-1"]
+    assert record["billing"] is flags[0]
+    assert record["managed_lifecycle"] is flags[1]
+    assert record["provider_kind"] == "python"
+    assert record["secret_env_names"] == []
+
+
 @pytest.mark.parametrize("with_runpod", [False, True], ids=["one-id", "down-all-mixed"])
-@pytest.mark.parametrize("paid_at_up", [True, False], ids=["paid-to-free", "free-to-paid"])
+@pytest.mark.parametrize(("at_up", "at_next"), _DECLARATION_CHANGES, ids=_DECLARATION_IDS)
 def test_python_lifecycle_declaration_change_between_up_and_down_refuses_stop(
-    paid_at_up: bool,
+    at_up: tuple[bool, bool],
+    at_next: tuple[bool, bool],
     with_runpod: bool,
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
@@ -9744,7 +9784,7 @@ def test_python_lifecycle_declaration_change_between_up_and_down_refuses_stop(
     from commandinfer.providers.runpod import RunPodProvider
 
     state, term_log = _up_with_declaration(
-        tmp_path, isolate_commandinfer_config_dir, monkeypatch, paid_at_up=paid_at_up
+        tmp_path, isolate_commandinfer_config_dir, monkeypatch, at_up=at_up, at_next=at_next
     )
     if with_runpod:
         saved = cli.load_state(state)
@@ -9768,16 +9808,19 @@ def test_python_lifecycle_declaration_change_between_up_and_down_refuses_stop(
     assert "Nothing was terminated" in err
 
 
+@pytest.mark.parametrize(("at_up", "at_next"), _DECLARATION_CHANGES, ids=_DECLARATION_IDS)
 @pytest.mark.parametrize("command", ["status", "exec-reuse", "batch-reuse"])
 def test_python_lifecycle_declaration_change_refuses_status_and_reuse(
     command: str,
+    at_up: tuple[bool, bool],
+    at_next: tuple[bool, bool],
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     state, term_log = _up_with_declaration(
-        tmp_path, isolate_commandinfer_config_dir, monkeypatch, paid_at_up=True
+        tmp_path, isolate_commandinfer_config_dir, monkeypatch, at_up=at_up, at_next=at_next
     )
     original = cli.load_state(state)
     marker = tmp_path / "child.txt"
@@ -9976,9 +10019,11 @@ def test_python_instance_secret_env_names_attribute_is_never_called(
     # callable set on the instance is never called.
     monkeypatch.chdir(tmp_path)
     called = tmp_path / "called.log"
+    prov_log = tmp_path / "prov.log"
     marker = tmp_path / "child.txt"
     provider = _write_provider(
         tmp_path / "p.py",
+        default_instance_id="py-1",
         class_members=f"""
 def __init__(self):
     def _names():
@@ -9986,11 +10031,29 @@ def __init__(self):
         return ()
     self.secret_env_names = _names
 """,
+        provision_body=_logging_body(prov_log, '"prov"')
+        + """return InstanceInfo(
+    instance_id="py-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-key",
+)
+""",
     )
-
-    # The benchmark body is replaced by one that fails; the checks run before it.
-    _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
+    # The benchmark body is replaced by one that fails after the checks; the other
+    # commands complete normally.
+    rc, bench_calls = _guarded_python_run(command, provider, tmp_path, monkeypatch, marker)
     assert not called.exists()
+    assert prov_log.read_text(encoding="utf-8").splitlines() == ["prov"]
+    if command == "bench":
+        assert len(bench_calls) == 1
+    else:
+        assert rc == 0
+        if command != "up":
+            assert marker.exists()
 
 
 # Protective (pass before and after the review 18 fix).
@@ -10052,3 +10115,293 @@ return InstanceInfo(
     assert not term_log.exists()
     assert not wait_log.exists()
     assert cli.load_state(state) == original
+
+
+# ---------------------------------------------------------------------------
+# Review 19 (design v22): the selected YAML definition's secret_env is recorded with
+# the class's; a Python record keeps provider_kind and is refused when its definition
+# no longer resolves as a Python provider.
+# ---------------------------------------------------------------------------
+
+_YAML_CONTROL_SECRET = "MY_CONTROL_TOKEN"
+_CLASS_ONLY_SECRET = "MY_CLASS_TOKEN"
+
+
+def _child_env_script(dump: Path, *names: str) -> str:
+    return (
+        "import json, os; "
+        f"open({str(dump)!r}, 'w').write(json.dumps("
+        f"[os.environ.get(name) for name in {list(names)!r}]))"
+    )
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_yaml_secret_removal_since_up_still_stripped_on_reuse(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(_YAML_CONTROL_SECRET, "yaml-control-secret-value")
+    state = tmp_path / "state.json"
+    dump = tmp_path / "child-env.json"
+    provider = _write_provider(tmp_path / "p.py", default_instance_id="py-1")
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=str(provider),
+        extra_yaml=f"secret_env:\n  - {_YAML_CONTROL_SECRET}\n",
+    )
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    # The declaration is removed from the YAML after up; the parent still has the value.
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    script = _child_env_script(dump, _YAML_CONTROL_SECRET)
+    if command == "exec":
+        argv = _state_args(state, "exec", "--instance-id", "py-1", "--")
+        argv += [sys.executable, "-c", script]
+    else:
+        tasks = tmp_path / "tasks.jsonl"
+        tasks.write_text(
+            json.dumps({"id": "t1", "cmd": [sys.executable, "-c", script]}) + "\n",
+            encoding="utf-8",
+        )
+        argv = _state_args(
+            state,
+            "batch",
+            "--instance-id",
+            "py-1",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        )
+    assert cli.main(argv) == 0
+    assert json.loads(dump.read_text(encoding="utf-8")) == [None]
+
+
+@pytest.mark.parametrize("command", ["up", "exec"])
+def test_python_provisional_record_keeps_yaml_and_class_secrets(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The wait and the stop both fail: the provisional record stays, with both names.
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    _install_fake_timer(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=(
+            "ProviderCapabilities(billing=True, managed_lifecycle=True, "
+            f"secret_env=({_CLASS_ONLY_SECRET!r},))"
+        ),
+        default_instance_id="py-1",
+        wait_body='raise RuntimeError("wait failed")\n',
+        terminate_body='raise RuntimeError("stop failed")\n',
+    )
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=str(provider),
+        extra_yaml=f"secret_env:\n  - {_YAML_CONTROL_SECRET}\n",
+    )
+    rc = cli.main(_python_command_args(command, state, "my-py", tmp_path, marker))
+    capsys.readouterr()
+    assert rc == 1
+    record = cli.load_state(state)["py-1"]
+    assert record["endpoint_url"] == ""
+    assert set(record["secret_env_names"]) == {_YAML_CONTROL_SECRET, _CLASS_ONLY_SECRET}
+    assert record["provider_kind"] == "python"
+    assert not marker.exists()
+
+
+def _up_then_command_definition(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, Path]:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    py_term_log = tmp_path / "py-term.log"
+    cmd_log = tmp_path / "command-control.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        terminate_body=_logging_body(py_term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    assert cli.load_state(state)["py-1"]["provider_kind"] == "python"
+    # The same name now holds a valid command definition whose control commands log.
+    log_cmd = (
+        "import sys, json; "
+        f"open({str(cmd_log)!r}, 'a').write(sys.argv[1] + '\\n'); "
+        "print(json.dumps({'status': 'terminated'}))"
+    )
+    _write_command_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        extra={
+            "provision": [sys.executable, "-c", log_cmd, "provision"],
+            "status": [sys.executable, "-c", log_cmd, "status"],
+            "terminate": [sys.executable, "-c", log_cmd, "terminate"],
+        },
+    )
+    return state, py_term_log, cmd_log
+
+
+def test_python_record_changed_to_command_refuses_down(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, py_term_log, cmd_log = _up_then_command_definition(
+        tmp_path, isolate_commandinfer_config_dir, monkeypatch
+    )
+    original = cli.load_state(state)
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, "down", "py-1"))
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert cli.load_state(state) == original
+    assert not cmd_log.exists()
+    assert not py_term_log.exists()
+    assert "Terminated pod" not in out
+    assert "no longer a Python provider" in err
+
+
+def test_python_record_changed_to_command_refuses_mixed_down_all(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.runpod import RunPodProvider
+
+    state, py_term_log, cmd_log = _up_then_command_definition(
+        tmp_path, isolate_commandinfer_config_dir, monkeypatch
+    )
+    saved = cli.load_state(state)
+    saved["a-runpod-id"] = _direct_record("runpod", instance_id="a-runpod-id")
+    cli.save_state(state, saved)
+    original = cli.load_state(state)
+    runpod_terminated: list[str] = []
+    monkeypatch.setattr(
+        RunPodProvider, "terminate", lambda self, iid: runpod_terminated.append(iid)
+    )
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, "down", "--all"))
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert cli.load_state(state) == original
+    assert runpod_terminated == []
+    assert not cmd_log.exists()
+    assert not py_term_log.exists()
+    assert "Terminated pod" not in out
+    assert "no longer a Python provider" in err
+
+
+@pytest.mark.parametrize("command", ["status", "exec-reuse", "batch-reuse"])
+def test_python_record_changed_to_command_refuses_status_and_reuse(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, py_term_log, cmd_log = _up_then_command_definition(
+        tmp_path, isolate_commandinfer_config_dir, monkeypatch
+    )
+    original = cli.load_state(state)
+    marker = tmp_path / "child.txt"
+    child = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]
+    capsys.readouterr()
+    if command == "status":
+        argv = _state_args(state, "status")
+    elif command == "exec-reuse":
+        argv = _state_args(state, "exec", "--instance-id", "py-1", "--", *child)
+    else:
+        tasks = tmp_path / "tasks.jsonl"
+        tasks.write_text(json.dumps({"id": "t1", "cmd": child}) + "\n", encoding="utf-8")
+        argv = _state_args(
+            state,
+            "batch",
+            "--instance-id",
+            "py-1",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        )
+    rc = cli.main(argv)
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "no longer a Python provider" in err
+    assert cli.load_state(state) == original
+    assert not cmd_log.exists()
+    assert not py_term_log.exists()
+    assert not marker.exists()
+
+
+# Protective (pass before and after the review 19 fix).
+
+_FAKE_MANAGEMENT_KEY = "fake-management-key-value"
+
+
+@pytest.mark.parametrize("command", ["exec", "bench"])
+def test_python_wait_sets_management_key_on_allowed_class_stops_without_body(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Replaces the timer and post-ready key checks that the review 18 rewrites no longer
+    # reach: wait_until_ready() turns the held InstanceInfo.api_key into the management
+    # key on a class that is allowed (no secret_env_names() override).
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RUNPOD_API_KEY", _FAKE_MANAGEMENT_KEY)
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        provision_body="""
+self._instance = InstanceInfo(
+    instance_id="py-1",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-key",
+)
+return self._instance
+""",
+        wait_body="""
+self._instance.api_key = os.environ["RUNPOD_API_KEY"]
+return "https://fake.invalid/v1"
+""",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    timers = _install_fake_timer(monkeypatch)
+    bench_calls = _fake_benchmark_guard(monkeypatch)
+    key = f"{provider.resolve()}:PyProvider"
+    rc = _run_flagged_command(command, key, tmp_path, marker)
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert not marker.exists()
+    assert bench_calls == []
+    assert _FAKE_MANAGEMENT_KEY not in out
+    assert _FAKE_MANAGEMENT_KEY not in err
+    assert "RUNPOD_API_KEY" in err
+    expected_interval = 1800.0 if command == "bench" else 3600.0
+    assert any(timer.interval == expected_interval for timer in timers)

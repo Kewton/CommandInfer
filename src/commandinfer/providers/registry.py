@@ -452,6 +452,7 @@ def get_provider_class(name: str) -> ProviderEntry:
                 path=definition.path,
                 class_name=definition.class_name,
                 origin="yaml",
+                secret_env=definition.secret_env,
             )
         return _load_command_provider(key, original=key)
     if _definition_has_yml(key):

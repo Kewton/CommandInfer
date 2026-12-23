@@ -12,7 +12,7 @@ import sys
 import threading
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -101,6 +101,9 @@ class PythonProviderRef:
     path: Path
     class_name: str
     origin: str
+    # The selected YAML definition's secret_env (empty for a direct path). Saved in the
+    # instance's records with the class's names (design v22); not part of the identity.
+    secret_env: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)

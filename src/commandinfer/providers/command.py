@@ -895,6 +895,13 @@ class CommandProvider(ComputeProvider):
         ]
         return tuple(dict.fromkeys(name for name in names if isinstance(name, str) and name))
 
+    def add_control_strip_secret_env(self, names: tuple[str, ...]) -> None:
+        """Also drop these names from control commands (the secret names saved in Python
+        provider records handled by the same status or down; a name this definition
+        declares in its own secret_env is still passed to it)."""
+        extra = getattr(self, "_extra_control_strip_secret_env", ())
+        self._extra_control_strip_secret_env = tuple(dict.fromkeys([*extra, *names]))
+
     def _build_control_env(self) -> dict[str, str]:
         from commandinfer.providers.registry import command_definition_secret_env_names
 
@@ -904,6 +911,7 @@ class CommandProvider(ComputeProvider):
             strip_names.update(command_definition_secret_env_names(warn=True))
         except Exception:
             pass
+        strip_names.update(getattr(self, "_extra_control_strip_secret_env", ()))
         keep_secret_env = set(self._definition.secret_env) - set(self._definition.api_key_env)
         strip_names.difference_update(keep_secret_env)
         strip_names.update(self._definition.api_key_env)
