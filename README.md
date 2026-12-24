@@ -409,6 +409,8 @@ commandinfer down --all
 
 ## Python ファイルの実行環境（`python` プロバイダ）と手引き
 
+> **試験的な機能（experimental）です。** `python` プロバイダは、今後の版で動きが変わることがあります。
+
 コマンド型では表現しきれない細かい制御は、手元の Python ファイルに `ComputeProvider` の子クラスを書いて実行環境にできます。
 
 ```bash

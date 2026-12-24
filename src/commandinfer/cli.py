@@ -1214,6 +1214,12 @@ def _python_record_owned(
     current = state.get(instance_id)
     if not isinstance(current, Mapping):
         return False
+    # The type and the provisioning target must also match (design v25); records that
+    # have neither (older forms) keep the name and creation-time comparison.
+    if current.get(STATE_PROVIDER_KIND_KEY) != own_record.get(STATE_PROVIDER_KIND_KEY):
+        return False
+    if current.get(STATE_PYTHON_TARGET_KEY) != own_record.get(STATE_PYTHON_TARGET_KEY):
+        return False
     return current.get("provider") == own_record.get("provider") and current.get(
         "created_at"
     ) == own_record.get("created_at")
@@ -1516,6 +1522,13 @@ def _save_provisioned_record(
                 saved_target = existing.get(STATE_PYTHON_TARGET_KEY)
                 if saved_target is not None and saved_target != record.get(STATE_PYTHON_TARGET_KEY):
                     raise _InstanceCollisionError(instance_id, existing.get("provider"))
+                # Nor by a record whose billing or stop responsibility differs from the
+                # saved one (design v25); a saved value that is not a bool also collides.
+                for key in (STATE_MANAGED_LIFECYCLE_KEY, STATE_BILLING_KEY):
+                    if key in existing:
+                        saved = existing[key]
+                        if type(saved) is not bool or saved is not record.get(key):
+                            raise _InstanceCollisionError(instance_id, existing.get("provider"))
             raw_provider = existing.get("provider")
             if isinstance(raw_provider, str) and _is_direct_python_name(raw_provider):
                 existing_provider: str | None = raw_provider

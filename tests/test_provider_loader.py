@@ -10809,9 +10809,12 @@ def test_python_provision_cannot_overwrite_record_of_another_target(
     cloud_a = tmp_path / "cloud_a.py"
     cloud_a.write_text(_source("CloudA"), encoding="utf-8")
     if change == "file":
+        # Only the file differs: cloud_b.py defines a class with the same name.
         new_path = tmp_path / "cloud_b.py"
-        new_path.write_text(_source("CloudB"), encoding="utf-8")
+        new_class = "CloudA"
+        new_path.write_text(_source("CloudA"), encoding="utf-8")
     else:
+        new_class = "CloudB"
         new_path = cloud_a
         # The same file also defines CloudB (the second class reuses the same imports).
         second = _source("CloudB")
@@ -10827,7 +10830,7 @@ def test_python_provision_cannot_overwrite_record_of_another_target(
     calls.unlink(missing_ok=True)
     # Same name, another file or class; its provision returns the same ID.
     _write_yaml_definition(
-        isolate_commandinfer_config_dir, "my-py", path=str(new_path), class_name="CloudB"
+        isolate_commandinfer_config_dir, "my-py", path=str(new_path), class_name=new_class
     )
     capsys.readouterr()
     rc = cli.main(_python_command_args(command, state, "my-py", tmp_path, marker))
@@ -10997,3 +11000,154 @@ def test_non_python_up_failure_cleanup_keeps_python_record(
     assert events == ["terminate:worker-1"]
     assert cli.load_state(state) == {"worker-1": replaced}
     assert network == []
+
+
+# ---------------------------------------------------------------------------
+# Review 22 (design v25): a re-provisioning of the same ID never replaces a record whose
+# billing or stop responsibility differs, and a Python record's owner check also needs
+# the same type and provisioning target.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("at_up", "at_next"), _DECLARATION_CHANGES, ids=_DECLARATION_IDS)
+def test_python_reprovision_cannot_replace_record_with_changed_lifecycle(
+    at_up: tuple[bool, bool],
+    at_next: tuple[bool, bool],
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    calls = tmp_path / "calls.log"
+    # Same file and class; the declaration is read from the environment at import.
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=_SWITCHED_CAPS_SOURCE,
+        capabilities="ProviderCapabilities(billing=_BILLING, managed_lifecycle=_MANAGED)",
+        default_instance_id="py-1",
+        wait_body=_logging_body(calls, '"wait"') + "return 'https://fake.invalid/v1'\n",
+        terminate_body=_logging_body(calls, '"terminate:" + str(instance_id)'),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    _set_declaration(monkeypatch, at_up)
+    up_argv = _state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")
+    assert cli.main(up_argv) == 0
+    original = cli.load_state(state)
+    calls.unlink(missing_ok=True)
+    # Between commands the same class now declares other responsibilities; provisioning
+    # returns the same ID.
+    _set_declaration(monkeypatch, at_next)
+    capsys.readouterr()
+    rc = cli.main(up_argv)
+    err = capsys.readouterr().err
+    assert cli.load_state(state) == original
+    assert rc == 2
+    assert "already tracked" in err
+    assert not calls.exists()
+
+
+_FIXED_CREATED_AT = "2026-03-03T03:03:03+00:00"
+
+
+def _other_target(record: Mapping[str, Any]) -> dict[str, Any]:
+    replacement = dict(record)
+    target = dict(record["python_target"])
+    target["class"] = "AnotherClass"
+    replacement["python_target"] = target
+    replacement["hourly_cost_usd"] = 0.5
+    return replacement
+
+
+def test_python_down_keeps_replacement_with_same_name_and_time_but_different_target(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    sync = _install_provider_sync(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        terminate_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.on_terminate(instance_id)
+""",
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    sync.on_terminate = lambda instance_id: None  # type: ignore[attr-defined]
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    saved = cli.load_state(state)
+    saved["py-1"]["created_at"] = _FIXED_CREATED_AT
+    cli.save_state(state, saved)
+    # Same ID, provider name and creation time; only the provisioning target differs.
+    replacement = _other_target(saved["py-1"])
+
+    def _replace(instance_id: str) -> None:
+        sync.record("terminate:" + instance_id)
+        cli.update_state(state, lambda data: data.__setitem__(instance_id, dict(replacement)))
+
+    sync.on_terminate = _replace  # type: ignore[attr-defined]
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, "down", "py-1"))
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert sync.events == ["terminate:py-1"]
+    assert cli.load_state(state) == {"py-1": replacement}
+    assert "record was left in place" in captured.err
+
+
+@pytest.mark.parametrize("command", ["exec", "up"])
+def test_python_ready_update_rejects_same_name_and_time_but_different_target(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    sync = _install_provider_sync(monkeypatch)
+    replaced: dict[str, Any] = {}
+
+    def _replace_record() -> None:
+        current = cli.load_state(state)["own-id"]
+        assert current["created_at"] == _FIXED_CREATED_AT
+        replaced.update(_other_target(current))
+        cli.update_state(state, lambda data: data.__setitem__("own-id", dict(replaced)))
+
+    sync.on_wait = _replace_record
+    provider = _write_provider(
+        tmp_path / "p.py",
+        import_extra="import datetime as _dt",
+        provision_body=f"""return InstanceInfo(
+    instance_id="own-id",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-infer-key",
+    created_at=_dt.datetime.fromisoformat({_FIXED_CREATED_AT!r}),
+)""",
+        wait_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.on_wait()
+return "https://fake.invalid/v1"
+""",
+        terminate_body=_sync_terminate_body(),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    rc = cli.main(_python_command_args(command, state, "my-py", tmp_path, marker))
+    assert replaced
+    assert cli.load_state(state) == {"own-id": replaced}
+    assert rc == 1
+    assert not marker.exists()
+    assert sync.termination_ids == ["own-id"]
+    captured = capsys.readouterr()
+    assert "was replaced or removed" in captured.err
+    assert "[ready]" not in captured.out
