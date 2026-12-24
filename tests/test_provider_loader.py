@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 import yaml
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from commandinfer import batch, cli
 from commandinfer.benchmarks import eval_throughput
@@ -10405,3 +10405,370 @@ return "https://fake.invalid/v1"
     assert "RUNPOD_API_KEY" in err
     expected_interval = 1800.0 if command == "bench" else 3600.0
     assert any(timer.interval == expected_interval for timer in timers)
+
+
+# ---------------------------------------------------------------------------
+# Review 20 (design v23): names stripped on reuse, status and down include the selected
+# definition's and the loaded class's; a Python record never falls back to runpod, is
+# never overwritten by another provider type, and is refused when its definition now
+# names a different file or class.
+# ---------------------------------------------------------------------------
+
+
+def _python_state_record(provider: Any = "my-py", *, instance_id: str = "py-1") -> dict[str, Any]:
+    record = _direct_record(str(provider), instance_id=instance_id)
+    if provider is _MISSING:
+        record.pop("provider")
+    else:
+        record["provider"] = provider
+    record.update(
+        {
+            "provider_kind": "python",
+            "managed_lifecycle": True,
+            "billing": True,
+            "secret_env_names": [],
+        }
+    )
+    return record
+
+
+_MISSING = object()
+
+
+def _block_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Refuse every HTTP request and name lookup in this test; returns the attempts."""
+    import socket
+
+    import httpx
+
+    attempts: list[str] = []
+
+    def _refuse_request(self: Any, request: Any) -> Any:
+        attempts.append(f"http:{request.url.host}")
+        raise httpx.ConnectError("network blocked in tests", request=request)
+
+    def _refuse_lookup(host: Any, *args: Any, **kwargs: Any) -> Any:
+        attempts.append(f"dns:{host}")
+        raise OSError("network blocked in tests")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _refuse_request)
+    monkeypatch.setattr(socket, "getaddrinfo", _refuse_lookup)
+    return attempts
+
+
+def _logging_command_definition(
+    isolate_commandinfer_config_dir: Path,
+    name: str,
+    log: Path,
+    *,
+    provision_id: str = "cmd-1",
+    env_names: Sequence[str] = (),
+) -> Path:
+    # Each control command appends {"cmd": ..., "env": {name: present?}} to ``log``.
+    script = (
+        "import sys, os, json; "
+        f"open({str(log)!r}, 'a').write(json.dumps({{'cmd': sys.argv[1], 'env': "
+        f"{{n: n in os.environ for n in {list(env_names)!r}}}}}) + '\\n'); "
+        "print(json.dumps({"
+        f"'provision': {{'instance_id': {provision_id!r}, "
+        "'endpoint_url': 'https://fake.invalid/v1'}, "
+        "'status': {'status': 'terminated'}, 'terminate': {}}[sys.argv[1]]))"
+    )
+    return _write_command_definition(
+        isolate_commandinfer_config_dir,
+        name,
+        extra={
+            "provision": [sys.executable, "-c", script, "provision"],
+            "status": [sys.executable, "-c", script, "status"],
+            "terminate": [sys.executable, "-c", script, "terminate"],
+        },
+    )
+
+
+def _log_entries(log: Path) -> list[dict[str, Any]]:
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _reuse_argv(command: str, state: Path, tmp_path: Path, child: list[str]) -> list[str]:
+    if command == "exec-reuse":
+        return _state_args(state, "exec", "--instance-id", "py-1", "--", *child)
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text(json.dumps({"id": "t1", "cmd": child}) + "\n", encoding="utf-8")
+    return _state_args(
+        state,
+        "batch",
+        "--instance-id",
+        "py-1",
+        "--tasks",
+        str(tasks),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--concurrency",
+        "1",
+    )
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_python_reuse_keeps_selected_yaml_secrets_when_listing_fails(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    # The readiness probe of the fake endpoint is refused locally (it never leaves).
+    _block_network(monkeypatch)
+    monkeypatch.setenv("NEW_CONTROL_TOKEN", "new-control-secret-value")
+    state = tmp_path / "state.json"
+    dump = tmp_path / "child-env.json"
+    provider = _write_provider(tmp_path / "p.py", default_instance_id="py-1")
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    # Only the selected YAML declares the new name after up.
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=str(provider),
+        extra_yaml="secret_env:\n  - NEW_CONTROL_TOKEN\n",
+    )
+    providers_dir = (isolate_commandinfer_config_dir / "providers").resolve()
+    original_iterdir = Path.iterdir
+
+    def _iterdir(self: Path) -> Any:
+        if self.resolve() == providers_dir:
+            raise PermissionError("listing denied")
+        return original_iterdir(self)
+
+    # Listing the definitions fails; opening the selected file by name still works.
+    monkeypatch.setattr(Path, "iterdir", _iterdir)
+    script = _child_env_script(dump, "NEW_CONTROL_TOKEN")
+    rc = cli.main(_reuse_argv(f"{command}-reuse", state, tmp_path, [sys.executable, "-c", script]))
+    assert rc == 0
+    assert json.loads(dump.read_text(encoding="utf-8")) == [None]
+
+
+def test_mixed_down_all_strips_current_python_class_secret_from_command_controls(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    network = _block_network(monkeypatch)
+    monkeypatch.setenv("NEW_CLOUD_TOKEN", "new-cloud-secret-value")
+    state = tmp_path / "state.json"
+    log = tmp_path / "command-control.log"
+    py_term_log = tmp_path / "py-term.log"
+    # The class declares a new name after up; neither the record nor the YAML has it.
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=(
+            "ProviderCapabilities(billing=True, managed_lifecycle=True, "
+            "secret_env=('NEW_CLOUD_TOKEN',))"
+        ),
+        terminate_body=_logging_body(py_term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    _logging_command_definition(
+        isolate_commandinfer_config_dir, "mycmd", log, env_names=["NEW_CLOUD_TOKEN"]
+    )
+    cli.save_state(
+        state,
+        {
+            "py-1": _python_state_record(),
+            "cmd-1": _direct_record("mycmd", instance_id="cmd-1"),
+        },
+    )
+    rc = cli.main(_state_args(state, "down", "--all"))
+    assert rc == 0
+    assert network == []
+    assert cli.load_state(state) == {}
+    assert py_term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    entries = _log_entries(log)
+    commands = {entry["cmd"] for entry in entries}
+    assert {"terminate", "status"} <= commands
+    assert all(entry["env"] == {"NEW_CLOUD_TOKEN": False} for entry in entries)
+
+
+_KIND_COMMANDS = ["down", "down-all-mixed", "status", "exec-reuse"]
+
+
+@pytest.mark.parametrize("command", _KIND_COMMANDS)
+def test_python_kind_with_missing_provider_never_falls_back_to_runpod(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    err = _run_python_kind_bad_provider(command, _MISSING, tmp_path, monkeypatch, capsys)
+    assert "provider name is missing or invalid" in err
+
+
+@pytest.mark.parametrize("command", _KIND_COMMANDS)
+@pytest.mark.parametrize("provider_value", ["", 7], ids=["empty", "int"])
+def test_python_kind_with_invalid_provider_never_falls_back_to_runpod(
+    command: str,
+    provider_value: Any,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Protective: an empty or non-string provider was already refused before review 20.
+    _run_python_kind_bad_provider(command, provider_value, tmp_path, monkeypatch, capsys)
+
+
+def _run_python_kind_bad_provider(
+    command: str,
+    provider_value: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> str:
+    from commandinfer.providers.runpod import RunPodProvider
+
+    monkeypatch.chdir(tmp_path)
+    network = _block_network(monkeypatch)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    saved = {"py-1": _python_state_record(provider_value)}
+    if command == "down-all-mixed":
+        saved["a-runpod-id"] = _direct_record("runpod", instance_id="a-runpod-id")
+    cli.save_state(state, saved)
+    original = cli.load_state(state)
+    runpod_calls: list[str] = []
+    for method in ("terminate", "wait_until_ready", "get_cost_estimate"):
+        monkeypatch.setattr(
+            RunPodProvider,
+            method,
+            lambda self, *a, _m=method, **k: runpod_calls.append(_m),
+        )
+    monkeypatch.setattr(
+        RunPodProvider,
+        "endpoint_for_record",
+        classmethod(lambda cls, record: runpod_calls.append("endpoint_for_record") or ""),
+    )
+    child = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]
+    if command == "down":
+        argv = _state_args(state, "down", "py-1")
+    elif command == "down-all-mixed":
+        argv = _state_args(state, "down", "--all")
+    elif command == "status":
+        argv = _state_args(state, "status")
+    else:
+        argv = _reuse_argv(command, state, tmp_path, child)
+    capsys.readouterr()
+    rc = cli.main(argv)
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert network == []
+    assert runpod_calls == []
+    assert cli.load_state(state) == original
+    assert not marker.exists()
+    assert "Terminated pod" not in out
+    return err
+
+
+@pytest.mark.parametrize("command", ["up", "exec", "batch"])
+def test_command_provision_cannot_overwrite_python_record_after_kind_change(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    network = _block_network(monkeypatch)
+    state = tmp_path / "state.json"
+    log = tmp_path / "command-control.log"
+    marker = tmp_path / "child.txt"
+    cli.save_state(state, {"py-1": _python_state_record()})
+    original = cli.load_state(state)
+    # The same name is now a command definition whose provision returns the same ID.
+    _logging_command_definition(isolate_commandinfer_config_dir, "my-py", log, provision_id="py-1")
+    capsys.readouterr()
+    # A short readiness timeout only bounds an implementation that overwrites the record
+    # and then waits; the collision is decided before any wait.
+    argv = _python_command_args(command, state, "my-py", tmp_path, marker, "--timeout", "1")
+    rc = cli.main(argv)
+    capsys.readouterr()
+    assert cli.load_state(state) == original
+    assert rc == 2
+    assert network == []
+    commands = [entry["cmd"] for entry in _log_entries(log)]
+    assert "provision" in commands
+    assert "terminate" not in commands
+    assert not marker.exists()
+
+
+_TARGET_MARKER_SOURCE = """
+open({log!r}, "a", encoding="utf-8").write({label!r} + "\\n")
+"""
+
+
+@pytest.mark.parametrize("command", ["down", "down-all", "status", "exec-reuse", "batch-reuse"])
+def test_python_yaml_target_change_refuses_stop_before_loading(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.runpod import RunPodProvider
+
+    monkeypatch.chdir(tmp_path)
+    network = _block_network(monkeypatch)
+    state = tmp_path / "state.json"
+    loads = tmp_path / "loads.log"
+    term_log = tmp_path / "term.log"
+    marker = tmp_path / "child.txt"
+    paths = {}
+    for label, class_name in (("a", "CloudA"), ("b", "CloudB")):
+        paths[label] = _write_provider(
+            tmp_path / f"cloud_{label}.py",
+            class_name=class_name,
+            top_level=_TARGET_MARKER_SOURCE.format(log=str(loads), label=label),
+            default_instance_id="py-1",
+            terminate_body=_logging_body(term_log, f"{label!r} + ':' + str(instance_id)"),
+        )
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir, "my-py", path=str(paths["a"]), class_name="CloudA"
+    )
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    if command == "down-all":
+        saved = cli.load_state(state)
+        saved["a-runpod-id"] = _direct_record("runpod", instance_id="a-runpod-id")
+        cli.save_state(state, saved)
+    # Same name, same billing and lifecycle, another file and class.
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir, "my-py", path=str(paths["b"]), class_name="CloudB"
+    )
+    loads.unlink(missing_ok=True)
+    original = cli.load_state(state)
+    runpod_terminated: list[str] = []
+    monkeypatch.setattr(
+        RunPodProvider, "terminate", lambda self, iid: runpod_terminated.append(iid)
+    )
+    child = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]
+    if command == "down":
+        argv = _state_args(state, "down", "py-1")
+    elif command == "down-all":
+        argv = _state_args(state, "down", "--all")
+    elif command == "status":
+        argv = _state_args(state, "status")
+    else:
+        argv = _reuse_argv(command, state, tmp_path, child)
+    capsys.readouterr()
+    rc = cli.main(argv)
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert network == []
+    assert not loads.exists()
+    assert not term_log.exists()
+    assert runpod_terminated == []
+    assert cli.load_state(state) == original
+    assert not marker.exists()
+    assert "Terminated pod" not in out
+    assert "different Python provider file or class" in err

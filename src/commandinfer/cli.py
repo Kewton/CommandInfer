@@ -712,6 +712,15 @@ def _python_create_provider(
         return None, 2
 
 
+def _python_record_target(entry: Any) -> dict[str, str] | None:
+    """The normalized file path and class name of a Python provider reference."""
+    from commandinfer.providers.loader import PythonProviderRef
+
+    if not isinstance(entry, PythonProviderRef):
+        return None
+    return {"path": str(entry.path), "class": str(entry.class_name)}
+
+
 def _python_selected_definition_secret_env(entry: Any) -> tuple[str, ...]:
     """The selected YAML definition's secret_env for a Python provider reference (empty
     for a direct path or another provider type); recorded with the class's names."""
@@ -997,6 +1006,7 @@ def _python_provisional_record(
     in_use_by: str | None,
     class_capabilities: Any = None,
     secret_env_names: Iterable[str] = (),
+    target: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build the first record from static values only (no user method or property runs)."""
     from commandinfer.providers.base import python_static_attribute
@@ -1026,6 +1036,10 @@ def _python_provisional_record(
         record[STATE_MANAGED_LIFECYCLE_KEY] = bool(class_capabilities.managed_lifecycle)
         record[STATE_BILLING_KEY] = bool(class_capabilities.billing)
         record[STATE_SECRET_ENV_NAMES_KEY] = list(names)
+        if target:
+            # The normalized file and class at provisioning (design v23); compared with
+            # the trusted definition later and never used to load anything.
+            record[STATE_PYTHON_TARGET_KEY] = dict(target)
     elif names:
         record[STATE_SECRET_ENV_NAMES_KEY] = list(names)
     if in_use_by:
@@ -1349,6 +1363,7 @@ def _python_lifecycle_callbacks(
             in_use_by=in_use_by,
             class_capabilities=python_class_capabilities(provider_cls),
             secret_env_names=tuple(context.get("secret_names_seen") or ()),
+            target=context.get("python_target"),
         )
         if state_file is None:
             return
@@ -1491,6 +1506,13 @@ def _save_provisioned_record(
     def _mutate(state: dict[str, dict[str, Any]]) -> None:
         existing = state.get(instance_id)
         if existing is not None:
+            if (
+                existing.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND
+                and record.get(STATE_PROVIDER_KIND_KEY) != PYTHON_RECORD_KIND
+            ):
+                # A Python record is never overwritten by another provider type, whatever
+                # its name resolves to now (design v23).
+                raise _InstanceCollisionError(instance_id, existing.get("provider"))
             raw_provider = existing.get("provider")
             if isinstance(raw_provider, str) and _is_direct_python_name(raw_provider):
                 existing_provider: str | None = raw_provider
@@ -1695,9 +1717,20 @@ def _python_record_approval_decision(
     )
 
     raw = record.get("provider")
-    if not isinstance(raw, str) or not raw.strip():
-        return None, None, False
     instance_id = str(record.get("instance_id") or "")
+    if not isinstance(raw, str) or not raw.strip():
+        if record.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND:
+            # A Python record without a usable provider name never falls back to the
+            # default provider (design v23).
+            return (
+                f"Tracked instance '{instance_id}' was recorded by a Python provider, but its "
+                "provider name is missing or invalid. Nothing was loaded, terminated or "
+                "changed, and the tracked record was kept. Check the instance manually in "
+                "your cloud provider before changing or removing its record.",
+                None,
+                True,
+            )
+        return None, None, False
     if _is_direct_python_name(raw):
         hint = _direct_python_hint(raw)
         if explicit_key is None or not explicit_is_python or raw != explicit_key:
@@ -1747,6 +1780,9 @@ def _python_record_approval_decision(
             return _python_record_kind_changed_error(instance_id, raw, "missing"), None, True
         return None, None, False
     if _entry_is_python(entry):
+        target_error = _python_record_target_mismatch(record, entry)
+        if target_error is not None:
+            return target_error, None, True
         if (
             explicit_approval is not None
             and explicit_key == raw
@@ -1758,6 +1794,26 @@ def _python_record_approval_decision(
         kind = "a command provider" if _provider_is_command(entry) else "another provider type"
         return _python_record_kind_changed_error(instance_id, raw, kind), None, True
     return None, None, False
+
+
+def _python_record_target_mismatch(record: Mapping[str, Any], entry: Any) -> str | None:
+    """Refuse a record whose provisioning file or class is not the trusted definition's
+    now (design v23). The saved target is only compared, never loaded."""
+    saved = record.get(STATE_PYTHON_TARGET_KEY)
+    if saved is None:
+        return None
+    current = _python_record_target(entry)
+    if isinstance(saved, Mapping) and current is not None:
+        if saved.get("path") == current["path"] and saved.get("class") == current["class"]:
+            return None
+    instance_id = str(record.get("instance_id") or "")
+    raw = record.get("provider")
+    return (
+        f"Tracked instance '{instance_id}' was provisioned by a different Python provider "
+        f"file or class than definition {raw!r} names now. Nothing was loaded, terminated "
+        "or changed, and the tracked record was kept. Check the instance manually in your "
+        "cloud provider, or restore the definition, before changing or removing its record."
+    )
 
 
 def _python_record_kind_changed_error(instance_id: str, raw: str, now: str) -> str:
@@ -2557,6 +2613,8 @@ STATE_MANAGED_LIFECYCLE_KEY = "managed_lifecycle"
 # as a Python provider is refused (design v22).
 STATE_PROVIDER_KIND_KEY = "provider_kind"
 PYTHON_RECORD_KIND = "python"
+# The normalized provider file and class at provisioning (design v23).
+STATE_PYTHON_TARGET_KEY = "python_target"
 STATE_BILLING_KEY = "billing"
 
 
@@ -2714,14 +2772,21 @@ def _record_secret_env_names(record: Mapping[str, Any]) -> tuple[str, ...]:
 
 def _python_records_secret_env_names(
     plans: Sequence[tuple[str, Mapping[str, Any], str, Any]],
+    python_classes: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
-    """Secret names saved in the planned Python provider records (design v22)."""
+    """Secret names for the planned Python provider records (design v22/v23): the names
+    saved in each record, the selected YAML definition's secret_env and the loaded
+    current class's secret_env."""
     names: list[str] = []
-    for _pod_id, record, _name, entry in plans:
+    for _pod_id, record, provider_name, entry in plans:
         if not isinstance(record, Mapping):
             continue
         if _entry_is_python(entry) or record.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND:
             names.extend(_record_secret_env_names(record))
+            names.extend(_python_selected_definition_secret_env(entry))
+            provider_cls = (python_classes or {}).get(provider_name)
+            if provider_cls is not None:
+                names.extend(_provider_class_secret_env_names(provider_cls))
     return tuple(dict.fromkeys(names))
 
 
@@ -3078,7 +3143,16 @@ def cmd_exec(
                 # path used to release the claim and the YAML secret_env names are
                 # fixed before the module is loaded.
                 state_file = _absolute_state_path(state_file)
-                python_yaml_secret_names = _python_yaml_secret_env_names()
+                # The selected definition's names are included even when listing every
+                # YAML fails (design v23).
+                python_yaml_secret_names = tuple(
+                    dict.fromkeys(
+                        (
+                            *_python_selected_definition_secret_env(approval.ref),
+                            *_python_yaml_secret_env_names(),
+                        )
+                    )
+                )
                 record_provider = approval.ref.record_key
                 record_provider_cls, load_error = _load_handle_class(
                     "exec",
@@ -3367,6 +3441,7 @@ def cmd_exec(
         "max_runtime_seconds": args.max_runtime,
         "idle_timeout_seconds": args.idle_timeout,
         "secret_names_seen": python_secret_seen,
+        "python_target": _python_record_target(handle.entry),
     }
     python_config: dict[str, Any] | None = None
     if is_python:
@@ -3688,7 +3763,16 @@ def cmd_batch(
                 # path used to release the claim and the YAML secret_env names are
                 # fixed before the module is loaded.
                 state_file = _absolute_state_path(state_file)
-                python_yaml_secret_names = _python_yaml_secret_env_names()
+                # The selected definition's names are included even when listing every
+                # YAML fails (design v23).
+                python_yaml_secret_names = tuple(
+                    dict.fromkeys(
+                        (
+                            *_python_selected_definition_secret_env(approval.ref),
+                            *_python_yaml_secret_env_names(),
+                        )
+                    )
+                )
                 record_provider = approval.ref.record_key
                 record_provider_cls, load_error = _load_handle_class(
                     "batch",
@@ -4041,6 +4125,7 @@ def cmd_batch(
         "max_runtime_seconds": effective_max_runtime,
         "idle_timeout_seconds": args.idle_timeout,
         "secret_names_seen": python_secret_seen,
+        "python_target": _python_record_target(handle.entry),
     }
     python_config: dict[str, Any] | None = None
     if is_python:
@@ -4253,6 +4338,7 @@ def _cmd_up_python(
     vllm_overrides: Mapping[str, Any] | None,
     provision_kwargs: Mapping[str, Any],
     secret_names_seen: dict[str, None],
+    python_target: Mapping[str, str] | None = None,
 ) -> int:
     from commandinfer.providers.base import (
         InstanceStatus,
@@ -4351,6 +4437,7 @@ def _cmd_up_python(
             in_use_by=None,
             class_capabilities=class_capabilities,
             secret_env_names=tuple(secret_names_seen),
+            target=python_target,
         )
         try:
             _save_provisioned_record(state_file, instance_id, provisional, provider_key)
@@ -4597,6 +4684,7 @@ def cmd_up(
             vllm_overrides,
             provision_kwargs,
             python_secret_seen,
+            python_target=_python_record_target(handle.entry),
         )
 
     _configure_command_provision_hooks(provider, state_file, provider_key, in_use_by=None)
@@ -4906,7 +4994,7 @@ def cmd_status(
     if provider_error is not None:
         return provider_error
     providers: dict[str, Any] = dict(python_instances)
-    python_record_secret_names = _python_records_secret_env_names(plans)
+    python_record_secret_names = _python_records_secret_env_names(plans, python_classes)
     for pod_id, rec, provider_name, provider_cls_entry in plans:
         provider_cls = python_classes.get(provider_name, provider_cls_entry)
         provider = providers.get(provider_name)
@@ -5057,7 +5145,7 @@ def cmd_down(
     if provider_error is not None:
         return provider_error
     providers: dict[str, Any] = dict(python_instances)
-    python_record_secret_names = _python_records_secret_env_names(plans)
+    python_record_secret_names = _python_records_secret_env_names(plans, python_classes)
     record_existed = {pod_id: pod_id in state for pod_id in target_ids}
     terminated_ids: list[str] = []
     failed_ids: list[str] = []
