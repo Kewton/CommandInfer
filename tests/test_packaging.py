@@ -225,6 +225,7 @@ def test_wheel_contents(wheel_path: Path) -> None:
         "commandinfer/providers/command.py",
         "commandinfer/providers/endpoint.py",
         "commandinfer/providers/contract.py",
+        "commandinfer/providers/loader.py",
         "commandinfer/providers/registry.py",
         "commandinfer/providers/runpod.py",
         "commandinfer/benchmarks/eval_throughput.py",

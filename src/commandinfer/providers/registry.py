@@ -21,6 +21,14 @@ from commandinfer.providers.base import (
     ProviderError,
     validate_provider_capabilities,
 )
+from commandinfer.providers.loader import (
+    PYTHON_PROVIDER_KIND,
+    PythonProviderRef,
+    definition_kind,
+    parse_python_definition,
+    parse_python_spec,
+    read_definition_yaml,
+)
 
 DEFAULT_PROVIDER = "runpod"
 DEFAULT_PROVIDER_NAME = DEFAULT_PROVIDER
@@ -29,7 +37,7 @@ COMMAND_PROVIDER_PREFIX = "command:"
 _PROVIDER_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-ProviderEntry = type[ComputeProvider] | Callable[..., ComputeProvider]
+ProviderEntry = type[ComputeProvider] | Callable[..., ComputeProvider] | PythonProviderRef
 
 _BUILTIN_PROVIDERS: dict[str, tuple[str, str]] = {
     "endpoint": ("commandinfer.providers.endpoint", "EndpointProvider"),
@@ -110,6 +118,52 @@ def _is_valid_definition_name(name: str) -> bool:
         and "\x00" not in name
         and bool(_PROVIDER_NAME_PATTERN.fullmatch(name))
     )
+
+
+def _definition_name_is_python(name: str) -> bool:
+    """For the provider list only: a definition is read only when it is a regular file
+    (or a symbolic link to one), so a named pipe or device is never opened."""
+    path = command_definition_directory() / f"{name}.yaml"
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
+    try:
+        data, _yaml_path = read_definition_yaml(name)
+    except Exception:
+        return False
+    return definition_kind(data) == PYTHON_PROVIDER_KIND
+
+
+def provider_reference_is_python(value: Any) -> bool:
+    """Return True when ``value`` is a Python provider reference (not loaded)."""
+    return isinstance(value, PythonProviderRef)
+
+
+def _python_definition_problem(data: Mapping[str, Any]) -> str | None:
+    unknown = sorted(str(key) for key in data if str(key) not in {"kind", "python", "secret_env"})
+    if unknown:
+        return f"has unknown key(s): {', '.join(unknown)}"
+    if data.get("kind", PYTHON_PROVIDER_KIND) != PYTHON_PROVIDER_KIND:
+        return f"has unsupported kind {data.get('kind')!r}"
+    section = data.get("python")
+    if not isinstance(section, Mapping):
+        return "'python' must be a mapping with 'path' and 'class'"
+    extra = sorted(str(key) for key in section if str(key) not in {"path", "class"})
+    if extra:
+        return f"has unknown python key(s): {', '.join(extra)}"
+    missing = [key for key in ("path", "class") if key not in section]
+    if missing:
+        return f"is missing python key(s): {', '.join(missing)}"
+    raw = data.get("secret_env")
+    if raw is not None:
+        values = [raw] if isinstance(raw, str) else raw
+        if not isinstance(values, (list, tuple)):
+            return "has an invalid secret_env declaration"
+        if any(not isinstance(item, str) or not item.strip() for item in values):
+            return "has an invalid secret_env declaration"
+    return None
 
 
 def command_definition_directory() -> Path:
@@ -212,6 +266,20 @@ def command_definition_secret_env_names(*, warn: bool = True) -> tuple[str, ...]
                 )
             continue
         problems: list[str] = []
+        if definition_kind(data) == PYTHON_PROVIDER_KIND:
+            python_problem = _python_definition_problem(data)
+            if python_problem is not None:
+                problems.append(python_problem)
+            if problems and warn:
+                _warn_definition_once(
+                    entry,
+                    stem,
+                    "is invalid ("
+                    + "; ".join(problems)
+                    + "); its valid secret_env entries are still applied.",
+                )
+            names.extend(_extract_definition_secret_names(data))
+            continue
         allowed_keys = {
             "kind",
             "provision",
@@ -293,10 +361,14 @@ def available_providers() -> list[str]:
     """Return the sorted list of provider names known to the registry."""
     names: set[str] = set(_BUILTIN_PROVIDERS) | set(_REGISTERED_PROVIDERS)
     for definition_name in command_definition_names():
-        if definition_name in names:
-            names.add(f"{COMMAND_PROVIDER_PREFIX}{definition_name}")
-        else:
+        # A name that does not collide is listed without reading its definition.
+        if definition_name not in names:
             names.add(definition_name)
+            continue
+        # A Python definition with a built-in or registered name gets no command:
+        # candidate (design: available_providers).
+        if not _definition_name_is_python(definition_name):
+            names.add(f"{COMMAND_PROVIDER_PREFIX}{definition_name}")
     return sorted(names)
 
 
@@ -352,10 +424,19 @@ def _load_command_provider(name: str, *, original: str) -> ProviderEntry:
 
 
 def get_provider_class(name: str) -> ProviderEntry:
-    """Resolve ``name`` to a provider class or factory, or raise with candidates."""
+    """Resolve ``name`` to a provider class, factory, or Python reference."""
     if not isinstance(name, str) or not name.strip():
         raise UnknownProviderError(name)
     key = name.strip()
+    if key.startswith(COMMAND_PROVIDER_PREFIX):
+        raw_name = key[len(COMMAND_PROVIDER_PREFIX) :]
+        from commandinfer.providers.command import validate_definition_name
+
+        validate_definition_name(raw_name)
+        return _load_command_provider(raw_name, original=key)
+    python_ref = parse_python_spec(key)
+    if python_ref is not None:
+        return python_ref
     if key in _REGISTERED_PROVIDERS:
         return _REGISTERED_PROVIDERS[key]
     if key in _BUILTIN_PROVIDERS:
@@ -363,17 +444,37 @@ def get_provider_class(name: str) -> ProviderEntry:
         module = importlib.import_module(module_name)
         provider = getattr(module, attr_name)
         return provider
-    if key.startswith(COMMAND_PROVIDER_PREFIX):
-        raw_name = key[len(COMMAND_PROVIDER_PREFIX) :]
-        from commandinfer.providers.command import validate_definition_name
-
-        validate_definition_name(raw_name)
-        return _load_command_provider(raw_name, original=key)
     from commandinfer.providers.command import validate_definition_name
 
     validate_definition_name(key)
     if _definition_has_yaml(key):
-        return _load_command_provider(key, original=key)
+        try:
+            data, yaml_path = read_definition_yaml(key)
+        except FileNotFoundError:
+            raise ProviderDefinitionError(key, key) from None
+        if definition_kind(data) == PYTHON_PROVIDER_KIND:
+            try:
+                definition = parse_python_definition(key, data, yaml_dir=yaml_path.parent)
+            except Exception as exc:
+                # Marks the failure as a Python definition's, so callers need not read
+                # the file again to find its kind.
+                exc.python_definition = True  # type: ignore[attr-defined]
+                raise
+            return PythonProviderRef(
+                spec=key,
+                record_key=definition.name,
+                path=definition.path,
+                class_name=definition.class_name,
+                origin="yaml",
+                secret_env=definition.secret_env,
+            )
+        # Validated from the mapping already read: the selected YAML is opened once.
+        from commandinfer.providers.command import (
+            command_provider_class,
+            parse_command_definition,
+        )
+
+        return command_provider_class(parse_command_definition(key, data))
     if _definition_has_yml(key):
         raise ProviderConfigError(
             f"Provider definition '{key}' must use the .yaml extension; found {key}.yml."
@@ -382,8 +483,10 @@ def get_provider_class(name: str) -> ProviderEntry:
 
 
 def resolve_provider(name: str) -> tuple[str, ProviderEntry]:
-    """Resolve ``name`` and return its canonical key and provider class/factory."""
+    """Resolve ``name`` and return its canonical key and provider class/factory/reference."""
     provider = get_provider_class(name)
+    if isinstance(provider, PythonProviderRef):
+        return provider.record_key, provider
     record_name = getattr(provider, "record_provider_name", None)
     if isinstance(record_name, str) and record_name:
         return record_name, provider

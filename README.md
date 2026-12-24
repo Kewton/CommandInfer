@@ -69,6 +69,7 @@ CommandInfer/
 │   ├── providers/                      # クラウド別ライフサイクル制御（ComputeProvider 実装）
 │   │   ├── base.py                     # ComputeProvider 共通インターフェース・YAML 設定ローダ・vLLM 引数ビルダー
 │   │   ├── command.py                  # YAML 定義の `command` 実行環境（起動・状態確認・停止を外部コマンドに委譲）
+│   │   ├── loader.py                   # 手元の Python ファイルの実行環境を読み込み・検査するローダー
 │   │   ├── registry.py                 # プロバイダ登録・名前解決（--provider の選択先）
 │   │   └── runpod.py                   # RunPod GraphQL API 実装（デッドマンズスイッチ付き）
 │   ├── benchmarks/
@@ -94,6 +95,7 @@ CommandInfer/
 │   └── evaluation_report_musubi.md     # Musubi Pack 131k 実機 E2E 評価レポート
 ├── docs/
 │   ├── commandagent-integration.md     # CommandAgent 連携ガイド
+│   ├── providers.md                    # 実行環境の作り方（4 つの方法・費用の安全装置・契約テスト）
 │   └── swebench-evaluation.md          # SWE-bench 評価ガイド（Host vs Docker コンテナ実行モード）
 ├── examples/
 │   ├── commandagent/config.toml        # CommandAgent 用 preset テンプレート
@@ -241,9 +243,9 @@ python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8 --dry-run
 | `commandinfer down` | 指定した Pod（1 台のみ追跡中なら ID 省略可、または `--all` で全件）を永久 Terminate（Stop しない）して状態から削除 |
 | `commandinfer bench` | `commandinfer.benchmarks.eval_throughput`（`src/commandinfer/benchmarks/eval_throughput.py`）による高並列スループット・APC ヒット率・コストベンチマークを実行 |
 | `commandinfer config` | `config list` でモデル設定の読み込み元と上書き有無を表示、`config show <name>` で読み込み元と正規化後の内容（秘密情報は伏字）を表示 |
-| `commandinfer provider check <name> [--dry-run]` | `providers/<name>.yaml` の `command` プロバイダ定義を検査（誤りは終了コード 2）。`--dry-run` は差し込み後のコマンドを表示し、実行・通信はしない（`env` の値と秘密らしい引数は伏字） |
+| `commandinfer provider check <name|path.py:Class> [--dry-run]` | `providers/<name>.yaml` の `command` / `python` プロバイダ定義、または `path.py:Class` の Python プロバイダを検査（誤りは終了コード 2）。`command` の `--dry-run` は差し込み後のコマンドを表示し、実行・通信はしない（`env` の値と秘密らしい引数は伏字）。`python` は読み込みとクラス検査のみで、`--dry-run` も同じ動作 |
 
-実行環境はプロバイダ登録制（`src/commandinfer/providers/registry.py`）で、既定は `runpod` です。`up`・`exec`・`batch`・`status`・`down` は `--provider <name>` で実行環境を選択でき、`bench` は `eval_throughput.py` 側で同じく `--provider` を受け付けます（未知の名前は候補一覧つきで終了コード 2）。利用者の `providers/<name>.yaml` に書いた `command` プロバイダも `--provider <name>` で選べます（同名の組み込みプロバイダがある場合は組み込みが優先され、定義側は `--provider command:<name>` で指定します）。状態ファイルには各レコードの `provider` を保存し、`status` / `down` はレコードごとにそのプロバイダで処理します（`provider` を持たない旧形式のレコードは `runpod` として扱います）。`exec` / `batch` の実行中レコードにはコマンド名とプロセス番号を残し、そのプロセスが生きている間は ID 省略の `--reuse`・`down` と `down --all` の対象から外して対象外 ID を表示します（ID を明示した `down` は停止し、`status` は使用中と表示します）。
+実行環境はプロバイダ登録制（`src/commandinfer/providers/registry.py`）で、既定は `runpod` です。`up`・`exec`・`batch`・`status`・`down` は `--provider <name>` で実行環境を選択でき、`bench` は `eval_throughput.py` 側で同じく `--provider` を受け付けます（未知の名前は候補一覧つきで終了コード 2）。利用者の `providers/<name>.yaml` に書いた `command` / `python` プロバイダも `--provider <name>` で選べます（同名の組み込みプロバイダがある場合は組み込みが優先され、`command` 定義は `--provider command:<name>` で指定します。`command:<name>` は `command` 定義専用で、`python` 定義には使えず終了コード 2 になります）。手元の Python ファイルは `--provider ./my_provider.py:MyProvider` でも直接指定できます。4 つの拡張方法の選び方と手引きは [docs/providers.md](docs/providers.md) にあります。状態ファイルには各レコードの `provider` を保存し、`status` / `down` はレコードごとにそのプロバイダで処理します（`provider` を持たない旧形式のレコードは `runpod` として扱います）。`exec` / `batch` の実行中レコードにはコマンド名とプロセス番号を残し、そのプロセスが生きている間は ID 省略の `--reuse`・`down` と `down --all` の対象から外して対象外 ID を表示します（ID を明示した `down` は停止し、`status` は使用中と表示します）。
 
 ### CLI ワンショット実行（`commandinfer exec`・推奨）
 
@@ -400,10 +402,26 @@ commandinfer down --all
 - `provision` は標準出力の**最後の非空行**が JSON `{"instance_id", "endpoint_url", "hourly_cost_usd"?, "api_key_env"?}`、`status` は `{"status": "running" | "terminated" | ...}` を返します。生の標準出力・標準エラーや鍵の実値は表示・状態ファイル・dry-run・失敗出力に出しません。`timeout_seconds` は既定 `provision=600` / `status=60` / `terminate=120` 秒で、時間切れ・出力上限超過ではプロセスグループごと止めます。
 - `provision` の正当な `instance_id`（空・制御文字・先頭 `-` は拒否）を取得した時点で回収責任を引き受け、`endpoint_url`（`endpoint` と同じ URL 規則: 平文 HTTP はローカル 4 ホストのみ、リモートは HTTPS）・単価・鍵の検証、記録フック、保存、準備待ちのどこで失敗しても停止確認へ進みます。ID 不明（応答喪失・中断 2 回など）のときは成功とせず、定義名と手動照合の案内を出し、起動コマンドを自動再送しません。`provision` 中の最初の Ctrl+C はスクリプトを殺さず残りの制限時間まで ID を待って停止確認し、2 回目で強制停止して ID 不明として扱います。
 - `terminate` の後に必ず `status` を呼び、`terminated` / `not_found` だけを確認済みとします。`terminate` が非ゼロ終了しても直後の `status` が確認済みなら成功です。確認できるまで最大 3 回やり直し（待機間隔は既定数秒、テストから注入可能）、確認できなければインスタンス ID・定義名・手動削除手順を含むエラーを表示して終了コード 1 になり、状態ファイルにレコードを残します。
-- 状態ファイルは同一ディレクトリの一時ファイルから `0600` で原子的に置き換え、別のロックファイルに `fcntl.flock` をかけます（待つのは最長 30 秒、ロック中に外部コマンドや通信は行いません）。壊れた状態ファイルは空とみなして上書きしません。記録を消して空になったらファイルも消します。状態ファイルに書けないことを起動前に確認し、`command` プロバイダは起動せず終了コード 2、RunPod の `exec` / `batch` は警告して継続、`up` は従来どおり失敗して停止します。`down` は全種類で、成功した ID を 1 件ごとに状態から消し、一部が失敗しても残りを続けて失敗分を残し終了コード 1 にします。
+- 状態ファイルは同一ディレクトリの一時ファイルから `0600` で原子的に置き換え、別のロックファイルに `fcntl.flock` をかけます（待つのは最長 30 秒、ロック中に外部コマンドや通信は行いません）。壊れた状態ファイルは空とみなして上書きしません。記録を消して空になったらファイルも消します。状態ファイルに書けないことを起動前に確認し、`command` / `python` プロバイダは起動せず終了コード 2、RunPod の `exec` / `batch` は警告して継続、`up` は従来どおり失敗して停止します。`down` は全種類で、成功した ID を 1 件ごとに状態から消し、一部が失敗しても残りを続けて失敗分を残し終了コード 1 にします。
 - 単価は定義の `hourly_cost_usd` だけから読み、`rates.yaml` は使いません（同じ名前の節があれば使われない旨を警告します）。未指定は「課金あり・単価不明」、明示した `0` だけが無償です。単価不明で `--max-budget-usd` を指定すると起動前に終了コード 2、予算指定がなければ警告して起動し `provision` が返した単価があれば使います。応答の単価が定義より高い、または課金の有無が変わる場合はジョブを送らず停止確認して失敗します（定義より低ければ費用見積もりは定義の単価のまま）。
 - `secret_env` と定義の `api_key_env`（文字列または配列）で承認した推論用キーを、子プロセスとコンテナから常に除去します。`providers/` にある全定義の同じ変数も対象で、壊れた定義があれば名前を警告します。`provision` の応答が承認していない `api_key_env` を返したら停止確認して失敗とし、定義に 1 つだけあり応答になければそれを使います。指定した環境変数が未設定・空なら明確なエラーで失敗し、鍵の値は出力しません。`--vllm-api-key` は `command` プロバイダでは終了コード 2 で拒否します。制御コマンドには自定義の `secret_env` と `env` だけを渡し、`RUNPOD_API_KEY`・`HF_TOKEN` や他定義の秘密変数は渡しません。`up` の表示・状態ファイルには鍵の実値を残さず、参照名 `api_key_env` だけを記録して再利用時は環境変数から再解決します。
-- 時間上限と無操作の停止は RunPod と同じく手元のタイマーでも行いますが、手元のプロセスが強制終了されると止まりません。`{max_runtime_seconds}` を起動スクリプトへ渡し、クラウド側の自動停止も設定してください。鍵がない隔離実行（`batch --isolate-network`）では親環境の `OPENAI_API_KEY` を代わりに使いません（`command` プロバイダのみ、RunPod は従来どおり）。
+- 時間上限と無操作の停止は RunPod と同じく手元のタイマーでも行いますが、手元のプロセスが強制終了されると止まりません。`{max_runtime_seconds}` を起動スクリプトへ渡し、クラウド側の自動停止も設定してください。鍵がない隔離実行（`batch --isolate-network`）では親環境の `OPENAI_API_KEY` を代わりに使いません（`command` / `python` プロバイダのみ、RunPod は従来どおり）。
+
+## Python ファイルの実行環境（`python` プロバイダ）と手引き
+
+> **試験的な機能（experimental）です。** `python` プロバイダは、今後の版で動きが変わることがあります。
+
+コマンド型では表現しきれない細かい制御は、手元の Python ファイルに `ComputeProvider` の子クラスを書いて実行環境にできます。
+
+```bash
+commandinfer provider check ./my_provider.py:MyProvider
+commandinfer up --provider ./my_provider.py:MyProvider --config qwen3.8-27b
+commandinfer exec --provider ./my_provider.py:MyProvider -- <command> [args...]
+```
+
+`$COMMANDINFER_CONFIG_DIR/providers/<name>.yaml` に `kind: python`（または `kind` 省略で `python:`）を置き、`python: {path, class}`（相対 `path` は YAML のあるディレクトリ基準）と `secret_env` を書いて `--provider <name>` で選ぶこともできます。利用者の Python コードを実行する直前に標準エラーへ `WARNING: executing user Python code from <パス> (class <クラス名>)` を 1 行出します。読み込み・検証の失敗は終了コード 2（例外の本文は出さない）で、`provider check` もトップレベルコードを実行します。状態ファイルに `.py:` の直接パスが入っていても、`--provider` で同じ正規化済みパスとクラス名を明示しないかぎり `status` / `down` / 再利用経路は自動で読み込みません（終了コード 2 と指定方法の案内）。事前登録済みの YAML 名は解決を許可し、その際も警告を出します。Python 型は `add_cli_arguments`・`validate_cli_args`・`managed_instance` を上書きできません。
+
+4 つの拡張方法（接続・設定の上書き・コマンド型・Python ファイル）の選び方、費用の安全装置（例外時の停止・冪等な停止・`secret_env` / `secret_env_names()`・課金ありなら `managed_lifecycle=True`）、自分の実装に `commandinfer.providers.contract` の契約テストを当てる手順は [docs/providers.md](docs/providers.md) にまとめています。
 
 ### ローカル運用上の注意点
 

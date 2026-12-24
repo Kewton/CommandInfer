@@ -507,9 +507,30 @@ def compute_effective_max_runtime(
         rate_source = get_provider_class(provider)
     else:
         rate_source = provider
-    capabilities = getattr(rate_source, "capabilities", None)
-    if capabilities is not None and getattr(capabilities, "billing", True) is False:
-        return max_runtime
+    from commandinfer.providers.loader import (
+        PythonProviderRef,
+        is_user_python_provider_class,
+        python_class_capabilities,
+        python_code_guard,
+    )
+
+    if isinstance(rate_source, PythonProviderRef):
+        raise BatchConfigError(
+            "Python providers need the loaded provider class to compute the "
+            "--max-budget-usd MAX_RUNTIME_SECONDS cap; load the provider before calling "
+            "compute_effective_max_runtime()."
+        )
+    is_user_python = is_user_python_provider_class(rate_source)
+    class_capabilities = python_class_capabilities(rate_source) if is_user_python else None
+    if class_capabilities is not None:
+        # A Python provider: billing as its class check accepted it (the instance must
+        # keep it, design v19).
+        if class_capabilities.billing is False:
+            return max_runtime
+    else:
+        capabilities = getattr(rate_source, "capabilities", None)
+        if capabilities is not None and getattr(capabilities, "billing", True) is False:
+            return max_runtime
     if getattr(rate_source, "provider_kind", None) == "command":
         definition = getattr(rate_source, "definition", None)
         if definition is not None and getattr(definition, "hourly_cost_usd", None) is None:
@@ -527,9 +548,19 @@ def compute_effective_max_runtime(
 
     def _resolve_rate(candidate: str) -> float:
         try:
-            rate = float(hourly_rate_fn(candidate, cloud_type=cloud_type))
-        except ValueError as exc:
-            raise BatchConfigError(str(exc)) from exc
+            with python_code_guard(rate_source):
+                raw_rate = hourly_rate_fn(candidate, cloud_type=cloud_type)
+            rate = float(raw_rate)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            if is_user_python:
+                raise BatchConfigError(
+                    f"Python provider hourly_rate() failed ({type(exc).__name__})."
+                ) from exc
+            if isinstance(exc, ValueError):
+                raise BatchConfigError(str(exc)) from exc
+            raise
         if rate <= 0:
             raise BatchConfigError(
                 f"Hourly rate (hourly_rate) for GPU {candidate!r} is unknown; add it to "
@@ -842,6 +873,7 @@ def run_batch_pool(
     gpu_type: str | None = None,
     cloud_type: str | None = None,
     provider: str | None = None,
+    allow_openai_api_key_fallback: bool | None = None,
     endpoint_url: str | None = None,
     served_model_name: str | None = None,
     config_source: Mapping[str, str] | None = None,
@@ -1249,14 +1281,20 @@ def run_batch_pool(
                 or ""
             )
             normalized_provider = (provider or "").strip().lower()
-            if normalized_provider == "endpoint" or normalized_provider.startswith("command:"):
-                upstream_api_key = effective_base_env.get("COMMANDINFER_API_KEY") or ""
+            if allow_openai_api_key_fallback is None:
+                allow_fallback = not (
+                    normalized_provider == "endpoint" or normalized_provider.startswith("command:")
+                )
             else:
+                allow_fallback = bool(allow_openai_api_key_fallback)
+            if allow_fallback:
                 upstream_api_key = (
                     effective_base_env.get("COMMANDINFER_API_KEY")
                     or effective_base_env.get("OPENAI_API_KEY")
                     or ""
                 )
+            else:
+                upstream_api_key = effective_base_env.get("COMMANDINFER_API_KEY") or ""
             if kev_enabled and not kev_upstream_url:
                 print(
                     "[batch] WARNING: KEV_ENABLED=true with --isolate-network, but neither "
