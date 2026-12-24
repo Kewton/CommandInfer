@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+The first part of the job queue is reachable from the CLI, and the
+experimental Python provider gets the follow-ups deferred from 0.4.0. RunPod,
+`endpoint` and `command` providers behave as in 0.4.0.
+
+### Added
+
+- `commandinfer queue` with `add`, `import`, `status`, `list`, `show`, `logs`,
+  `drain`, `apply`, `retry` and `cancel` over the local job queue (#51).
+  `import` validates every row before it changes the database; `--env` refuses
+  `COMMANDINFER_*`, `GIT_*`, `KEV_*` and registered secret names. `apply`
+  supports `--create-branch`, `--worktree` and `--in-place`. Exit codes: 0,
+  1 (a job failed), 2 (arguments, configuration, policy or preconditions),
+  3 (lock conflict) and 130 (interrupt).
+- `queue drain` accepts only the `endpoint` provider in this phase and refuses
+  billing, managed, `command`, `runpod` and Python providers before any claim,
+  without loading Python provider code. Network isolation is always on, and an
+  endpoint that is not an approved destination is never contacted. No job
+  runner is connected to the CLI yet: until one is (Phase 2), `queue drain`
+  exits 2 before claiming a job (#51).
+- Agent adapters for `commandagent` and a generic CLI (argument lists only, no
+  shell), and a `LocalRepoRunner` skeleton that works in an isolated temporary
+  clone and never falls back to running on the host (#51).
+
+### Changed
+
+- Experimental Python providers (#75): records carry a per-provision id; the
+  capabilities are checked again after `endpoint_for_record()` and
+  `get_cost_estimate()`; an instance from `from_cli_args()` that is not of the
+  approved class exits 2 before any call; `bench --provision` refuses
+  `default_model_config = None` and no longer suggests removing a record it
+  never saved; definition files are read once on `status` and `down`.
+- The job queue claims a `repo` job with a settled `base_sha` (an image digest
+  is required only for `image` and `container` jobs) (#51).
+- CI and the release build run on Python 3.13 (`requires-python` stays
+  `>=3.12`).
+
+### Fixed
+
+- An interrupt right after a state temp file is created no longer leaves an
+  empty file next to the state file (#75).
+- A second interrupt during `up`'s cleanup is no longer lost (#75).
+
 ## [0.4.0] - 2026-12-24
 
 RunPod stays the default provider, with the defaults, termination and cost
@@ -130,7 +174,8 @@ First release published to PyPI.
   User-Agents follow it (#40).
 - The shutdown hint reads `commandinfer down <id>` (#40).
 
-[Unreleased]: https://github.com/Kewton/CommandInfer/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Kewton/CommandInfer/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Kewton/CommandInfer/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Kewton/CommandInfer/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Kewton/CommandInfer/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Kewton/CommandInfer/compare/v0.1.0...v0.2.0
