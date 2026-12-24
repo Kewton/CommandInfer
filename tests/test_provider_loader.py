@@ -11475,7 +11475,113 @@ def test_command_resolution_reads_selected_definition_no_more_than_main(
         "down": ["down", "lab-1"],
         "exec-reuse": ["exec", "--instance-id", "lab-1", "--", "true"],
     }[command]
-    cli.main(_state_args(state, *argv))
+    rc = cli.main(_state_args(state, *argv))
     capsys.readouterr()
     assert opened
     assert len(opened) <= _A3B2E39_COMMAND_YAML_READS[command]
+    # The command really ran: its exit code and the control commands it reached.
+    expected_rc, expected_control = {
+        "up": (1, "provision"),
+        "exec": (1, "provision"),
+        "batch": (1, "provision"),
+        "status": (0, None),
+        "down": (0, "terminate"),
+        "exec-reuse": (0, None),
+    }[command]
+    assert rc == expected_rc
+    controls = [entry["cmd"] for entry in _log_entries(log)]
+    if expected_control is not None:
+        assert expected_control in controls
+    else:
+        assert controls == []
+
+
+# ---------------------------------------------------------------------------
+# Review 25: the first resolution of a tracked record's provider (success or failure)
+# is kept for the rest of status/down; a failure is reported as on a3b2e39 (exit code 2
+# before any stop) and the definition is not read again.
+# ---------------------------------------------------------------------------
+
+_MISSING_TERMINATE_YAML = "kind: command\nprovision: [x]\nstatus: [x]\n"
+
+
+def _first_read_fails(monkeypatch: pytest.MonkeyPatch, watched: Path, mode: str) -> list[str]:
+    """``eio``: the first open fails with EIO, later opens succeed. ``missing-key``: the
+    first read returns a definition without ``terminate``, later opens are refused."""
+    import builtins
+    import io
+
+    opened: list[str] = []
+    target = os.path.realpath(watched)
+    original_path_open = Path.open
+    original_open = builtins.open
+
+    def _hit(file: Any) -> bool:
+        try:
+            return os.path.realpath(os.fspath(file)) == target
+        except TypeError:
+            return False
+
+    def _fake(file: Any, opener: Any, *args: Any, **kwargs: Any) -> Any:
+        if not _hit(file):
+            return opener(file, *args, **kwargs)
+        opened.append("open")
+        if mode == "eio":
+            if len(opened) == 1:
+                raise OSError(errno.EIO, "Input/output error")
+            return opener(file, *args, **kwargs)
+        if len(opened) == 1:
+            return io.StringIO(_MISSING_TERMINATE_YAML)
+        raise OSError(errno.EIO, "second read refused")
+
+    monkeypatch.setattr(
+        Path, "open", lambda self, *a, **k: _fake(self, original_path_open, *a, **k)
+    )
+    monkeypatch.setattr(builtins, "open", lambda f, *a, **k: _fake(f, original_open, *a, **k))
+    return opened
+
+
+@pytest.mark.parametrize("mode", ["eio", "missing-key"])
+@pytest.mark.parametrize("record_provider", ["command:lab", "lab"])
+@pytest.mark.parametrize("command", ["down", "down-all", "status"])
+def test_command_down_preserves_first_definition_read_error(
+    command: str,
+    record_provider: str,
+    mode: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.command import CommandProvider
+
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    definition = _write_command_definition(isolate_commandinfer_config_dir, "lab")
+    state = tmp_path / "state.json"
+    cli.save_state(state, {"lab-1": _direct_record(record_provider, instance_id="lab-1")})
+    original = cli.load_state(state)
+    terminated: list[str] = []
+    monkeypatch.setattr(
+        CommandProvider, "terminate", lambda self, instance_id: terminated.append(instance_id)
+    )
+    opened = _first_read_fails(monkeypatch, definition, mode)
+    argv = {
+        "down": ["down", "lab-1"],
+        "down-all": ["down", "--all"],
+        "status": ["status"],
+    }[command]
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, *argv))
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert opened == ["open"]
+    assert terminated == []
+    assert cli.load_state(state) == original
+    tag = "status" if command == "status" else "down"
+    expected = "cannot read file" if mode == "eio" else "terminate"
+    assert f"[{tag}] ERROR: Provider definition 'lab'" in captured.err
+    assert expected in captured.err
+    assert "Restore the provider definition or remove the tracked record manually." in (
+        captured.err
+    )

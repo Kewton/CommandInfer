@@ -453,7 +453,13 @@ def get_provider_class(name: str) -> ProviderEntry:
         except FileNotFoundError:
             raise ProviderDefinitionError(key, key) from None
         if definition_kind(data) == PYTHON_PROVIDER_KIND:
-            definition = parse_python_definition(key, data, yaml_dir=yaml_path.parent)
+            try:
+                definition = parse_python_definition(key, data, yaml_dir=yaml_path.parent)
+            except Exception as exc:
+                # Marks the failure as a Python definition's, so callers need not read
+                # the file again to find its kind.
+                exc.python_definition = True  # type: ignore[attr-defined]
+                raise
             return PythonProviderRef(
                 spec=key,
                 record_key=definition.name,

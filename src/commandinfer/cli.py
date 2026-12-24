@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import argparse
 import errno
+import functools
 import importlib
 import inspect
 import json
@@ -1659,7 +1660,10 @@ def _script_record_connection_error(
     )
 
 
-def _command_record_connection_error(record: Mapping[str, Any]) -> str | None:
+def _command_record_connection_error(
+    record: Mapping[str, Any],
+    resolutions: _RecordResolutions | None = None,
+) -> str | None:
     try:
         raw_provider = _record_provider_name(record)
     except Exception:
@@ -1668,7 +1672,7 @@ def _command_record_connection_error(record: Mapping[str, Any]) -> str | None:
     provider_is_command = raw_provider.startswith("command:")
     provider_is_python = _is_direct_python_name(raw_provider)
     try:
-        provider_key, provider_cls = _resolve_provider(raw_provider)
+        provider_key, provider_cls = _resolve_record_provider(raw_provider, resolutions)
     except Exception:
         if provider_is_python:
             return _script_record_connection_error(record, provider_key, python=True)
@@ -1751,18 +1755,19 @@ def _python_record_common_error(record: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _python_record_is_python(record: Mapping[str, Any]) -> bool:
-    from commandinfer.providers.loader import definition_name_is_python
-
+def _python_record_is_python(
+    record: Mapping[str, Any],
+    resolutions: _RecordResolutions | None = None,
+) -> bool:
     raw = record.get("provider")
     if not isinstance(raw, str) or not raw.strip():
         return False
     if _is_direct_python_name(raw):
         return True
     try:
-        _key, entry = _resolve_provider(raw)
-    except Exception:
-        return definition_name_is_python(raw.strip())
+        _key, entry = _resolve_record_provider(raw, resolutions)
+    except Exception as exc:
+        return _record_failure_is_python(exc, raw, resolutions)
     return _entry_is_python(entry)
 
 
@@ -1772,9 +1777,9 @@ def _python_record_approval_decision(
     explicit_key: str | None,
     explicit_is_python: bool,
     explicit_approval: _PythonApproval | None,
+    resolutions: _RecordResolutions | None = None,
 ) -> tuple[str | None, _PythonApproval | None, bool]:
     from commandinfer.providers.loader import (
-        definition_name_is_python,
         parse_python_spec,
     )
 
@@ -1828,11 +1833,11 @@ def _python_record_approval_decision(
     # allows a module to be loaded.
     recorded_python = record.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND
     try:
-        _resolved_key, entry = _resolve_provider(raw)
-        _remember_record_resolution(raw, (_resolved_key, entry))
-        _remember_record_resolution(raw.strip(), (_resolved_key, entry))
-    except Exception:
-        if definition_name_is_python(raw.strip()):
+        _resolved_key, entry = _resolve_record_provider(raw, resolutions)
+    except Exception as exc:
+        # The failure is kept and raised again by the planning (as on main); with the
+        # command's resolutions the definition is not read again to find its kind.
+        if _record_failure_is_python(exc, raw, resolutions):
             return (
                 f"Tracked instance '{instance_id}' uses Python provider {raw!r}, which could "
                 "not be resolved. Restore the provider definition or pass the normalized path "
@@ -1895,9 +1900,8 @@ def _python_record_selected_error(
     explicit_key: str | None,
     explicit_is_python: bool,
     reject_api_key_env: bool = True,
+    resolutions: _RecordResolutions | None = None,
 ) -> str | None:
-    from commandinfer.providers.loader import definition_name_is_python
-
     raw = record.get("provider")
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -1907,10 +1911,12 @@ def _python_record_selected_error(
     resolved_key = raw.strip()
     entry: Any = None
     resolution_failed = False
+    failed_as_python = False
     try:
-        resolved_key, entry = _resolve_provider(raw)
-    except Exception:
+        resolved_key, entry = _resolve_record_provider(raw, resolutions)
+    except Exception as exc:
         resolution_failed = True
+        failed_as_python = _record_failure_is_python(exc, raw, resolutions)
     if entry is not None and _entry_is_python(entry):
         if explicit_key is not None and raw != explicit_key:
             return (
@@ -1918,7 +1924,7 @@ def _python_record_selected_error(
                 f"not match --provider {explicit_key!r}."
             )
         return _python_record_common_error(record) if reject_api_key_env else None
-    if resolution_failed and definition_name_is_python(raw.strip()):
+    if resolution_failed and failed_as_python:
         return (
             f"Tracked instance '{instance_id}' uses Python provider {raw!r}, which could not "
             "be resolved. Restore the provider definition or pass the normalized path and "
@@ -1965,6 +1971,7 @@ def _python_record_reuse_error(
 def _reuse_python_validators(
     args: argparse.Namespace,
     approvals: dict[str, _PythonApproval],
+    resolutions: _RecordResolutions | None = None,
 ) -> tuple[
     Callable[[Mapping[str, Any]], str | None],
     Callable[[Mapping[str, Any]], str | None],
@@ -1977,6 +1984,7 @@ def _reuse_python_validators(
             explicit_key=explicit_key,
             explicit_is_python=explicit_is_python,
             explicit_approval=explicit_approval,
+            resolutions=resolutions,
         )
         if error:
             return error
@@ -1991,6 +1999,7 @@ def _reuse_python_validators(
             explicit_key=explicit_key,
             explicit_is_python=explicit_is_python,
             reject_api_key_env=True,
+            resolutions=resolutions,
         )
 
     return _approval, _selected
@@ -2038,6 +2047,7 @@ def _approve_script_targets(
     state: Mapping[str, Mapping[str, Any]],
     args: argparse.Namespace,
     approvals: dict[str, _PythonApproval] | None = None,
+    resolutions: _RecordResolutions | None = None,
 ) -> list[str]:
     explicit_key, explicit_is_python, explicit_approval = _explicit_provider_context(args)
     errors: list[str] = []
@@ -2050,6 +2060,7 @@ def _approve_script_targets(
             explicit_key=explicit_key,
             explicit_is_python=explicit_is_python,
             explicit_approval=explicit_approval,
+            resolutions=resolutions,
         )
         if error:
             errors.append(error)
@@ -2172,6 +2183,7 @@ def _claim_reuse_record(
     python_selected_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
     validate: Callable[[Mapping[str, Any]], str | None] | None = None,
     connection_validator: Callable[[Mapping[str, Any]], str | None] | None = None,
+    resolutions: _RecordResolutions | None = None,
 ) -> _ReuseClaim:
     excluded: list[str] = []
     unusable: dict[str, str] = {}
@@ -2188,7 +2200,7 @@ def _claim_reuse_record(
                 if approval_error:
                     raise _ReuseSelectionError(approval_error)
             record_is_python = (
-                _python_record_is_python(existing)
+                _python_record_is_python(existing, resolutions)
                 if python_selected_validator is not None
                 else False
             )
@@ -2613,25 +2625,51 @@ def _scan_provider_argument(
     return (values[0] if values else None), None
 
 
-# Non-Python resolutions made while approving tracked records, reused by the later
-# planning of the same command so a selected command YAML is not opened again (as on
-# main). Active only inside ``main``; Python references are never kept here.
-_RECORD_RESOLUTIONS: dict[str, tuple[str, Any]] | None = None
-
-
 def _resolve_provider(provider_name: str) -> tuple[str, Any]:
     from commandinfer.providers.registry import resolve_provider
 
-    cache = _RECORD_RESOLUTIONS
-    if cache is not None and provider_name in cache:
-        return cache[provider_name]
     return resolve_provider(provider_name)
 
 
-def _remember_record_resolution(raw: str, resolved: tuple[str, Any]) -> None:
-    cache = _RECORD_RESOLUTIONS
-    if cache is not None and not _entry_is_python(resolved[1]):
-        cache[raw] = resolved
+# One command's resolutions of tracked records' providers, made while approving them
+# and reused by the later planning, so a selected definition is read once (as on main):
+# a non-Python result, or the exception of a failed resolution (raised again unchanged).
+_RecordResolutions = dict[str, Any]
+
+
+def _record_failure_is_python(
+    exc: BaseException,
+    raw: str,
+    resolutions: _RecordResolutions | None,
+) -> bool:
+    """Whether a failed resolution was a Python definition's. With the command's kept
+    resolutions the failure itself says so; the definition is not read again."""
+    if resolutions is not None:
+        return bool(getattr(exc, "python_definition", False))
+    from commandinfer.providers.loader import definition_name_is_python
+
+    return definition_name_is_python(raw.strip())
+
+
+def _resolve_record_provider(
+    raw: str,
+    resolutions: _RecordResolutions | None,
+) -> tuple[str, Any]:
+    key = raw.strip()
+    if resolutions is not None and key in resolutions:
+        kept = resolutions[key]
+        if isinstance(kept, BaseException):
+            raise kept
+        return kept
+    try:
+        resolved = _resolve_provider(raw)
+    except Exception as exc:
+        if resolutions is not None:
+            resolutions[key] = exc
+        raise
+    if resolutions is not None and not _entry_is_python(resolved[1]):
+        resolutions[key] = resolved
+    return resolved
 
 
 def _record_provider_name(record: Mapping[str, Any]) -> str:
@@ -3167,9 +3205,11 @@ def cmd_exec(
         state_file = Path(args.state_file)
         try:
             approvals_by_provider: dict[str, _PythonApproval] = {}
+            reuse_resolutions: _RecordResolutions = {}
             approval_validator, reuse_selected_validator = _reuse_python_validators(
                 args,
                 approvals_by_provider,
+                reuse_resolutions,
             )
             claim = _claim_reuse_record(
                 state_file,
@@ -3177,7 +3217,10 @@ def cmd_exec(
                 command="exec",
                 approval_validator=approval_validator,
                 python_selected_validator=reuse_selected_validator,
-                connection_validator=_command_record_connection_error,
+                connection_validator=functools.partial(
+                    _command_record_connection_error, resolutions=reuse_resolutions
+                ),
+                resolutions=reuse_resolutions,
             )
         except _ReuseSelectionError as exc:
             if exc.excluded:
@@ -3258,7 +3301,9 @@ def cmd_exec(
                 record_is_python = True
             else:
                 try:
-                    record_provider, record_entry = _resolve_provider(record_provider_raw)
+                    record_provider, record_entry = _resolve_record_provider(
+                        record_provider_raw, reuse_resolutions
+                    )
                 except (ProviderConfigError, UnknownProviderError) as exc:
                     print(
                         f"[exec] ERROR: {exc} Restore the provider definition or remove the tracked "
@@ -3786,9 +3831,11 @@ def cmd_batch(
 
         try:
             approvals_by_provider: dict[str, _PythonApproval] = {}
+            reuse_resolutions: _RecordResolutions = {}
             approval_validator, reuse_selected_validator = _reuse_python_validators(
                 args,
                 approvals_by_provider,
+                reuse_resolutions,
             )
             claim = _claim_reuse_record(
                 state_file,
@@ -3797,7 +3844,10 @@ def cmd_batch(
                 approval_validator=approval_validator,
                 python_selected_validator=reuse_selected_validator,
                 validate=_validate_batch_reuse,
-                connection_validator=_command_record_connection_error,
+                connection_validator=functools.partial(
+                    _command_record_connection_error, resolutions=reuse_resolutions
+                ),
+                resolutions=reuse_resolutions,
             )
         except _ReuseSelectionError as exc:
             if exc.excluded:
@@ -3878,7 +3928,9 @@ def cmd_batch(
                 record_is_python = True
             else:
                 try:
-                    record_provider, record_entry = _resolve_provider(record_provider_raw)
+                    record_provider, record_entry = _resolve_record_provider(
+                        record_provider_raw, reuse_resolutions
+                    )
                 except (ProviderConfigError, UnknownProviderError) as exc:
                     print(
                         f"[batch] ERROR: {exc} Restore the provider definition or remove the tracked "
@@ -4963,6 +5015,7 @@ def _record_provider_plans(
     state: Mapping[str, Mapping[str, Any]],
     args: argparse.Namespace,
     approvals: Mapping[str, _PythonApproval] | None = None,
+    resolutions: _RecordResolutions | None = None,
 ) -> list[tuple[str, dict[str, Any], str, Any]]:
     from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME
 
@@ -4997,7 +5050,10 @@ def _record_provider_plans(
             continue
         else:
             provider_name = fallback_provider
-        provider_name, provider_cls = _resolve_provider(provider_name)
+        if pod_id in state:
+            provider_name, provider_cls = _resolve_record_provider(provider_name, resolutions)
+        else:
+            provider_name, provider_cls = _resolve_provider(provider_name)
         plans.append((pod_id, record, provider_name, provider_cls))
     return plans
 
@@ -5049,13 +5105,16 @@ def cmd_status(
         return 0
 
     approvals: dict[str, _PythonApproval] = {}
-    approval_errors = _approve_script_targets(target_ids, state, args, approvals)
+    record_resolutions: _RecordResolutions = {}
+    approval_errors = _approve_script_targets(
+        target_ids, state, args, approvals, record_resolutions
+    )
     if approval_errors:
         for message in approval_errors:
             print(f"[status] ERROR: {message}", file=sys.stderr)
         return 2
     try:
-        plans = _record_provider_plans(target_ids, state, args, approvals)
+        plans = _record_provider_plans(target_ids, state, args, approvals, record_resolutions)
     except (ProviderConfigError, UnknownProviderError) as exc:
         print(
             f"[status] ERROR: {exc} Restore the provider definition or remove the tracked "
@@ -5196,13 +5255,16 @@ def cmd_down(
         target_ids = sorted(usable.keys())
 
     approvals: dict[str, _PythonApproval] = {}
-    approval_errors = _approve_script_targets(target_ids, state, args, approvals)
+    record_resolutions: _RecordResolutions = {}
+    approval_errors = _approve_script_targets(
+        target_ids, state, args, approvals, record_resolutions
+    )
     if approval_errors:
         for message in approval_errors:
             print(f"[down] ERROR: {message}", file=sys.stderr)
         return 2
     try:
-        plans = _record_provider_plans(target_ids, state, args, approvals)
+        plans = _record_provider_plans(target_ids, state, args, approvals, record_resolutions)
     except (ProviderConfigError, UnknownProviderError) as exc:
         print(
             f"[down] ERROR: {exc} Restore the provider definition or remove the tracked "
@@ -6068,20 +6130,6 @@ def build_parser(
 
 
 def main(
-    argv: Sequence[str] | None = None,
-    *,
-    provider_factory: Callable[..., Any] | None = None,
-) -> int:
-    global _RECORD_RESOLUTIONS
-    previous = _RECORD_RESOLUTIONS
-    _RECORD_RESOLUTIONS = {}
-    try:
-        return _main(argv, provider_factory=provider_factory)
-    finally:
-        _RECORD_RESOLUTIONS = previous
-
-
-def _main(
     argv: Sequence[str] | None = None,
     *,
     provider_factory: Callable[..., Any] | None = None,
