@@ -10772,3 +10772,228 @@ def test_python_yaml_target_change_refuses_stop_before_loading(
     assert not marker.exists()
     assert "Terminated pod" not in out
     assert "different Python provider file or class" in err
+
+
+# ---------------------------------------------------------------------------
+# Review 21 (design v24): a Python record of another file or class is never overwritten
+# by a new provisioning that returns the same ID, and non-Python removals keep a record
+# that is now a Python provider record.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("change", ["file", "class"])
+@pytest.mark.parametrize("command", ["up", "exec", "batch"])
+def test_python_provision_cannot_overwrite_record_of_another_target(
+    command: str,
+    change: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    network = _block_network(monkeypatch)
+    state = tmp_path / "state.json"
+    calls = tmp_path / "calls.log"
+    marker = tmp_path / "child.txt"
+
+    def _source(class_name: str) -> str:
+        return _provider_source(
+            class_name=class_name,
+            default_instance_id="py-1",
+            wait_body=_logging_body(calls, f"{class_name!r} + ':wait'")
+            + "return 'https://fake.invalid/v1'\n",
+            terminate_body=_logging_body(calls, f"{class_name!r} + ':terminate'"),
+        )
+
+    cloud_a = tmp_path / "cloud_a.py"
+    cloud_a.write_text(_source("CloudA"), encoding="utf-8")
+    if change == "file":
+        new_path = tmp_path / "cloud_b.py"
+        new_path.write_text(_source("CloudB"), encoding="utf-8")
+    else:
+        new_path = cloud_a
+        # The same file also defines CloudB (the second class reuses the same imports).
+        second = _source("CloudB")
+        cloud_a.write_text(
+            _source("CloudA") + "\n\n" + second[second.index("class CloudB") :],
+            encoding="utf-8",
+        )
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir, "my-py", path=str(cloud_a), class_name="CloudA"
+    )
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    original = cli.load_state(state)
+    calls.unlink(missing_ok=True)
+    # Same name, another file or class; its provision returns the same ID.
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir, "my-py", path=str(new_path), class_name="CloudB"
+    )
+    capsys.readouterr()
+    rc = cli.main(_python_command_args(command, state, "my-py", tmp_path, marker))
+    err = capsys.readouterr().err
+    assert cli.load_state(state) == original
+    assert rc == 2
+    # Refused as a collision after CloudB provisioned the same ID (not a load failure).
+    assert "already tracked" in err
+    assert not calls.exists()
+    assert not marker.exists()
+    assert network == []
+
+
+def _replace_with_python_record(state: Path, instance_id: str) -> dict[str, Any]:
+    replacement = _python_state_record("my-py", instance_id=instance_id)
+    replacement["hourly_cost_usd"] = 0.25
+
+    def _mutate(data: dict[str, Any]) -> None:
+        data[instance_id] = dict(replacement)
+
+    cli.update_state(state, _mutate)
+    return replacement
+
+
+@pytest.mark.parametrize("kind", ["command", "runpod"])
+def test_non_python_down_keeps_python_record_created_during_termination(
+    kind: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.command import CommandProvider
+    from commandinfer.providers.runpod import RunPodProvider
+
+    monkeypatch.chdir(tmp_path)
+    network = _block_network(monkeypatch)
+    state = tmp_path / "state.json"
+    log = tmp_path / "command-control.log"
+    events: list[str] = []
+    replaced: dict[str, Any] = {}
+    if kind == "command":
+        _logging_command_definition(isolate_commandinfer_config_dir, "mycmd", log)
+        record = _direct_record("mycmd", instance_id="worker-1")
+        owner: Any = CommandProvider
+        original_terminate = CommandProvider.terminate
+    else:
+        monkeypatch.setenv("RUNPOD_API_KEY", "fake-runpod-key-for-tests")
+        record = _direct_record("runpod", instance_id="worker-1")
+        owner = RunPodProvider
+        original_terminate = None
+
+    def _terminate(self: Any, instance_id: str) -> None:
+        if original_terminate is not None:
+            original_terminate(self, instance_id)
+        events.append("terminate:" + instance_id)
+        # Right before this stop completes, another command removed the old record and
+        # saved a new Python record under the same ID.
+        replaced.update(_replace_with_python_record(state, instance_id))
+
+    monkeypatch.setattr(owner, "terminate", _terminate)
+    cli.save_state(state, {"worker-1": record})
+    rc = cli.main(_state_args(state, "down", "worker-1"))
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert events == ["terminate:worker-1"]
+    assert cli.load_state(state) == {"worker-1": replaced}
+    assert "Terminated pod worker-1" in captured.out
+    assert "record was left in place" in captured.err
+    assert network == []
+
+
+def test_command_provisional_record_removal_hook_keeps_python_record(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state.json"
+    hooks: dict[str, Any] = {}
+
+    class _CommandLike:
+        provider_kind = "command"
+
+        def set_provision_record_hooks(self, on_record: Any, on_remove: Any) -> None:
+            hooks["on_record"] = on_record
+            hooks["on_remove"] = on_remove
+
+    cli._configure_command_provision_hooks(_CommandLike(), state, "command:mycmd", in_use_by=None)
+    hooks["on_record"]("worker-1", {"gpu_type": "gpu-test", "model_config": "m"})
+    assert "worker-1" in cli.load_state(state)
+    replacement = _replace_with_python_record(state, "worker-1")
+    hooks["on_remove"]("worker-1")
+    assert cli.load_state(state) == {"worker-1": replacement}
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+def test_managed_stop_hook_keeps_python_record(command: str, tmp_path: Path) -> None:
+    from commandinfer.providers.base import InstanceInfo
+
+    state = tmp_path / "state.json"
+    hooks = cli._build_managed_hooks(state, command, object(), "runpod")
+    instance = InstanceInfo(
+        instance_id="worker-1",
+        endpoint_url="https://fake.invalid/v1",
+        provider="runpod",
+        gpu_type="gpu-test",
+        model_config="qwen3.8-27b",
+    )
+    hooks["on_provisioned"](instance)
+    assert "worker-1" in cli.load_state(state)
+    replacement = _replace_with_python_record(state, "worker-1")
+    hooks["on_terminated"](instance)
+    assert cli.load_state(state) == {"worker-1": replacement}
+
+
+def test_non_python_up_failure_cleanup_keeps_python_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.base import (
+        ComputeProvider,
+        InstanceInfo,
+        ProviderCapabilities,
+    )
+    from commandinfer.providers.registry import register_provider, unregister_provider
+
+    monkeypatch.chdir(tmp_path)
+    network = _block_network(monkeypatch)
+    state = tmp_path / "state.json"
+    replaced: dict[str, Any] = {}
+    events: list[str] = []
+
+    class _FailReadyProvider(ComputeProvider):
+        name = "fail-ready"
+        capabilities = ProviderCapabilities(
+            billing=False, managed_lifecycle=True, default_concurrency=1
+        )
+
+        def provision(self, gpu_type, model_config, volume_id=None, vllm_overrides=None):
+            return InstanceInfo(
+                instance_id="worker-1",
+                endpoint_url="https://fake.invalid/v1",
+                provider=self.name,
+                gpu_type=gpu_type,
+                model_config=model_config,
+            )
+
+        def wait_until_ready(self, instance_id, timeout=180):
+            raise RuntimeError("never ready")
+
+        def get_cost_estimate(self, instance_id):
+            return 0.0
+
+        def terminate(self, instance_id):
+            events.append("terminate:" + instance_id)
+            replaced.update(_replace_with_python_record(state, instance_id))
+
+    register_provider("fail-ready", _FailReadyProvider)
+    try:
+        # A built-in style provider's readiness failure is re-raised after cleanup.
+        with pytest.raises(RuntimeError, match="never ready"):
+            cli.main(
+                _state_args(state, "up", "--provider", "fail-ready", "--config", "qwen3.8-27b")
+            )
+    finally:
+        unregister_provider("fail-ready")
+    capsys.readouterr()
+    assert events == ["terminate:worker-1"]
+    assert cli.load_state(state) == {"worker-1": replaced}
+    assert network == []

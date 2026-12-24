@@ -1506,13 +1506,16 @@ def _save_provisioned_record(
     def _mutate(state: dict[str, dict[str, Any]]) -> None:
         existing = state.get(instance_id)
         if existing is not None:
-            if (
-                existing.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND
-                and record.get(STATE_PROVIDER_KIND_KEY) != PYTHON_RECORD_KIND
-            ):
+            if existing.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND:
                 # A Python record is never overwritten by another provider type, whatever
-                # its name resolves to now (design v23).
-                raise _InstanceCollisionError(instance_id, existing.get("provider"))
+                # its name resolves to now (design v23), nor by a Python provider of
+                # another file or class (design v24). Records without a target keep the
+                # name comparison below.
+                if record.get(STATE_PROVIDER_KIND_KEY) != PYTHON_RECORD_KIND:
+                    raise _InstanceCollisionError(instance_id, existing.get("provider"))
+                saved_target = existing.get(STATE_PYTHON_TARGET_KEY)
+                if saved_target is not None and saved_target != record.get(STATE_PYTHON_TARGET_KEY):
+                    raise _InstanceCollisionError(instance_id, existing.get("provider"))
             raw_provider = existing.get("provider")
             if isinstance(raw_provider, str) and _is_direct_python_name(raw_provider):
                 existing_provider: str | None = raw_provider
@@ -1533,11 +1536,31 @@ def _save_provisioned_record(
     update_state(state_file, _mutate)
 
 
-def _remove_state_record(state_file: Path, instance_id: str) -> None:
+def _remove_state_record(state_file: Path, instance_id: str) -> str:
+    """Remove a non-Python provider's record (command, runpod and other types).
+
+    Under the state lock, a record that is now a Python provider record (saved under the
+    same ID by another command while this one ran) is left in place (design v24).
+    Returns ``"removed"``, ``"kept"`` or ``"absent"``.
+    """
+    outcome = "absent"
+
     def _mutate(state: dict[str, dict[str, Any]]) -> None:
+        nonlocal outcome
+        current = state.get(instance_id)
+        if current is None:
+            outcome = "absent"
+            return
+        if isinstance(current, Mapping) and (
+            current.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND
+        ):
+            outcome = "kept"
+            return
         state.pop(instance_id, None)
+        outcome = "removed"
 
     update_state(state_file, _mutate)
+    return outcome
 
 
 def _mark_record_in_use(state_file: Path, instance_id: str, command: str) -> None:
@@ -5252,7 +5275,7 @@ def cmd_down(
                     _rec if record_existed.get(pod_id) else None,
                 )
             else:
-                _remove_state_record(state_file, pod_id)
+                removal = _remove_state_record(state_file, pod_id)
         except (StateFileError, TimeoutError, OSError) as remove_exc:
             print(
                 f"[down] ERROR: Terminated pod {pod_id} but failed to remove its state record: "
