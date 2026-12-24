@@ -1709,8 +1709,30 @@ def _print_skipped_unusable(command: str, unusable: Mapping[str, str]) -> None:
         print(f"[{command}] WARNING: {unusable[instance_id]}", file=sys.stderr)
 
 
+def _args_provider_resolution(
+    args: argparse.Namespace,
+    name: str,
+    resolutions: _RecordResolutions | None = None,
+) -> tuple[str, Any]:
+    """Resolve ``name`` for ``args``: main()'s resolution of --provider is used when the
+    name is the one it resolved (the definition is not opened again, as on main);
+    otherwise the command's resolutions are used, when given, so a failure is kept."""
+    resolved = getattr(args, "provider_resolved", None)
+    if (
+        isinstance(resolved, tuple)
+        and len(resolved) == 2
+        and isinstance(name, str)
+        and name.strip() == resolved[0]
+    ):
+        return resolved
+    if resolutions is not None:
+        return _resolve_record_provider(name, resolutions)
+    return _resolve_provider(name)
+
+
 def _explicit_provider_context(
     args: argparse.Namespace,
+    resolutions: _RecordResolutions | None = None,
 ) -> tuple[str | None, bool, _PythonApproval | None]:
     explicit = getattr(args, "provider_explicit", None)
     if explicit is None:
@@ -1719,7 +1741,7 @@ def _explicit_provider_context(
     if isinstance(binding, _PythonApproval) and binding.ref.record_key == explicit:
         return explicit, True, binding
     try:
-        key, entry = _resolve_provider(explicit)
+        key, entry = _args_provider_resolution(args, explicit, resolutions)
     except Exception:
         return explicit, False, None
     if _entry_is_python(entry):
@@ -1976,7 +1998,9 @@ def _reuse_python_validators(
     Callable[[Mapping[str, Any]], str | None],
     Callable[[Mapping[str, Any]], str | None],
 ]:
-    explicit_key, explicit_is_python, explicit_approval = _explicit_provider_context(args)
+    explicit_key, explicit_is_python, explicit_approval = _explicit_provider_context(
+        args, resolutions
+    )
 
     def _approval(record: Mapping[str, Any]) -> str | None:
         error, approval, is_python_record = _python_record_approval_decision(
@@ -2005,29 +2029,50 @@ def _reuse_python_validators(
     return _approval, _selected
 
 
-def _args_provider_is_python(args: argparse.Namespace) -> bool:
-    _explicit_key, explicit_is_python, approval = _explicit_provider_context(args)
+def _args_provider_is_python(
+    args: argparse.Namespace,
+    resolutions: _RecordResolutions | None = None,
+) -> bool:
+    if resolutions is None:
+        resolutions = {}
+    _explicit_key, explicit_is_python, approval = _explicit_provider_context(args, resolutions)
     if explicit_is_python or approval is not None:
         return True
     provider_value = getattr(args, "provider", None)
     if not isinstance(provider_value, str):
         return False
     try:
-        _key, entry = _resolve_provider(provider_value)
+        _key, entry = _args_provider_resolution(args, provider_value, resolutions)
     except Exception:
         return _provider_is_python(provider_value)
     return _entry_is_python(entry) or _provider_is_python(entry)
 
 
-def _state_has_python_record(state: Mapping[str, Mapping[str, Any]]) -> bool:
-    return any(
-        _python_record_is_python(record) for record in state.values() if isinstance(record, Mapping)
-    )
+def _state_has_python_record(
+    state: Mapping[str, Mapping[str, Any]],
+    resolutions: _RecordResolutions | None = None,
+) -> bool:
+    # A failed resolution is kept (and not read again) in the command's resolutions.
+    if resolutions is None:
+        resolutions = {}
+    for record in state.values():
+        if not isinstance(record, Mapping):
+            continue
+        if record.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND:
+            return True
+        if _python_record_is_python(record, resolutions):
+            return True
+    return False
 
 
-def _empty_id_targets_python(args: argparse.Namespace) -> bool:
+def _empty_id_targets_python(
+    args: argparse.Namespace,
+    resolutions: _RecordResolutions | None = None,
+) -> bool:
+    if resolutions is None:
+        resolutions = {}
     explicit = getattr(args, "provider_explicit", None)
-    _explicit_key, explicit_is_python, approval = _explicit_provider_context(args)
+    _explicit_key, explicit_is_python, approval = _explicit_provider_context(args, resolutions)
     if explicit_is_python or approval is not None:
         return True
     if explicit is not None:
@@ -2039,7 +2084,7 @@ def _empty_id_targets_python(args: argparse.Namespace) -> bool:
         state = _read_state_file_unlocked(state_file)
     except (StateFileError, TimeoutError, OSError):
         return False
-    return _state_has_python_record(state)
+    return _state_has_python_record(state, resolutions)
 
 
 def _approve_script_targets(
@@ -2049,12 +2094,43 @@ def _approve_script_targets(
     approvals: dict[str, _PythonApproval] | None = None,
     resolutions: _RecordResolutions | None = None,
 ) -> list[str]:
-    explicit_key, explicit_is_python, explicit_approval = _explicit_provider_context(args)
+    explicit_key, explicit_is_python, explicit_approval = _explicit_provider_context(
+        args, resolutions
+    )
     errors: list[str] = []
+    # First, every refusal that needs no definition file: a direct Python path, or a
+    # Python record without a usable provider name. Nothing is opened when one holds.
     for pod_id in target_ids:
         if pod_id not in state:
             continue
         record = _child_record(state.get(pod_id, {}), pod_id)
+        raw = record.get("provider")
+        direct = isinstance(raw, str) and raw.strip() and _is_direct_python_name(raw)
+        nameless_python = (not isinstance(raw, str) or not raw.strip()) and record.get(
+            STATE_PROVIDER_KIND_KEY
+        ) == PYTHON_RECORD_KIND
+        if not direct and not nameless_python:
+            continue
+        error, _approval, _is_python = _python_record_approval_decision(
+            record,
+            explicit_key=explicit_key,
+            explicit_is_python=explicit_is_python,
+            explicit_approval=explicit_approval,
+            resolutions=resolutions,
+        )
+        if error:
+            errors.append(error)
+    if errors:
+        return errors
+    failed = False
+    for pod_id in target_ids:
+        if pod_id not in state:
+            continue
+        record = _child_record(state.get(pod_id, {}), pod_id)
+        if failed and record.get(STATE_PROVIDER_KIND_KEY) != PYTHON_RECORD_KIND:
+            # After a non-Python record failed to resolve, the planning stops at that
+            # record (as on main); later definitions are not opened.
+            continue
         error, approval, is_python_record = _python_record_approval_decision(
             record,
             explicit_key=explicit_key,
@@ -2066,6 +2142,13 @@ def _approve_script_targets(
             errors.append(error)
             continue
         if not is_python_record:
+            raw_name = record.get("provider")
+            if (
+                resolutions is not None
+                and isinstance(raw_name, str)
+                and isinstance(resolutions.get(raw_name.strip()), BaseException)
+            ):
+                failed = True
             continue
         selected_error = _python_record_selected_error(
             record,
@@ -3186,10 +3269,12 @@ def cmd_exec(
             file=sys.stderr,
         )
         return 2
+    # The command's resolutions of providers, kept from the first check to the reuse.
+    reuse_resolutions: _RecordResolutions = {}
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
-        and _empty_id_targets_python(args)
+        and _empty_id_targets_python(args, reuse_resolutions)
     ):
         print(
             "[exec] ERROR: --instance-id must be non-empty for Python providers.",
@@ -3205,7 +3290,6 @@ def cmd_exec(
         state_file = Path(args.state_file)
         try:
             approvals_by_provider: dict[str, _PythonApproval] = {}
-            reuse_resolutions: _RecordResolutions = {}
             approval_validator, reuse_selected_validator = _reuse_python_validators(
                 args,
                 approvals_by_provider,
@@ -3734,10 +3818,12 @@ def cmd_batch(
     effective_volume_id = (
         None if getattr(args, "no_volume", False) else getattr(args, "volume_id", None)
     )
+    # The command's resolutions of providers, kept from the first check to the reuse.
+    reuse_resolutions: _RecordResolutions = {}
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
-        and _empty_id_targets_python(args)
+        and _empty_id_targets_python(args, reuse_resolutions)
     ):
         print(
             "[batch] ERROR: --instance-id must be non-empty for Python providers.",
@@ -3805,7 +3891,9 @@ def cmd_batch(
                 return None
             try:
                 raw_provider = _record_provider_name(record)
-                _resolved_key, resolved_entry = _resolve_provider(raw_provider)
+                _resolved_key, resolved_entry = _resolve_record_provider(
+                    raw_provider, reuse_resolutions
+                )
             except (UnknownProviderError, ValueError):
                 return None
             if _provider_is_command(resolved_entry):
@@ -3831,7 +3919,6 @@ def cmd_batch(
 
         try:
             approvals_by_provider: dict[str, _PythonApproval] = {}
-            reuse_resolutions: _RecordResolutions = {}
             approval_validator, reuse_selected_validator = _reuse_python_validators(
                 args,
                 approvals_by_provider,
@@ -5053,7 +5140,9 @@ def _record_provider_plans(
         if pod_id in state:
             provider_name, provider_cls = _resolve_record_provider(provider_name, resolutions)
         else:
-            provider_name, provider_cls = _resolve_provider(provider_name)
+            provider_name, provider_cls = _args_provider_resolution(
+                args, provider_name, resolutions
+            )
         plans.append((pod_id, record, provider_name, provider_cls))
     return plans
 
@@ -5067,10 +5156,12 @@ def cmd_status(
 
     # Read once before any provider code runs; nothing is written later.
     state_file = Path(args.state_file)
+    # The command's resolutions of providers, kept from the first check to the planning.
+    record_resolutions: _RecordResolutions = {}
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
-        and _args_provider_is_python(args)
+        and _args_provider_is_python(args, record_resolutions)
     ):
         print(
             "[status] ERROR: instance_id must be non-empty for Python providers.",
@@ -5086,7 +5177,7 @@ def cmd_status(
         isinstance(args.instance_id, str)
         and args.instance_id == ""
         and getattr(args, "provider_explicit", None) is None
-        and _state_has_python_record(state)
+        and _state_has_python_record(state, record_resolutions)
     ):
         print(
             "[status] ERROR: instance_id must be non-empty for Python providers.",
@@ -5105,7 +5196,6 @@ def cmd_status(
         return 0
 
     approvals: dict[str, _PythonApproval] = {}
-    record_resolutions: _RecordResolutions = {}
     approval_errors = _approve_script_targets(
         target_ids, state, args, approvals, record_resolutions
     )
@@ -5178,7 +5268,9 @@ def cmd_status(
                 f" | in_use=yes (by {rec.get('in_use_by')}, pid {rec.get('in_use_pid')})"
             )
         incomplete_suffix = ""
-        if (command_record or python_record) and _command_record_connection_error(rec) is not None:
+        if (command_record or python_record) and _command_record_connection_error(
+            rec, record_resolutions
+        ) is not None:
             incomplete_suffix = " | provisioning=incomplete"
         print(
             f"- {pod_id} | gpu={gpu} | est_cost={cost_str} | url={url}"
@@ -5198,10 +5290,12 @@ def cmd_down(
     # As given (a relative path follows a renamed working directory, as before); fixed
     # below only when a Python provider's code is about to run.
     state_file = Path(args.state_file)
+    # The command's resolutions of providers, kept from the first check to the planning.
+    record_resolutions: _RecordResolutions = {}
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
-        and _args_provider_is_python(args)
+        and _args_provider_is_python(args, record_resolutions)
     ):
         print(
             "[down] ERROR: instance_id must be non-empty for Python providers.",
@@ -5217,7 +5311,7 @@ def cmd_down(
         isinstance(args.instance_id, str)
         and args.instance_id == ""
         and getattr(args, "provider_explicit", None) is None
-        and _state_has_python_record(state)
+        and _state_has_python_record(state, record_resolutions)
     ):
         print(
             "[down] ERROR: instance_id must be non-empty for Python providers.",
@@ -5255,7 +5349,6 @@ def cmd_down(
         target_ids = sorted(usable.keys())
 
     approvals: dict[str, _PythonApproval] = {}
-    record_resolutions: _RecordResolutions = {}
     approval_errors = _approve_script_targets(
         target_ids, state, args, approvals, record_resolutions
     )
@@ -6203,6 +6296,7 @@ def main(
                 return 2
             resolved_provider = provider_key
             provider_explicit = None
+            resolved_entry = provider_cls
         else:
             raw_provider = parsed_provider.strip()
             try:
@@ -6223,8 +6317,12 @@ def main(
                 return 2
             resolved_provider = provider_key
             provider_explicit = provider_key
+            resolved_entry = _parsed_cls
         args.provider = resolved_provider
         args.provider_explicit = provider_explicit
+        # Kept so later checks use this resolution instead of opening the definition
+        # again (as on main).
+        args.provider_resolved = (resolved_provider, resolved_entry)
         if not _entry_is_python(provider_cls):
             validator = getattr(provider_cls, "validate_cli_args", None)
             if callable(validator):

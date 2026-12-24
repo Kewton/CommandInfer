@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 import yaml
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from commandinfer import batch, cli
 from commandinfer.benchmarks import eval_throughput
@@ -11585,3 +11585,231 @@ def test_command_down_preserves_first_definition_read_error(
     assert "Restore the provider definition or remove the tracked record manually." in (
         captured.err
     )
+
+
+# ---------------------------------------------------------------------------
+# Review 26: --provider given explicitly, empty IDs and the reuse checks use main()'s
+# resolution and the command's resolutions; after a non-Python record fails to resolve,
+# later definitions are not opened.
+# ---------------------------------------------------------------------------
+
+
+def _count_definition_opens(
+    monkeypatch: pytest.MonkeyPatch,
+    watched: Path,
+    *,
+    fail_first_when: Callable[[], bool] | None = None,
+) -> list[str]:
+    """Record opens of ``watched``. With ``fail_first_when``, the first open made while
+    it returns True fails with EIO; every other open reads the real file."""
+    import builtins
+
+    opened: list[str] = []
+    failed: list[bool] = []
+    target = os.path.realpath(watched)
+    original_path_open = Path.open
+    original_open = builtins.open
+
+    def _fake(file: Any, opener: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            same = os.path.realpath(os.fspath(file)) == target
+        except TypeError:
+            same = False
+        if same:
+            armed = fail_first_when is not None and fail_first_when()
+            opened.append("armed" if armed else "open")
+            if armed and not failed:
+                failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+        return opener(file, *args, **kwargs)
+
+    monkeypatch.setattr(
+        Path, "open", lambda self, *a, **k: _fake(self, original_path_open, *a, **k)
+    )
+    monkeypatch.setattr(builtins, "open", lambda f, *a, **k: _fake(f, original_open, *a, **k))
+    return opened
+
+
+# name: (record provider or None for an empty state, argv after --state-file, reads of
+# the selected command YAML on a3b2e39 with the secret scan replaced, a3b2e39 exit code)
+_A3B2E39_EXPLICIT_CASES: dict[str, tuple[str | None, list[str], int, int]] = {
+    "down-id-command": ("command:lab", ["down", "lab-1", "--provider", "command:lab"], 4, 0),
+    "down-id-name": ("lab", ["down", "lab-1", "--provider", "lab"], 4, 0),
+    "down-all-name": ("lab", ["down", "--all", "--provider", "lab"], 4, 0),
+    "down-untracked": ("lab", ["down", "untracked-1", "--provider", "lab"], 4, 0),
+    "status-command": ("command:lab", ["status", "--provider", "command:lab"], 5, 0),
+    "status-untracked": (
+        "command:lab",
+        ["status", "untracked-1", "--provider", "command:lab"],
+        4,
+        0,
+    ),
+    "status-empty-id-explicit": (None, ["status", "", "--provider", "command:lab"], 3, 0),
+    "down-empty-id-explicit": (None, ["down", "", "--provider", "command:lab"], 3, 2),
+    "down-empty-id": ("lab", ["down", ""], 1, 0),
+    "status-empty-id": ("lab", ["status", ""], 2, 0),
+    "exec-empty-id": (
+        "lab",
+        ["exec", "--provider", "lab", "--timeout", "1", "--instance-id", "", "--", "true"],
+        7,
+        1,
+    ),
+    "exec-missing-id": (
+        "lab",
+        ["exec", "--provider", "lab", "--instance-id", "missing", "--", "true"],
+        4,
+        2,
+    ),
+    "batch-missing-id": ("lab", ["batch", "--provider", "lab", "--instance-id", "missing"], 4, 2),
+    "batch-budget-unknown-rate": (
+        "lab",
+        ["batch", "--provider", "lab", "--max-budget-usd", "5", "--instance-id", "lab-1"],
+        6,
+        2,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_A3B2E39_EXPLICIT_CASES))
+def test_command_resolution_with_explicit_provider_reads_no_more_than_main(
+    case: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import commandinfer.providers.registry as registry
+
+    record_provider, argv, max_reads, expected_rc = _A3B2E39_EXPLICIT_CASES[case]
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    log = tmp_path / "command-control.log"
+    definition = _logging_command_definition(
+        isolate_commandinfer_config_dir, "lab", log, provision_id="lab-1"
+    )
+    monkeypatch.setattr(registry, "command_definition_secret_env_names", lambda **_: ())
+    state = tmp_path / "state.json"
+    if record_provider is not None:
+        record = _direct_record(record_provider, instance_id="lab-1")
+        if case == "batch-budget-unknown-rate":
+            record["hourly_cost_usd"] = None
+        cli.save_state(state, {"lab-1": record})
+    if argv[0] == "batch":
+        tasks = tmp_path / "tasks.jsonl"
+        tasks.write_text(json.dumps({"id": "t", "cmd": ["true"]}) + "\n", encoding="utf-8")
+        argv = [
+            *argv,
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        ]
+    opened = _count_definition_opens(monkeypatch, definition)
+    rc = cli.main(_state_args(state, *argv))
+    capsys.readouterr()
+    assert rc == expected_rc
+    assert opened
+    assert len(opened) <= max_reads
+    if case in ("down-id-command", "down-id-name", "down-all-name"):
+        assert "terminate" in [entry["cmd"] for entry in _log_entries(log)]
+        assert cli.load_state(state) == {}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["down-id-explicit-command", "down-empty-id", "status-empty-id"],
+)
+def test_command_preserves_first_definition_read_error_with_explicit_or_empty_id(
+    case: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.command import CommandProvider
+
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    definition = _write_command_definition(isolate_commandinfer_config_dir, "lab")
+    state = tmp_path / "state.json"
+    record_provider = "command:lab" if case == "down-id-explicit-command" else "lab"
+    cli.save_state(state, {"lab-1": _direct_record(record_provider, instance_id="lab-1")})
+    original = cli.load_state(state)
+    terminated: list[str] = []
+    monkeypatch.setattr(
+        CommandProvider, "terminate", lambda self, instance_id: terminated.append(instance_id)
+    )
+    in_command: list[bool] = []
+    if case == "down-id-explicit-command":
+        # Only the first read inside cmd_down fails (main()'s own reads succeed).
+        original_cmd_down = cli.cmd_down
+
+        def _cmd_down(*args: Any, **kwargs: Any) -> int:
+            in_command.append(True)
+            return original_cmd_down(*args, **kwargs)
+
+        monkeypatch.setattr(cli, "cmd_down", _cmd_down)
+        argv = ["down", "lab-1", "--provider", "command:lab"]
+        tag = "down"
+    else:
+        in_command.append(True)
+        argv = ["down", ""] if case == "down-empty-id" else ["status", ""]
+        tag = argv[0]
+    opened = _count_definition_opens(
+        monkeypatch, definition, fail_first_when=lambda: bool(in_command)
+    )
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, *argv))
+    captured = capsys.readouterr()
+    assert rc == 2
+    # No read after the failing one.
+    assert opened[-1] == "armed"
+    assert opened.count("armed") == 1
+    assert terminated == []
+    assert cli.load_state(state) == original
+    assert f"[{tag}] ERROR: Provider definition 'lab'" in captured.err
+    assert "cannot read file" in captured.err
+    assert "Restore the provider definition or remove the tracked record manually." in (
+        captured.err
+    )
+
+
+@pytest.mark.parametrize("command", ["down-all", "status"])
+def test_down_all_stops_opening_later_definitions_after_first_command_resolution_error(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.command import CommandProvider
+
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    # a-1 sorts first and its definition does not exist; b-1's definition is valid.
+    second = _write_command_definition(isolate_commandinfer_config_dir, "second")
+    state = tmp_path / "state.json"
+    cli.save_state(
+        state,
+        {
+            "a-1": _direct_record("command:missing", instance_id="a-1"),
+            "b-1": _direct_record("command:second", instance_id="b-1"),
+        },
+    )
+    original = cli.load_state(state)
+    terminated: list[str] = []
+    monkeypatch.setattr(
+        CommandProvider, "terminate", lambda self, instance_id: terminated.append(instance_id)
+    )
+    opened = _count_definition_opens(monkeypatch, second)
+    argv = ["down", "--all"] if command == "down-all" else ["status"]
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, *argv))
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert opened == []
+    assert terminated == []
+    assert cli.load_state(state) == original
+    assert "missing" in captured.err
