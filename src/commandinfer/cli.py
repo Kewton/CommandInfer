@@ -25,6 +25,7 @@ import os
 import secrets
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -358,12 +359,24 @@ def _exclusive_temp_file(parent: Path, prefix: str, suffix: str) -> Iterator[_Te
     parent = _fixed_temp_parent(parent)
     temp = _TempFile()
     candidate: Path | None = None
+    creating: Path | None = None
     try:
         for _ in range(_TEMP_NAME_ATTEMPTS):
             candidate = parent / f"{prefix}{secrets.token_hex(4)}{suffix}"
+            creating = None
+            existed_before = True
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                existed_before = False
+            except OSError:
+                existed_before = True
+            if not existed_before:
+                creating = candidate
             try:
                 temp.fd = os.open(candidate, _TEMP_FILE_FLAGS, 0o600)
             except FileExistsError:
+                creating = None
                 continue
             temp.path = candidate
             break
@@ -374,6 +387,23 @@ def _exclusive_temp_file(parent: Path, prefix: str, suffix: str) -> Iterator[_Te
         owned = temp.path
         if owned is None and temp.fd is not None:
             owned = candidate
+        in_flight = sys.exc_info()[1]
+        if (
+            owned is None
+            and creating is not None
+            and not isinstance(in_flight, OSError)
+            and not isinstance(getattr(in_flight, "__context__", None), OSError)
+        ):
+            try:
+                created_stat = os.lstat(creating)
+            except OSError:
+                created_stat = None
+            if (
+                created_stat is not None
+                and stat.S_ISREG(created_stat.st_mode)
+                and created_stat.st_size == 0
+            ):
+                owned = creating
         if temp.fd is not None:
             try:
                 os.close(temp.fd)
@@ -627,7 +657,13 @@ class _ProviderHandle:
         return self.entry
 
 
-def _verify_handle_binding(command: str, handle: _ProviderHandle) -> int | None:
+def _verify_handle_binding(
+    command: str,
+    handle: _ProviderHandle,
+    *,
+    args: argparse.Namespace | None = None,
+    resolutions: _RecordResolutions | None = None,
+) -> int | None:
     from commandinfer.providers.loader import (
         PythonProviderRef,
         python_file_identity,
@@ -647,7 +683,12 @@ def _verify_handle_binding(command: str, handle: _ProviderHandle) -> int | None:
         return 2
     if handle.approval_raw is not None:
         try:
-            _key, entry = _resolve_provider(handle.approval_raw)
+            if args is not None:
+                _key, entry = _args_provider_resolution(args, handle.approval_raw, resolutions)
+            elif resolutions is not None:
+                _key, entry = _resolve_record_provider(handle.approval_raw, resolutions)
+            else:
+                _key, entry = _resolve_provider(handle.approval_raw)
         except Exception as exc:
             print(
                 f"[{command}] ERROR: Python provider {handle.approval_raw!r} could not be "
@@ -690,10 +731,21 @@ def _args_provider_handle(args: argparse.Namespace, fallback_name: str) -> _Prov
     return _provider_handle(fallback_name)
 
 
-def _load_handle_class(command: str, handle: _ProviderHandle) -> tuple[Any, int | None]:
+def _load_handle_class(
+    command: str,
+    handle: _ProviderHandle,
+    *,
+    args: argparse.Namespace | None = None,
+    resolutions: _RecordResolutions | None = None,
+) -> tuple[Any, int | None]:
     from commandinfer.providers.base import ProviderConfigError
 
-    verify_error = _verify_handle_binding(command, handle)
+    verify_error = _verify_handle_binding(
+        command,
+        handle,
+        args=args,
+        resolutions=resolutions,
+    )
     if verify_error is not None:
         return None, verify_error
     try:
@@ -718,9 +770,13 @@ def _python_create_provider(
     **common: Any,
 ) -> tuple[Any, int | None]:
     from commandinfer.providers.base import ProviderConfigError
+    from commandinfer.providers.loader import check_python_provider_instance
 
     try:
-        return _create_provider(provider_cls, args, subcommand, provider_factory, **common), None
+        provider = _create_provider(provider_cls, args, subcommand, provider_factory, **common)
+        if is_python:
+            check_python_provider_instance(provider, provider_cls)
+        return provider, None
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:
@@ -1062,6 +1118,7 @@ def _python_provisional_record(
         record[STATE_PROVIDER_KIND_KEY] = PYTHON_RECORD_KIND
         record[STATE_MANAGED_LIFECYCLE_KEY] = bool(class_capabilities.managed_lifecycle)
         record[STATE_BILLING_KEY] = bool(class_capabilities.billing)
+        record[STATE_PYTHON_PROVISION_ID_KEY] = secrets.token_hex(16)
         record[STATE_SECRET_ENV_NAMES_KEY] = list(names)
         if target:
             # The normalized file and class at provisioning (design v23); compared with
@@ -1246,6 +1303,10 @@ def _python_record_owned(
     if current.get(STATE_PROVIDER_KIND_KEY) != own_record.get(STATE_PROVIDER_KIND_KEY):
         return False
     if current.get(STATE_PYTHON_TARGET_KEY) != own_record.get(STATE_PYTHON_TARGET_KEY):
+        return False
+    # Each provision gets its own CommandInfer-generated id (carried from the provisional
+    # record to the ready one); records without one keep the comparison below.
+    if current.get(STATE_PYTHON_PROVISION_ID_KEY) != own_record.get(STATE_PYTHON_PROVISION_ID_KEY):
         return False
     return current.get("provider") == own_record.get("provider") and current.get(
         "created_at"
@@ -2048,6 +2109,28 @@ def _args_provider_is_python(
     return _entry_is_python(entry) or _provider_is_python(entry)
 
 
+def _record_provider_is_builtin_or_registered(key: str) -> bool:
+    from commandinfer.providers.registry import _REGISTERED_PROVIDERS, builtin_provider_names
+
+    return key in builtin_provider_names() or key in _REGISTERED_PROVIDERS
+
+
+def _record_provider_yaml_is_regular(key: str) -> bool:
+    """Whether ``providers/<key>.yaml`` is a regular file (or a symlink to one).
+
+    A named pipe, device or missing file is refused without opening it, so an empty-ID
+    check never blocks on or reads a definition that cannot be a Python provider.
+    """
+    from commandinfer.providers.loader import validate_definition_name
+    from commandinfer.providers.registry import command_definition_directory
+
+    try:
+        validate_definition_name(key)
+        return (command_definition_directory() / f"{key}.yaml").is_file()
+    except Exception:
+        return False
+
+
 def _state_has_python_record(
     state: Mapping[str, Mapping[str, Any]],
     resolutions: _RecordResolutions | None = None,
@@ -2060,6 +2143,18 @@ def _state_has_python_record(
             continue
         if record.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND:
             return True
+        raw = record.get("provider")
+        if isinstance(raw, str) and raw.strip():
+            stripped = raw.strip()
+            if _provider_is_command(stripped):
+                # ``command:<name>`` is always a command provider, never a Python one.
+                continue
+            if _is_direct_python_name(stripped):
+                return True
+            if not _record_provider_is_builtin_or_registered(stripped) and not (
+                _record_provider_yaml_is_regular(stripped)
+            ):
+                continue
         if _python_record_is_python(record, resolutions):
             return True
     return False
@@ -2143,7 +2238,9 @@ def _approve_script_targets(
             continue
         if not is_python_record:
             raw_name = record.get("provider")
-            if (
+            if "provider" in record and (not isinstance(raw_name, str) or not raw_name.strip()):
+                failed = True
+            elif (
                 resolutions is not None
                 and isinstance(raw_name, str)
                 and isinstance(resolutions.get(raw_name.strip()), BaseException)
@@ -2155,6 +2252,7 @@ def _approve_script_targets(
             explicit_key=explicit_key,
             explicit_is_python=explicit_is_python,
             reject_api_key_env=False,
+            resolutions=resolutions,
         )
         if selected_error:
             errors.append(selected_error)
@@ -2171,6 +2269,7 @@ def _prepare_python_providers(
     args: argparse.Namespace,
     provider_factory: Callable[..., Any] | None,
     approvals: Mapping[str, _PythonApproval] | None = None,
+    resolutions: _RecordResolutions | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], int | None]:
     python_classes: dict[str, Any] = {}
     python_instances: dict[str, Any] = {}
@@ -2190,14 +2289,24 @@ def _prepare_python_providers(
         else:
             handle = _ProviderHandle(provider_name, entry)
         handles[provider_name] = handle
-        verify_error = _verify_handle_binding(command, handle)
+        verify_error = _verify_handle_binding(
+            command,
+            handle,
+            args=args,
+            resolutions=resolutions,
+        )
         if verify_error is not None:
             return {}, {}, verify_error
     for _pod_id, _record, provider_name, _entry in plans:
         if provider_name not in handles or provider_name in python_instances:
             continue
         handle = handles[provider_name]
-        provider_cls, load_error = _load_handle_class(command, handle)
+        provider_cls, load_error = _load_handle_class(
+            command,
+            handle,
+            args=args,
+            resolutions=resolutions,
+        )
         if load_error is not None:
             return {}, {}, load_error
         # Each record's managed_lifecycle and billing from provisioning must still be the
@@ -2230,9 +2339,10 @@ def _prepare_python_providers(
         )
         if create_error is not None:
             return {}, {}, create_error
-        if command == "down":
-            # Whether to stop follows the class check's values (design v20); an instance
-            # that changes them is refused before any stop, and every record is kept.
+        if command in ("down", "status"):
+            # Whether to stop (or to show) follows the class check's values (design v20);
+            # an instance that changes them is refused before any stop or output, and every
+            # record is kept.
             from commandinfer.providers.base import PythonProviderValidationError
 
             try:
@@ -2240,17 +2350,20 @@ def _prepare_python_providers(
             except PythonProviderValidationError as exc:
                 from commandinfer.providers.base import python_error_text
 
-                ids = ", ".join(
-                    pod_id for pod_id, _rec, name, _ent in plans if name == provider_name
-                )
-                print(f"[down] ERROR: {python_error_text(exc)}", file=sys.stderr)
-                print(
-                    f"[down] ERROR: Nothing was terminated and the tracked record(s) were "
-                    f"kept. Check instance(s) {ids} of provider {provider_name!r} manually in "
-                    "your cloud provider, and make the provider instance keep the class's "
-                    "capabilities before running down again.",
-                    file=sys.stderr,
-                )
+                if command == "down":
+                    ids = ", ".join(
+                        pod_id for pod_id, _rec, name, _ent in plans if name == provider_name
+                    )
+                    print(f"[down] ERROR: {python_error_text(exc)}", file=sys.stderr)
+                    print(
+                        f"[down] ERROR: Nothing was terminated and the tracked record(s) were "
+                        f"kept. Check instance(s) {ids} of provider {provider_name!r} manually in "
+                        "your cloud provider, and make the provider instance keep the class's "
+                        "capabilities before running down again.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(f"[status] ERROR: {python_error_text(exc)}", file=sys.stderr)
                 return {}, {}, 2
         python_classes[provider_name] = provider_cls
         python_instances[provider_name] = provider
@@ -2750,9 +2863,26 @@ def _resolve_record_provider(
         if resolutions is not None:
             resolutions[key] = exc
         raise
-    if resolutions is not None and not _entry_is_python(resolved[1]):
+    if resolutions is not None:
         resolutions[key] = resolved
     return resolved
+
+
+def _initial_record_resolutions(args: argparse.Namespace) -> _RecordResolutions:
+    """The command's resolutions seeded with main()'s resolution of a Python --provider.
+
+    A YAML-named Python provider resolved once in main() is not opened again for the
+    records; built-in and command providers keep their existing resolution paths.
+    """
+    resolved = getattr(args, "provider_resolved", None)
+    if (
+        isinstance(resolved, tuple)
+        and len(resolved) == 2
+        and isinstance(resolved[0], str)
+        and _entry_is_python(resolved[1])
+    ):
+        return {resolved[0]: resolved}
+    return {}
 
 
 def _record_provider_name(record: Mapping[str, Any]) -> str:
@@ -2795,12 +2925,21 @@ def _create_provider(
     raise ProviderError(f"Provider for {subcommand!r} cannot be instantiated.")
 
 
-def _endpoint_for_record(provider: Any, provider_cls: Any, record: Mapping[str, Any]) -> str:
+def _endpoint_for_record(
+    provider: Any,
+    provider_cls: Any,
+    record: Mapping[str, Any],
+    *,
+    python: bool = False,
+) -> str:
     endpoint_fn = getattr(provider, "endpoint_for_record", None)
     if not callable(endpoint_fn):
         endpoint_fn = getattr(provider_cls, "endpoint_for_record", None)
     if callable(endpoint_fn):
-        with _python_code(provider_cls if provider is None else provider):
+        with _python_code(
+            provider_cls if provider is None else provider,
+            python=python,
+        ):
             endpoint = endpoint_fn(record)
         return str(endpoint)
     return str(record.get("openai_base_url") or record.get("endpoint_url") or "")
@@ -2816,6 +2955,9 @@ PYTHON_RECORD_KIND = "python"
 # The normalized provider file and class at provisioning (design v23).
 STATE_PYTHON_TARGET_KEY = "python_target"
 STATE_BILLING_KEY = "billing"
+# A CommandInfer-generated id for each Python provision, carried from the provisional record
+# to the ready record so two provisions of the same target, ID and creation time differ.
+STATE_PYTHON_PROVISION_ID_KEY = "python_provision_id"
 
 
 def _python_record_capability_mismatch(record: Any, provider_cls: Any) -> str | None:
@@ -3270,7 +3412,7 @@ def cmd_exec(
         )
         return 2
     # The command's resolutions of providers, kept from the first check to the reuse.
-    reuse_resolutions: _RecordResolutions = {}
+    reuse_resolutions: _RecordResolutions = _initial_record_resolutions(args)
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
@@ -3368,6 +3510,8 @@ def cmd_exec(
                         approval,
                         approval_raw=approval_raw,
                     ),
+                    args=args,
+                    resolutions=reuse_resolutions,
                 )
                 if load_error is not None:
                     return load_error
@@ -3528,7 +3672,7 @@ def cmd_exec(
             return 2
         # Read before the module is imported (see _python_yaml_secret_env_names).
         python_yaml_secret_names = _python_yaml_secret_env_names()
-        provider_cls, load_error = _load_handle_class("exec", handle)
+        provider_cls, load_error = _load_handle_class("exec", handle, args=args)
         if load_error is not None:
             return load_error
     else:
@@ -3600,9 +3744,10 @@ def cmd_exec(
     )
     if create_error is not None:
         return create_error
-    rejection = _reject_invalid_provider_capabilities("exec", provider)
-    if rejection is not None:
-        return rejection
+    if not is_python:
+        rejection = _reject_invalid_provider_capabilities("exec", provider)
+        if rejection is not None:
+            return rejection
     # Every secret variable name declared during this command (design v20): a name
     # declared before the start stays stripped and recorded even if dropped later.
     python_secret_seen: dict[str, None] = dict.fromkeys(
@@ -3677,7 +3822,8 @@ def cmd_exec(
             managed_kwargs["on_provisioned"] = hooks["on_provisioned"]
         if _managed_instance_accepts_hook(provider, "on_terminated"):
             managed_kwargs["on_terminated"] = hooks["on_terminated"]
-    _configure_command_provision_hooks(provider, state_file, provider_key, in_use_by="exec")
+    if not is_python:
+        _configure_command_provision_hooks(provider, state_file, provider_key, in_use_by="exec")
 
     exit_code = 1
     entered = False
@@ -3762,6 +3908,8 @@ def cmd_exec(
                             f"terminating pod {tracked_instance_id}...",
                             file=sys.stderr,
                         )
+                if is_python and not isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit)):
+                    _python_check_capabilities(provider, provider_cls)
     except _InstanceCollisionError as exc:
         print(
             f"[exec] ERROR: Instance '{exc.instance_id}' is already tracked for provider "
@@ -3802,7 +3950,11 @@ def cmd_batch(
 ) -> int:
     """Run a fixed-concurrency worker pool of JSONL tasks against an on-demand or reused pod."""
     from commandinfer import batch
-    from commandinfer.providers.base import ProviderError, apply_vllm_overrides
+    from commandinfer.providers.base import (
+        ProviderError,
+        PythonProviderValidationError,
+        apply_vllm_overrides,
+    )
     from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME
 
     requested_provider = getattr(args, "provider", None) or DEFAULT_PROVIDER_NAME
@@ -3819,7 +3971,7 @@ def cmd_batch(
         None if getattr(args, "no_volume", False) else getattr(args, "volume_id", None)
     )
     # The command's resolutions of providers, kept from the first check to the reuse.
-    reuse_resolutions: _RecordResolutions = {}
+    reuse_resolutions: _RecordResolutions = _initial_record_resolutions(args)
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
@@ -3998,6 +4150,8 @@ def cmd_batch(
                         approval,
                         approval_raw=approval_raw,
                     ),
+                    args=args,
+                    resolutions=reuse_resolutions,
                 )
                 if load_error is not None:
                     return load_error
@@ -4204,7 +4358,7 @@ def cmd_batch(
             return 2
         # Read before the module is imported (see _python_yaml_secret_env_names).
         python_yaml_secret_names = _python_yaml_secret_env_names()
-        provider_cls, load_error = _load_handle_class("batch", handle)
+        provider_cls, load_error = _load_handle_class("batch", handle, args=args)
         if load_error is not None:
             return load_error
     config_source: config_module.ModelConfigSource | None = None
@@ -4294,9 +4448,10 @@ def cmd_batch(
     )
     if create_error is not None:
         return create_error
-    rejection = _reject_invalid_provider_capabilities("batch", provider)
-    if rejection is not None:
-        return rejection
+    if not is_python:
+        rejection = _reject_invalid_provider_capabilities("batch", provider)
+        if rejection is not None:
+            return rejection
     # Every secret variable name declared during this command (design v20): a name
     # declared before the start stays stripped and recorded even if dropped later.
     python_secret_seen: dict[str, None] = dict.fromkeys(
@@ -4371,7 +4526,8 @@ def cmd_batch(
             managed_kwargs["on_provisioned"] = hooks["on_provisioned"]
         if _managed_instance_accepts_hook(provider, "on_terminated"):
             managed_kwargs["on_terminated"] = hooks["on_terminated"]
-    _configure_command_provision_hooks(provider, state_file, provider_key, in_use_by="batch")
+    if not is_python:
+        _configure_command_provision_hooks(provider, state_file, provider_key, in_use_by="batch")
 
     exit_code = 1
     entered = False
@@ -4429,11 +4585,21 @@ def cmd_batch(
                 }
                 allow_local_upstream = allow_local_upstream or local_upstream
             python_instance_id = _python_tracked_instance_id(python_context) if is_python else None
+            capability_failure: list[BaseException] = []
 
             def _cost_fn() -> float:
                 if python_instance_id is not None:
-                    with _python_code(provider, python=True):
-                        return provider.get_cost_estimate(python_instance_id)
+                    try:
+                        with _python_code(provider, python=True):
+                            return provider.get_cost_estimate(python_instance_id)
+                    finally:
+                        if not isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit)):
+                            try:
+                                _python_check_capabilities(provider, provider_cls)
+                            except PythonProviderValidationError as exc:
+                                if not capability_failure:
+                                    capability_failure.append(exc)
+                                raise
                 return provider.get_cost_estimate(instance.instance_id)
 
             exit_code, _summary = batch.run_batch_pool(
@@ -4477,6 +4643,10 @@ def cmd_batch(
                     _config_source_payload(config_source) if config_source is not None else None
                 ),
             )
+            if python_instance_id is not None and exit_code != 130:
+                if capability_failure:
+                    raise capability_failure[0]
+                _python_check_capabilities(provider, provider_cls)
             if _provider_is_unmanaged(provider, provider_cls):
                 print(
                     f"[batch] {provider_name} batch finished (external server is not terminated).",
@@ -4746,15 +4916,20 @@ def _cmd_up_python(
                     controller.terminate_now(target_id)
                 except BaseException as term_exc:
                     if not trace.terminated_confirmed:
-                        print(
-                            f"[up] ERROR: {_python_manual_guidance(target_id, provider_key)}",
-                            file=sys.stderr,
-                        )
-                        print(
-                            f"[up] ERROR: Python provider termination failed "
-                            f"({type(term_exc).__name__}).",
-                            file=sys.stderr,
-                        )
+                        try:
+                            print(
+                                f"[up] ERROR: {_python_manual_guidance(target_id, provider_key)}",
+                                file=sys.stderr,
+                            )
+                            print(
+                                f"[up] ERROR: Python provider termination failed "
+                                f"({type(term_exc).__name__}).",
+                                file=sys.stderr,
+                            )
+                        except OSError:
+                            pass
+                    if isinstance(term_exc, (KeyboardInterrupt, SystemExit)):
+                        raise term_exc
             elif not managed:
                 controller.discard()
                 if record_saved:
@@ -4813,7 +4988,7 @@ def cmd_up(
             )
             return 2
     if is_python:
-        provider_cls, load_error = _load_handle_class("up", handle)
+        provider_cls, load_error = _load_handle_class("up", handle, args=args)
         if load_error is not None:
             return load_error
     else:
@@ -4865,9 +5040,10 @@ def cmd_up(
     )
     if create_error is not None:
         return create_error
-    rejection = _reject_invalid_provider_capabilities("up", provider)
-    if rejection is not None:
-        return rejection
+    if not is_python:
+        rejection = _reject_invalid_provider_capabilities("up", provider)
+        if rejection is not None:
+            return rejection
     # Every secret variable name declared during this command (design v20): a name
     # declared before the start stays stripped and recorded even if dropped later.
     python_secret_seen: dict[str, None] = dict.fromkeys(
@@ -4905,7 +5081,8 @@ def cmd_up(
             python_target=_python_record_target(handle.entry),
         )
 
-    _configure_command_provision_hooks(provider, state_file, provider_key, in_use_by=None)
+    if not is_python:
+        _configure_command_provision_hooks(provider, state_file, provider_key, in_use_by=None)
     with _startup_guard_context(provider) as startup_guard:
         try:
             instance = provider.provision(**provision_kwargs)
@@ -5157,7 +5334,7 @@ def cmd_status(
     # Read once before any provider code runs; nothing is written later.
     state_file = Path(args.state_file)
     # The command's resolutions of providers, kept from the first check to the planning.
-    record_resolutions: _RecordResolutions = {}
+    record_resolutions: _RecordResolutions = _initial_record_resolutions(args)
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
@@ -5218,6 +5395,7 @@ def cmd_status(
         args,
         provider_factory,
         approvals,
+        record_resolutions,
     )
     if provider_error is not None:
         return provider_error
@@ -5255,13 +5433,24 @@ def cmd_status(
 
         gpu = rec.get("gpu_type", "unknown")
         try:
-            url = _endpoint_for_record(provider, provider_cls, rec)
+            url = _endpoint_for_record(provider, provider_cls, rec, python=python_record)
         except ProviderError:
             url = str(rec.get("openai_base_url") or rec.get("endpoint_url") or "")
         except Exception:
             if not python_record:
                 raise
             url = str(rec.get("openai_base_url") or rec.get("endpoint_url") or "")
+        if python_record:
+            from commandinfer.providers.base import (
+                PythonProviderValidationError,
+                python_error_text,
+            )
+
+            try:
+                _python_check_capabilities(provider, provider_cls)
+            except PythonProviderValidationError as exc:
+                print(f"[status] ERROR: {python_error_text(exc)}", file=sys.stderr)
+                return 2
         in_use_suffix = ""
         if _record_in_use(rec):
             in_use_suffix = (
@@ -5291,7 +5480,7 @@ def cmd_down(
     # below only when a Python provider's code is about to run.
     state_file = Path(args.state_file)
     # The command's resolutions of providers, kept from the first check to the planning.
-    record_resolutions: _RecordResolutions = {}
+    record_resolutions: _RecordResolutions = _initial_record_resolutions(args)
     if (
         isinstance(args.instance_id, str)
         and args.instance_id == ""
@@ -5375,6 +5564,7 @@ def cmd_down(
         args,
         provider_factory,
         approvals,
+        record_resolutions,
     )
     if provider_error is not None:
         return provider_error
@@ -5834,13 +6024,17 @@ def build_parser(
     provider_name: str | None = None,
     *,
     provider_default: Any = _UNSET,
+    provider_entry: Any = _UNSET,
 ) -> argparse.ArgumentParser:
     from commandinfer import batch
     from commandinfer.providers.registry import DEFAULT_PROVIDER_NAME, available_providers
 
     if provider_name is None:
         provider_name = DEFAULT_PROVIDER_NAME
-    provider_key, provider_cls = _resolve_provider(provider_name)
+    if provider_entry is _UNSET:
+        provider_key, provider_cls = _resolve_provider(provider_name)
+    else:
+        provider_key, provider_cls = provider_name, provider_entry
     default_provider_value = provider_key if provider_default is _UNSET else provider_default
     parser = argparse.ArgumentParser(
         prog="commandinfer",
@@ -6290,7 +6484,11 @@ def main(
         _make_python_approval(provider_cls) if _entry_is_python(provider_cls) else None
     )
 
-    parser = build_parser(provider_key, provider_default=None)
+    parser = build_parser(
+        provider_key,
+        provider_default=None,
+        provider_entry=provider_cls if _entry_is_python(provider_cls) else _UNSET,
+    )
     args, unknown = parser.parse_known_args(argv_list)
     args.provider_binding = provider_binding
 
@@ -6320,15 +6518,23 @@ def main(
             resolved_entry = provider_cls
         else:
             raw_provider = parsed_provider.strip()
-            try:
-                parsed_key, _parsed_cls = _resolve_provider(raw_provider)
-            except (UnknownProviderError, ValueError):
-                print(
-                    f"[{command}] ERROR: --provider {parsed_provider!r} does not match "
-                    f"the pre-resolved provider {provider_key!r}.",
-                    file=sys.stderr,
-                )
-                return 2
+            if (
+                _entry_is_python(provider_cls)
+                and explicit_provider is not None
+                and raw_provider == explicit_provider.strip()
+            ):
+                # The Python provider was resolved above; do not resolve it again.
+                parsed_key, _parsed_cls = provider_key, provider_cls
+            else:
+                try:
+                    parsed_key, _parsed_cls = _resolve_provider(raw_provider)
+                except (UnknownProviderError, ValueError):
+                    print(
+                        f"[{command}] ERROR: --provider {parsed_provider!r} does not match "
+                        f"the pre-resolved provider {provider_key!r}.",
+                        file=sys.stderr,
+                    )
+                    return 2
             if parsed_key != provider_key:
                 print(
                     f"[{command}] ERROR: --provider {parsed_provider!r} does not match "
