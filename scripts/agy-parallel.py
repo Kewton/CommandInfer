@@ -315,7 +315,14 @@ def interpret(stdout: bytes, stderr: str, returncode: int) -> dict:
     return {"status": "ok", "response": response, **extra}
 
 
-def run_agy(brief: str, cwd: Path, prefix: Path, timeout: float, stop: threading.Event) -> dict:
+def run_agy(
+    brief: str,
+    cwd: Path,
+    prefix: Path,
+    timeout: float,
+    stop: threading.Event,
+    model: str | None = None,
+) -> dict:
     stdout_path, stderr_path = Path(f"{prefix}.stdout"), Path(f"{prefix}.stderr")
     # `--print-timeout` is documented
     # (https://antigravity.google/docs/cli/headless/#handle-exit-codes-and-errors)
@@ -332,6 +339,9 @@ def run_agy(brief: str, cwd: Path, prefix: Path, timeout: float, stop: threading
         "--print-timeout",
         f"{seconds}s",
     ]
+    if model:
+        # `agy --model` picks the model for this session only (see `agy models`).
+        args += ["--model", model]
     with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
         with START_LOCK:
             if stop.is_set():
@@ -399,7 +409,9 @@ def run_job(
         except (OSError, tarfile.TarError) as error:
             result.update({"status": "setup_failed", "detail": str(error)})
         else:
-            result.update(run_agy(brief, clone, options.out / name, options.timeout, stop))
+            result.update(
+                run_agy(brief, clone, options.out / name, options.timeout, stop, options.model)
+            )
             if result["status"] == "not_stopped":
                 result["kept_clone"] = str(clone)
             else:
@@ -445,6 +457,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--repo", type=Path, default=ROOT, help="source repository (must be this one)"
     )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="agy model for every run, e.g. gemini-4-carbon-high (default: agy's own default)",
+    )
     return parser.parse_args(argv)
 
 
@@ -461,6 +478,10 @@ def main(argv: list[str]) -> int:
             raise UsageError(f"--jobs must be 1-{MAX_JOBS}")
         if not 0 < options.timeout <= 86_400:
             raise UsageError("--timeout must be above 0 and at most 86400")
+        if options.model is not None and (
+            not options.model.strip() or options.model.startswith("-")
+        ):
+            raise UsageError("--model must be a model id from `agy models`")
         briefs = [(path, read_brief(path)) for path in options.briefs]
         options.repo = options.repo.resolve()
         if options.repo != ROOT:
