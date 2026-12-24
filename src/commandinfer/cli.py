@@ -315,6 +315,32 @@ class _TempFile:
     published: bool = False
 
 
+def _fixed_temp_parent(parent: Path) -> Path:
+    """The absolute folder for a temporary file, fixed once before any name is chosen.
+
+    As mkstemp did (``os.path.abspath``), ``..`` is collapsed, so a long working directory
+    with a relative ``../state.json`` still yields a short path. The collapsed path is used
+    only when it is the same folder (device and inode) as ``parent`` itself, so a ``..``
+    after a symbolic link never moves the file to another folder; otherwise the plain
+    absolute path is kept.
+    """
+    absolute = _absolute_state_path(parent)
+    try:
+        collapsed = Path(os.path.abspath(parent))
+    except (OSError, ValueError):
+        return absolute
+    if collapsed == absolute:
+        return absolute
+    try:
+        expected = os.stat(parent)
+        found = os.stat(collapsed)
+    except (OSError, ValueError):
+        return absolute
+    if (expected.st_dev, expected.st_ino) == (found.st_dev, found.st_ino):
+        return collapsed
+    return absolute
+
+
 @contextmanager
 def _exclusive_temp_file(parent: Path, prefix: str, suffix: str) -> Iterator[_TempFile]:
     """Create a new 0600 file in ``parent`` and guarantee its cleanup.
@@ -328,7 +354,7 @@ def _exclusive_temp_file(parent: Path, prefix: str, suffix: str) -> Iterator[_Te
     but the path was not recorded yet, the held descriptor proves the creation, so that
     candidate is removed.
     """
-    parent = _absolute_state_path(parent)
+    parent = _fixed_temp_parent(parent)
     temp = _TempFile()
     candidate: Path | None = None
     try:

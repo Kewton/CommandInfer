@@ -121,6 +121,14 @@ def _is_valid_definition_name(name: str) -> bool:
 
 
 def _definition_name_is_python(name: str) -> bool:
+    """For the provider list only: a definition is read only when it is a regular file
+    (or a symbolic link to one), so a named pipe or device is never opened."""
+    path = command_definition_directory() / f"{name}.yaml"
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
     try:
         data, _yaml_path = read_definition_yaml(name)
     except Exception:
@@ -353,14 +361,14 @@ def available_providers() -> list[str]:
     """Return the sorted list of provider names known to the registry."""
     names: set[str] = set(_BUILTIN_PROVIDERS) | set(_REGISTERED_PROVIDERS)
     for definition_name in command_definition_names():
-        if _definition_name_is_python(definition_name):
-            if definition_name not in names:
-                names.add(definition_name)
-            continue
-        if definition_name in names:
-            names.add(f"{COMMAND_PROVIDER_PREFIX}{definition_name}")
-        else:
+        # A name that does not collide is listed without reading its definition.
+        if definition_name not in names:
             names.add(definition_name)
+            continue
+        # A Python definition with a built-in or registered name gets no command:
+        # candidate (design: available_providers).
+        if not _definition_name_is_python(definition_name):
+            names.add(f"{COMMAND_PROVIDER_PREFIX}{definition_name}")
     return sorted(names)
 
 

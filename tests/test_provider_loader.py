@@ -11056,7 +11056,6 @@ def _other_target(record: Mapping[str, Any]) -> dict[str, Any]:
     target = dict(record["python_target"])
     target["class"] = "AnotherClass"
     replacement["python_target"] = target
-    replacement["hourly_cost_usd"] = 0.5
     return replacement
 
 
@@ -11151,3 +11150,164 @@ return "https://fake.invalid/v1"
     captured = capsys.readouterr()
     assert "was replaced or removed" in captured.err
     assert "[ready]" not in captured.out
+
+
+# ---------------------------------------------------------------------------
+# Review 23: the provider list never reads a definition whose name does not collide,
+# and temporary state files next to ../state.json use the collapsed parent (as mkstemp
+# did) so a long working directory still works.
+# ---------------------------------------------------------------------------
+
+
+def _record_opens(monkeypatch: pytest.MonkeyPatch, watched: Path) -> list[str]:
+    """Record (and refuse) every attempt to open ``watched``; nothing is really opened."""
+    import builtins
+
+    opened: list[str] = []
+    target = os.path.realpath(watched)
+    original_path_open = Path.open
+    original_open = builtins.open
+    original_os_open = os.open
+
+    def _is_watched(file: Any) -> bool:
+        try:
+            return os.path.realpath(os.fspath(file)) == target
+        except TypeError:
+            return False
+
+    def _path_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if _is_watched(self):
+            opened.append("Path.open")
+            raise OSError(errno.EIO, "opening the watched definition is refused in tests")
+        return original_path_open(self, *args, **kwargs)
+
+    def _builtin_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if _is_watched(file):
+            opened.append("open")
+            raise OSError(errno.EIO, "opening the watched definition is refused in tests")
+        return original_open(file, *args, **kwargs)
+
+    def _os_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if _is_watched(path):
+            opened.append("os.open")
+            raise OSError(errno.EIO, "opening the watched definition is refused in tests")
+        return original_os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _path_open)
+    monkeypatch.setattr(builtins, "open", _builtin_open)
+    monkeypatch.setattr(os, "open", _os_open)
+    return opened
+
+
+def test_available_providers_does_not_read_noncolliding_definitions(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer.providers.registry import available_providers
+
+    unused = _write_command_definition(isolate_commandinfer_config_dir, "unused")
+    # A Python definition with a built-in name: read, and no command: candidate.
+    _write_yaml_definition(isolate_commandinfer_config_dir, "runpod", path=str(tmp_path / "p.py"))
+    opened = _record_opens(monkeypatch, unused)
+    names = available_providers()
+    assert opened == []
+    assert "unused" in names
+    assert "runpod" in names
+    assert "command:runpod" not in names
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_help_and_runpod_down_do_not_open_unselected_fifo(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.runpod import RunPodProvider
+
+    monkeypatch.chdir(tmp_path)
+    providers_dir = isolate_commandinfer_config_dir / "providers"
+    providers_dir.mkdir(parents=True, exist_ok=True)
+    fifo = providers_dir / "unused.yaml"
+    os.mkfifo(fifo)
+    # Any attempt to open the pipe is recorded and refused, so nothing waits on it.
+    opened = _record_opens(monkeypatch, fifo)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--help"])
+    assert excinfo.value.code == 0
+    assert opened == []
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "fake-runpod-key-for-tests")
+    terminated: list[str] = []
+    monkeypatch.setattr(RunPodProvider, "terminate", lambda self, iid: terminated.append(iid))
+    state = tmp_path / "state.json"
+    cli.save_state(state, {"pod-1": _direct_record("runpod", instance_id="pod-1")})
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, "down", "pod-1"))
+    assert rc == 0
+    assert terminated == ["pod-1"]
+    assert cli.load_state(state) == {}
+    assert opened == []
+
+
+_LONG_DIR_NAME = "d" * 120
+
+
+def _long_cwd_with_temp_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Work in a long directory; temporary state files longer than the collapsed path
+    allows fail with ENAMETOOLONG (a fake limit, not the OS's)."""
+    long_dir = tmp_path / _LONG_DIR_NAME
+    long_dir.mkdir()
+    monkeypatch.chdir(long_dir)
+    limit = len(str(tmp_path.absolute())) + 60
+    original_os_open = os.open
+
+    def _limited_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        text = os.fspath(path)
+        if ".state.json." in os.path.basename(text) and len(text) > limit:
+            raise OSError(errno.ENAMETOOLONG, "File name too long", text)
+        return original_os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _limited_open)
+    return Path("..") / "state.json"
+
+
+def test_command_state_probe_accepts_long_cwd_with_parent_reference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _long_cwd_with_temp_limit(tmp_path, monkeypatch)
+    assert cli._state_writable_reason(state) is None
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".probe")] == []
+
+
+def test_state_save_accepts_long_cwd_with_parent_reference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _long_cwd_with_temp_limit(tmp_path, monkeypatch)
+    record = _direct_record("runpod", instance_id="pod-1")
+    cli.save_state(state, {"pod-1": record})
+    assert cli.load_state(tmp_path / "state.json") == {"pod-1": record}
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symbolic links")
+def test_state_temp_parent_does_not_collapse_across_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Protective: "link/../" is another folder than "." when link points elsewhere; the
+    # temporary file must stay next to the real state file.
+    real_parent = tmp_path / "real" / "inner"
+    real_parent.mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "link").symlink_to(real_parent)
+    monkeypatch.chdir(work)
+    state = Path("link") / ".." / "state.json"
+    record = _direct_record("runpod", instance_id="pod-1")
+    cli.save_state(state, {"pod-1": record})
+    assert cli.load_state(tmp_path / "real" / "state.json") == {"pod-1": record}
+    assert not (work / "state.json").exists()
