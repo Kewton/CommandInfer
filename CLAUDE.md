@@ -21,9 +21,15 @@ Instance ids are the source of truth: re-check them with
 | Role | CommandMate role | Worktree / instance | CLI | Talks to |
 | --- | --- | --- | --- | --- |
 | 窓口 (PM) | `pm` | `commandinfer` / `claude` | Claude Code | the user, the development leader, Antigravity (through `agy-parallel.py`) |
-| 管理 (development leader) | `dev-lead` | `commandinfer` / `command-code` | Command Code | the PM, the workers |
-| Worker | `worker` | each Issue worktree / `command-code` | Command Code | the development leader |
+| 管理 (development leader) | `dev-lead` | `commandinfer` / `opencode-v2` | OpenCode V2 | the PM, the workers |
+| Worker | `worker` | each Issue worktree / `opencode-v2` | OpenCode V2 | the development leader |
 | Enabler, reviewer, judge | — (not a CommandMate session) | headless `agy -p`, run by the PM | Antigravity | answers the PM only, by result file |
+
+Since 2026-12-25 the development leader and the workers run on OpenCode V2
+(`--agent opencode-v2`) instead of Command Code, which reached its weekly
+limit (user decision); `command-code` stays in the roster without a role.
+Where `docs/dev/team-harness.md` says Command Code for these two roles, read
+OpenCode V2.
 
 Any other instance in the roster (`claude-2`, `codex`, `antigravity*`) is not
 part of the team unless the user assigns it.
