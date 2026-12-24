@@ -5,7 +5,6 @@ from __future__ import annotations
 import builtins
 import contextlib
 import errno
-import hashlib
 import json
 import os
 import re
@@ -4279,25 +4278,391 @@ with Path({str(counter)!r}).open("a", encoding="utf-8") as handle:
     assert json.loads(argv_dump.read_text(encoding="utf-8")) == child_args
 
 
-# Expected hashes were taken from the a3b2e39 baseline with the same fixed conditions
-# (COLUMNS=80, LINES=24, NO_COLOR=1, FORCE_COLOR unset), so they do not depend on the
-# terminal the tests run in.
+# The help of the built-in providers is compared through the parser that prints it, not
+# through the rendered text: argparse's layout differs between Python versions (and an
+# action's derived fields, such as a REMAINDER positional's ``required``), while
+# everything the help is made of is fixed here. The expected values below were taken
+# from the a3b2e39 parser under the same conditions (Python 3.12 and 3.13 give the same).
 _BUILTIN_HELP_COLUMNS = "80"
-_BUILTIN_HELP_BASELINE_CASES: list[tuple[list[str], list[str], str]] = [
+
+# (class, option_strings, dest, nargs, const, default, type, choices, required, metavar,
+# help); the positional's ``required`` is left out (argparse derives it).
+_HelpActionSpec = tuple[
+    str, list[str], str, Any, Any, Any, str | None, Any, bool | None, Any, str | None
+]
+_HELP_EXEC_CMD: _HelpActionSpec = (
+    "_StoreAction",
+    [],
+    "exec_cmd",
+    "...",
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    "Command and arguments to run (preceded by --).",
+)
+# argparse's own -h text is not part of the comparison (it belongs to argparse).
+_HELP_HELP: _HelpActionSpec = (
+    "_HelpAction",
+    ["-h", "--help"],
+    "help",
+    0,
+    None,
+    "==SUPPRESS==",
+    None,
+    None,
+    False,
+    None,
+    None,
+)
+_HELP_PROVIDER: _HelpActionSpec = (
+    "_StoreAction",
+    ["--provider"],
+    "provider",
+    None,
+    None,
+    None,
+    None,
+    None,
+    False,
+    None,
+    "Compute provider name (default: runpod; available: endpoint, mycmd, runpod).",
+)
+_HELP_RUNPOD_ONLY: list[_HelpActionSpec] = [
+    (
+        "_StoreAction",
+        ["--volume-id"],
+        "volume_id",
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        "RunPod Network Volume ID to mount at /workspace (or set RUNPOD_VOLUME_ID).",
+    ),
+    (
+        "_StoreAction",
+        ["--cloud-type", "--cloud"],
+        "cloud_type",
+        None,
+        None,
+        "SECURE",
+        "normalize_cloud_type",
+        None,
+        False,
+        None,
+        "RunPod cloud tier: SECURE or COMMUNITY (default: SECURE; SECURE required for "
+        "Network Volumes).",
+    ),
+]
+_HELP_ENDPOINT_ONLY: list[_HelpActionSpec] = [
+    (
+        "_StoreAction",
+        ["--endpoint-url"],
+        "endpoint_url",
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        "OpenAI-compatible endpoint URL of the already-running server (with or without /v1).",
+    ),
+    (
+        "_StoreAction",
+        ["--endpoint-api-key-env"],
+        "endpoint_api_key_env",
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        "Environment variable name holding the endpoint Bearer API key (no key by default).",
+    ),
+    (
+        "_StoreAction",
+        ["--served-model-name"],
+        "served_model_name",
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        "Served model name to verify at /v1/models (required when --config is omitted).",
+    ),
+    (
+        "_StoreAction",
+        ["--context-length"],
+        "context_length",
+        None,
+        None,
+        None,
+        "_positive_int",
+        None,
+        False,
+        None,
+        "Server's actual context length limit in tokens.",
+    ),
+]
+_HELP_COMMON: list[_HelpActionSpec] = [
+    (
+        "_StoreAction",
+        ["--config"],
+        "config",
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        "Model config name or YAML path (default: provider default; runpod: qwen3.8-27b).",
+    ),
+    (
+        "_StoreAction",
+        ["--gpu"],
+        "gpu",
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        "GPU type override (default: hardware.recommended_gpu from config).",
+    ),
+    (
+        "_StoreAction",
+        ["--timeout"],
+        "timeout",
+        None,
+        None,
+        None,
+        "int",
+        None,
+        False,
+        None,
+        "Health check timeout in seconds (default: runtime.startup_timeout_seconds).",
+    ),
+    (
+        "_StoreAction",
+        ["--max-runtime", "--max-runtime-seconds"],
+        "max_runtime",
+        None,
+        None,
+        3600,
+        "int",
+        None,
+        False,
+        None,
+        "Dead-man's switch MAX_RUNTIME_SECONDS in seconds (default: 3600; use e.g. 5400 "
+        "for long batches).",
+    ),
+    (
+        "_StoreAction",
+        ["--idle-timeout"],
+        "idle_timeout",
+        None,
+        None,
+        None,
+        "int",
+        None,
+        False,
+        None,
+        "Optional idle timeout in seconds before automatic termination.",
+    ),
+    (
+        "_StoreAction",
+        ["--vllm-api-key"],
+        "vllm_api_key",
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        "Explicit Bearer API key for vLLM (auto-generated if omitted).",
+    ),
+    (
+        "_StoreAction",
+        ["--max-model-len"],
+        "max_model_len",
+        None,
+        None,
+        None,
+        "_positive_int",
+        None,
+        False,
+        None,
+        "Override vllm.max_model_len from the model config (e.g. 131072).",
+    ),
+    (
+        "_StoreAction",
+        ["--max-num-seqs"],
+        "max_num_seqs",
+        None,
+        None,
+        None,
+        "_positive_int",
+        None,
+        False,
+        None,
+        "Override vllm.max_num_seqs from the model config (e.g. 32).",
+    ),
+    (
+        "_StoreTrueAction",
+        ["--reuse"],
+        "reuse",
+        0,
+        True,
+        False,
+        None,
+        None,
+        False,
+        None,
+        "Reuse the single tracked instance in the state file without terminating on exit.",
+    ),
+    (
+        "_StoreAction",
+        ["--instance-id"],
+        "instance_id",
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+        None,
+        "Reuse a specific tracked instance ID from the state file without terminating on exit.",
+    ),
+    (
+        "_StoreAction",
+        ["--context-reserve"],
+        "context_reserve",
+        None,
+        None,
+        4096,
+        "int",
+        None,
+        False,
+        None,
+        "Tokens reserved for output/safety when computing COMMANDINFER_CONTEXT_BUDGET "
+        "(default: 4096).",
+    ),
+]
+
+
+def _expected_exec_help(provider_options: list[_HelpActionSpec]) -> dict[str, Any]:
+    return {
+        "prog": "commandinfer exec",
+        "usage": None,
+        "description": None,
+        "epilog": None,
+        "formatter_class": "HelpFormatter",
+        "prefix_chars": "-",
+        "add_help": True,
+        "groups": [
+            ("positionals", None, None, [_HELP_EXEC_CMD]),
+            (
+                "optionals",
+                None,
+                None,
+                [_HELP_HELP, _HELP_PROVIDER, *provider_options, *_HELP_COMMON],
+            ),
+        ],
+        "exclusive": [(False, ["reuse", "instance_id"])],
+    }
+
+
+def _help_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_help_value(item) for item in value]
+    return repr(value)
+
+
+def _help_action_spec(action: Any, *, positional: bool) -> _HelpActionSpec:
+    import argparse
+
+    action_type = action.type
+    return (
+        type(action).__name__,
+        list(action.option_strings),
+        action.dest,
+        _help_value(action.nargs),
+        _help_value(action.const),
+        _help_value(action.default),
+        None if action_type is None else getattr(action_type, "__name__", repr(action_type)),
+        None if action.choices is None else _help_value(list(action.choices)),
+        None if positional else action.required,
+        _help_value(action.metavar),
+        None if isinstance(action, argparse._HelpAction) else _help_value(action.help),
+    )
+
+
+def _help_parser_structure(parser: Any) -> dict[str, Any]:
+    """Everything the help of ``parser`` is rendered from, in order."""
+    groups = []
+    for group in parser._action_groups:
+        if group is parser._positionals:
+            name, title = "positionals", None
+        elif group is parser._optionals:
+            name, title = "optionals", None
+        else:
+            name, title = "group", group.title
+        groups.append(
+            (
+                name,
+                title,
+                _help_value(group.description),
+                [
+                    _help_action_spec(action, positional=not action.option_strings)
+                    for action in group._group_actions
+                ],
+            )
+        )
+    return {
+        "prog": parser.prog,
+        "usage": _help_value(parser.usage),
+        "description": _help_value(parser.description),
+        "epilog": _help_value(parser.epilog),
+        "formatter_class": parser.formatter_class.__name__,
+        "prefix_chars": parser.prefix_chars,
+        "add_help": parser.add_help,
+        "groups": groups,
+        "exclusive": [
+            (group.required, [action.dest for action in group._group_actions])
+            for group in parser._mutually_exclusive_groups
+        ],
+    }
+
+
+_BUILTIN_HELP_BASELINE_CASES: list[tuple[list[str], list[str], dict[str, Any]]] = [
     (
         ["exec", "--provider", "runpod", "--help"],
         ["--provider", "--reuse", "--instance-id", "--volume-id", "--cloud-type"],
-        "78cbfb13197f22b1f638831c0f96fd07713a72bef9bacb7b600db0c53f90bf32",
+        _expected_exec_help(_HELP_RUNPOD_ONLY),
     ),
     (
         ["exec", "--provider", "endpoint", "--help"],
         ["--endpoint-url", "--endpoint-api-key-env", "--served-model-name"],
-        "39a5616ef5b8a5b7d9023548696e13d5f562ae3fd72cf3dd9548a6e435c219e7",
+        _expected_exec_help(_HELP_ENDPOINT_ONLY),
     ),
     (
         ["exec", "--provider", "command:mycmd", "--help"],
         ["--provider", "--reuse", "--instance-id"],
-        "328ea27e6189aa69487e60e796698a691f70cb3b614f2ef9354c281c0b8480e7",
+        _expected_exec_help([]),
     ),
 ]
 
@@ -4306,26 +4671,39 @@ def _capture_builtin_help_at_baseline_width(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     argv: list[str],
-) -> tuple[Any, str, str]:
+) -> tuple[Any, str, str, dict[str, Any]]:
+    import argparse
+
     monkeypatch.setenv("COLUMNS", _BUILTIN_HELP_COLUMNS)
     monkeypatch.setenv("LINES", "24")
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.delenv("FORCE_COLOR", raising=False)
+    printed: list[Any] = []
+    original_print_help = argparse.ArgumentParser.print_help
+
+    def _print_help(self: argparse.ArgumentParser, file: Any = None) -> None:
+        printed.append(self)
+        original_print_help(self, file)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "print_help", _print_help)
     capsys.readouterr()
     with pytest.raises(SystemExit) as exc_info:
         cli.main(argv)
     captured = capsys.readouterr()
-    return exc_info.value.code, captured.out, captured.err
+    monkeypatch.setattr(argparse.ArgumentParser, "print_help", original_print_help)
+    assert len(printed) == 1
+    return exc_info.value.code, captured.out, captured.err, _help_parser_structure(printed[0])
 
 
 @pytest.mark.parametrize(
-    "argv,expected_options,expected_hash",
+    "argv,expected_options,expected_structure",
     _BUILTIN_HELP_BASELINE_CASES,
+    ids=["runpod", "endpoint", "command"],
 )
 def test_builtin_provider_help_options_are_compatible(
     argv: list[str],
     expected_options: list[str],
-    expected_hash: str,
+    expected_structure: dict[str, Any],
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4333,24 +4711,24 @@ def test_builtin_provider_help_options_are_compatible(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     _write_command_definition(isolate_commandinfer_config_dir, "mycmd")
-    code, out, err = _capture_builtin_help_at_baseline_width(monkeypatch, capsys, argv)
+    code, out, err, structure = _capture_builtin_help_at_baseline_width(monkeypatch, capsys, argv)
     assert code == 0
     for option in expected_options:
         assert option in out
-    assert hashlib.sha256(out.encode()).hexdigest() == expected_hash
+    assert structure == expected_structure
     assert err == ""
 
 
 @pytest.mark.parametrize("outer_columns", ["60", "120"])
 @pytest.mark.parametrize(
-    "argv,expected_hash",
+    "argv,expected_structure",
     [(case[0], case[2]) for case in _BUILTIN_HELP_BASELINE_CASES],
     ids=["runpod", "endpoint", "command"],
 )
 def test_builtin_help_baseline_is_independent_of_outer_columns(
     outer_columns: str,
     argv: list[str],
-    expected_hash: str,
+    expected_structure: dict[str, Any],
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4360,10 +4738,17 @@ def test_builtin_help_baseline_is_independent_of_outer_columns(
     _write_command_definition(isolate_commandinfer_config_dir, "mycmd")
     monkeypatch.setenv("COLUMNS", outer_columns)
     monkeypatch.setenv("FORCE_COLOR", "1")
-    code, out, err = _capture_builtin_help_at_baseline_width(monkeypatch, capsys, argv)
+    code, out, err, structure = _capture_builtin_help_at_baseline_width(monkeypatch, capsys, argv)
     assert code == 0
-    assert hashlib.sha256(out.encode()).hexdigest() == expected_hash
+    assert structure == expected_structure
     assert err == ""
+    # The same text as a run without the outer COLUMNS and FORCE_COLOR, in this Python.
+    monkeypatch.delenv("COLUMNS", raising=False)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    _code, baseline_out, _err, _structure = _capture_builtin_help_at_baseline_width(
+        monkeypatch, capsys, argv
+    )
+    assert out == baseline_out
 
 
 def test_builtin_command_child_args_and_provider_abbreviation_are_compatible(
