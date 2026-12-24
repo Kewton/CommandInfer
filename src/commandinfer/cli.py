@@ -1829,6 +1829,8 @@ def _python_record_approval_decision(
     recorded_python = record.get(STATE_PROVIDER_KIND_KEY) == PYTHON_RECORD_KIND
     try:
         _resolved_key, entry = _resolve_provider(raw)
+        _remember_record_resolution(raw, (_resolved_key, entry))
+        _remember_record_resolution(raw.strip(), (_resolved_key, entry))
     except Exception:
         if definition_name_is_python(raw.strip()):
             return (
@@ -2611,10 +2613,25 @@ def _scan_provider_argument(
     return (values[0] if values else None), None
 
 
+# Non-Python resolutions made while approving tracked records, reused by the later
+# planning of the same command so a selected command YAML is not opened again (as on
+# main). Active only inside ``main``; Python references are never kept here.
+_RECORD_RESOLUTIONS: dict[str, tuple[str, Any]] | None = None
+
+
 def _resolve_provider(provider_name: str) -> tuple[str, Any]:
     from commandinfer.providers.registry import resolve_provider
 
+    cache = _RECORD_RESOLUTIONS
+    if cache is not None and provider_name in cache:
+        return cache[provider_name]
     return resolve_provider(provider_name)
+
+
+def _remember_record_resolution(raw: str, resolved: tuple[str, Any]) -> None:
+    cache = _RECORD_RESOLUTIONS
+    if cache is not None and not _entry_is_python(resolved[1]):
+        cache[raw] = resolved
 
 
 def _record_provider_name(record: Mapping[str, Any]) -> str:
@@ -5458,6 +5475,7 @@ def _cmd_provider_check(name: str, *, dry_run: bool) -> int:
     from commandinfer.providers.base import ProviderConfigError
     from commandinfer.providers.command import (
         load_command_definition,
+        parse_command_definition,
         render_instance_argv,
         render_provision_argv,
     )
@@ -5484,6 +5502,7 @@ def _cmd_provider_check(name: str, *, dry_run: bool) -> int:
         return load_python_provider(ref, expected_identity=identity)
 
     raw_name = name.strip()
+    command_data: Mapping[str, Any] | None = None
     if raw_name.startswith(COMMAND_PROVIDER_PREFIX):
         raw_name = raw_name[len(COMMAND_PROVIDER_PREFIX) :]
     else:
@@ -5533,8 +5552,14 @@ def _cmd_provider_check(name: str, *, dry_run: bool) -> int:
                 definition.class_name,
             )
             return 0
+        # The command definition is validated from the mapping already read, so the
+        # selected YAML is opened once (as on main).
+        command_data = data
     try:
-        definition = load_command_definition(raw_name)
+        if command_data is not None:
+            definition = parse_command_definition(raw_name, command_data)
+        else:
+            definition = load_command_definition(raw_name)
     except (FileNotFoundError, ValueError) as exc:
         print(f"[provider] ERROR: {exc}", file=sys.stderr)
         return 2
@@ -6043,6 +6068,20 @@ def build_parser(
 
 
 def main(
+    argv: Sequence[str] | None = None,
+    *,
+    provider_factory: Callable[..., Any] | None = None,
+) -> int:
+    global _RECORD_RESOLUTIONS
+    previous = _RECORD_RESOLUTIONS
+    _RECORD_RESOLUTIONS = {}
+    try:
+        return _main(argv, provider_factory=provider_factory)
+    finally:
+        _RECORD_RESOLUTIONS = previous
+
+
+def _main(
     argv: Sequence[str] | None = None,
     *,
     provider_factory: Callable[..., Any] | None = None,

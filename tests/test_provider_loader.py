@@ -11306,8 +11306,176 @@ def test_state_temp_parent_does_not_collapse_across_symlink(
     work.mkdir()
     (work / "link").symlink_to(real_parent)
     monkeypatch.chdir(work)
+    temp_parents: list[tuple[int, int]] = []
+    original_os_open = os.open
+
+    def _recording_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        fd = original_os_open(path, *args, **kwargs)
+        text = os.fspath(path)
+        if ".state.json." in os.path.basename(text):
+            parent = os.stat(os.path.dirname(text))
+            temp_parents.append((parent.st_dev, parent.st_ino))
+        return fd
+
+    monkeypatch.setattr(os, "open", _recording_open)
     state = Path("link") / ".." / "state.json"
     record = _direct_record("runpod", instance_id="pod-1")
     cli.save_state(state, {"pod-1": record})
     assert cli.load_state(tmp_path / "real" / "state.json") == {"pod-1": record}
     assert not (work / "state.json").exists()
+    # The temporary file was created in the real parent folder (same device and inode).
+    real = os.stat(tmp_path / "real")
+    assert temp_parents
+    assert set(temp_parents) == {(real.st_dev, real.st_ino)}
+
+
+# ---------------------------------------------------------------------------
+# Review 24: a selected command definition is read once to resolve it (as on a3b2e39);
+# the mapping read to find its kind is validated directly.
+# ---------------------------------------------------------------------------
+
+
+def _open_once_then_fail(monkeypatch: pytest.MonkeyPatch, watched: Path) -> list[str]:
+    """The first open of ``watched`` reads the real file; any later open fails."""
+    import builtins
+
+    opened: list[str] = []
+    target = os.path.realpath(watched)
+    original_path_open = Path.open
+    original_open = builtins.open
+
+    def _check(file: Any, how: str) -> None:
+        try:
+            same = os.path.realpath(os.fspath(file)) == target
+        except TypeError:
+            same = False
+        if same:
+            opened.append(how)
+            if len(opened) > 1:
+                raise OSError(errno.EIO, "second read of the definition")
+
+    def _path_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        _check(self, "Path.open")
+        return original_path_open(self, *args, **kwargs)
+
+    def _builtin_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        _check(file, "open")
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _path_open)
+    monkeypatch.setattr(builtins, "open", _builtin_open)
+    return opened
+
+
+def test_provider_check_reads_command_definition_once(
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    definition = _write_command_definition(isolate_commandinfer_config_dir, "lab")
+    opened = _open_once_then_fail(monkeypatch, definition)
+    rc = cli.main(["provider", "check", "lab"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert opened == ["Path.open"]
+    assert "definition=lab kind=command valid=yes" in out
+
+
+def test_get_provider_class_reads_command_definition_once(
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer.providers.command import CommandProvider
+    from commandinfer.providers.registry import get_provider_class
+
+    definition = _write_command_definition(isolate_commandinfer_config_dir, "lab")
+    opened = _open_once_then_fail(monkeypatch, definition)
+    provider_cls = get_provider_class("lab")
+    assert isinstance(provider_cls, type)
+    assert issubclass(provider_cls, CommandProvider)
+    assert opened == ["Path.open"]
+
+
+# Reads of the selected command YAML by each command on a3b2e39 (measured with the
+# all-definitions secret scan replaced, which is unchanged from a3b2e39). Resolution
+# must not read it more often than that.
+_A3B2E39_COMMAND_YAML_READS = {
+    "up": 5,
+    "exec": 6,
+    "batch": 5,
+    "status": 2,
+    "down": 1,
+    "exec-reuse": 3,
+}
+
+
+@pytest.mark.parametrize("command", sorted(_A3B2E39_COMMAND_YAML_READS))
+def test_command_resolution_reads_selected_definition_no_more_than_main(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import builtins
+
+    import commandinfer.providers.registry as registry
+
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    log = tmp_path / "command-control.log"
+    definition = _logging_command_definition(
+        isolate_commandinfer_config_dir, "lab", log, provision_id="lab-1"
+    )
+    monkeypatch.setattr(registry, "command_definition_secret_env_names", lambda **_: ())
+    state = tmp_path / "state.json"
+    if command in ("status", "down", "exec-reuse"):
+        cli.save_state(state, {"lab-1": _direct_record("lab", instance_id="lab-1")})
+    opened: list[str] = []
+    target = os.path.realpath(definition)
+    original_path_open = Path.open
+    original_open = builtins.open
+
+    def _count(file: Any) -> None:
+        try:
+            if os.path.realpath(os.fspath(file)) == target:
+                opened.append("open")
+        except TypeError:
+            pass
+
+    def _path_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        _count(self)
+        return original_path_open(self, *args, **kwargs)
+
+    def _builtin_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        _count(file)
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _path_open)
+    monkeypatch.setattr(builtins, "open", _builtin_open)
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text(json.dumps({"id": "t", "cmd": ["true"]}) + "\n", encoding="utf-8")
+    argv = {
+        "up": ["up", "--provider", "lab", "--timeout", "1"],
+        "exec": ["exec", "--provider", "lab", "--timeout", "1", "--", "true"],
+        "batch": [
+            "batch",
+            "--provider",
+            "lab",
+            "--timeout",
+            "1",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        ],
+        "status": ["status"],
+        "down": ["down", "lab-1"],
+        "exec-reuse": ["exec", "--instance-id", "lab-1", "--", "true"],
+    }[command]
+    cli.main(_state_args(state, *argv))
+    capsys.readouterr()
+    assert opened
+    assert len(opened) <= _A3B2E39_COMMAND_YAML_READS[command]

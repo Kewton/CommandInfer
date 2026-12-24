@@ -462,7 +462,13 @@ def get_provider_class(name: str) -> ProviderEntry:
                 origin="yaml",
                 secret_env=definition.secret_env,
             )
-        return _load_command_provider(key, original=key)
+        # Validated from the mapping already read: the selected YAML is opened once.
+        from commandinfer.providers.command import (
+            command_provider_class,
+            parse_command_definition,
+        )
+
+        return command_provider_class(parse_command_definition(key, data))
     if _definition_has_yml(key):
         raise ProviderConfigError(
             f"Provider definition '{key}' must use the .yaml extension; found {key}.yml."
