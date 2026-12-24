@@ -230,6 +230,23 @@ def test_wheel_contents(wheel_path: Path) -> None:
         "commandinfer/providers/runpod.py",
         "commandinfer/benchmarks/eval_throughput.py",
         "commandinfer/configs/__init__.py",
+        "commandinfer/contracts/__init__.py",
+        "commandinfer/contracts/agent_result.py",
+        "commandinfer/adapters/__init__.py",
+        "commandinfer/adapters/base.py",
+        "commandinfer/adapters/commandagent.py",
+        "commandinfer/adapters/generic.py",
+        "commandinfer/jobqueue/__init__.py",
+        "commandinfer/jobqueue/apply.py",
+        "commandinfer/jobqueue/cli.py",
+        "commandinfer/jobqueue/drain.py",
+        "commandinfer/jobqueue/lock.py",
+        "commandinfer/jobqueue/policy.py",
+        "commandinfer/jobqueue/schema.py",
+        "commandinfer/jobqueue/store.py",
+        "commandinfer/runners/__init__.py",
+        "commandinfer/runners/base.py",
+        "commandinfer/runners/local_repo.py",
     ):
         assert required in names
 

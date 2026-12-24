@@ -1,0 +1,1341 @@
+"""``commandinfer queue`` subcommands and validation (Phase 1b)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from commandinfer.adapters import adapter_names
+from commandinfer.contracts.agent_result import parse_result_json
+from commandinfer.jobqueue.apply import (
+    ApplyAfterWriteError,
+    ApplyDeniedError,
+    ApplyError,
+    ApplyPreconditionError,
+    PatchInspectionError,
+    apply_job,
+    inspect_patch_bytes,
+    read_artifact_bytes,
+)
+from commandinfer.jobqueue.drain import (
+    DrainConfigError,
+    DrainExecutionError,
+    resolve_drain_provider,
+    run_drain,
+)
+from commandinfer.jobqueue.lock import (
+    QueueLock,
+    QueueLockError,
+    QueuePathError,
+    QueuePaths,
+    resolve_queue_paths,
+)
+from commandinfer.jobqueue.policy import (
+    DATA_POLICIES,
+    load_destination_registry,
+    resolve_import_policy,
+)
+from commandinfer.jobqueue.store import (
+    AGENT_BIN_MODES,
+    AGENT_CONFIG_MODES,
+    JOB_STATUSES,
+    RECONCILE_POLICIES,
+    ConflictError,
+    InvalidTransitionError,
+    JobNotFoundError,
+    JobRecord,
+    PolicyViolationError,
+    QueueStoreError,
+    SqliteQueueStore,
+)
+from commandinfer.providers.base import (
+    MANAGEMENT_SECRET_ENV_NAMES,
+    ProviderConfigError,
+)
+from commandinfer.providers.loader import reset_loaded_python_providers
+from commandinfer.providers.registry import (
+    registered_secret_env_names,
+    reset_definition_warnings,
+)
+from commandinfer.runners.base import RunnerUnavailableError
+from commandinfer.runners.local_repo import (
+    ARTIFACT_AGENT_LOG_FILENAME,
+    ARTIFACT_RESULT_FILENAME,
+    ARTIFACT_VERIFY_LOG_FILENAME,
+    resolve_base_sha,
+)
+from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_FORBIDDEN_ENV_PREFIXES = ("COMMANDINFER_", "GIT_", "KEV_")
+_QUEUE_SUBCOMMANDS = (
+    "add",
+    "import",
+    "status",
+    "list",
+    "show",
+    "logs",
+    "drain",
+    "apply",
+    "retry",
+    "cancel",
+)
+
+
+class QueueCliError(RuntimeError):
+    """Validation error for queue CLI inputs (exit 2)."""
+
+    exit_code = 2
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"value must be a positive integer, got {parsed}")
+    return parsed
+
+
+def _error(command: str | None, message: str) -> None:
+    prefix = f"[queue {command}]" if command else "[queue]"
+    print(f"{prefix} ERROR: {message}", file=sys.stderr)
+
+
+def _reset_caches() -> None:
+    reset_definition_warnings()
+    reset_loaded_python_providers()
+
+
+def _has_option(parser: argparse.ArgumentParser, option: str) -> bool:
+    return any(option in action.option_strings for action in parser._actions)
+
+
+def _add_common_db(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="Path to the queue database (default: .commandinfer/queue.db or COMMANDINFER_QUEUE_DB).",
+    )
+
+
+def _locate_queue_subcommand(argv: Sequence[str]) -> tuple[str | None, int]:
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token in ("-h", "--help"):
+            return None, index
+        if token == "--db":
+            index += 2
+            continue
+        if token.startswith("--db="):
+            index += 1
+            continue
+        if token.startswith("-"):
+            return None, index
+        if token in _QUEUE_SUBCOMMANDS:
+            return token, index
+        return None, index
+    return None, index
+
+
+def _scan_provider_option(argv: Sequence[str]) -> tuple[str | None, str | None]:
+    values: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            break
+        if token == "--provider":
+            if index + 1 >= len(argv) or argv[index + 1].startswith("-"):
+                return None, "argument --provider: expected one argument"
+            values.append(argv[index + 1])
+            index += 2
+            continue
+        if token.startswith("--provider="):
+            values.append(token.split("=", 1)[1])
+            index += 1
+            continue
+        index += 1
+    if len(values) > 1:
+        return None, "--provider must be specified at most once"
+    return (values[0] if values else None), None
+
+
+def _build_queue_parser(
+    *, provider_context: tuple[str, Any] | None = None
+) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="commandinfer queue",
+        description="Manage the local zero-trust job queue.",
+    )
+    parser.add_argument(
+        "--db",
+        dest="global_db",
+        default=None,
+        help="Path to the queue database (default: .commandinfer/queue.db or COMMANDINFER_QUEUE_DB).",
+    )
+    subparsers = parser.add_subparsers(dest="queue_command", required=True)
+
+    add_parser = subparsers.add_parser("add", help="Add one job to the queue.")
+    _add_common_db(add_parser)
+    prompt_group = add_parser.add_mutually_exclusive_group(required=True)
+    prompt_group.add_argument("--prompt", default=None, help="Prompt text.")
+    prompt_group.add_argument("--prompt-file", default=None, help="Read prompt text from a file.")
+    prompt_group.add_argument(
+        "--prompt-stdin", action="store_true", help="Read prompt text from standard input."
+    )
+    add_parser.add_argument("--repo", default=None, help="Repository path for target_mode=repo.")
+    add_parser.add_argument("--base-ref", default=None, help="Git ref to fix (default: HEAD).")
+    add_parser.add_argument("--image", default=None, help="Docker image for image/container modes.")
+    add_parser.add_argument("--container", default=None, help="Target container name.")
+    add_parser.add_argument("--workdir", default=None, help="Working directory in the target.")
+    add_parser.add_argument("--verify-cmd", default=None, help="Independent verification command.")
+    add_parser.add_argument("--allow-empty-patch", action="store_true", default=False)
+    add_parser.add_argument(
+        "--data-policy", choices=DATA_POLICIES, default="local_only", help="Data policy."
+    )
+    add_parser.add_argument("--approved-destination", action="append", default=[], metavar="ID")
+    add_parser.add_argument("--harness", default="commandagent", help="Agent harness adapter.")
+    add_parser.add_argument("--harness-option", action="append", default=[], metavar="KEY=VALUE")
+    add_parser.add_argument("--agent-bin-mode", choices=AGENT_BIN_MODES, default="auto")
+    add_parser.add_argument("--agent-config-mode", choices=AGENT_CONFIG_MODES, default="inject")
+    add_parser.add_argument("--docker-platform", default=None)
+    add_parser.add_argument("--env", action="append", default=[], metavar="KEY=VAL")
+    add_parser.add_argument("--tag", action="append", default=[], metavar="TAG")
+    add_parser.add_argument("--priority", type=int, default=0)
+    add_parser.add_argument("--max-attempts", type=_positive_int, default=2)
+    add_parser.add_argument("--max-iterations", type=_positive_int, default=None)
+    add_parser.add_argument("--timeout", type=_positive_int, default=None)
+
+    import_parser = subparsers.add_parser("import", help="Import jobs from a JSONL file or stdin.")
+    _add_common_db(import_parser)
+    import_parser.add_argument(
+        "jsonl", nargs="?", default="-", help="JSONL path, or - for standard input (default)."
+    )
+    import_parser.add_argument(
+        "--data-policy", choices=DATA_POLICIES, default=None, help="Explicit CLI data policy."
+    )
+
+    status_parser = subparsers.add_parser("status", help="Show queue status.")
+    _add_common_db(status_parser)
+    status_parser.add_argument("--json", action="store_true", help="Emit JSON.")
+
+    list_parser = subparsers.add_parser("list", help="List jobs.")
+    _add_common_db(list_parser)
+    list_parser.add_argument("--status", action="append", choices=JOB_STATUSES, default=[])
+    list_parser.add_argument("--tag", action="append", default=[])
+    list_parser.add_argument("--json", action="store_true", help="Emit JSON.")
+
+    show_parser = subparsers.add_parser("show", help="Show one job and its artifacts.")
+    _add_common_db(show_parser)
+    show_parser.add_argument("job_id", type=_positive_int)
+    show_parser.add_argument("--diff", action="store_true", help="Include the quarantined diff.")
+    show_parser.add_argument("--verify-log", action="store_true", help="Include verify.log.")
+    show_parser.add_argument("--result", action="store_true", help="Include result.json.")
+    show_parser.add_argument("--logs", action="store_true", help="Include agent and verify logs.")
+    show_parser.add_argument("--json", action="store_true", help="Emit JSON.")
+
+    logs_parser = subparsers.add_parser("logs", help="Show attempt logs.")
+    _add_common_db(logs_parser)
+    logs_parser.add_argument("job_id", type=_positive_int)
+    logs_parser.add_argument("--attempt", type=_positive_int, default=None)
+    logs_parser.add_argument("-f", "--follow", action="store_true")
+
+    drain_parser = subparsers.add_parser("drain", help="Claim and execute runnable jobs.")
+    _add_common_db(drain_parser)
+    drain_parser.add_argument(
+        "--provider",
+        default=None,
+        help="Provider name (Phase 1: endpoint or an injected billing-free mock).",
+    )
+    if provider_context is not None:
+        _key, entry = provider_context
+        adder = getattr(entry, "add_cli_arguments", None)
+        if callable(adder):
+            adder(drain_parser, "drain")
+    if not _has_option(drain_parser, "--config"):
+        drain_parser.add_argument("--config", default=None, help="Model config name or YAML path.")
+    if not _has_option(drain_parser, "--endpoint-url"):
+        drain_parser.add_argument("--endpoint-url", default=None)
+    drain_parser.add_argument("--destination-id", default=None)
+    drain_parser.add_argument("--concurrency", type=_positive_int, default=None)
+    drain_parser.add_argument("--docker-concurrency", type=_positive_int, default=None)
+    drain_parser.add_argument(
+        "--isolate-network",
+        action="store_true",
+        default=True,
+        help="Network isolation is always enabled in Phase 1.",
+    )
+    drain_parser.add_argument("--proxy-image", default=DEFAULT_PROXY_IMAGE)
+    drain_parser.add_argument("--reconcile-policy", choices=RECONCILE_POLICIES, default="requeue")
+    drain_parser.add_argument("--reconcile-terminate-orphans", action="store_true", default=False)
+
+    apply_parser = subparsers.add_parser("apply", help="Apply a quarantined patch safely.")
+    _add_common_db(apply_parser)
+    apply_parser.add_argument("job_id", type=_positive_int)
+    target_group = apply_parser.add_mutually_exclusive_group()
+    target_group.add_argument("--create-branch", default=None)
+    target_group.add_argument("--worktree", default=None)
+    target_group.add_argument("--in-place", action="store_true", default=False)
+    apply_parser.add_argument("--accept-unverified", action="store_true", default=False)
+    apply_parser.add_argument("--force", action="store_true", default=False)
+
+    retry_parser = subparsers.add_parser("retry", help="Requeue a failed job.")
+    _add_common_db(retry_parser)
+    retry_parser.add_argument("job_id", type=_positive_int)
+    retry_parser.add_argument("--extra-attempts", type=_positive_int, default=1)
+
+    cancel_parser = subparsers.add_parser("cancel", help="Cancel a queued or retry_pending job.")
+    _add_common_db(cancel_parser)
+    cancel_parser.add_argument("job_id", type=_positive_int)
+
+    return parser
+
+
+def _parse_env_items(items: Sequence[str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for item in items:
+        if not isinstance(item, str) or "=" not in item:
+            raise QueueCliError(f"environment entry must be KEY=VAL, got {item!r}")
+        key, value = item.split("=", 1)
+        if not _ENV_NAME_RE.fullmatch(key):
+            raise QueueCliError(f"invalid environment variable name {key!r}")
+        result[key] = value
+    return result
+
+
+def _validate_extra_env(extra_env: Mapping[str, Any] | None) -> dict[str, str]:
+    if extra_env is None:
+        return {}
+    if not isinstance(extra_env, Mapping):
+        raise QueueCliError("env must be a mapping of strings")
+    forbidden_exact = set(MANAGEMENT_SECRET_ENV_NAMES) | set(registered_secret_env_names())
+    result: dict[str, str] = {}
+    for key, value in extra_env.items():
+        if not isinstance(key, str) or not _ENV_NAME_RE.fullmatch(key):
+            raise QueueCliError(f"invalid environment variable name {key!r}")
+        if not isinstance(value, str):
+            raise QueueCliError(f"environment variable {key!r} must have a string value")
+        if key.startswith(_FORBIDDEN_ENV_PREFIXES) or key in forbidden_exact:
+            raise QueueCliError(f"environment variable {key!r} is reserved or a provider secret")
+        result[key] = value
+    return result
+
+
+def _parse_harness_options(items: Sequence[str]) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    for item in items:
+        if not isinstance(item, str) or "=" not in item:
+            raise QueueCliError(f"harness option must be KEY=VALUE, got {item!r}")
+        key, raw_value = item.split("=", 1)
+        if not key.strip():
+            raise QueueCliError("harness option key must be non-empty")
+        try:
+            value: Any = json.loads(raw_value)
+        except (TypeError, ValueError):
+            value = raw_value
+        options[key] = value
+    return options
+
+
+def _validate_harness_options(options: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if options is None:
+        return None
+    if not isinstance(options, Mapping):
+        raise QueueCliError("harness_options must be a JSON object")
+    normalized: dict[str, Any] = {}
+    for key, value in options.items():
+        if not isinstance(key, str) or not key.strip():
+            raise QueueCliError("harness option keys must be non-empty strings")
+        normalized[key] = value
+    return normalized or None
+
+
+def _read_prompt(args: argparse.Namespace) -> str:
+    if args.prompt is not None:
+        prompt = args.prompt
+    elif args.prompt_file is not None:
+        try:
+            prompt = Path(args.prompt_file).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise QueueCliError(f"cannot read prompt file: {exc}") from None
+    else:
+        prompt = sys.stdin.read()
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise QueueCliError("prompt must be a non-blank string")
+    return prompt
+
+
+def _normalize_repo_path(raw: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise QueueCliError("--repo must be a non-empty path")
+    return Path(raw).expanduser().resolve()
+
+
+def _destination_fields(
+    data_policy: str, approved_destinations: Sequence[str]
+) -> tuple[list[str] | None, str | None]:
+    if data_policy not in DATA_POLICIES:
+        raise QueueCliError(f"data_policy must be one of {DATA_POLICIES}")
+    approved: list[str] = []
+    seen: set[str] = set()
+    for destination_id in approved_destinations:
+        if not isinstance(destination_id, str) or not destination_id.strip():
+            raise QueueCliError("approved destination ids must be non-empty strings")
+        if destination_id in seen:
+            raise QueueCliError(f"duplicate approved destination id {destination_id!r}")
+        seen.add(destination_id)
+        approved.append(destination_id)
+    version: str | None = None
+    if data_policy == "approved_endpoints":
+        if not approved:
+            raise QueueCliError(
+                "data_policy approved_endpoints requires at least one approved destination"
+            )
+        try:
+            registry = load_destination_registry()
+        except ValueError as exc:
+            raise QueueCliError(str(exc)) from None
+        version = registry.approval_version
+    return (approved or None), version
+
+
+def _build_job_fields(
+    *,
+    repo: str | None,
+    base_ref: str | None,
+    image: str | None,
+    container: str | None,
+    workdir: str | None,
+    prompt: str,
+    verify_cmd: str | None,
+    allow_empty_patch: bool,
+    data_policy: str,
+    approved_destinations: Sequence[str],
+    harness: str,
+    harness_options: Mapping[str, Any] | None,
+    agent_bin_mode: str,
+    agent_config_mode: str,
+    docker_platform: str | None,
+    extra_env: Mapping[str, Any] | None,
+    tags: Sequence[str] | None,
+    priority: Any,
+    max_attempts: Any,
+    max_iterations: Any,
+    timeout_seconds: Any,
+) -> dict[str, Any]:
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise QueueCliError("prompt must be a non-blank string")
+    if not isinstance(harness, str) or harness not in adapter_names():
+        raise QueueCliError(f"unknown harness {harness!r}; available: {', '.join(adapter_names())}")
+    if verify_cmd is not None:
+        if not isinstance(verify_cmd, str) or not verify_cmd.strip():
+            raise QueueCliError("verify_cmd must be a non-blank string or omitted")
+    if not isinstance(allow_empty_patch, bool):
+        raise QueueCliError("allow_empty_patch must be a boolean")
+    if agent_bin_mode not in AGENT_BIN_MODES:
+        raise QueueCliError(f"agent_bin_mode must be one of {AGENT_BIN_MODES}")
+    if agent_config_mode not in AGENT_CONFIG_MODES:
+        raise QueueCliError(f"agent_config_mode must be one of {AGENT_CONFIG_MODES}")
+    if docker_platform is not None and (
+        not isinstance(docker_platform, str) or not docker_platform.strip()
+    ):
+        raise QueueCliError("docker_platform must be a non-blank string or omitted")
+    if isinstance(priority, bool) or not isinstance(priority, int):
+        raise QueueCliError("priority must be an integer")
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+        raise QueueCliError("max_attempts must be a positive integer")
+    if max_iterations is not None and (
+        isinstance(max_iterations, bool)
+        or not isinstance(max_iterations, int)
+        or max_iterations < 1
+    ):
+        raise QueueCliError("max_iterations must be a positive integer or omitted")
+    if timeout_seconds is not None and (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int)
+        or timeout_seconds < 1
+    ):
+        raise QueueCliError("timeout must be a positive integer or omitted")
+
+    repo_value = repo.strip() if isinstance(repo, str) and repo.strip() else None
+    container_value = (
+        container.strip() if isinstance(container, str) and container.strip() else None
+    )
+    image_value = image.strip() if isinstance(image, str) and image.strip() else None
+    workdir_value = workdir.strip() if isinstance(workdir, str) and workdir.strip() else None
+    if repo is not None and repo_value is None:
+        raise QueueCliError("--repo must be a non-empty path")
+    if container is not None and container_value is None:
+        raise QueueCliError("--container must be a non-empty name")
+    if image is not None and image_value is None:
+        raise QueueCliError("--image must be a non-empty value")
+    if workdir is not None and workdir_value is None:
+        raise QueueCliError("--workdir must be a non-empty value")
+    if repo_value is not None and container_value is not None:
+        raise QueueCliError("--repo and --container cannot be combined")
+    if base_ref is not None and repo_value is None:
+        raise QueueCliError("--base-ref requires --repo")
+
+    repo_path: str | None = None
+    base_ref_value: str | None = None
+    base_sha: str | None = None
+    target_container: str | None = None
+    if repo_value is not None:
+        target_mode = "repo"
+        normalized_repo = _normalize_repo_path(repo_value)
+        base_ref_value = "HEAD" if base_ref is None else base_ref
+        if not isinstance(base_ref_value, str) or not base_ref_value.strip():
+            raise QueueCliError("--base-ref must be a non-empty string")
+        base_ref_value = base_ref_value.strip()
+        try:
+            base_sha = resolve_base_sha(normalized_repo, base_ref_value)
+        except ValueError as exc:
+            raise QueueCliError(str(exc)) from None
+        repo_path = str(normalized_repo)
+    elif container_value is not None:
+        target_mode = "container"
+        target_container = container_value
+    elif image_value is not None:
+        target_mode = "image"
+    else:
+        raise QueueCliError("one of --repo, --image or --container is required")
+
+    docker_image = image_value
+    if target_mode == "image" and docker_image is None:
+        raise QueueCliError("--image is required for target_mode=image")
+
+    approved_json, policy_version = _destination_fields(data_policy, approved_destinations)
+    normalized_env = _validate_extra_env(extra_env)
+    normalized_options = _validate_harness_options(harness_options)
+    normalized_tags: list[str] | None = None
+    if tags:
+        tag_list: list[str] = []
+        for tag in tags:
+            if not isinstance(tag, str) or not tag.strip():
+                raise QueueCliError("tags must be non-empty strings")
+            tag_list.append(tag.strip())
+        normalized_tags = tag_list or None
+    return {
+        "target_mode": target_mode,
+        "data_policy": data_policy,
+        "approved_destination_ids_json": approved_json,
+        "destination_policy_version": policy_version,
+        "repo_path": repo_path,
+        "base_ref": base_ref_value,
+        "base_sha": base_sha,
+        "docker_image": docker_image,
+        "target_container": target_container,
+        "workdir_in_container": workdir_value,
+        "prompt": prompt,
+        "verify_cmd": verify_cmd,
+        "allow_empty_patch": allow_empty_patch,
+        "agent_harness": harness,
+        "agent_bin_mode": agent_bin_mode,
+        "agent_config_mode": agent_config_mode,
+        "harness_options_json": normalized_options,
+        "docker_platform": docker_platform,
+        "extra_env_json": normalized_env or None,
+        "tags_json": normalized_tags,
+        "priority": priority,
+        "max_attempts": max_attempts,
+        "max_iterations": max_iterations,
+        "timeout_seconds": timeout_seconds,
+    }
+
+
+def _cmd_add(args: argparse.Namespace, db: str | None) -> int:
+    prompt = _read_prompt(args)
+    extra_env = _parse_env_items(args.env or [])
+    harness_options = _parse_harness_options(args.harness_option or [])
+    fields = _build_job_fields(
+        repo=args.repo,
+        base_ref=args.base_ref,
+        image=args.image,
+        container=args.container,
+        workdir=args.workdir,
+        prompt=prompt,
+        verify_cmd=args.verify_cmd,
+        allow_empty_patch=args.allow_empty_patch,
+        data_policy=args.data_policy,
+        approved_destinations=args.approved_destination or [],
+        harness=args.harness,
+        harness_options=harness_options or None,
+        agent_bin_mode=args.agent_bin_mode,
+        agent_config_mode=args.agent_config_mode,
+        docker_platform=args.docker_platform,
+        extra_env=extra_env or None,
+        tags=args.tag or [],
+        priority=args.priority,
+        max_attempts=args.max_attempts,
+        max_iterations=args.max_iterations,
+        timeout_seconds=args.timeout,
+    )
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = store.create_job(**fields)
+    print(f"Added job {job_id}")
+    return 0
+
+
+def _pick_alias(data: Mapping[str, Any], primary: str, alias: str, default: Any = None) -> Any:
+    if primary in data and alias in data:
+        raise QueueCliError(f"cannot set both {primary!r} and {alias!r}")
+    if primary in data:
+        return data[primary]
+    if alias in data:
+        return data[alias]
+    return default
+
+
+_IMPORT_ALLOWED_KEYS = frozenset(
+    {
+        "repo",
+        "repo_path",
+        "base_ref",
+        "image",
+        "docker_image",
+        "container",
+        "target_container",
+        "workdir",
+        "workdir_in_container",
+        "prompt",
+        "verify_cmd",
+        "allow_empty_patch",
+        "data_policy",
+        "approved_destination_ids",
+        "approved_destinations",
+        "harness",
+        "agent_harness",
+        "harness_options",
+        "harness_options_json",
+        "agent_bin_mode",
+        "agent_config_mode",
+        "docker_platform",
+        "env",
+        "extra_env",
+        "tags",
+        "priority",
+        "max_attempts",
+        "max_iterations",
+        "timeout",
+        "timeout_seconds",
+    }
+)
+
+
+def _import_line_fields(data: Mapping[str, Any], *, cli_policy: str | None) -> dict[str, Any]:
+    unknown = sorted(set(data) - _IMPORT_ALLOWED_KEYS)
+    if unknown:
+        raise QueueCliError(f"unknown import field(s): {', '.join(unknown)}")
+    if "prompt" not in data:
+        raise QueueCliError("prompt is required")
+    input_policy = data.get("data_policy")
+    try:
+        data_policy = resolve_import_policy(input_policy, cli_policy=cli_policy)
+    except (PolicyViolationError, ValueError) as exc:
+        raise QueueCliError(str(exc)) from None
+    approved_raw = _pick_alias(data, "approved_destination_ids", "approved_destinations", [])
+    if approved_raw is None:
+        approved_raw = []
+    if not isinstance(approved_raw, list) or any(
+        not isinstance(item, str) for item in approved_raw
+    ):
+        raise QueueCliError("approved destination ids must be a list of strings")
+    harness_options = _pick_alias(data, "harness_options", "harness_options_json", None)
+    if isinstance(harness_options, str):
+        try:
+            harness_options = json.loads(harness_options)
+        except (TypeError, ValueError):
+            raise QueueCliError("harness_options_json is not valid JSON") from None
+    env_raw = _pick_alias(data, "env", "extra_env", None)
+    if env_raw is not None and not isinstance(env_raw, Mapping):
+        raise QueueCliError("env must be a JSON object")
+    tags_raw = data.get("tags", [])
+    if tags_raw is None:
+        tags_raw = []
+    if not isinstance(tags_raw, list):
+        raise QueueCliError("tags must be a JSON array of strings")
+    return _build_job_fields(
+        repo=_pick_alias(data, "repo", "repo_path"),
+        base_ref=data.get("base_ref"),
+        image=_pick_alias(data, "image", "docker_image"),
+        container=_pick_alias(data, "container", "target_container"),
+        workdir=_pick_alias(data, "workdir", "workdir_in_container"),
+        prompt=data.get("prompt"),
+        verify_cmd=data.get("verify_cmd"),
+        allow_empty_patch=data.get("allow_empty_patch", False),
+        data_policy=data_policy,
+        approved_destinations=approved_raw,
+        harness=_pick_alias(data, "harness", "agent_harness", "commandagent"),
+        harness_options=harness_options,
+        agent_bin_mode=data.get("agent_bin_mode", "auto"),
+        agent_config_mode=data.get("agent_config_mode", "inject"),
+        docker_platform=data.get("docker_platform"),
+        extra_env=env_raw,
+        tags=tags_raw,
+        priority=data.get("priority", 0),
+        max_attempts=data.get("max_attempts", 2),
+        max_iterations=data.get("max_iterations"),
+        timeout_seconds=_pick_alias(data, "timeout", "timeout_seconds"),
+    )
+
+
+def _cmd_import(args: argparse.Namespace, db: str | None) -> int:
+    if args.jsonl == "-":
+        text = sys.stdin.read()
+    else:
+        try:
+            text = Path(args.jsonl).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise QueueCliError(f"cannot read JSONL file: {exc}") from None
+    prepared: list[dict[str, Any]] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise QueueCliError(f"line {line_no}: invalid JSON: {exc.msg}") from None
+        if not isinstance(data, dict):
+            raise QueueCliError(f"line {line_no}: each line must be a JSON object")
+        try:
+            prepared.append(_import_line_fields(data, cli_policy=args.data_policy))
+        except QueueCliError as exc:
+            raise QueueCliError(f"line {line_no}: {exc}") from None
+    if not prepared:
+        raise QueueCliError("no jobs found in import input")
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        with store.write_transaction():
+            ids = [store.create_job(**fields) for fields in prepared]
+    print("Imported jobs " + ", ".join(str(job_id) for job_id in ids))
+    return 0
+
+
+def _decode_json(raw: str | None, default: Any) -> Any:
+    if raw is None:
+        return default
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
+def _job_summary(job: JobRecord) -> dict[str, Any]:
+    return {
+        "id": job.id,
+        "status": job.status,
+        "target_mode": job.target_mode,
+        "repo_path": job.repo_path,
+        "base_ref": job.base_ref,
+        "base_sha": job.base_sha,
+        "docker_image": job.docker_image,
+        "target_container": job.target_container,
+        "workdir_in_container": job.workdir_in_container,
+        "prompt": job.prompt,
+        "verify_cmd": job.verify_cmd,
+        "allow_empty_patch": bool(job.allow_empty_patch),
+        "data_policy": job.data_policy,
+        "approved_destination_ids": _decode_json(job.approved_destination_ids_json, []),
+        "destination_policy_version": job.destination_policy_version,
+        "agent_harness": job.agent_harness,
+        "agent_bin_mode": job.agent_bin_mode,
+        "agent_config_mode": job.agent_config_mode,
+        "harness_options": _decode_json(job.harness_options_json, None),
+        "docker_platform": job.docker_platform,
+        "extra_env": _decode_json(job.extra_env_json, None),
+        "tags": _decode_json(job.tags_json, []),
+        "priority": job.priority,
+        "attempt_count": job.attempt_count,
+        "max_attempts": job.max_attempts,
+        "max_iterations": job.max_iterations,
+        "timeout_seconds": job.timeout_seconds,
+        "retry_meta_prompt": job.retry_meta_prompt,
+        "last_error": job.last_error,
+        "result_path": job.result_path,
+        "patch_path": job.patch_path,
+        "patch_sha256": job.patch_sha256,
+        "patch_bytes": job.patch_bytes,
+        "applied_commit": job.applied_commit,
+        "applied_at": job.applied_at,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+    }
+
+
+def _attempt_summary(attempt: Any) -> dict[str, Any]:
+    data = attempt.to_dict()
+    for key in ("destination_ids_json", "runner_metadata_json"):
+        if key in data and data[key] is not None:
+            data[key] = _decode_json(data[key], None)
+    return data
+
+
+def _cmd_status(args: argparse.Namespace, db: str | None) -> int:
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        jobs = store.list_jobs()
+        drains = store.list_drain_runs()
+    counts = {status: 0 for status in JOB_STATUSES}
+    for job in jobs:
+        counts[job.status] += 1
+    payload = {
+        "db_path": str(paths.db_path),
+        "state_root": str(paths.state_root),
+        "total_jobs": len(jobs),
+        "jobs_by_status": counts,
+        "drains": [
+            {
+                "id": drain.id,
+                "status": drain.status,
+                "resource_status": drain.resource_status,
+                "provider_name": drain.provider_name,
+                "started_at": drain.started_at,
+                "finished_at": drain.finished_at,
+            }
+            for drain in drains
+        ],
+    }
+    if args.json:
+        print(json.dumps(payload, sort_keys=True))
+        return 0
+    print(f"queue db: {paths.db_path}")
+    print(f"state root: {paths.state_root}")
+    print(f"jobs: {len(jobs)}")
+    for status in JOB_STATUSES:
+        print(f"  {status}: {counts[status]}")
+    print(f"drains: {len(drains)}")
+    return 0
+
+
+def _cmd_list(args: argparse.Namespace, db: str | None) -> int:
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        jobs = store.list_jobs()
+    statuses = set(args.status or [])
+    tags_filter = list(args.tag or [])
+    selected: list[JobRecord] = []
+    for job in jobs:
+        if statuses and job.status not in statuses:
+            continue
+        job_tags = _decode_json(job.tags_json, [])
+        if not isinstance(job_tags, list):
+            job_tags = []
+        if any(tag not in job_tags for tag in tags_filter):
+            continue
+        selected.append(job)
+    if args.json:
+        print(json.dumps([_job_summary(job) for job in selected], sort_keys=True))
+        return 0
+    if not selected:
+        print("No jobs.")
+        return 0
+    for job in selected:
+        job_tags = _decode_json(job.tags_json, [])
+        tags_text = ",".join(str(tag) for tag in job_tags) if isinstance(job_tags, list) else ""
+        print(
+            f"{job.id}\t{job.status}\t{job.target_mode}\t{job.agent_harness}\t"
+            f"{job.attempt_count}/{job.max_attempts}\ttags={tags_text}"
+        )
+    return 0
+
+
+def _read_optional_artifact(paths: QueuePaths, relative_ref: str) -> bytes | None:
+    try:
+        return read_artifact_bytes(paths.state_root, relative_ref).data
+    except PatchInspectionError:
+        return None
+
+
+def _is_test_path(path: str) -> bool:
+    parts = [part.lower() for part in path.split("/")]
+    name = parts[-1] if parts else ""
+    if name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py":
+        return True
+    return "tests" in parts or "test" in parts[:-1]
+
+
+def _patch_changes(data: bytes) -> tuple[list[str], list[str]]:
+    inspected = inspect_patch_bytes(data)
+    changed = list(dict.fromkeys(inspected.paths))
+    sections: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for raw_line in data.decode("utf-8", errors="surrogateescape").splitlines():
+        if raw_line.startswith("diff --git "):
+            if current is not None:
+                sections.append(current)
+            current = {
+                "old_path": None,
+                "new_path": None,
+                "deleted": False,
+            }
+        elif current is not None:
+            if raw_line.startswith("deleted file mode "):
+                current["deleted"] = True
+            elif raw_line.startswith("--- "):
+                token = raw_line[4:].split("\t", 1)[0].strip()
+                if token.startswith("a/"):
+                    current["old_path"] = token[2:]
+            elif raw_line.startswith("+++ "):
+                token = raw_line[4:].split("\t", 1)[0].strip()
+                if token == "/dev/null":
+                    current["deleted"] = True
+                elif token.startswith("b/"):
+                    current["new_path"] = token[2:]
+            elif raw_line.startswith("rename from "):
+                current["old_path"] = raw_line[len("rename from ") :].strip()
+            elif raw_line.startswith("rename to "):
+                current["new_path"] = raw_line[len("rename to ") :].strip()
+    if current is not None:
+        sections.append(current)
+    test_deletions: list[str] = []
+    for section in sections:
+        path = section.get("new_path") or section.get("old_path")
+        if path and section.get("deleted") and _is_test_path(path):
+            if path not in test_deletions:
+                test_deletions.append(path)
+    return changed, test_deletions
+
+
+def _attempt_artifact_ref(job_id: int, attempt_no: int, filename: str) -> str:
+    return f"jobs/{job_id}/attempt-{attempt_no}/{filename}"
+
+
+def _result_text(paths: QueuePaths, job: JobRecord, attempt_no: int | None) -> str | None:
+    candidates: list[str] = []
+    if job.result_path:
+        candidates.append(job.result_path)
+    if attempt_no is not None:
+        candidates.append(_attempt_artifact_ref(job.id, attempt_no, ARTIFACT_RESULT_FILENAME))
+    for ref in candidates:
+        data = _read_optional_artifact(paths, ref)
+        if data is not None:
+            return data.decode("utf-8", errors="replace")
+    if job.result_json:
+        return job.result_json
+    return None
+
+
+def _cmd_show(args: argparse.Namespace, db: str | None) -> int:
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        job = store.get_job(args.job_id)
+        attempts = store.list_attempts(args.job_id)
+    latest_attempt_no = job.attempt_count if job.attempt_count > 0 else None
+    latest_attempt = attempts[-1] if attempts else None
+    if latest_attempt is not None:
+        latest_attempt_no = latest_attempt.attempt_no
+
+    changed_files: list[str] = []
+    test_deletions: list[str] = []
+    patch_bytes: bytes | None = None
+    patch_ref = job.patch_path
+    if patch_ref is None and latest_attempt is not None:
+        patch_ref = latest_attempt.patch_path
+    if patch_ref:
+        patch_bytes = _read_optional_artifact(paths, patch_ref)
+        if patch_bytes is not None:
+            try:
+                changed_files, test_deletions = _patch_changes(patch_bytes)
+            except PatchInspectionError as exc:
+                raise QueueCliError(f"cannot inspect stored patch: {exc}") from None
+
+    verify = {
+        "cmd": job.verify_cmd,
+        "executed": (None if latest_attempt is None else latest_attempt.verify_executed),
+        "passed": None if latest_attempt is None else latest_attempt.verify_passed,
+        "exit_code": (None if latest_attempt is None else latest_attempt.verify_exit_code),
+        "attempt": latest_attempt_no,
+    }
+    hashes = {
+        "patch_sha256": job.patch_sha256,
+        "patch_bytes": job.patch_bytes,
+        "result_path": job.result_path,
+        "patch_path": job.patch_path,
+    }
+    payload: dict[str, Any] = {
+        "job": _job_summary(job),
+        "attempts": [_attempt_summary(attempt) for attempt in attempts],
+        "changed_files": changed_files,
+        "test_deletions": test_deletions,
+        "verify": verify,
+        "hashes": hashes,
+    }
+    diff_text: str | None = None
+    if args.diff:
+        diff_text = (
+            patch_bytes.decode("utf-8", errors="replace") if patch_bytes is not None else None
+        )
+        payload["diff"] = diff_text
+    verify_log_text: str | None = None
+    if args.verify_log:
+        if latest_attempt_no is not None:
+            data = _read_optional_artifact(
+                paths,
+                _attempt_artifact_ref(job.id, latest_attempt_no, ARTIFACT_VERIFY_LOG_FILENAME),
+            )
+            if data is not None:
+                verify_log_text = data.decode("utf-8", errors="replace")
+        payload["verify_log"] = verify_log_text
+    result_payload: Any = None
+    result_text: str | None = None
+    if args.result:
+        result_text = _result_text(paths, job, latest_attempt_no)
+        if result_text is not None:
+            try:
+                result_payload = parse_result_json(result_text).to_dict()
+            except ValueError:
+                result_payload = result_text
+        payload["result"] = result_payload
+    logs_payload: dict[str, str | None] | None = None
+    if args.logs:
+        agent_log = verify_log = None
+        if latest_attempt_no is not None:
+            agent_data = _read_optional_artifact(
+                paths,
+                _attempt_artifact_ref(job.id, latest_attempt_no, ARTIFACT_AGENT_LOG_FILENAME),
+            )
+            verify_data = _read_optional_artifact(
+                paths,
+                _attempt_artifact_ref(job.id, latest_attempt_no, ARTIFACT_VERIFY_LOG_FILENAME),
+            )
+            if agent_data is not None:
+                agent_log = agent_data.decode("utf-8", errors="replace")
+            if verify_data is not None:
+                verify_log = verify_data.decode("utf-8", errors="replace")
+        logs_payload = {"agent": agent_log, "verify": verify_log}
+        payload["logs"] = logs_payload
+
+    if args.json:
+        print(json.dumps(payload, sort_keys=True))
+        return 0
+
+    print(f"Job {job.id}: status={job.status} target_mode={job.target_mode}")
+    print(f"harness: {job.agent_harness}")
+    if job.repo_path:
+        print(f"repo: {job.repo_path} base_ref={job.base_ref} base_sha={job.base_sha}")
+    if job.docker_image:
+        print(f"image: {job.docker_image}")
+    if job.target_container:
+        print(f"container: {job.target_container}")
+    print(f"prompt: {job.prompt}")
+    print(f"verify_cmd: {job.verify_cmd}")
+    print(
+        "hashes: "
+        f"patch_sha256={hashes['patch_sha256']} patch_bytes={hashes['patch_bytes']} "
+        f"result_path={hashes['result_path']} patch_path={hashes['patch_path']}"
+    )
+    print("changed_files: " + (", ".join(changed_files) if changed_files else "(none)"))
+    print("test_deletions: " + (", ".join(test_deletions) if test_deletions else "none"))
+    print(
+        "verify: "
+        f"cmd={verify['cmd']!r} executed={verify['executed']} passed={verify['passed']} "
+        f"exit_code={verify['exit_code']} attempt={verify['attempt']}"
+    )
+    if job.last_error:
+        print(f"last_error: {job.last_error}")
+    for attempt in attempts:
+        print(
+            f"attempt {attempt.attempt_no}: status={attempt.status} exit_code={attempt.exit_code} "
+            f"patch_safety_passed={attempt.patch_safety_passed} "
+            f"verify_executed={attempt.verify_executed} verify_passed={attempt.verify_passed} "
+            f"verify_exit_code={attempt.verify_exit_code} "
+            f"inference_requests={attempt.inference_requests} stop_reason={attempt.stop_reason}"
+        )
+    if args.diff:
+        print("--- diff ---")
+        print(diff_text if diff_text is not None else "(no patch)")
+    if args.verify_log:
+        print("--- verify log ---")
+        print(verify_log_text if verify_log_text is not None else "(no verify log)")
+    if args.result:
+        print("--- result ---")
+        if result_payload is None:
+            print("(no result)")
+        elif isinstance(result_payload, str):
+            print(result_payload)
+        else:
+            print(json.dumps(result_payload, sort_keys=True))
+    if args.logs and logs_payload is not None:
+        print("--- agent log ---")
+        print(logs_payload["agent"] if logs_payload["agent"] is not None else "(no agent log)")
+        print("--- verify log ---")
+        print(logs_payload["verify"] if logs_payload["verify"] is not None else "(no verify log)")
+    return 0
+
+
+def _read_attempt_logs(
+    paths: QueuePaths, job_id: int, attempt_no: int
+) -> tuple[str | None, str | None]:
+    agent_data = _read_optional_artifact(
+        paths, _attempt_artifact_ref(job_id, attempt_no, ARTIFACT_AGENT_LOG_FILENAME)
+    )
+    verify_data = _read_optional_artifact(
+        paths, _attempt_artifact_ref(job_id, attempt_no, ARTIFACT_VERIFY_LOG_FILENAME)
+    )
+    return (
+        agent_data.decode("utf-8", errors="replace") if agent_data is not None else None,
+        verify_data.decode("utf-8", errors="replace") if verify_data is not None else None,
+    )
+
+
+def _cmd_logs(args: argparse.Namespace, db: str | None) -> int:
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        job = store.get_job(args.job_id)
+        attempt_no = args.attempt if args.attempt is not None else job.attempt_count
+        if attempt_no < 1 or attempt_no > job.attempt_count:
+            raise QueueCliError(
+                f"job {job.id} has no attempt {attempt_no} (attempts: {job.attempt_count})"
+            )
+        agent_log, verify_log = _read_attempt_logs(paths, job.id, attempt_no)
+        if agent_log:
+            print(agent_log, end="" if agent_log.endswith("\n") else "\n")
+        if verify_log:
+            print(verify_log, end="" if verify_log.endswith("\n") else "\n")
+        if not args.follow:
+            return 0
+        agent_len = len(agent_log or "")
+        verify_len = len(verify_log or "")
+        while True:
+            agent_now, verify_now = _read_attempt_logs(paths, job.id, attempt_no)
+            if agent_now is not None and len(agent_now) > agent_len:
+                print(agent_now[agent_len:], end="")
+                agent_len = len(agent_now)
+            if verify_now is not None and len(verify_now) > verify_len:
+                print(verify_now[verify_len:], end="")
+                verify_len = len(verify_now)
+            current = store.get_job(job.id)
+            if current.status != "running":
+                break
+            time.sleep(0.2)
+    return 0
+
+
+def _cmd_drain(
+    args: argparse.Namespace,
+    db: str | None,
+    *,
+    runner_factory: Callable[..., Any] | None,
+    provider_factory: Callable[..., Any] | None,
+) -> int:
+    try:
+        provider_key, entry = resolve_drain_provider(getattr(args, "provider", None))
+    except DrainConfigError as exc:
+        raise QueueCliError(str(exc)) from None
+    validator = getattr(entry, "validate_cli_args", None)
+    if callable(validator):
+        try:
+            validator(args, "drain")
+        except ValueError as exc:
+            raise QueueCliError(str(exc)) from None
+    args.provider = provider_key
+    args.provider_explicit = provider_key
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+
+        def build_provider() -> Any:
+            if provider_factory is not None:
+                return provider_factory()
+            from_cli_args = getattr(entry, "from_cli_args", None)
+            if callable(from_cli_args):
+                return from_cli_args(args)
+            if callable(entry):
+                return entry()
+            raise ProviderConfigError(f"provider {provider_key!r} cannot be instantiated")
+
+        outcome = run_drain(
+            paths=paths,
+            store=store,
+            provider_key=provider_key,
+            provider_name=provider_key,
+            build_provider=build_provider,
+            runner_factory=runner_factory,
+            destination_id=args.destination_id,
+            endpoint_url=getattr(args, "endpoint_url", None),
+            reconcile_policy=args.reconcile_policy,
+            reconcile_terminate_orphans=args.reconcile_terminate_orphans,
+            concurrency=args.concurrency,
+            docker_concurrency=args.docker_concurrency,
+            isolate_network=args.isolate_network,
+            proxy_image=args.proxy_image,
+        )
+    if outcome.no_candidates:
+        print("No claimable jobs matched the destination policy.")
+    else:
+        print(
+            f"Drain {outcome.drain_id} finished: processed={outcome.processed} "
+            f"failed={outcome.failed}"
+        )
+    return outcome.exit_code
+
+
+def _cmd_apply(args: argparse.Namespace, db: str | None) -> int:
+    target_count = sum(
+        (
+            1 if args.create_branch is not None else 0,
+            1 if args.worktree is not None else 0,
+            1 if args.in_place else 0,
+        )
+    )
+    if target_count != 1:
+        raise QueueCliError("exactly one of --create-branch, --worktree or --in-place is required")
+    paths = resolve_queue_paths(db)
+    lock = QueueLock(paths)
+    lock.acquire()
+    try:
+        with SqliteQueueStore(paths.db_path) as store:
+            result = apply_job(
+                store,
+                lock,
+                args.job_id,
+                accept_unverified=args.accept_unverified,
+                force=args.force,
+                create_branch=args.create_branch,
+                worktree=args.worktree,
+                in_place=args.in_place,
+            )
+    finally:
+        lock.release()
+    print(
+        f"Applied job {result.job_id} attempt {result.attempt_no}: "
+        f"target_mode={result.target_mode} target={result.target} "
+        f"commit={result.applied_commit}"
+    )
+    return 0
+
+
+def _cmd_retry(args: argparse.Namespace, db: str | None) -> int:
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        job = store.retry_job(args.job_id, extra_attempts=args.extra_attempts)
+    print(
+        f"Retried job {job.id}: status={job.status} "
+        f"attempt_count={job.attempt_count} max_attempts={job.max_attempts}"
+    )
+    return 0
+
+
+def _cmd_cancel(args: argparse.Namespace, db: str | None) -> int:
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        job = store.cancel_job(args.job_id)
+    print(f"Cancelled job {job.id}: status={job.status}")
+    return 0
+
+
+def cmd_queue(
+    argv: Sequence[str],
+    *,
+    runner_factory: Callable[..., Any] | None = None,
+    provider_factory: Callable[..., Any] | None = None,
+) -> int:
+    """Entry point for ``commandinfer queue``."""
+    _reset_caches()
+    argv_list = list(argv)
+    subcommand, _ = _locate_queue_subcommand(argv_list)
+    provider_context: tuple[str, Any] | None = None
+    provider_scan_error: str | None = None
+    if subcommand == "drain":
+        raw_provider, provider_scan_error = _scan_provider_option(argv_list)
+        if provider_scan_error is None and raw_provider is not None:
+            try:
+                provider_context = resolve_drain_provider(raw_provider)
+            except DrainConfigError:
+                provider_context = None
+    parser = _build_queue_parser(provider_context=provider_context)
+    try:
+        args = parser.parse_args(argv_list)
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        return int(code) if isinstance(code, int) else 2
+    if provider_scan_error is not None:
+        _error("drain", provider_scan_error)
+        return 2
+    db = args.db if getattr(args, "db", None) is not None else getattr(args, "global_db", None)
+    command = args.queue_command
+    try:
+        if command == "add":
+            return _cmd_add(args, db)
+        if command == "import":
+            return _cmd_import(args, db)
+        if command == "status":
+            return _cmd_status(args, db)
+        if command == "list":
+            return _cmd_list(args, db)
+        if command == "show":
+            return _cmd_show(args, db)
+        if command == "logs":
+            return _cmd_logs(args, db)
+        if command == "drain":
+            return _cmd_drain(
+                args,
+                db,
+                runner_factory=runner_factory,
+                provider_factory=provider_factory,
+            )
+        if command == "apply":
+            return _cmd_apply(args, db)
+        if command == "retry":
+            return _cmd_retry(args, db)
+        if command == "cancel":
+            return _cmd_cancel(args, db)
+        raise QueueCliError(f"unknown queue command {command!r}")
+    except KeyboardInterrupt:
+        return 130
+    except QueuePathError as exc:
+        _error(command, str(exc))
+        return 2
+    except QueueLockError as exc:
+        _error(command, str(exc))
+        return 3
+    except DrainConfigError as exc:
+        _error(command, str(exc))
+        return 2
+    except DrainExecutionError as exc:
+        _error(command, str(exc))
+        return 1
+    except RunnerUnavailableError as exc:
+        _error(command, str(exc))
+        return 2
+    except ApplyAfterWriteError as exc:
+        _error(command, str(exc))
+        return 1
+    except (ApplyDeniedError, ApplyPreconditionError, PatchInspectionError) as exc:
+        _error(command, str(exc))
+        return 2
+    except ApplyError as exc:
+        _error(command, str(exc))
+        return 1
+    except (JobNotFoundError, InvalidTransitionError, ConflictError, PolicyViolationError) as exc:
+        _error(command, str(exc))
+        return 2
+    except QueueStoreError as exc:
+        _error(command, str(exc))
+        return 2
+    except ProviderConfigError as exc:
+        _error(command, str(exc))
+        return 2
+    except QueueCliError as exc:
+        _error(command, str(exc))
+        return 2
+    except ValueError as exc:
+        _error(command, str(exc))
+        return 2
+    except OSError as exc:
+        _error(command, str(exc))
+        return 2
+
+
+__all__ = ["QueueCliError", "cmd_queue"]

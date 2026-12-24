@@ -893,9 +893,14 @@ class SqliteQueueStore:
                 )
                 if not allowed:
                     continue
-                if job.base_sha is None or job.image_digest is None:
+                if job.target_mode == "repo":
+                    if job.base_sha is None:
+                        raise InvalidTransitionError(
+                            f"job {job.id} must settle base_sha before claim"
+                        )
+                elif job.image_digest is None:
                     raise InvalidTransitionError(
-                        f"job {job.id} must settle base_sha and image_digest before claim"
+                        f"job {job.id} must settle image_digest before claim"
                     )
                 if job.attempt_count > 0:
                     previous = self._fetch_attempt(conn, job.id, job.attempt_count)
