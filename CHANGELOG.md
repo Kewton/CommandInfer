@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+RunPod stays the default provider, with the defaults, termination and cost
+guarantees of 0.3.0. New ways to run on other clouds: a provider written as a
+YAML file of commands, and an experimental provider written in Python.
+
+### Added
+
+- A user configuration folder, `COMMANDINFER_CONFIG_DIR` (default
+  `~/.config/commandinfer/`), with `configs/` for model configurations,
+  `providers/` for provider definitions and `rates.yaml` for GPU hourly rates.
+  A model configuration there overrides the bundled one of the same name.
+  `commandinfer config list` and `commandinfer config show <name>` show where
+  each configuration comes from, with secrets masked; `exec` and `batch` print
+  it, and `batch` records it as `config_source` in `summary.json` (#44).
+- Model configurations accept a new layout (`model`, `serving.vllm`,
+  `providers.runpod`) besides the existing one (#44).
+- The `command` provider: write the `provision`, `status` and `terminate`
+  commands of any cloud in `providers/<name>.yaml` and use it with `up`,
+  `exec`, `batch`, `status`, `down` and `bench --provision`. CommandInfer keeps
+  the waiting, cost estimate, budget limit, guaranteed termination and state
+  records. Commands run as argv lists without a shell; raw output and key
+  values are never printed. A template is in `examples/providers/` (#45).
+- `commandinfer provider check <name|path.py:Class> [--dry-run]` validates a
+  provider definition without running it (#45, #46).
+- **Experimental:** the `python` provider loads a provider class from a local
+  Python file, either `--provider path/to/file.py:Class` or a
+  `providers/<name>.yaml` with `kind: python`. User code runs only for a
+  provider you select, with a warning on stderr. The class declares `billing`,
+  `managed_lifecycle` and `secret_env` as fixed values; state records keep
+  them, and `down`, `status` and reuse exit 2 without stopping anything when
+  the definition changed since `up`. Its behavior may change in later versions
+  (#46).
+- `docs/providers.md`: how to add a provider (endpoint, configuration
+  override, `command` and `python`), the cost-safety rules and how to run the
+  contract tests on your own provider (#46).
+- `vllm_proxy`: an opt-in, file-based per-attempt token control plane and
+  structured audit counters, active only with `--tokens-file`, `--ctrl-dir` or
+  `--require-token-auth`. Without them the fixed-key behavior is unchanged
+  (#52).
+- `commandinfer.contracts`, `commandinfer.adapters` and `commandinfer.jobqueue`:
+  the schema, result contract and SQLite queue store of the planned job queue.
+  They are not wired to the CLI yet (#49, #50).
+
+### Changed
+
+- GPU hourly rates come from `rates.yaml` first and are not overridden by
+  RunPod's `costPerHr`; a higher RunPod rate is warned about. With
+  `--max-budget-usd`, a GPU with no known rate exits 2 before launch (#44).
+- A user model configuration with the same name as a bundled one is used even
+  when it is broken: CommandInfer exits 2 instead of falling back (#44).
+- The state file is replaced atomically with mode `0600` under a lock file.
+  `down` removes each confirmed ID as it goes; when some fail, the rest are
+  still processed, the failed ones are kept and the exit code is 1 (#45).
+- `vllm_proxy` parses `Content-Length` strictly and refuses an oversized one
+  with 413 before reading the body (#52).
+
 ## [0.3.0] - 2026-12-21
 
 RunPod stays the default provider, with the defaults, termination and cost
@@ -73,6 +130,7 @@ First release published to PyPI.
   User-Agents follow it (#40).
 - The shutdown hint reads `commandinfer down <id>` (#40).
 
-[Unreleased]: https://github.com/Kewton/CommandInfer/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Kewton/CommandInfer/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Kewton/CommandInfer/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Kewton/CommandInfer/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Kewton/CommandInfer/compare/v0.1.0...v0.2.0
