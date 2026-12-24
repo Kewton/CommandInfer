@@ -48,7 +48,7 @@ DEFAULT_CONTEXT_RESERVE = 4096
 REDACTED_CHILD_ENV_KEYS = ("RUNPOD_API_KEY", "HF_TOKEN")
 STATE_LOCK_TIMEOUT_SECONDS = 30.0
 STATE_LOCK_POLL_SECONDS = 0.05
-_COMMANDS = ("up", "exec", "batch", "status", "down", "bench", "config", "provider")
+_COMMANDS = ("up", "exec", "batch", "status", "down", "bench", "config", "provider", "queue")
 _UNSET = object()
 _STATE_LOCKS = threading.local()
 
@@ -6219,6 +6219,17 @@ def build_parser(
         help="Provider subcommand arguments (check <name> [--dry-run]).",
     )
 
+    queue_parser = subparsers.add_parser(
+        "queue",
+        add_help=False,
+        help="Manage the local zero-trust job queue (add, import, list, show, drain, apply).",
+    )
+    queue_parser.add_argument(
+        "queue_args",
+        nargs=argparse.REMAINDER,
+        help="Queue subcommand arguments.",
+    )
+
     return parser
 
 
@@ -6226,6 +6237,7 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     provider_factory: Callable[..., Any] | None = None,
+    runner_factory: Callable[..., Any] | None = None,
 ) -> int:
     argv_list = list(sys.argv[1:] if argv is None else argv)
     _reset_python_provider_cache()
@@ -6239,6 +6251,15 @@ def main(
     if subcommand == "provider":
         _validate_bench_prefix(argv_list[:subcommand_index])
         return cmd_provider(argv_list[subcommand_index + 1 :])
+    if subcommand == "queue":
+        _validate_bench_prefix(argv_list[:subcommand_index])
+        from commandinfer.jobqueue.cli import cmd_queue
+
+        return cmd_queue(
+            argv_list[subcommand_index + 1 :],
+            runner_factory=runner_factory,
+            provider_factory=provider_factory,
+        )
 
     from commandinfer.providers.registry import (
         DEFAULT_PROVIDER_NAME,

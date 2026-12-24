@@ -368,7 +368,7 @@ def validate_endpoint_cli_args(args: argparse.Namespace, subcommand: str) -> Non
 
     settings = resolve_endpoint_settings(args)
 
-    if subcommand in ("exec", "batch"):
+    if subcommand in ("exec", "batch", "drain"):
         if settings.context_source == "config":
             print(
                 f"[{subcommand}] WARNING: --context-length is not set; using max_model_len "
@@ -425,7 +425,7 @@ class EndpointProvider(ComputeProvider):
     @classmethod
     def add_cli_arguments(cls, parser: argparse.ArgumentParser, subcommand: str) -> None:
         """Register endpoint-specific CLI arguments for ``subcommand``."""
-        if subcommand not in ("exec", "batch", "bench"):
+        if subcommand not in ("exec", "batch", "bench", "drain"):
             return
         parser.add_argument(
             "--endpoint-url",

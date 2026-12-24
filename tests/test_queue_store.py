@@ -781,3 +781,53 @@ def test_single_store_shared_across_threads_and_closed(tmp_path: Path, registry:
             store.get_job(1)
     finally:
         store.close()
+
+
+def test_claim_repo_mode_requires_base_sha_not_image_digest(store: SqliteQueueStore) -> None:
+    drain_id = new_drain(store)
+    job_id = create_job(store, image_digest=None)
+    attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+    assert attempt is not None and attempt.job_id == job_id
+    assert attempt.base_sha == SHA
+    assert attempt.image_digest is None
+    completed = store.complete_attempt(
+        job_id, 1, target_status="review_ready", result=result_doc(), now=ts(2)
+    )
+    assert completed.status == "review_ready"
+    assert completed.attempt_count == 1
+
+    bad_job = create_job(store, base_sha=None, image_digest=DIGEST)
+    with pytest.raises(InvalidTransitionError):
+        store.claim_next_job(drain_id=drain_id, now=ts(3))
+    assert store.get_job(bad_job).status == "queued"
+    assert store.get_job(bad_job).attempt_count == 0
+    assert store.list_attempts(bad_job) == []
+
+
+@pytest.mark.parametrize("target_mode", ["image", "container"])
+def test_claim_image_and_container_modes_require_image_digest(
+    store: SqliteQueueStore, target_mode: str
+) -> None:
+    drain_id = new_drain(store)
+    target_fields: dict[str, Any] = {
+        "target_mode": target_mode,
+        "repo_path": None,
+        "base_sha": None,
+        "docker_image": "img:latest" if target_mode == "image" else None,
+        "target_container": "ctr" if target_mode == "container" else None,
+        "image_digest": DIGEST,
+    }
+    job_id = create_job(store, **target_fields)
+    attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+    assert attempt is not None and attempt.job_id == job_id
+    assert attempt.image_digest == DIGEST
+    assert attempt.base_sha is None
+
+    bad_fields = dict(target_fields)
+    bad_fields["image_digest"] = None
+    bad_job = create_job(store, **bad_fields)
+    with pytest.raises(InvalidTransitionError):
+        store.claim_next_job(drain_id=drain_id, now=ts(2))
+    assert store.get_job(bad_job).status == "queued"
+    assert store.get_job(bad_job).attempt_count == 0
+    assert store.list_attempts(bad_job) == []
