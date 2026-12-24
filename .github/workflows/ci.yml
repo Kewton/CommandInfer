@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   lint-and-test:
-    name: Lint & Test (Python 3.12)
+    name: Lint & Test (Python 3.13)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,10 +22,10 @@ jobs:
           enable-cache: true
 
       - name: Set up Python
-        run: uv python install 3.12
+        run: uv python install 3.13
 
       - name: Install dependencies (locked)
-        run: uv sync --locked --python 3.12
+        run: uv sync --locked --python 3.13
 
       - name: Lint (ruff check)
         run: uv run --no-sync ruff check .
