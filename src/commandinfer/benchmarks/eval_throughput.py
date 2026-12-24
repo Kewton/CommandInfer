@@ -25,7 +25,6 @@ import asyncio
 import json
 import os
 import re
-import shlex
 import statistics
 import sys
 import time
@@ -49,11 +48,13 @@ from commandinfer.providers.base import (
     load_model_config,
     python_error_text,
     python_hourly_rate_number,
+    restore_working_directory,
     validate_inference_key_value,
 )
 from commandinfer.providers.loader import (
     PythonProviderRef,
     check_python_instance_capabilities,
+    check_python_provider_instance,
     collect_python_secret_env_names,
     load_python_provider,
     python_class_capabilities,
@@ -564,7 +565,7 @@ def _python_secret_env_names_checked(
 
 
 def _python_check_capabilities(provider: Any, provider_cls: Any) -> None:
-    with python_code_guard(provider):
+    with restore_working_directory():
         check_python_instance_capabilities(provider, provider_cls)
 
 
@@ -601,15 +602,10 @@ def _python_validate_ready(
 
 
 def _python_manual_guidance(instance_id: str, provider_key: str | None) -> str:
-    if provider_key:
-        return (
-            f"Manually delete instance {instance_id} in your cloud provider, then remove its "
-            f"tracked record with `commandinfer down {instance_id} --provider "
-            f"{shlex.quote(provider_key)}` once the provider is available."
-        )
+    del provider_key
     return (
-        f"Manually delete instance {instance_id} in your cloud provider and remove its tracked "
-        "record."
+        f"Manually delete instance {instance_id} in your cloud provider and check there that "
+        "it is gone; bench --provision does not save a tracked record."
     )
 
 
@@ -907,11 +903,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.config is None:
             if is_python_provider and not args.provision:
                 config_ref = "qwen3.8-27b"
+            elif is_python_provider:
+                load_error = _ensure_provider_class()
+                if load_error is not None:
+                    return load_error
+                missing_default = object()
+                try:
+                    with python_code_guard(provider_cls):
+                        raw_default = getattr(provider_cls, "default_model_config", missing_default)
+                        if raw_default is not missing_default and raw_default is not None:
+                            default_text = str(raw_default)
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception as exc:
+                    print(
+                        "[bench] ERROR: Python provider default_model_config could not be read "
+                        f"({type(exc).__name__}).",
+                        file=sys.stderr,
+                    )
+                    return 2
+                if raw_default is missing_default:
+                    config_ref = "qwen3.8-27b"
+                elif raw_default is None or not default_text.strip():
+                    print(
+                        "[bench] ERROR: No model config is available; pass --config.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                else:
+                    config_ref = default_text
             else:
-                if is_python_provider:
-                    load_error = _ensure_provider_class()
-                    if load_error is not None:
-                        return load_error
                 config_ref = str(
                     getattr(provider_cls, "default_model_config", None) or "qwen3.8-27b"
                 )
@@ -1105,6 +1126,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not is_python_provider:
                 raise
             return _python_creation_error(exc)
+        if is_python_provider:
+            try:
+                check_python_provider_instance(provider, provider_cls)
+            except PythonProviderValidationError as exc:
+                print(f"[bench] ERROR: {python_error_text(exc)}", file=sys.stderr)
+                return 2
         python_trace: dict[str, Any] = {
             "instance_id": None,
             "provider_key": provider_key,

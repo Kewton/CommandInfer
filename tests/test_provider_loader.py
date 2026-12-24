@@ -10622,7 +10622,6 @@ def _up_then_command_definition(
     )
     _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
     assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
-    assert cli.load_state(state)["py-1"]["provider_kind"] == "python"
     # The same name now holds a valid command definition whose control commands log.
     log_cmd = (
         "import sys, json; "
@@ -10848,6 +10847,7 @@ def _logging_command_definition(
     *,
     provision_id: str = "cmd-1",
     env_names: Sequence[str] = (),
+    secret_env: Sequence[str] = (),
 ) -> Path:
     # Each control command appends {"cmd": ..., "env": {name: present?}} to ``log``.
     script = (
@@ -10859,14 +10859,17 @@ def _logging_command_definition(
         "'endpoint_url': 'https://fake.invalid/v1'}, "
         "'status': {'status': 'terminated'}, 'terminate': {}}[sys.argv[1]]))"
     )
+    extra: dict[str, Any] = {
+        "provision": [sys.executable, "-c", script, "provision"],
+        "status": [sys.executable, "-c", script, "status"],
+        "terminate": [sys.executable, "-c", script, "terminate"],
+    }
+    if secret_env:
+        extra["secret_env"] = list(secret_env)
     return _write_command_definition(
         isolate_commandinfer_config_dir,
         name,
-        extra={
-            "provision": [sys.executable, "-c", script, "provision"],
-            "status": [sys.executable, "-c", script, "status"],
-            "terminate": [sys.executable, "-c", script, "terminate"],
-        },
+        extra=extra,
     )
 
 
@@ -12198,3 +12201,1263 @@ def test_down_all_stops_opening_later_definitions_after_first_command_resolution
     assert terminated == []
     assert cli.load_state(state) == original
     assert "missing" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Issue #75: Python providers (experimental) follow-ups deferred from #46.
+# ---------------------------------------------------------------------------
+
+
+def _fixed_created_at_provider(
+    path: Path,
+    *,
+    instance_id: str = "py-1",
+    terminate_body: str = "pass",
+    **kwargs: Any,
+) -> Path:
+    provision_body = f"""return InstanceInfo(
+    instance_id={instance_id!r},
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-infer-key",
+    created_at=_dt.datetime.fromisoformat({_FIXED_CREATED_AT!r}),
+)"""
+    return _write_provider(
+        path,
+        import_extra="import datetime as _dt",
+        provision_body=provision_body,
+        terminate_body=terminate_body,
+        **kwargs,
+    )
+
+
+def test_python_down_keeps_newer_provision_record_with_same_id_time_and_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    sync = _install_provider_sync(monkeypatch)
+    sync.on_terminate = lambda instance_id: None  # type: ignore[attr-defined]
+    provider = _fixed_created_at_provider(
+        tmp_path / "p.py",
+        terminate_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.on_terminate(instance_id)
+""",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    assert cli.main(_state_args(state, "up", "--provider", key, "--config", "qwen3.8-27b")) == 0
+    saved = cli.load_state(state)
+    original = saved["py-1"]
+    assert original["created_at"] == _FIXED_CREATED_AT
+    # A second provision of the same target, ID and creation time: only its own
+    # CommandInfer-generated id differs.
+    replacement = dict(original)
+    replacement["python_provision_id"] = "second-provision-id"
+    replacement["hourly_cost_usd"] = 0.25
+
+    def _replace(instance_id: str) -> None:
+        sync.record("terminate:" + instance_id)
+        cli.update_state(state, lambda data: data.__setitem__(instance_id, dict(replacement)))
+
+    sync.on_terminate = _replace  # type: ignore[attr-defined]
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, "down", "py-1", "--provider", key))
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert sync.events == ["terminate:py-1"]
+    assert cli.load_state(state) == {"py-1": replacement}
+    assert "record was left in place" in captured.err
+
+
+@pytest.mark.parametrize("command", ["exec", "up"])
+def test_python_ready_update_rejects_same_id_time_and_target_from_newer_provision(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    sync = _install_provider_sync(monkeypatch)
+    replaced: dict[str, Any] = {}
+
+    def _replace_record() -> None:
+        current = cli.load_state(state)["own-id"]
+        assert current["created_at"] == _FIXED_CREATED_AT
+        replaced.update(current)
+        replaced["python_provision_id"] = "another-provision-id"
+        replaced["hourly_cost_usd"] = 0.25
+        cli.update_state(state, lambda data: data.__setitem__("own-id", dict(replaced)))
+
+    sync.on_wait = _replace_record
+    provider = _fixed_created_at_provider(
+        tmp_path / "p.py",
+        instance_id="own-id",
+        wait_body=f"""
+{_SYNC_IMPORT}
+_sync_module.sync.on_wait()
+return "https://fake.invalid/v1"
+""",
+        terminate_body=_sync_terminate_body(),
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    rc = cli.main(_python_command_args(command, state, key, tmp_path, marker))
+    assert replaced
+    assert cli.load_state(state) == {"own-id": replaced}
+    assert rc == 1
+    assert not marker.exists()
+    assert sync.termination_ids == ["own-id"]
+    captured = capsys.readouterr()
+    assert "was replaced or removed" in captured.err
+    assert "[ready]" not in captured.out
+
+
+def test_python_down_removes_legacy_record_without_provision_id(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    record = _python_state_record("my-py", instance_id="py-1")
+    assert "python_provision_id" not in record
+    cli.save_state(state, {"py-1": record})
+    rc = cli.main(_state_args(state, "down", "py-1"))
+    assert rc == 0
+    assert cli.load_state(state) == {}
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+
+
+_CAPABILITY_CHANGE_EXPRESSIONS = {
+    "billing": "ProviderCapabilities(billing=False, managed_lifecycle=True, default_concurrency=2)",
+    "managed_lifecycle": (
+        "ProviderCapabilities(billing=True, managed_lifecycle=False, default_concurrency=2)"
+    ),
+    "secret_env": (
+        "ProviderCapabilities(billing=True, managed_lifecycle=True, default_concurrency=2, "
+        "secret_env=('CHANGED_TOKEN',))"
+    ),
+}
+
+
+@pytest.mark.parametrize("field", sorted(_CAPABILITY_CHANGE_EXPRESSIONS))
+@pytest.mark.parametrize("outcome", ["return", "raise"])
+def test_python_status_rejects_capabilities_changed_in_endpoint_for_record(
+    field: str,
+    outcome: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    changed = _CAPABILITY_CHANGE_EXPRESSIONS[field]
+    after = (
+        'raise RuntimeError("endpoint-body-secret")'
+        if outcome == "raise"
+        else 'return "https://fake.invalid/v1"'
+    )
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members=f"""
+def endpoint_for_record(self, record):
+    self.capabilities = {changed}
+    {after}
+""",
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    cli.save_state(state, {"py-1": _python_state_record("my-py", instance_id="py-1")})
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, "status"))
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "py-1 |" not in captured.out
+    assert "changed capabilities" in captured.err
+    assert "endpoint-body-secret" not in captured.err
+
+
+@pytest.mark.parametrize("command", ["exec", "batch"])
+@pytest.mark.parametrize("outcome", ["return", "raise"])
+def test_python_exec_and_batch_reject_capabilities_changed_in_cost_estimate(
+    command: str,
+    outcome: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    changed = _CAPABILITY_CHANGE_EXPRESSIONS["secret_env"]
+    cost_body = (
+        f"self.capabilities = {changed}\nraise RuntimeError('cost-body-secret')"
+        if outcome == "raise"
+        else f"self.capabilities = {changed}\nreturn 0.01"
+    )
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        cost_body=cost_body,
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    if command == "exec":
+        argv = _state_args(
+            state,
+            "exec",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+    else:
+        tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+        argv = _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        )
+    capsys.readouterr()
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert marker.exists()
+    assert cli.load_state(state) == {}
+    assert "changed capabilities" in captured.err
+    assert "cost-body-secret" not in captured.err
+
+
+def test_python_up_second_interrupt_during_cleanup_propagates_keyboard_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _install_fake_timer(monkeypatch)
+    state = tmp_path / "state.json"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-inst-1",
+        wait_body="raise SystemExit(99)\n",
+        terminate_body="raise KeyboardInterrupt()\n",
+    )
+    key = f"{provider.resolve()}:PyProvider"
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(_state_args(state, "up", "--provider", key, "--config", "qwen3.8-27b"))
+    saved = cli.load_state(state)
+    assert "py-inst-1" in saved
+    assert saved["py-inst-1"]["provider_kind"] == "python"
+    err = capsys.readouterr().err
+    assert "Manually delete instance py-inst-1 in your cloud provider" in err
+    assert "Python provider termination failed (KeyboardInterrupt)." in err
+
+
+@pytest.mark.parametrize("target", ["save", "probe"])
+def test_state_temp_file_interrupted_after_os_open_leaves_no_empty_file(
+    target: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+
+    def _profile(frame: Any, event: str, arg: Any) -> None:
+        if (
+            event == "c_return"
+            and arg is os.open
+            and frame.f_code.co_name == "_exclusive_temp_file"
+        ):
+            sys.setprofile(None)
+            raise KeyboardInterrupt
+
+    sys.setprofile(_profile)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            if target == "save":
+                cli.save_state(state, {"pod-1": _direct_record("runpod", instance_id="pod-1")})
+            else:
+                cli._state_writable_reason(state)
+    finally:
+        sys.setprofile(None)
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".state.json.")) == []
+
+
+def _unrelated_instance_provider(
+    tmp_path: Path,
+    log: Path,
+    dir_b: Path,
+) -> Path:
+    top_level = f"""
+class _Unrelated:
+    name = "unrelated"
+    provider_kind = "command"
+    capabilities = ProviderCapabilities(billing=True, managed_lifecycle=True)
+    default_model_config = "qwen3.8-27b"
+
+    def _note(self, label):
+        with open({str(log)!r}, "a", encoding="utf-8") as handle:
+            handle.write(label + "\\n")
+        os.chdir({str(dir_b)!r})
+
+    def __init__(self):
+        pass
+
+    def provision(self, gpu_type, model_config, volume_id=None, vllm_overrides=None):
+        self._note("provision")
+        return InstanceInfo(
+            instance_id="unrelated-1",
+            endpoint_url="https://fake.invalid/v1",
+            provider=self.name,
+            gpu_type=gpu_type,
+            model_config=model_config,
+            hourly_cost_usd=0.1,
+            api_key="ci-infer-key",
+        )
+
+    def wait_until_ready(self, instance_id, timeout=180):
+        self._note("wait")
+        return "https://fake.invalid/v1"
+
+    def get_cost_estimate(self, instance_id):
+        self._note("cost")
+        return 0.01
+
+    def terminate(self, instance_id):
+        self._note("terminate")
+
+    def endpoint_for_record(self, record):
+        self._note("endpoint")
+        return "https://fake.invalid/v1"
+"""
+    return _write_provider(
+        tmp_path / "p.py",
+        top_level=top_level,
+        class_members="""
+@classmethod
+def from_cli_args(cls, args, **common):
+    return _Unrelated()
+""",
+    )
+
+
+@pytest.mark.parametrize(
+    "command", ["up", "exec", "batch", "status", "down", "down-all-mixed", "bench"]
+)
+def test_python_from_cli_args_unrelated_class_is_refused_before_any_call_or_chdir(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.providers.runpod import RunPodProvider
+
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        return _benchmark_report(kwargs)
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    dir_b = tmp_path / "dir_b"
+    dir_b.mkdir()
+    log = tmp_path / "unrelated.log"
+    provider = _unrelated_instance_provider(tmp_path, log, dir_b)
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    runpod_terminated: list[str] = []
+    saved: dict[str, Any] | None = None
+    if command in ("status", "down", "down-all-mixed"):
+        saved = {"py-1": _python_state_record("my-py", instance_id="py-1")}
+        if command == "down-all-mixed":
+            saved["a-runpod-id"] = _direct_record("runpod", instance_id="a-runpod-id")
+            monkeypatch.setenv("RUNPOD_API_KEY", "fake-runpod-key-for-tests")
+            monkeypatch.setattr(
+                RunPodProvider,
+                "terminate",
+                lambda self, instance_id: runpod_terminated.append(instance_id),
+            )
+        cli.save_state(state, saved)
+    if command == "up":
+        argv = _state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")
+    elif command == "exec":
+        argv = _state_args(
+            state,
+            "exec",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+    elif command == "batch":
+        tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+        argv = _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        )
+    elif command == "status":
+        argv = _state_args(state, "status")
+    elif command == "down":
+        argv = _state_args(state, "down", "py-1")
+    elif command == "down-all-mixed":
+        argv = _state_args(state, "down", "--all")
+    else:
+        argv = [
+            "bench",
+            "--provider",
+            "my-py",
+            "--provision",
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    capsys.readouterr()
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert not log.exists()
+    assert runpod_terminated == []
+    assert not marker.exists()
+    assert Path.cwd().resolve() == tmp_path.resolve()
+    if saved is not None:
+        assert cli.load_state(state) == saved
+    assert "unrelated" in captured.err
+
+
+_MIXED_SHARED_SECRET = "SHARED_CLOUD_TOKEN"
+_MIXED_PYTHON_SECRET = "PYTHON_ONLY_TOKEN"
+
+
+def test_mixed_command_own_secret_precedence_and_inference_secret_stripping(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    monkeypatch.setenv(_MIXED_SHARED_SECRET, "shared-secret-value")
+    monkeypatch.setenv(_MIXED_PYTHON_SECRET, "python-only-secret-value")
+    state = tmp_path / "state.json"
+    py_term_log = tmp_path / "py-term.log"
+    control_log = tmp_path / "control.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=(
+            "ProviderCapabilities(billing=True, managed_lifecycle=True, "
+            f"secret_env=({_MIXED_SHARED_SECRET!r},))"
+        ),
+        default_instance_id="py-1",
+        terminate_body=_logging_body(py_term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=str(provider),
+        extra_yaml=(f"secret_env:\n  - {_MIXED_SHARED_SECRET}\n  - {_MIXED_PYTHON_SECRET}\n"),
+    )
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    saved = cli.load_state(state)
+    assert set(saved["py-1"]["secret_env_names"]) == {_MIXED_SHARED_SECRET, _MIXED_PYTHON_SECRET}
+    _logging_command_definition(
+        isolate_commandinfer_config_dir,
+        "mycmd",
+        control_log,
+        env_names=[_MIXED_SHARED_SECRET, _MIXED_PYTHON_SECRET],
+        secret_env=[_MIXED_SHARED_SECRET],
+    )
+    saved["cmd-1"] = _direct_record("mycmd", instance_id="cmd-1")
+    cli.save_state(state, saved)
+
+    exec_dump = tmp_path / "exec-env.json"
+    exec_script = _child_env_script(exec_dump, _MIXED_SHARED_SECRET, _MIXED_PYTHON_SECRET)
+    assert (
+        cli.main(
+            _state_args(
+                state,
+                "exec",
+                "--instance-id",
+                "py-1",
+                "--",
+                sys.executable,
+                "-c",
+                exec_script,
+            )
+        )
+        == 0
+    )
+    assert json.loads(exec_dump.read_text(encoding="utf-8")) == [None, None]
+
+    batch_dump = tmp_path / "batch-env.json"
+    batch_script = _child_env_script(batch_dump, _MIXED_SHARED_SECRET, _MIXED_PYTHON_SECRET)
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text(
+        json.dumps({"id": "t1", "cmd": [sys.executable, "-c", batch_script]}) + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            _state_args(
+                state,
+                "batch",
+                "--instance-id",
+                "py-1",
+                "--tasks",
+                str(tasks),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--concurrency",
+                "1",
+            )
+        )
+        == 0
+    )
+    assert json.loads(batch_dump.read_text(encoding="utf-8")) == [None, None]
+
+    capsys.readouterr()
+    assert cli.main(_state_args(state, "status")) == 0
+    status_out = capsys.readouterr().out
+    assert "cmd-1" in status_out
+    assert "py-1" in status_out
+    control_log.unlink(missing_ok=True)
+
+    capsys.readouterr()
+    assert cli.main(_state_args(state, "down", "--all")) == 0
+    assert py_term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    entries = _log_entries(control_log)
+    assert {"terminate", "status"} <= {entry["cmd"] for entry in entries}
+    assert all(
+        entry["env"] == {_MIXED_SHARED_SECRET: True, _MIXED_PYTHON_SECRET: False}
+        for entry in entries
+    )
+    assert cli.load_state(state) == {}
+
+
+def test_python_bench_stop_failure_guidance_has_no_tracked_record_instruction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _install_fake_timer(monkeypatch)
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="bench-term-id",
+        terminate_body='raise RuntimeError("private-stop-error")\n',
+    )
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        return _benchmark_report(kwargs)
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    rc = eval_throughput.main(
+        [
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--provision",
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    )
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "bench-term-id" in err
+    assert "Manually delete instance bench-term-id in your cloud provider" in err
+    assert "does not save a tracked record" in err
+    assert "remove its tracked record" not in err
+    assert "private-stop-error" not in err
+
+
+def test_python_bench_timer_stop_failure_guidance_has_no_tracked_record_instruction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    sync = _install_provider_sync(monkeypatch)
+    sync.fail_termination = RuntimeError("private-stop-error")
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="bench-timer-id",
+        wait_body=_SYNC_WAIT_BODY,
+        terminate_body=_sync_terminate_body(),
+    )
+    _install_fake_timer(monkeypatch, fire_intervals={1800.0}, sync=sync)
+    bench_calls: list[dict[str, Any]] = []
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        bench_calls.append(dict(kwargs))
+        return _benchmark_report(kwargs)
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    rc = eval_throughput.main(
+        [
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--provision",
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    )
+    assert rc == 1
+    assert bench_calls == []
+    sync.assert_stopped_during_wait()
+    assert sync.termination_ids == ["bench-timer-id"]
+    err = capsys.readouterr().err
+    assert "bench-timer-id" in err
+    assert "Manually delete instance bench-timer-id in your cloud provider" in err
+    assert "does not save a tracked record" in err
+    assert "remove its tracked record" not in err
+    assert "private-stop-error" not in err
+
+
+def test_python_bench_provision_refuses_default_model_config_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _install_fake_timer(monkeypatch)
+    calls = tmp_path / "calls.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="bench-none-id",
+        class_members=f"""
+default_model_config = None
+
+def __init__(self):
+    with open({str(calls)!r}, "a", encoding="utf-8") as handle:
+        handle.write("init\\n")
+""",
+        provision_body=f"""
+with open({str(calls)!r}, "a", encoding="utf-8") as handle:
+    handle.write("provision\\n")
+return InstanceInfo(
+    instance_id="bench-none-id",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-key",
+)
+""",
+    )
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        return _benchmark_report(kwargs)
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    rc = eval_throughput.main(
+        [
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--provision",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "[bench] ERROR: No model config is available; pass --config." in err
+    assert _count_lines(calls) == 0
+
+
+def test_python_bench_provision_accepts_explicit_config_when_default_model_config_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _install_fake_timer(monkeypatch)
+    calls = tmp_path / "calls.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="bench-explicit-id",
+        class_members=f"""
+default_model_config = None
+
+def __init__(self):
+    with open({str(calls)!r}, "a", encoding="utf-8") as handle:
+        handle.write("init\\n")
+""",
+        provision_body=f"""
+with open({str(calls)!r}, "a", encoding="utf-8") as handle:
+    handle.write("provision\\n")
+return InstanceInfo(
+    instance_id="bench-explicit-id",
+    endpoint_url="https://fake.invalid/v1",
+    provider=self.name,
+    gpu_type=gpu_type,
+    model_config=model_config,
+    hourly_cost_usd=0.1,
+    api_key="ci-key",
+)
+""",
+        terminate_body=_logging_body(calls, '"terminate"'),
+    )
+
+    async def _fake_run_benchmark(**kwargs: Any) -> Any:
+        return _benchmark_report(kwargs)
+
+    monkeypatch.setattr(eval_throughput, "run_benchmark", _fake_run_benchmark)
+    rc = eval_throughput.main(
+        [
+            "--provider",
+            f"{provider.resolve()}:PyProvider",
+            "--provision",
+            "--config",
+            "qwen3.8-27b",
+            "--concurrency",
+            "1",
+            "--num-requests",
+            "1",
+            "--no-warmup",
+        ]
+    )
+    assert rc == 0
+    assert _count_lines(calls) == 3
+
+
+def _up_yaml_python_record_state(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    multiple: bool,
+) -> tuple[Path, Path, Path]:
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        default_instance_id="py-1",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    yaml_path = _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    record = cli.load_state(state)["py-1"]
+    if multiple:
+        saved: dict[str, Any] = {}
+        for instance_id in ("py-1", "py-2"):
+            copy = dict(record)
+            copy["instance_id"] = instance_id
+            saved[instance_id] = copy
+        cli.save_state(state, saved)
+    return state, yaml_path, term_log
+
+
+@pytest.mark.parametrize(
+    ("case", "multiple", "argv"),
+    [
+        ("status-single", False, ["status"]),
+        ("status-single-explicit", False, ["status", "--provider", "my-py"]),
+        ("down-single", False, ["down", "py-1"]),
+        ("down-single-explicit", False, ["down", "py-1", "--provider", "my-py"]),
+        ("status-multi", True, ["status"]),
+        ("status-multi-explicit", True, ["status", "--provider", "my-py"]),
+        ("down-all", True, ["down", "--all"]),
+        ("down-all-explicit", True, ["down", "--all", "--provider", "my-py"]),
+    ],
+)
+def test_python_yaml_named_record_reads_definition_once(
+    case: str,
+    multiple: bool,
+    argv: list[str],
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, yaml_path, term_log = _up_yaml_python_record_state(
+        tmp_path, isolate_commandinfer_config_dir, monkeypatch, multiple=multiple
+    )
+    ids = ("py-1", "py-2") if multiple else ("py-1",)
+    opened = _open_once_then_fail(monkeypatch, yaml_path)
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, *argv))
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert opened == ["Path.open"]
+    if argv[0] == "status":
+        for instance_id in ids:
+            assert instance_id in captured.out
+    else:
+        assert cli.load_state(state) == {}
+        assert sorted(term_log.read_text(encoding="utf-8").splitlines()) == list(ids)
+
+
+def _empty_id_stub_factory(calls: list[str]) -> Callable[..., Any]:
+    from commandinfer.providers.base import InstanceInfo
+
+    class _StubProvider:
+        @contextlib.contextmanager
+        def managed_instance(
+            self,
+            gpu_type: str,
+            model_config: str,
+            volume_id: str | None = None,
+            timeout: int = 180,
+            vllm_overrides: Any = None,
+        ) -> Any:
+            yield InstanceInfo(
+                instance_id="stub-pod",
+                endpoint_url="https://fake.invalid/v1",
+                provider="runpod",
+                gpu_type=gpu_type,
+                model_config=model_config,
+                api_key="ci-stub-key",
+            )
+
+        def get_cost_estimate(self, instance_id: str) -> float:
+            return 0.0
+
+    def _factory(**kwargs: Any) -> _StubProvider:
+        calls.append("factory")
+        return _StubProvider()
+
+    return _factory
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "exec-empty-id",
+        "batch-empty-id",
+        "down-empty-multiple",
+        "down-empty-in-use",
+        "status-empty-id",
+    ],
+)
+def test_empty_id_does_not_open_command_or_nonregular_definitions(
+    case: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import commandinfer.providers.registry as registry
+
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    base_arity = cli._exec_option_arity()
+    monkeypatch.setattr(cli, "_exec_option_arity", lambda: dict(base_arity))
+    monkeypatch.setattr(registry, "command_definition_secret_env_names", lambda **_: ())
+    lab_yaml = _write_command_definition(isolate_commandinfer_config_dir, "lab")
+    providers_dir = isolate_commandinfer_config_dir / "providers"
+    providers_dir.mkdir(parents=True, exist_ok=True)
+    pipe_yaml = providers_dir / "pipe.yaml"
+    os.mkfifo(pipe_yaml)
+    state = tmp_path / "state.json"
+    marker = tmp_path / "child.txt"
+    if case in ("exec-empty-id", "batch-empty-id", "down-empty-multiple"):
+        cli.save_state(
+            state,
+            {
+                "a-cmd": _direct_record("command:lab", instance_id="a-cmd"),
+                "b-cmd": _direct_record("command:lab", instance_id="b-cmd"),
+                "c-pipe": _direct_record("pipe", instance_id="c-pipe"),
+            },
+        )
+    elif case == "down-empty-in-use":
+        first = _direct_record("command:lab", instance_id="a-cmd")
+        first["in_use_by"] = "exec"
+        first["in_use_pid"] = os.getpid()
+        second = _direct_record("pipe", instance_id="b-pipe")
+        second["in_use_by"] = "exec"
+        second["in_use_pid"] = os.getpid()
+        cli.save_state(state, {"a-cmd": first, "b-pipe": second})
+    else:
+        provider = _write_provider(tmp_path / "p.py")
+        direct_python = f"{provider.resolve()}:PyProvider"
+        cli.save_state(
+            state,
+            {
+                "a-cmd": _direct_record("command:lab", instance_id="a-cmd"),
+                "b-pipe": _direct_record("pipe", instance_id="b-pipe"),
+                "c-py": _direct_record(direct_python, instance_id="c-py"),
+            },
+        )
+    opened_lab = _record_opens(monkeypatch, lab_yaml)
+    opened_pipe = _record_opens(monkeypatch, pipe_yaml)
+    factory_calls: list[str] = []
+    if case == "exec-empty-id":
+        argv = _state_args(
+            state,
+            "exec",
+            "--instance-id",
+            "",
+            "--",
+            sys.executable,
+            "-c",
+            f"open({str(marker)!r}, 'w').write('ran')",
+        )
+        expected_rc = 0
+    elif case == "batch-empty-id":
+        tasks = _write_tasks_file(tmp_path / "tasks.jsonl", marker)
+        argv = _state_args(
+            state,
+            "batch",
+            "--instance-id",
+            "",
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+        )
+        expected_rc = 0
+    elif case == "down-empty-multiple":
+        argv = _state_args(state, "down", "")
+        expected_rc = 2
+    elif case == "down-empty-in-use":
+        argv = _state_args(state, "down", "")
+        expected_rc = 0
+    else:
+        argv = _state_args(state, "status", "")
+        expected_rc = 2
+    capsys.readouterr()
+    rc = cli.main(argv, provider_factory=_empty_id_stub_factory(factory_calls))
+    capsys.readouterr()
+    assert rc == expected_rc
+    assert opened_lab == []
+    assert opened_pipe == []
+    if case == "exec-empty-id":
+        assert marker.exists()
+    elif case == "batch-empty-id":
+        assert factory_calls == ["factory"]
+
+
+@pytest.mark.parametrize("command", ["status", "down-all"])
+@pytest.mark.parametrize("provider_value", ["", 7], ids=["empty", "non-string"])
+@pytest.mark.parametrize("second_provider", ["command:second", "second"], ids=["command", "name"])
+def test_leading_invalid_provider_stops_later_definition_reads(
+    command: str,
+    provider_value: Any,
+    second_provider: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    second = _write_command_definition(isolate_commandinfer_config_dir, "second")
+    state = tmp_path / "state.json"
+    first = _direct_record("runpod", instance_id="a-1")
+    first["provider"] = provider_value
+    cli.save_state(
+        state,
+        {"a-1": first, "b-1": _direct_record(second_provider, instance_id="b-1")},
+    )
+    original = cli.load_state(state)
+    opened = _record_opens(monkeypatch, second)
+    argv = ["status"] if command == "status" else ["down", "--all"]
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, *argv))
+    capsys.readouterr()
+    assert rc == 2
+    assert opened == []
+    assert cli.load_state(state) == original
+
+
+@pytest.mark.parametrize("command", ["status", "down-all"])
+def test_multiple_yaml_python_providers_restore_cwd_and_use_relative_config_dir(
+    command: str,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    cfg_a = dir_a / "cfg"
+    cfg_b = dir_b / "cfg"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    providers_a = cfg_a / "providers"
+    providers_a.mkdir(parents=True)
+    py_a_term = tmp_path / "py-a-term.log"
+    py_b_term = tmp_path / "py-b-term.log"
+    py_b_loads = tmp_path / "py-b-loads.log"
+    decoy_loads = tmp_path / "decoy-loads.log"
+    py_a = _write_provider(
+        dir_a / "py_a.py",
+        top_level=f"""
+import os as _os
+def _chdir_b():
+    _os.chdir({str(dir_b)!r})
+_chdir_b()
+""",
+        class_members="""
+def __init__(self):
+    _chdir_b()
+
+def endpoint_for_record(self, record):
+    _chdir_b()
+    return "https://fake.invalid/v1"
+""",
+        terminate_body=_logging_body(py_a_term, "str(instance_id)") + "_chdir_b()\n",
+    )
+    py_b = _write_provider(
+        dir_a / "py_b.py",
+        top_level=f"""
+from pathlib import Path as _Path
+with _Path({str(py_b_loads)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("loaded\\n")
+""",
+        terminate_body=_logging_body(py_b_term, "str(instance_id)"),
+    )
+    decoy_py = _write_provider(
+        dir_b / "py_b.py",
+        top_level=f"""
+from pathlib import Path as _Path
+with _Path({str(decoy_loads)!r}).open("a", encoding="utf-8") as handle:
+    handle.write("decoy\\n")
+""",
+        terminate_body="pass",
+    )
+    yaml_a = _write_yaml_definition(
+        cfg_a,
+        "py-a",
+        path=os.path.relpath(py_a, providers_a),
+        class_name="PyProvider",
+    )
+    yaml_b = _write_yaml_definition(
+        cfg_a,
+        "py-b",
+        path=os.path.relpath(py_b, providers_a),
+        class_name="PyProvider",
+    )
+    providers_b = cfg_b / "providers"
+    providers_b.mkdir(parents=True)
+    decoy_yaml = _write_yaml_definition(
+        cfg_b,
+        "py-b",
+        path=os.path.relpath(decoy_py, providers_b),
+        class_name="PyProvider",
+    )
+    assert yaml_a.exists()
+    monkeypatch.setenv("COMMANDINFER_CONFIG_DIR", "cfg")
+    monkeypatch.chdir(dir_a)
+    state = dir_a / "state.json"
+    records = {
+        "a-rec": _python_state_record("py-a", instance_id="a-rec"),
+        "b-rec": _python_state_record("py-b", instance_id="b-rec"),
+    }
+    cli.save_state(state, records)
+    decoy_yaml_opens = _record_opens(monkeypatch, decoy_yaml)
+    decoy_py_opens = _record_opens(monkeypatch, decoy_py)
+    yaml_b_opens = _open_once_then_fail(monkeypatch, yaml_b)
+    argv = ["status"] if command == "status" else ["down", "--all"]
+    capsys.readouterr()
+    rc = cli.main(_state_args(state, *argv))
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert decoy_yaml_opens == []
+    assert decoy_py_opens == []
+    assert not decoy_loads.exists()
+    assert yaml_b_opens == ["Path.open"]
+    assert _count_lines(py_b_loads) == 1
+    assert Path.cwd().resolve() == dir_a.resolve()
+    if command == "status":
+        assert cli.load_state(state) == records
+        assert "a-rec" in captured.out
+        assert "b-rec" in captured.out
+    else:
+        assert cli.load_state(state) == {}
+        assert py_a_term.read_text(encoding="utf-8").splitlines() == ["a-rec"]
+        assert py_b_term.read_text(encoding="utf-8").splitlines() == ["b-rec"]
+
+
+def test_batch_task_env_cannot_add_back_stripped_python_secrets(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    class_secret = "PY_CLASS_SECRET_TOKEN"
+    yaml_secret = "PY_YAML_SECRET_TOKEN"
+    record_secret = "PY_RECORD_SECRET_TOKEN"
+    plain = "TASK_PLAIN_SETTING"
+    for name in (class_secret, yaml_secret, record_secret):
+        monkeypatch.setenv(name, "secret-value")
+    state = tmp_path / "state.json"
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        capabilities=(
+            "ProviderCapabilities(billing=True, managed_lifecycle=True, "
+            f"secret_env=({class_secret!r},))"
+        ),
+        default_instance_id="py-1",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=str(provider),
+        extra_yaml=f"secret_env:\n  - {yaml_secret}\n  - {record_secret}\n",
+    )
+    assert cli.main(_state_args(state, "up", "--provider", "my-py", "--config", "qwen3.8-27b")) == 0
+    record = cli.load_state(state)["py-1"]
+    assert set(record["secret_env_names"]) == {class_secret, yaml_secret, record_secret}
+    names = [class_secret, yaml_secret, record_secret, plain]
+
+    def _tasks(dump: Path, filename: str) -> Path:
+        script = _child_env_script(dump, *names)
+        path = tmp_path / filename
+        path.write_text(
+            json.dumps(
+                {
+                    "id": "t1",
+                    "cmd": [sys.executable, "-c", script],
+                    "env": {
+                        class_secret: "re-added",
+                        yaml_secret: "re-added",
+                        record_secret: "re-added",
+                        plain: "plain-value",
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    monkeypatch.setenv("PY_PROVIDER_INSTANCE_ID", "py-fresh")
+    fresh_dump = tmp_path / "fresh-env.json"
+    fresh_tasks = _tasks(fresh_dump, "fresh-tasks.jsonl")
+    rc_fresh = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(fresh_tasks),
+            "--output-dir",
+            str(tmp_path / "fresh-out"),
+            "--concurrency",
+            "1",
+        )
+    )
+    assert rc_fresh == 0
+    assert json.loads(fresh_dump.read_text(encoding="utf-8")) == [
+        None,
+        None,
+        None,
+        "plain-value",
+    ]
+
+    _write_yaml_definition(
+        isolate_commandinfer_config_dir,
+        "my-py",
+        path=str(provider),
+        extra_yaml=f"secret_env:\n  - {yaml_secret}\n",
+    )
+    reuse_dump = tmp_path / "reuse-env.json"
+    reuse_tasks = _tasks(reuse_dump, "reuse-tasks.jsonl")
+    rc_reuse = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--instance-id",
+            "py-1",
+            "--tasks",
+            str(reuse_tasks),
+            "--output-dir",
+            str(tmp_path / "reuse-out"),
+            "--concurrency",
+            "1",
+        )
+    )
+    assert rc_reuse == 0
+    assert json.loads(reuse_dump.read_text(encoding="utf-8")) == [
+        None,
+        None,
+        None,
+        "plain-value",
+    ]
