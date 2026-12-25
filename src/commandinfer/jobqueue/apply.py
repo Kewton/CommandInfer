@@ -112,6 +112,7 @@ class InspectedPatch:
     sha256: str
     size: int
     paths: tuple[str, ...]
+    deleted_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -425,6 +426,7 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
     if lines and lines[-1] == "":
         lines.pop()
     paths: list[str] = []
+    deleted_paths: list[str] = []
     saw_file_header = False
     saw_change = False
     old_left = 0
@@ -436,6 +438,9 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
     new_constraints: set[str] = set()
     seen_hunk = False
     section_resolved = True
+    section_deleted = False
+    section_old_path: str | None = None
+    section_deleted_recorded = False
 
     def record(path: str) -> None:
         if path != "/dev/null":
@@ -443,17 +448,28 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
 
     def start_section(candidates: list[tuple[str, str, bool]] | None) -> None:
         nonlocal section_active, diff_candidates, old_constraints, new_constraints
-        nonlocal seen_hunk, section_resolved
+        nonlocal seen_hunk, section_resolved, section_deleted, section_old_path
+        nonlocal section_deleted_recorded
         section_active = True
         diff_candidates = candidates
         old_constraints = set()
         new_constraints = set()
         seen_hunk = False
         section_resolved = candidates is None
+        section_deleted = False
+        section_old_path = None
+        section_deleted_recorded = False
 
     def finalize_section() -> None:
-        nonlocal section_resolved
-        if diff_candidates is None or section_resolved:
+        nonlocal section_resolved, section_deleted_recorded
+        if section_deleted_recorded:
+            return
+        if diff_candidates is None:
+            if section_deleted and section_old_path is not None:
+                deleted_paths.append(section_old_path)
+            section_deleted_recorded = True
+            return
+        if section_resolved:
             return
         matches: list[tuple[str, str]] = []
         for old_path, new_path, unambiguous in diff_candidates:
@@ -470,7 +486,10 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
         old_path, new_path = distinct.pop()
         record(old_path)
         record(new_path)
+        if section_deleted:
+            deleted_paths.append(old_path)
         section_resolved = True
+        section_deleted_recorded = True
 
     for raw_line in lines:
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
@@ -519,6 +538,8 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
                 start_section(None)
             path = _parse_header_token(line[4:], preferred_prefix="a")
             saw_file_header = True
+            if path != "/dev/null":
+                section_old_path = path
             if diff_candidates is not None and path != "/dev/null":
                 old_constraints.add(path)
             record(path)
@@ -530,7 +551,9 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
                 start_section(None)
             path = _parse_header_token(line[4:], preferred_prefix="b")
             saw_file_header = True
-            if diff_candidates is not None and path != "/dev/null":
+            if path == "/dev/null":
+                section_deleted = True
+            elif diff_candidates is not None:
                 new_constraints.add(path)
             record(path)
             continue
@@ -570,6 +593,8 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
                 mode = line[len(prefix) :]
                 if mode not in SAFE_FILE_MODES:
                     raise PatchInspectionError(f"unsafe file mode {mode!r} is rejected")
+                if prefix == "deleted file mode ":
+                    section_deleted = True
                 saw_change = True
                 matched_mode = True
                 break
@@ -622,6 +647,7 @@ def inspect_patch_bytes(data: bytes, *, max_bytes: int = MAX_PATCH_BYTES) -> Ins
         sha256=digest,
         size=len(data),
         paths=tuple(paths),
+        deleted_paths=tuple(deleted_paths),
     )
 
 

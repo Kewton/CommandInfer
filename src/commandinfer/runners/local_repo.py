@@ -39,6 +39,7 @@ from commandinfer.runners.base import (
 )
 
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 GIT_TIMEOUT_SECONDS = 120.0
 ARTIFACT_RESULT_FILENAME = "result.json"
 ARTIFACT_PATCH_FILENAME = "patch.diff"
@@ -140,10 +141,63 @@ def _remove_path(path: Path) -> None:
         info = os.lstat(path)
     except FileNotFoundError:
         return
-    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-        shutil.rmtree(path)
-    else:
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
         os.unlink(path)
+        return
+    root = path
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o700 != 0o700:
+        os.chmod(root, mode | 0o700)
+
+    def _chmod_real_dir(candidate: Path) -> bool:
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError:
+            return False
+        current = root
+        try:
+            current_info = os.lstat(current)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(current_info.st_mode):
+            return False
+        for part in relative.parts:
+            current = current / part
+            try:
+                current_info = os.lstat(current)
+            except OSError:
+                return False
+            if not stat.S_ISDIR(current_info.st_mode):
+                return False
+        current_mode = stat.S_IMODE(current_info.st_mode)
+        if current_mode & 0o700 != 0o700:
+            os.chmod(current, current_mode | 0o700)
+        return True
+
+    def _on_remove_error(func: Any, failed_path: Any, exc: BaseException) -> None:
+        if isinstance(exc, FileNotFoundError) and func is os.rmdir:
+            return
+        if not isinstance(exc, PermissionError):
+            raise exc
+        failed = Path(failed_path)
+        _chmod_real_dir(failed.parent)
+        target_is_dir = _chmod_real_dir(failed)
+        if func in (os.unlink, os.remove, os.rmdir):
+            try:
+                func(failed_path)
+            except FileNotFoundError:
+                if func is not os.rmdir:
+                    raise
+            return
+        if func in (os.open, os.scandir, os.listdir) and target_is_dir:
+            try:
+                shutil.rmtree(failed, onexc=_on_remove_error)
+            except FileNotFoundError:
+                pass
+            return
+        raise exc
+
+    shutil.rmtree(root, onexc=_on_remove_error)
 
 
 def _load_json_object(raw: Any, label: str) -> dict[str, Any]:
@@ -161,6 +215,28 @@ def _load_json_object(raw: Any, label: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise RunnerExecutionError(f"{label} must be a JSON object")
     return parsed
+
+
+def _validate_env_mapping(
+    env: Mapping[str, Any] | None,
+    *,
+    forbidden_secrets: frozenset[str],
+    label: str,
+) -> dict[str, str]:
+    if env is None:
+        return {}
+    if not isinstance(env, Mapping):
+        raise RunnerExecutionError(f"{label} must map names to strings")
+    result: dict[str, str] = {}
+    for key, value in env.items():
+        if not isinstance(key, str) or not _ENV_NAME_RE.fullmatch(key):
+            raise RunnerExecutionError(f"{label} contains invalid variable name {key!r}")
+        if not isinstance(value, str):
+            raise RunnerExecutionError(f"{label} value for {key!r} must be a string")
+        if key.startswith(_FORBIDDEN_ENV_PREFIXES) or key in forbidden_secrets:
+            raise RunnerExecutionError(f"{label} variable {key!r} is reserved or a provider secret")
+        result[key] = value
+    return result
 
 
 class LocalRepoRunner:
@@ -211,15 +287,12 @@ class LocalRepoRunner:
 
     def _child_env(self, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
         env = _safe_env(self._extra_secret_envs)
-        if not extra_env:
-            return env
-        forbidden_secrets = set(child_secret_env_names(self._extra_secret_envs))
-        for key, value in extra_env.items():
-            if not isinstance(key, str) or not key.strip() or not isinstance(value, str):
-                raise RunnerExecutionError("extra env must map non-empty strings to strings")
-            if key in forbidden_secrets or key.startswith(_FORBIDDEN_ENV_PREFIXES):
-                raise RunnerExecutionError(f"extra env key {key!r} is reserved")
-            env[key] = value
+        extra = _validate_env_mapping(
+            extra_env,
+            forbidden_secrets=frozenset(child_secret_env_names(self._extra_secret_envs)),
+            label="extra env",
+        )
+        env.update(extra)
         return env
 
     def _attempt_dir(self, paths: QueuePaths, job: JobRecord, attempt: AttemptRecord) -> Path:
@@ -334,6 +407,11 @@ class LocalRepoRunner:
                 f"adapter {job.agent_harness!r} rejected the invocation: {exc}"
             ) from exc
 
+        _validate_env_mapping(
+            getattr(invocation, "env", None),
+            forbidden_secrets=frozenset(child_secret_env_names(self._extra_secret_envs)),
+            label="invocation env",
+        )
         extra_env = _load_json_object(getattr(job, "extra_env_json", None), "extra_env")
         env = self._child_env(extra_env)
         verify_cmd_raw = getattr(job, "verify_cmd", None)

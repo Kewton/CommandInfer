@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import re
 import sys
@@ -355,6 +356,11 @@ def _validate_harness_options(options: Mapping[str, Any] | None) -> dict[str, An
     for key, value in options.items():
         if not isinstance(key, str) or not key.strip():
             raise QueueCliError("harness option keys must be non-empty strings")
+        if key == "env":
+            if not isinstance(value, Mapping):
+                raise QueueCliError("harness option env must be a JSON object")
+            normalized[key] = _validate_extra_env(value)
+            continue
         normalized[key] = value
     return normalized or None
 
@@ -867,42 +873,9 @@ def _is_test_path(path: str) -> bool:
 def _patch_changes(data: bytes) -> tuple[list[str], list[str]]:
     inspected = inspect_patch_bytes(data)
     changed = list(dict.fromkeys(inspected.paths))
-    sections: list[dict[str, Any]] = []
-    current: dict[str, Any] | None = None
-    for raw_line in data.decode("utf-8", errors="surrogateescape").splitlines():
-        if raw_line.startswith("diff --git "):
-            if current is not None:
-                sections.append(current)
-            current = {
-                "old_path": None,
-                "new_path": None,
-                "deleted": False,
-            }
-        elif current is not None:
-            if raw_line.startswith("deleted file mode "):
-                current["deleted"] = True
-            elif raw_line.startswith("--- "):
-                token = raw_line[4:].split("\t", 1)[0].strip()
-                if token.startswith("a/"):
-                    current["old_path"] = token[2:]
-            elif raw_line.startswith("+++ "):
-                token = raw_line[4:].split("\t", 1)[0].strip()
-                if token == "/dev/null":
-                    current["deleted"] = True
-                elif token.startswith("b/"):
-                    current["new_path"] = token[2:]
-            elif raw_line.startswith("rename from "):
-                current["old_path"] = raw_line[len("rename from ") :].strip()
-            elif raw_line.startswith("rename to "):
-                current["new_path"] = raw_line[len("rename to ") :].strip()
-    if current is not None:
-        sections.append(current)
-    test_deletions: list[str] = []
-    for section in sections:
-        path = section.get("new_path") or section.get("old_path")
-        if path and section.get("deleted") and _is_test_path(path):
-            if path not in test_deletions:
-                test_deletions.append(path)
+    test_deletions = [
+        path for path in dict.fromkeys(inspected.deleted_paths) if _is_test_path(path)
+    ]
     return changed, test_deletions
 
 
@@ -1097,25 +1070,50 @@ def _cmd_logs(args: argparse.Namespace, db: str | None) -> int:
             raise QueueCliError(
                 f"job {job.id} has no attempt {attempt_no} (attempts: {job.attempt_count})"
             )
-        agent_log, verify_log = _read_attempt_logs(paths, job.id, attempt_no)
-        if agent_log:
-            print(agent_log, end="" if agent_log.endswith("\n") else "\n")
-        if verify_log:
-            print(verify_log, end="" if verify_log.endswith("\n") else "\n")
         if not args.follow:
+            agent_log, verify_log = _read_attempt_logs(paths, job.id, attempt_no)
+            if agent_log:
+                print(agent_log, end="" if agent_log.endswith("\n") else "\n")
+            if verify_log:
+                print(verify_log, end="" if verify_log.endswith("\n") else "\n")
             return 0
-        agent_len = len(agent_log or "")
-        verify_len = len(verify_log or "")
+        stream_refs = (
+            _attempt_artifact_ref(job.id, attempt_no, ARTIFACT_AGENT_LOG_FILENAME),
+            _attempt_artifact_ref(job.id, attempt_no, ARTIFACT_VERIFY_LOG_FILENAME),
+        )
+        offsets = [0 for _ in stream_refs]
+        decoders = [codecs.getincrementaldecoder("utf-8")("replace") for _ in stream_refs]
+        emitted = [False for _ in stream_refs]
+        ended_with_newline = [True for _ in stream_refs]
         while True:
-            agent_now, verify_now = _read_attempt_logs(paths, job.id, attempt_no)
-            if agent_now is not None and len(agent_now) > agent_len:
-                print(agent_now[agent_len:], end="")
-                agent_len = len(agent_now)
-            if verify_now is not None and len(verify_now) > verify_len:
-                print(verify_now[verify_len:], end="")
-                verify_len = len(verify_now)
-            current = store.get_job(job.id)
-            if current.status != "running":
+            attempt_now = store.get_attempt(job.id, attempt_no)
+            job_now = store.get_job(job.id)
+            done = attempt_now.status != "running" or job_now.status != "running"
+            for index, ref in enumerate(stream_refs):
+                data = _read_optional_artifact(paths, ref)
+                if data is None:
+                    continue
+                if len(data) < offsets[index]:
+                    offsets[index] = 0
+                    decoders[index] = codecs.getincrementaldecoder("utf-8")("replace")
+                chunk = data[offsets[index] :]
+                offsets[index] = len(data)
+                if chunk:
+                    text = decoders[index].decode(chunk, final=False)
+                    if text:
+                        print(text, end="", flush=True)
+                        emitted[index] = True
+                        ended_with_newline[index] = text.endswith("\n")
+            if done:
+                for index in range(len(stream_refs)):
+                    tail_text = decoders[index].decode(b"", final=True)
+                    if tail_text:
+                        print(tail_text, end="", flush=True)
+                        emitted[index] = True
+                        ended_with_newline[index] = tail_text.endswith("\n")
+                    if emitted[index] and not ended_with_newline[index]:
+                        print("", flush=True)
+                    emitted[index] = False
                 break
             time.sleep(0.2)
     return 0

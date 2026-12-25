@@ -111,6 +111,7 @@ def make_records(
     max_iterations: int | None = None,
     retry_meta_prompt: str | None = None,
     extra_env: dict[str, str] | None = None,
+    agent_harness: str = "commandagent",
 ) -> tuple[QueuePaths, SqliteQueueStore, JobRecord, AttemptRecord]:
     paths = resolve_queue_paths(tmp_path / "queue.db")
     store = SqliteQueueStore(paths.db_path)
@@ -121,7 +122,7 @@ def make_records(
         base_sha=base_sha,
         prompt=prompt,
         verify_cmd=verify_cmd,
-        agent_harness="commandagent",
+        agent_harness=agent_harness,
         harness_options_json=harness_options,
         max_iterations=max_iterations,
         retry_meta_prompt=retry_meta_prompt,
@@ -495,5 +496,98 @@ def test_local_repo_runner_empty_patch_is_extracted(tmp_path: Path) -> None:
         assert outcome.patch_path is None
         assert outcome.patch_safety_passed is True
         assert list(paths.workspaces_dir.iterdir()) == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [
+        {"GIT_DIR": "/tmp/escape"},
+        {"COMMANDINFER_X": "1"},
+        {"KEV_TOKEN": "1"},
+        {"RUNPOD_API_KEY": "secret"},
+        {"HF_TOKEN": "secret"},
+        {"MY_TEST_SECRET": "secret"},
+    ],
+)
+def test_local_repo_runner_rejects_reserved_harness_option_env(
+    tmp_path: Path, bad_env: dict[str, str]
+) -> None:
+    repo = tmp_path / "repo"
+    sha = init_repo(repo)
+    paths, store, job, attempt = make_records(
+        tmp_path,
+        repo,
+        base_sha=sha,
+        harness_options={"command": ["tool"], "env": bad_env},
+        agent_harness="generic",
+    )
+    try:
+        executor = RecordingExecutor(
+            patch=valid_patch(), verify=default_verify(), agent=default_agent()
+        )
+        runner = LocalRepoRunner(executor=executor, extra_secret_envs=("MY_TEST_SECRET",))
+        with pytest.raises(RunnerExecutionError):
+            runner.run_attempt(AttemptRequest(job=job, attempt=attempt, paths=paths))
+        assert executor.seen_request is None
+        assert list(paths.workspaces_dir.iterdir()) == []
+    finally:
+        store.close()
+
+
+class ReadOnlyWorkspaceExecutor:
+    def __init__(self, outside: Path, *, fail_in_run_agent: bool = False) -> None:
+        self.outside = outside
+        self.fail_in_run_agent = fail_in_run_agent
+
+    def run_agent(self, request: ExecutionRequest) -> AgentExecution:
+        workspace = request.workspace
+        nested = workspace / "ro_dir" / "nested"
+        nested.mkdir(parents=True)
+        nested_file = nested / "file.txt"
+        nested_file.write_text("read-only\n", encoding="utf-8")
+        nested_file.chmod(0o444)
+        top_file = workspace / "ro_dir" / "top.txt"
+        top_file.write_text("read-only too\n", encoding="utf-8")
+        top_file.chmod(0o444)
+        nested.chmod(0o555)
+        (workspace / "ro_dir").chmod(0o555)
+        (workspace / "outside_link").symlink_to(self.outside, target_is_directory=True)
+        if self.fail_in_run_agent:
+            raise RuntimeError("executor boom")
+        return default_agent()
+
+    def collect_patch(self, request: ExecutionRequest) -> bytes:
+        del request
+        return valid_patch()
+
+    def run_verify(self, request: ExecutionRequest) -> VerifyExecution:
+        del request
+        return default_verify()
+
+
+@pytest.mark.parametrize("fail_in_run_agent", [False, True])
+def test_local_repo_runner_removes_read_only_workspace_directories_without_following_symlinks(
+    tmp_path: Path, fail_in_run_agent: bool
+) -> None:
+    repo = tmp_path / "repo"
+    sha = init_repo(repo)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o555)
+    outside_mode = os.stat(outside).st_mode & 0o777
+    paths, store, job, attempt = make_records(tmp_path, repo, base_sha=sha)
+    try:
+        executor = ReadOnlyWorkspaceExecutor(outside, fail_in_run_agent=fail_in_run_agent)
+        runner = LocalRepoRunner(executor=executor)
+        if fail_in_run_agent:
+            with pytest.raises(RuntimeError, match="executor boom"):
+                runner.run_attempt(AttemptRequest(job=job, attempt=attempt, paths=paths))
+        else:
+            outcome = runner.run_attempt(AttemptRequest(job=job, attempt=attempt, paths=paths))
+            assert outcome.result.measured.exit_code == 0
+        assert list(paths.workspaces_dir.iterdir()) == []
+        assert os.stat(outside).st_mode & 0o777 == outside_mode
     finally:
         store.close()
