@@ -1,0 +1,2051 @@
+"""Unit tests for the Docker isolation executor (Issue #91)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from commandinfer import vllm_proxy
+from commandinfer.adapters.base import Invocation
+from commandinfer.jobqueue.lock import resolve_queue_paths
+from commandinfer.runners.base import (
+    AUDIT_COUNTER_FIELDS,
+    ExecutionRequest,
+    PatchExtractionError,
+    RunnerExecutionError,
+    RunnerUnavailableError,
+)
+from commandinfer.runners.docker_base import (
+    DEFAULT_PROBE_IMAGE,
+    DockerAttemptExecutor,
+    DockerIsolationConfig,
+    DrainProxySession,
+    inspect_and_pin_image,
+    preflight_strict_isolation,
+    reclaim_owned_docker_resources,
+    resolve_agent_assets,
+    validate_elf_binary,
+)
+from commandinfer.runners.local_repo import LocalRepoRunner
+
+DIGEST_A = "sha256:" + "a" * 64
+DIGEST_B = "sha256:" + "b" * 64
+RAW_TOKEN = "ephemeral-proxy-token-91"
+PASS_PROBE = {
+    "host_gateway_reachable": False,
+    "host_docker_internal_reachable": False,
+    "external_dns_resolved": False,
+    "external_ip_reachable": False,
+    "proxy_reachable": True,
+}
+
+FAKE_DOCKER_SCRIPT = r"""#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+STATE_PATH = Path(__STATE__)
+RECORD_PATH = Path(__RECORD__)
+
+
+def load_state():
+    return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+
+
+def save_state(state):
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(tmp, STATE_PATH)
+
+
+def record(entry):
+    with RECORD_PATH.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\n")
+
+
+def failing(state, name, target=None):
+    value = state.get("fail", {}).get(name)
+    if not value:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return target == value
+    if isinstance(value, list):
+        return target in value or (target is None and true_in_list(value))
+    return False
+
+
+def true_in_list(value):
+    return True in value
+
+
+def emit(rc, stdout="", stderr=""):
+    if stdout:
+        sys.stdout.write(stdout)
+    if stderr:
+        sys.stderr.write(stderr)
+    raise SystemExit(rc)
+
+
+def parse_create(args):
+    info = {
+        "name": None,
+        "network": None,
+        "labels": {},
+        "mounts": [],
+        "env": {},
+        "entrypoint": None,
+        "image": None,
+        "command": [],
+        "flags": {},
+    }
+    takes_value = {
+        "--name",
+        "--network",
+        "--memory",
+        "--cpus",
+        "--pids-limit",
+        "--security-opt",
+        "--sysctl",
+        "-v",
+        "-e",
+        "--label",
+        "--entrypoint",
+        "--user",
+        "--add-host",
+        "--workdir",
+        "--hostname",
+    }
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in takes_value:
+            if i + 1 >= len(args):
+                emit(125, stderr="missing value for " + tok + "\n")
+            val = args[i + 1]
+            i += 2
+            if tok == "--name":
+                info["name"] = val
+            elif tok == "--network":
+                info["network"] = val
+            elif tok == "--label":
+                key, _, lval = val.partition("=")
+                info["labels"][key] = lval
+            elif tok == "-v":
+                parts = val.split(":")
+                if len(parts) < 2:
+                    emit(125, stderr="bad mount " + val + "\n")
+                mode = parts[2] if len(parts) > 2 else "rw"
+                info["mounts"].append({"host": parts[0], "container": parts[1], "mode": mode})
+            elif tok == "-e":
+                if "=" in val:
+                    key, _, eval_ = val.partition("=")
+                    info["env"][key] = eval_
+                else:
+                    info["env"][val] = os.environ.get(val, "")
+            elif tok == "--entrypoint":
+                info["entrypoint"] = val
+            else:
+                info["flags"][tok] = val
+            continue
+        if tok.startswith("--") and "=" in tok:
+            key, _, val = tok.partition("=")
+            if key == "--label":
+                lk, _, lv = val.partition("=")
+                info["labels"][lk] = lv
+            else:
+                info["flags"][tok] = True
+            i += 1
+            continue
+        if tok.startswith("-"):
+            info["flags"][tok] = True
+            i += 1
+            continue
+        info["image"] = tok
+        info["command"] = args[i + 1 :]
+        break
+    return info
+
+
+def translate(text, mounts):
+    result = text
+    for cpath, hpath in sorted(mounts.items(), key=lambda item: -len(item[0])):
+        result = result.replace(cpath, hpath)
+    return result
+
+
+def main():
+    argv = sys.argv[1:]
+    record({"kind": "docker", "argv": argv, "env": dict(os.environ)})
+    state = load_state()
+    if not argv:
+        emit(1, stderr="no docker command\n")
+
+    if argv[0] == "info":
+        if not state.get("daemon_up", True):
+            emit(1, stderr="Cannot connect to the Docker daemon\n")
+        emit(0, stdout="{}\n")
+
+    if argv[0] == "pull":
+        emit(1, stderr="docker pull is forbidden in tests\n")
+
+    if argv[0] == "image" and len(argv) >= 2 and argv[1] == "inspect":
+        ref = argv[-1]
+        if failing(state, "image_inspect", ref):
+            emit(1, stderr="Error response from daemon: inspect failed\n")
+        image = state.get("images", {}).get(ref)
+        if image is None:
+            emit(1, stderr="Error response from daemon: No such image: " + ref + "\n")
+        emit(0, stdout=json.dumps(image) + "\n")
+
+    if argv[0] == "network":
+        sub = argv[1] if len(argv) > 1 else ""
+        if sub == "create":
+            opts = {}
+            labels = {}
+            internal = False
+            name = None
+            i = 2
+            while i < len(argv):
+                tok = argv[i]
+                if tok in ("-o", "--opt"):
+                    key, _, val = argv[i + 1].partition("=")
+                    opts[key] = val
+                    i += 2
+                    continue
+                if tok == "--label":
+                    key, _, val = argv[i + 1].partition("=")
+                    labels[key] = val
+                    i += 2
+                    continue
+                if tok == "--internal":
+                    internal = True
+                    i += 1
+                    continue
+                if tok.startswith("-"):
+                    i += 1
+                    continue
+                name = tok
+                i += 1
+            has_v4 = "com.docker.network.bridge.gateway_mode_ipv4" in opts
+            has_v6 = "com.docker.network.bridge.gateway_mode_ipv6" in opts
+            if has_v4 and not state.get("gateway_supported", True):
+                emit(
+                    1,
+                    stderr=(
+                        "Error response from daemon: unknown or invalid runtime option: "
+                        "com.docker.network.bridge.gateway_mode_ipv4\n"
+                    ),
+                )
+            if has_v6 and not state.get("gateway_v6_supported", True):
+                emit(
+                    1,
+                    stderr=(
+                        "Error response from daemon: unknown or invalid runtime option: "
+                        "com.docker.network.bridge.gateway_mode_ipv6\n"
+                    ),
+                )
+            if failing(state, "network_create", name):
+                emit(1, stderr="Error response from daemon: network create failed\n")
+            if name in state.setdefault("networks", {}):
+                emit(1, stderr="network with name " + name + " already exists\n")
+            network = {
+                "Name": name,
+                "Internal": internal,
+                "EnableIPv6": bool(state.get("network_enable_ipv6", False)),
+                "Options": opts,
+                "Labels": labels,
+                "IPAM": {"Config": [{"Gateway": "172.20.0.1"}]},
+            }
+            state.setdefault("networks", {})[name] = network
+            save_state(state)
+            emit(0, stdout=name + "\n")
+        if sub == "inspect":
+            fmt = ""
+            name = None
+            i = 2
+            while i < len(argv):
+                if argv[i] == "--format":
+                    fmt = argv[i + 1]
+                    i += 2
+                    continue
+                if argv[i].startswith("-"):
+                    i += 1
+                    continue
+                name = argv[i]
+                i += 1
+            network = state.get("networks", {}).get(name)
+            if network is None:
+                emit(1, stderr="Error response from daemon: No such network: " + str(name) + "\n")
+            if "{{json .Labels}}" in fmt:
+                emit(0, stdout=json.dumps(network["Labels"]) + "\n")
+            if "{{.Internal}}" in fmt:
+                emit(0, stdout=("true" if network["Internal"] else "false") + "\n")
+            emit(0, stdout=json.dumps(network) + "\n")
+        if sub == "connect":
+            network = None
+            container = None
+            i = 2
+            while i < len(argv):
+                if argv[i] in ("--alias", "--ip"):
+                    i += 2
+                    continue
+                if argv[i].startswith("-"):
+                    i += 1
+                    continue
+                if network is None:
+                    network = argv[i]
+                else:
+                    container = argv[i]
+                i += 1
+            if failing(state, "network_connect", network):
+                emit(1, stderr="Error response from daemon: connect failed\n")
+            emit(0)
+        if sub == "disconnect":
+            name = None
+            i = 2
+            while i < len(argv):
+                if argv[i] in ("-f", "--force"):
+                    i += 1
+                    continue
+                if argv[i].startswith("-"):
+                    i += 1
+                    continue
+                name = argv[i]
+                i += 1
+            if failing(state, "network_disconnect", name):
+                emit(1, stderr="Error response from daemon: disconnect failed\n")
+            emit(0)
+        if sub == "rm":
+            name = argv[-1]
+            if failing(state, "network_rm", name):
+                emit(1, stderr="Error response from daemon: network has active endpoints\n")
+            if name not in state.get("networks", {}):
+                emit(1, stderr="Error response from daemon: No such network: " + name + "\n")
+            del state["networks"][name]
+            save_state(state)
+            emit(0, stdout=name + "\n")
+        emit(1, stderr="unsupported network command\n")
+
+    if argv[0] == "create":
+        info = parse_create(argv[1:])
+        role = info["labels"].get("commandinfer.role", "")
+        name = info["name"]
+        if failing(state, "create", role) or failing(state, "create", name):
+            emit(1, stderr="Error response from daemon: create failed\n")
+        if info["network"] not in ("none", None) and info["network"] not in state.get(
+            "networks", {}
+        ):
+            emit(1, stderr="Error response from daemon: No such network: " + str(info["network"]))
+        counter = int(state.get("ip_counter", 10)) + 1
+        state["ip_counter"] = counter
+        ip = None if info["network"] == "none" else "172.20.0." + str(counter)
+        container = {
+            "name": name,
+            "image": info["image"],
+            "network": info["network"],
+            "labels": info["labels"],
+            "mounts": info["mounts"],
+            "env": info["env"],
+            "entrypoint": info["entrypoint"],
+            "role": role,
+            "ip": ip,
+            "running": False,
+            "command": info["command"],
+            "flags": info["flags"],
+        }
+        state.setdefault("containers", {})[name] = container
+        save_state(state)
+        emit(0, stdout="ctr-" + name + "\n")
+
+    if argv[0] == "start":
+        name = argv[-1]
+        container = state.get("containers", {}).get(name)
+        if container is None:
+            emit(1, stderr="Error response from daemon: No such container: " + name + "\n")
+        role = container.get("role", "")
+        if failing(state, "start", role) or failing(state, "start", name):
+            emit(1, stderr="Error response from daemon: start failed\n")
+        container["running"] = True
+        save_state(state)
+        emit(0, stdout=name + "\n")
+
+    if argv[0] == "inspect":
+        fmt = ""
+        name = None
+        i = 1
+        while i < len(argv):
+            if argv[i] == "--format":
+                fmt = argv[i + 1]
+                i += 2
+                continue
+            if argv[i].startswith("-"):
+                i += 1
+                continue
+            name = argv[i]
+            i += 1
+        container = state.get("containers", {}).get(name)
+        if container is None:
+            emit(1, stderr="Error response from daemon: No such object: " + str(name) + "\n")
+        if "NetworkSettings.Networks" in fmt:
+            nets = {}
+            if container.get("ip"):
+                nets[container.get("network")] = {"IPAddress": container["ip"]}
+            emit(0, stdout=json.dumps(nets) + "\n")
+        if "State.OOMKilled" in fmt:
+            oom = bool(state.get("oom", {}).get(name, False))
+            emit(0, stdout=("true" if oom else "false") + "\n")
+        if "Config.Labels" in fmt:
+            emit(0, stdout=json.dumps(container.get("labels", {})) + "\n")
+        if "Config.Env" in fmt:
+            env = [k + "=" + v for k, v in container.get("env", {}).items()]
+            emit(0, stdout=json.dumps(env) + "\n")
+        emit(0, stdout=json.dumps(container) + "\n")
+
+    if argv[0] == "rm":
+        name = argv[-1]
+        container = state.get("containers", {}).get(name)
+        if container is None:
+            emit(1, stderr="Error response from daemon: No such container: " + name + "\n")
+        role = container.get("role", "")
+        if failing(state, "rm", name) or failing(state, "rm", role):
+            emit(1, stderr="Error response from daemon: cannot remove container\n")
+        del state["containers"][name]
+        save_state(state)
+        emit(0, stdout=name + "\n")
+
+    if argv[0] == "stop":
+        emit(0)
+
+    if argv[0] == "logs":
+        emit(0)
+
+    if argv[0] == "exec":
+        workdir = "/"
+        env_specs = []
+        i = 1
+        container_name = None
+        command = []
+        while i < len(argv):
+            tok = argv[i]
+            if tok in ("-i", "-t", "-it"):
+                i += 1
+                continue
+            if tok in ("-w", "--workdir"):
+                workdir = argv[i + 1]
+                i += 2
+                continue
+            if tok in ("-e", "--env"):
+                env_specs.append(argv[i + 1])
+                i += 2
+                continue
+            if tok.startswith("--") and "=" in tok:
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            container_name = tok
+            command = argv[i + 1 :]
+            break
+        container = state.get("containers", {}).get(container_name)
+        if container is None:
+            emit(1, stderr="Error response from daemon: No such container: " + str(container_name) + "\n")
+        if container.get("role") == "preflight":
+            probe = state.get("probe", {})
+            emit(int(probe.get("rc", 0)), stdout=probe.get("stdout", ""), stderr=probe.get("stderr", ""))
+        mounts = {m["container"]: m["host"] for m in container.get("mounts", [])}
+        child_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/tmp")}
+        for spec in env_specs:
+            if "=" in spec:
+                key, _, val = spec.partition("=")
+                child_env[key] = translate(val, mounts)
+            else:
+                key = spec
+                child_env[key] = translate(os.environ.get(key, ""), mounts)
+        translated = [translate(str(part), mounts) for part in command]
+        translated_workdir = translate(workdir, mounts)
+        cwd = translated_workdir if os.path.isdir(translated_workdir) else os.getcwd()
+        if failing(state, "exec", container.get("role")):
+            emit(1, stderr="Error response from daemon: exec failed\n")
+        try:
+            completed = subprocess.run(
+                translated,
+                cwd=cwd,
+                env=child_env,
+                capture_output=True,
+                check=False,
+            )
+        except OSError as exc:
+            emit(127, stderr=str(exc) + "\n")
+        sys.stdout.buffer.write(completed.stdout)
+        sys.stderr.buffer.write(completed.stderr)
+        sys.exit(completed.returncode)
+
+    emit(1, stderr="unsupported fake docker command: " + " ".join(argv) + "\n")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def write_fake_docker(
+    tmp_path: Path,
+    *,
+    images: dict[str, dict[str, Any]] | None = None,
+    gateway_supported: bool = True,
+    network_enable_ipv6: bool = False,
+    probe: dict[str, Any] | None = None,
+    fail: dict[str, Any] | None = None,
+) -> tuple[Path, Path, Path]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    state_path = tmp_path / "fake-docker-state.json"
+    record_path = tmp_path / "fake-docker-record.jsonl"
+    script_path = tmp_path / "fake-docker"
+    state: dict[str, Any] = {
+        "daemon_up": True,
+        "gateway_supported": gateway_supported,
+        "gateway_v6_supported": True,
+        "network_enable_ipv6": network_enable_ipv6,
+        "images": images
+        if images is not None
+        else {
+            "test-image:tag": {
+                "Id": DIGEST_A,
+                "Architecture": "amd64",
+                "Os": "linux",
+            },
+            DEFAULT_PROBE_IMAGE: {
+                "Id": DIGEST_B,
+                "Architecture": "amd64",
+                "Os": "linux",
+            },
+        },
+        "networks": {},
+        "containers": {},
+        "ip_counter": 10,
+        "fail": fail or {},
+        "probe": probe
+        or {
+            "rc": 0,
+            "stdout": json.dumps(PASS_PROBE) + "\n",
+            "stderr": "",
+        },
+    }
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    record_path.write_text("", encoding="utf-8")
+    script_text = FAKE_DOCKER_SCRIPT.replace("__STATE__", repr(str(state_path))).replace(
+        "__RECORD__", repr(str(record_path))
+    )
+    script_path.write_text(script_text, encoding="utf-8")
+    script_path.chmod(0o755)
+    script_path.write_text(
+        "#!" + sys.executable + "\n" + "\n".join(script_text.splitlines()[1:]) + "\n",
+        encoding="utf-8",
+    )
+    script_path.chmod(0o755)
+    return script_path, state_path, record_path
+
+
+def read_records(record_path: Path) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for line in record_path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            entries.append(json.loads(line))
+    return entries
+
+
+def docker_records(record_path: Path) -> list[dict[str, Any]]:
+    return [entry for entry in read_records(record_path) if entry.get("kind") == "docker"]
+
+
+def docker_argvs(record_path: Path) -> list[list[str]]:
+    return [entry["argv"] for entry in docker_records(record_path)]
+
+
+def write_state(state_path: Path, state: dict[str, Any]) -> None:
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def read_state(state_path: Path) -> dict[str, Any]:
+    return json.loads(state_path.read_text(encoding="utf-8"))
+
+
+def _safe_git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("GIT_") or key in (
+            "RUNPOD_API_KEY",
+            "HF_TOKEN",
+            "MY_PROVIDER_SECRET",
+            "OPENAI_API_KEY",
+        ):
+            env.pop(key, None)
+    return env
+
+
+def run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_safe_git_env(),
+    )
+    if completed.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {completed.stderr}")
+    return completed
+
+
+def init_repo(path: Path, *, extra_files: dict[str, str] | None = None) -> str:
+    path.mkdir(parents=True)
+    run_git(path, "init", "-q", "-b", "main")
+    run_git(path, "config", "user.name", "Test Author")
+    run_git(path, "config", "user.email", "test@example.com")
+    (path / "README.md").write_text("hello\n", encoding="utf-8")
+    (path / "tests").mkdir()
+    (path / "tests" / "test_old.py").write_text(
+        "import unittest\n\nclass OldTest(unittest.TestCase):\n    def test_old(self):\n        self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    (path / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    if extra_files:
+        for relative, content in extra_files.items():
+            target = path / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+    run_git(path, "add", "-A")
+    run_git(path, "commit", "-q", "--no-verify", "-m", "base")
+    return run_git(path, "rev-parse", "HEAD").stdout.strip()
+
+
+def clone_workspace(repo: Path, dest: Path, base_sha: str) -> None:
+    run_git(
+        dest.parent,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "clone",
+        "--local",
+        "--no-hardlinks",
+        "--no-checkout",
+        str(repo),
+        str(dest),
+    )
+    run_git(dest, "config", "core.hooksPath", "/dev/null")
+    run_git(dest, "config", "core.fsmonitor", "false")
+    run_git(dest, "checkout", "--detach", base_sha)
+    run_git(dest, "remote", "remove", "origin")
+    shutil.rmtree(dest / ".git" / "hooks", ignore_errors=True)
+
+
+def make_elf(architecture: str = "x86_64") -> bytes:
+    machine = {"x86_64": 62, "aarch64": 183}[architecture]
+    header = bytearray(64)
+    header[0:4] = b"\x7fELF"
+    header[4] = 2
+    header[5] = 1
+    header[6] = 1
+    header[16:18] = struct.pack("<H", 2)
+    header[18:20] = struct.pack("<H", machine)
+    return bytes(header)
+
+
+class FakeProxySession:
+    """In-process proxy session with the same methods DrainProxySession exposes."""
+
+    def __init__(
+        self,
+        record_path: Path,
+        *,
+        loaded: bool = True,
+        stats: dict[str, Any] | None = "default",
+        raw_token: str = RAW_TOKEN,
+    ) -> None:
+        self.record_path = record_path
+        self.loaded = loaded
+        self.raw_token = raw_token
+        self.stats = stats
+        self.generation = 0
+        self.registered: list[Any] = []
+        self.revoked: list[str] = []
+        self.finalized: list[tuple[str, int | None]] = []
+        self.connected: list[str] = []
+        self.disconnected: list[str] = []
+        self.proxy_url = "http://ci-vllm-proxy:8080/v1"
+        self.disconnect_ok = True
+
+    def _record(self, action: str, **fields: Any) -> None:
+        with self.record_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"kind": "proxy", "action": action, **fields}) + "\n")
+
+    def connect_attempt_network(self, network_name: str, *, timeout: float | None = None) -> None:
+        self.connected.append(network_name)
+        self._record("connect_attempt_network", network=network_name)
+
+    def disconnect_attempt_network(
+        self, network_name: str, *, force: bool = True, timeout: float | None = None
+    ) -> bool:
+        del force, timeout
+        self.disconnected.append(network_name)
+        self._record("disconnect_attempt_network", network=network_name)
+        return self.disconnect_ok
+
+    def register_token(
+        self,
+        *,
+        job_id: str,
+        attempt: int,
+        container_ip: str,
+        token_id: str | None = None,
+    ) -> Any:
+        resolved = token_id or f"{job_id}:{attempt}"
+        self.generation += 1
+        reg = SimpleNamespace(
+            token=self.raw_token,
+            token_id=resolved,
+            generation=self.generation,
+            job_id=str(job_id),
+            attempt=attempt,
+            container_ip=container_ip,
+        )
+        self.registered.append(reg)
+        self._record(
+            "register_token",
+            token_id=resolved,
+            generation=reg.generation,
+            container_ip=container_ip,
+        )
+        return reg
+
+    def wait_for_generation(
+        self,
+        generation: int,
+        *,
+        token_id: str,
+        container_ip: str,
+        timeout: float | None = None,
+        poll_interval: float = 0.02,
+    ) -> bool:
+        del poll_interval
+        result = (
+            self.loaded(generation, token_id, container_ip)
+            if callable(self.loaded)
+            else self.loaded
+        )
+        self._record(
+            "wait_for_generation",
+            generation=generation,
+            token_id=token_id,
+            container_ip=container_ip,
+            timeout=timeout,
+            loaded=bool(result),
+        )
+        return bool(result)
+
+    def revoke_token(self, *, token: str | None = None, token_id: str | None = None) -> int:
+        resolved = token_id or ""
+        self.revoked.append(resolved)
+        self.generation += 1
+        self._record("revoke_token", token_id=resolved, token_present=token is not None)
+        return self.generation
+
+    def finalize_stats(
+        self, token_id: str, expected_generation: int | None, *, timeout: float | None = None
+    ) -> dict[str, Any] | None:
+        del timeout
+        self.finalized.append((token_id, expected_generation))
+        self._record("finalize_stats", token_id=token_id, expected_generation=expected_generation)
+        if self.stats == "default":
+            return make_stats(token_id)
+        return self.stats
+
+
+def make_stats(
+    token_id: str,
+    *,
+    container_ip: str = "172.20.0.11",
+    counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    values = (
+        counts
+        if counts is not None
+        else {
+            "inference_requests": 2,
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "allowed_requests": 3,
+            "rejected_403": 1,
+            "rejected_redirect": 0,
+            "upstream_timeout": 0,
+            "upstream_error": 0,
+            "client_disconnect": 0,
+            "kev_requests": 0,
+            "bytes_in": 100,
+            "bytes_out": 200,
+        }
+    )
+    attempt: dict[str, Any] = {
+        "token_id": token_id,
+        "job_id": "1",
+        "attempt": 1,
+        "container_ip": container_ip,
+        "generation": 1,
+        "finalized": True,
+        "finalized_generation": 1,
+    }
+    for field_name in AUDIT_COUNTER_FIELDS:
+        attempt[field_name] = int(values.get(field_name, 0))
+    attempt["inference_requests_provisional"] = attempt["inference_requests"]
+    return {
+        "schema_version": 1,
+        "loaded_generation": 1,
+        "table_state": "ok",
+        "totals": {name: attempt[name] for name in AUDIT_COUNTER_FIELDS},
+        "unattributed": {name: 0 for name in AUDIT_COUNTER_FIELDS},
+        "attempts": {token_id: attempt},
+        "finalized": True,
+        "finalized_generation": 1,
+    }
+
+
+def make_job(
+    repo: Path,
+    base_sha: str,
+    *,
+    job_id: int = 1,
+    agent_bin_mode: str = "image",
+    agent_bin_path: str | None = None,
+    agent_bin_host_path: str | None = None,
+    agent_config_mode: str = "inject",
+    docker_image: str | None = "test-image:tag",
+    image_digest: str | None = None,
+    docker_platform: str | None = None,
+    verify_cmd: str | None = None,
+    extra_env: dict[str, str] | None = None,
+    script: str = "true",
+    timeout_seconds: int | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=job_id,
+        status="running",
+        target_mode="repo",
+        repo_path=str(repo),
+        base_ref="HEAD",
+        base_sha=base_sha,
+        docker_image=docker_image,
+        image_digest=image_digest,
+        docker_platform=docker_platform,
+        workdir_in_container=None,
+        isolation_policy="strict",
+        prompt="fix the bug",
+        verify_cmd=verify_cmd,
+        allow_empty_patch=0,
+        agent_harness="generic",
+        agent_bin_mode=agent_bin_mode,
+        agent_bin_path=agent_bin_path,
+        agent_bin_host_path=agent_bin_host_path,
+        agent_config_mode=agent_config_mode,
+        harness_options_json={"command": ["sh", "-c", script]},
+        extra_env_json=extra_env,
+        max_iterations=None,
+        retry_meta_prompt=None,
+        timeout_seconds=timeout_seconds,
+        max_attempts=2,
+        attempt_count=1,
+    )
+
+
+def make_execution_request(
+    tmp_path: Path,
+    repo: Path,
+    base_sha: str,
+    *,
+    script: str = "true",
+    verify_cmd: str | None = None,
+    job: SimpleNamespace | None = None,
+    extra_env: dict[str, str] | None = None,
+    timeout_seconds: int | None = None,
+) -> tuple[ExecutionRequest, Any]:
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    workspace = paths.workspaces_dir / "1-a1"
+    if workspace.exists():
+        shutil.rmtree(workspace)
+    clone_workspace(repo, workspace, base_sha)
+    if job is None:
+        job = make_job(
+            repo,
+            base_sha,
+            script=script,
+            verify_cmd=verify_cmd,
+            extra_env=extra_env,
+            timeout_seconds=timeout_seconds,
+        )
+    attempt = SimpleNamespace(attempt_no=1, job_id=job.id, drain_id=1)
+    invocation = Invocation(
+        argv=("sh", "-c", script),
+        env={"COMMANDAGENT_EVAL_EVENTS": "/out/events.jsonl"},
+    )
+    request = ExecutionRequest(
+        job=job,
+        attempt=attempt,
+        workspace=workspace,
+        invocation=invocation,
+        base_sha=base_sha,
+        verify_cmd=verify_cmd,
+        timeout_seconds=timeout_seconds,
+        env={},
+        state_root=paths.state_root,
+        target_mode="repo",
+        prompt="fix the bug",
+        adapter_workdir="/workspace",
+        adapter_events_path="/out/events.jsonl",
+    )
+    return request, paths
+
+
+def make_runner(
+    tmp_path: Path,
+    *,
+    gateway_supported: bool = True,
+    images: dict[str, dict[str, Any]] | None = None,
+    fail: dict[str, Any] | None = None,
+    config: DockerIsolationConfig | None = None,
+    loaded: Any = True,
+    stats: dict[str, Any] | None = "default",
+    probe: dict[str, Any] | None = None,
+    extra_secret_envs: tuple[str, ...] = (),
+) -> tuple[DockerAttemptExecutor, FakeProxySession, Path, Path, Path]:
+    docker_bin, state_path, record_path = write_fake_docker(
+        tmp_path,
+        images=images,
+        gateway_supported=gateway_supported,
+        fail=fail,
+        probe=probe,
+    )
+    session = FakeProxySession(record_path, loaded=loaded, stats=stats)
+    effective = config or DockerIsolationConfig(
+        docker_bin=str(docker_bin),
+        register_timeout_s=0.05,
+        stats_timeout_s=0.05,
+        cleanup_timeout_s=1.0,
+        edit_timeout_s=5.0,
+        verify_timeout_s=5.0,
+        git_timeout_s=5.0,
+    )
+    if config is not None:
+        effective = DockerIsolationConfig(
+            docker_bin=str(docker_bin),
+            memory=config.memory,
+            cpus=config.cpus,
+            pids_limit=config.pids_limit,
+            register_timeout_s=config.register_timeout_s,
+            stats_timeout_s=config.stats_timeout_s,
+            cleanup_timeout_s=config.cleanup_timeout_s,
+            disable_ipv6=config.disable_ipv6,
+            default_task_image=config.default_task_image,
+            edit_timeout_s=config.edit_timeout_s,
+            verify_timeout_s=config.verify_timeout_s,
+            git_timeout_s=config.git_timeout_s,
+            gateway_mode_ipv4_isolated=config.gateway_mode_ipv4_isolated,
+            max_patch_bytes=config.max_patch_bytes,
+            max_log_bytes=config.max_log_bytes,
+        )
+    executor = DockerAttemptExecutor(
+        session,
+        config=effective,
+        extra_secret_envs=extra_secret_envs,
+    )
+    return executor, session, docker_bin, state_path, record_path
+
+
+def create_argv(records: list[dict[str, Any]], role: str) -> list[list[str]]:
+    matches: list[list[str]] = []
+    for entry in records:
+        if entry.get("kind") != "docker":
+            continue
+        argv = entry["argv"]
+        if argv[:1] != ["create"]:
+            continue
+        if f"commandinfer.role={role}" in argv:
+            matches.append(argv)
+    return matches
+
+
+def find_create(records: list[dict[str, Any]], role: str) -> list[str]:
+    found = create_argv(records, role)
+    assert len(found) == 1, f"expected one {role} create, got {len(found)}"
+    return found[0]
+
+
+def test_inspect_and_pin_image_pins_id_without_pull_and_detects_tag_change(tmp_path: Path) -> None:
+    docker_bin, state_path, record_path = write_fake_docker(tmp_path)
+    pinned = inspect_and_pin_image(
+        "test-image:tag", platform="linux/amd64", docker_bin=str(docker_bin)
+    )
+    assert pinned.image_id == DIGEST_A
+    assert pinned.digest == DIGEST_A
+    assert pinned.platform == "linux/amd64"
+    assert all("pull" not in argv for argv in docker_argvs(record_path))
+
+    with pytest.raises(RunnerUnavailableError) as excinfo:
+        inspect_and_pin_image("missing:tag", docker_bin=str(docker_bin))
+    assert excinfo.value.exit_code == 2
+    assert all("pull" not in argv for argv in docker_argvs(record_path))
+
+    with pytest.raises(RunnerUnavailableError):
+        inspect_and_pin_image(
+            "test-image:tag",
+            platform="linux/arm64",
+            docker_bin=str(docker_bin),
+        )
+
+    state = read_state(state_path)
+    state["images"]["test-image:tag"]["Id"] = DIGEST_B
+    write_state(state_path, state)
+    with pytest.raises(RunnerUnavailableError, match="tag moved"):
+        inspect_and_pin_image(
+            "test-image:tag",
+            docker_bin=str(docker_bin),
+            expected_digest=DIGEST_A,
+        )
+
+
+def test_validate_elf_binary_rejects_macho_script_symlink_and_wrong_arch(tmp_path: Path) -> None:
+    elf = tmp_path / "tool-x86_64"
+    elf.write_bytes(make_elf("x86_64"))
+    assert validate_elf_binary(elf, expected_arch="amd64") == "x86_64"
+    assert validate_elf_binary(str(elf), expected_arch="x86_64") == "x86_64"
+    with pytest.raises(RunnerUnavailableError) as excinfo:
+        validate_elf_binary(elf, expected_arch="arm64")
+    assert excinfo.value.exit_code == 2
+
+    arm = tmp_path / "tool-arm64"
+    arm.write_bytes(make_elf("aarch64"))
+    assert validate_elf_binary(arm, expected_arch="aarch64") == "aarch64"
+
+    macho = tmp_path / "macho"
+    macho.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+    with pytest.raises(RunnerUnavailableError, match="Mach-O"):
+        validate_elf_binary(macho, expected_arch="amd64")
+
+    script = tmp_path / "script"
+    script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    with pytest.raises(RunnerUnavailableError, match="shebang"):
+        validate_elf_binary(script, expected_arch="amd64")
+
+    link = tmp_path / "link"
+    link.symlink_to(elf)
+    with pytest.raises(RunnerUnavailableError):
+        validate_elf_binary(link, expected_arch="amd64")
+
+    truncated = tmp_path / "truncated"
+    truncated.write_bytes(b"\x7fELF\x02\x01")
+    with pytest.raises(RunnerUnavailableError):
+        validate_elf_binary(truncated, expected_arch="amd64")
+
+    wrong_bits = tmp_path / "elf32"
+    header = bytearray(make_elf("x86_64"))
+    header[4] = 1
+    wrong_bits.write_bytes(bytes(header))
+    with pytest.raises(RunnerUnavailableError, match="64-bit"):
+        validate_elf_binary(wrong_bits, expected_arch="amd64")
+
+
+def test_macho_and_wrong_arch_exit_2_before_any_container_is_created(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    macho = tmp_path / "agent-macho"
+    macho.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+    arm = tmp_path / "agent-arm64"
+    arm.write_bytes(make_elf("aarch64"))
+
+    for host_bin in (macho, arm):
+        execution, paths = make_execution_request(
+            tmp_path / f"case-{host_bin.name}",
+            repo,
+            base_sha,
+            script="true",
+        )
+        job = make_job(
+            repo,
+            base_sha,
+            agent_bin_mode="auto",
+            agent_bin_host_path=str(host_bin),
+        )
+        execution = ExecutionRequest(
+            job=job,
+            attempt=execution.attempt,
+            workspace=execution.workspace,
+            invocation=execution.invocation,
+            base_sha=base_sha,
+            verify_cmd=None,
+            timeout_seconds=None,
+            env={},
+            state_root=paths.state_root,
+            target_mode="repo",
+            prompt="fix",
+            adapter_workdir="/workspace",
+            adapter_events_path="/out/events.jsonl",
+        )
+        docker_bin, _, record_path = write_fake_docker(tmp_path / f"docker-{host_bin.name}")
+        session = FakeProxySession(record_path)
+        executor = DockerAttemptExecutor(
+            session,
+            config=DockerIsolationConfig(
+                docker_bin=str(docker_bin),
+                register_timeout_s=0.05,
+                stats_timeout_s=0.05,
+                cleanup_timeout_s=1.0,
+                git_timeout_s=5.0,
+            ),
+        )
+        with pytest.raises(RunnerUnavailableError) as excinfo:
+            executor.run_agent(execution)
+        assert excinfo.value.exit_code == 2
+        assert docker_argvs(record_path) == [
+            [
+                "image",
+                "inspect",
+                "--format",
+                "{{json .}}",
+                "test-image:tag",
+            ]
+        ]
+
+
+def test_resolve_agent_assets_modes_and_config(tmp_path: Path) -> None:
+    pinned = inspect_and_pin_image("test-image:tag", docker_bin=str(write_fake_docker(tmp_path)[0]))
+    elf = tmp_path / "agent-bin"
+    elf.write_bytes(make_elf("x86_64"))
+    invocation = Invocation(
+        argv=("/bin/agent", "--run"),
+        env={"TOKEN": "not-secret"},
+        config_files={"config.toml": "key = 1\n"},
+    )
+    mount_job = SimpleNamespace(
+        agent_bin_mode="mount",
+        agent_bin_path=None,
+        agent_bin_host_path=str(elf),
+        agent_config_mode="inject",
+    )
+    assets = resolve_agent_assets(mount_job, invocation, pinned)
+    assert assets.container_argv[0] == f"/opt/commandinfer/agent/{elf.name}"
+    assert assets.container_argv[1:] == ("--run",)
+    assert len(assets.mounts) == 1
+    assert assets.mounts[0].source == elf.resolve()
+    assert assets.mounts[0].read_only is True
+    assert assets.config_files == {"config.toml": "key = 1\n"}
+
+    image_job = SimpleNamespace(
+        agent_bin_mode="image",
+        agent_bin_path="/usr/local/bin/agent",
+        agent_bin_host_path=None,
+        agent_config_mode="image",
+    )
+    image_invocation = Invocation(argv=("/bin/agent", "arg"), env={})
+    image_assets = resolve_agent_assets(image_job, image_invocation, pinned)
+    assert image_assets.container_argv == ("/usr/local/bin/agent", "arg")
+    assert image_assets.mounts == ()
+
+    with pytest.raises(RunnerUnavailableError):
+        resolve_agent_assets(
+            SimpleNamespace(
+                agent_bin_mode="image",
+                agent_bin_path=None,
+                agent_bin_host_path=None,
+                agent_config_mode="image",
+            ),
+            invocation,
+            pinned,
+        )
+
+    auto_image_job = SimpleNamespace(
+        agent_bin_mode="auto",
+        agent_bin_path="/usr/local/bin/agent",
+        agent_bin_host_path=str(elf),
+        agent_config_mode="merge",
+    )
+    auto_assets = resolve_agent_assets(auto_image_job, invocation, pinned)
+    assert auto_assets.container_argv[0] == "/usr/local/bin/agent"
+    assert auto_assets.mounts == ()
+
+
+def test_preflight_gateway_isolated_success_and_cleanup(tmp_path: Path) -> None:
+    docker_bin, state_path, record_path = write_fake_docker(tmp_path)
+    result = preflight_strict_isolation(
+        config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+    )
+    assert result.ok is True
+    assert result.method == "gateway_mode_ipv4_isolated"
+    assert result.gateway_mode_ipv4_isolated is True
+    argvs = docker_argvs(record_path)
+    creates = [argv for argv in argvs if argv[:2] == ["network", "create"]]
+    assert len(creates) == 1
+    assert "--internal" in creates[0]
+    assert "com.docker.network.bridge.gateway_mode_ipv4=isolated" in creates[0]
+    assert read_state(state_path)["networks"] == {}
+
+
+def test_preflight_daemon_unavailable_exits_2(tmp_path: Path) -> None:
+    docker_bin, state_path, _ = write_fake_docker(tmp_path)
+    state = read_state(state_path)
+    state["daemon_up"] = False
+    write_state(state_path, state)
+    with pytest.raises(RunnerUnavailableError) as excinfo:
+        preflight_strict_isolation(
+            config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+        )
+    assert excinfo.value.exit_code == 2
+    assert "not available" in str(excinfo.value)
+
+
+def test_preflight_gateway_unsupported_and_probe_failing_refused_fail_closed(
+    tmp_path: Path,
+) -> None:
+    failing_probe = dict(PASS_PROBE, host_gateway_reachable=True)
+    docker_bin, state_path, record_path = write_fake_docker(
+        tmp_path,
+        gateway_supported=False,
+        probe={"rc": 0, "stdout": json.dumps(failing_probe) + "\n", "stderr": ""},
+    )
+    with pytest.raises(RunnerUnavailableError) as excinfo:
+        preflight_strict_isolation(
+            config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+            proxy_container="ci-proxy-test",
+        )
+    assert excinfo.value.exit_code == 2
+    assert "refused" in str(excinfo.value)
+    argvs = docker_argvs(record_path)
+    assert any(argv[:2] == ["network", "create"] for argv in argvs)
+    assert any("--pull=never" in argv for argv in argvs if argv[0] == "create")
+    assert any(argv[0] == "rm" for argv in argvs)
+    assert read_state(state_path)["networks"] == {}
+
+
+def test_preflight_gateway_unsupported_without_proxy_is_refused(tmp_path: Path) -> None:
+    docker_bin, _, _ = write_fake_docker(tmp_path, gateway_supported=False)
+    with pytest.raises(RunnerUnavailableError) as excinfo:
+        preflight_strict_isolation(
+            config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+        )
+    assert excinfo.value.exit_code == 2
+
+
+def test_preflight_gateway_unsupported_probe_failure_to_run_refused(tmp_path: Path) -> None:
+    docker_bin, _, _ = write_fake_docker(
+        tmp_path,
+        gateway_supported=False,
+        probe={"rc": 1, "stdout": "", "stderr": "probe crashed\n"},
+    )
+    with pytest.raises(RunnerUnavailableError) as excinfo:
+        preflight_strict_isolation(
+            config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+            proxy_container="ci-proxy-test",
+        )
+    assert excinfo.value.exit_code == 2
+
+
+def test_preflight_gateway_unsupported_probe_success_allows_fallback(
+    tmp_path: Path,
+) -> None:
+    docker_bin, state_path, record_path = write_fake_docker(
+        tmp_path,
+        gateway_supported=False,
+        probe={"rc": 0, "stdout": json.dumps(PASS_PROBE) + "\n", "stderr": ""},
+    )
+    result = preflight_strict_isolation(
+        config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+        proxy_container="ci-proxy-test",
+    )
+    assert result.ok is True
+    assert result.method == "fallback_probe"
+    assert result.gateway_mode_ipv4_isolated is False
+    assert result.probe is not None
+    assert result.probe["proxy_reachable"] is True
+    argvs = docker_argvs(record_path)
+    probe_creates = [
+        argv for argv in argvs if argv[:1] == ["create"] and "commandinfer.role=preflight" in argv
+    ]
+    assert probe_creates
+    assert "--pull=never" in probe_creates[0]
+    assert "--no-healthcheck" in probe_creates[0]
+    assert "--entrypoint" in probe_creates[0]
+    assert read_state(state_path)["networks"] == {}
+
+
+def test_drain_proxy_session_uses_proxy_functions_and_handles_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: dict[str, Any] = {}
+    handle = SimpleNamespace(
+        network_name="ci-net-test",
+        container_name="ci-proxy-test",
+        proxy_alias="ci-vllm-proxy",
+        proxy_url="http://ci-vllm-proxy:8080/v1",
+        stats_mounted=True,
+        shutdown_grace_seconds=10.0,
+        docker_bin="docker",
+    )
+
+    def fake_start(**kwargs: Any) -> Any:
+        calls["start"] = dict(kwargs)
+        return handle
+
+    def fake_teardown(handle_arg: Any, **kwargs: Any) -> dict[str, Any]:
+        calls["teardown"] = {"handle": handle_arg, **kwargs}
+        return {"container_removed": True, "network_removed": True}
+
+    monkeypatch.setattr(vllm_proxy, "start_isolated_proxy", fake_start)
+    monkeypatch.setattr(vllm_proxy, "teardown_isolated_proxy", fake_teardown)
+    session = DrainProxySession(
+        upstream_url="http://127.0.0.1:8000/v1",
+        api_key="upstream-secret-key",
+        drain_id="drain-1",
+        config=DockerIsolationConfig(docker_bin="docker"),
+        approved_upstream_addrs=["127.0.0.1:8000"],
+        allow_local_upstream=True,
+    )
+    with session as started:
+        assert started is session
+        start_kwargs = calls["start"]
+        assert start_kwargs["mode"] == "queue"
+        assert start_kwargs["require_token_auth"] is True
+        assert start_kwargs["drain_id"] == "drain-1"
+        assert start_kwargs["ctrl_dir"] == session.control_dir
+        assert start_kwargs["stats_dir"] == session.stats_dir_actual
+        assert start_kwargs["approved_upstream_addrs"] == ["127.0.0.1:8000"]
+        assert stat.S_IMODE(os.stat(session.control_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(session.stats_dir_actual).st_mode) == 0o700
+        assert "upstream-secret-key" not in json.dumps(
+            {k: str(v) for k, v in start_kwargs.items() if k != "api_key"}
+        )
+
+        reg = session.register_token(job_id="7", attempt=2, container_ip="172.20.0.11")
+        tokens_data = json.loads(session.tokens_file.read_text(encoding="utf-8"))
+        assert reg.token in tokens_data["tokens"]
+        assert stat.S_IMODE(os.stat(session.tokens_file).st_mode) == 0o600
+        assert (
+            session.wait_for_generation(
+                0,
+                token_id=reg.token_id,
+                container_ip="172.20.0.11",
+                timeout=0.02,
+            )
+            is False
+        )
+
+        stats = make_stats(reg.token_id, container_ip="172.20.0.11")
+        stats["loaded_generation"] = reg.generation
+        stats["finalized"] = False
+        stats["finalized_generation"] = None
+        attempt = stats["attempts"][reg.token_id]
+        attempt["finalized"] = False
+        attempt["finalized_generation"] = None
+        attempt["inference_requests"] = None
+        attempt["inference_requests_provisional"] = 2
+        # The stats.json written after loading the token table is still
+        # unfinalized while the agent is running.
+        session.stats_file.write_text(json.dumps(stats), encoding="utf-8")
+        assert (
+            session.wait_for_generation(
+                reg.generation,
+                token_id=reg.token_id,
+                container_ip="172.20.0.11",
+                timeout=0.02,
+            )
+            is True
+        )
+        assert (
+            session.wait_for_generation(
+                reg.generation,
+                token_id=reg.token_id,
+                container_ip="172.20.0.99",
+                timeout=0.01,
+            )
+            is False
+        )
+        assert (
+            session.wait_for_generation(
+                reg.generation + 5,
+                token_id=reg.token_id,
+                container_ip="172.20.0.11",
+                timeout=0.01,
+            )
+            is False
+        )
+
+        finalized_stats = make_stats(reg.token_id, container_ip="172.20.0.11")
+        finalized_stats["loaded_generation"] = reg.generation
+        session.stats_file.write_text(json.dumps(finalized_stats), encoding="utf-8")
+        finalized = session.finalize_stats(reg.token_id, reg.generation, timeout=0.02)
+        assert finalized is not None
+        assert finalized["attempts"][reg.token_id]["inference_requests"] == 2
+        generation = session.revoke_token(token=reg.token, token_id=reg.token_id)
+        assert generation > reg.generation
+        tokens_after = json.loads(session.tokens_file.read_text(encoding="utf-8"))
+        assert reg.token not in tokens_after["tokens"]
+    assert calls["teardown"]["handle"] is handle
+
+
+def test_drain_proxy_session_missing_stats_returns_none(tmp_path: Path) -> None:
+    session = DrainProxySession(
+        upstream_url="http://127.0.0.1:8000/v1",
+        config=DockerIsolationConfig(docker_bin="docker"),
+    )
+    session._started = True  # type: ignore[attr-defined]
+    session._control_dir = tmp_path / "ctrl"  # type: ignore[attr-defined]
+    session._stats_dir = tmp_path / "stats"  # type: ignore[attr-defined]
+    session._control_dir.mkdir()
+    session._stats_dir.mkdir()
+    reg = session.register_token(job_id="1", attempt=1, container_ip="172.20.0.11")
+    assert session.finalize_stats(reg.token_id, reg.generation, timeout=0.01) is None
+    assert session.revoke_token(token=reg.token, token_id=reg.token_id) >= reg.generation
+
+
+def test_executor_end_to_end_call_order_patch_extraction_and_secret_hygiene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    monkeypatch.setenv("RUNPOD_API_KEY", "secret-runpod-value")
+    monkeypatch.setenv("HF_TOKEN", "secret-hf-value")
+    monkeypatch.setenv("MY_PROVIDER_SECRET", "provider-secret-value")
+
+    agent_script = (
+        "set -e\n"
+        "printf 'changed\\n' > /workspace/README.md\n"
+        "mkdir -p /workspace/.pytest_cache /workspace/__pycache__ /workspace/.commandagent\n"
+        "printf 'cache\\n' > /workspace/.pytest_cache/cache\n"
+        "printf 'cache\\n' > /workspace/__pycache__/committed.pyc\n"
+        "printf 'cache\\n' > /workspace/.commandagent/state\n"
+        "git -C /workspace -c user.name=T -c user.email=t@example.com "
+        "-c core.hooksPath=/dev/null add -A\n"
+        "git -C /workspace -c user.name=T -c user.email=t@example.com "
+        "-c core.hooksPath=/dev/null commit -q -m auto\n"
+        "mkdir -p /workspace/tests\n"
+        "printf 'import unittest\\n\\nclass NewTest(unittest.TestCase):\\n"
+        "    def test_new(self):\\n        self.assertTrue(True)\\n' "
+        "> /workspace/tests/test_new.py\n"
+        "mkdir -p /workspace/.mypy_cache\n"
+        "printf 'cache\\n' > /workspace/.mypy_cache/untracked\n"
+        'printf \'{"event":"stop","stop_reason":"completed"}\\n\' '
+        '> "$COMMANDAGENT_EVAL_EVENTS"\n'
+        'echo "TOKEN_LEN=${#OPENAI_API_KEY}"\n'
+    )
+    runner_path = tmp_path / "runner"
+    runner_path.mkdir()
+    docker_bin, state_path, record_path = write_fake_docker(runner_path)
+    session = FakeProxySession(
+        record_path,
+        stats=make_stats(
+            "1:1",
+            container_ip="172.20.0.11",
+            counts={"inference_requests": 4, "prompt_tokens": 21, "completion_tokens": 13},
+        ),
+    )
+    runtime_updates: list[dict[str, Any]] = []
+    config = DockerIsolationConfig(
+        docker_bin=str(docker_bin),
+        register_timeout_s=0.05,
+        stats_timeout_s=0.05,
+        cleanup_timeout_s=1.0,
+        edit_timeout_s=5.0,
+        verify_timeout_s=5.0,
+        git_timeout_s=5.0,
+    )
+    executor = DockerAttemptExecutor(
+        session,
+        config=config,
+        extra_secret_envs=("MY_PROVIDER_SECRET",),
+        on_runtime_update=lambda request, update: runtime_updates.append(dict(update)),
+    )
+    job = make_job(
+        repo,
+        base_sha,
+        verify_cmd="python3 -m unittest discover -s tests -q",
+        script=agent_script,
+        extra_env={
+            "COMMANDAGENT_EVAL_EVENTS": "/out/events.jsonl",
+            "ALLOWED_FLAG": "yes",
+            "MY_PROVIDER_SECRET": "provider-secret-value",
+        },
+    )
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    attempt = SimpleNamespace(attempt_no=1, job_id=1, drain_id=1)
+    runner = LocalRepoRunner(executor=executor)
+    outcome = runner.run_attempt(
+        SimpleNamespace(job=job, attempt=attempt, paths=paths)  # type: ignore[arg-type]
+    )
+    assert outcome.result.measured.exit_code == 0
+    assert outcome.result.measured.patch_extracted is True
+    assert outcome.result.measured.security_passed is True
+    assert outcome.result.measured.verify_executed is True
+    assert outcome.result.measured.verify_passed is True
+    assert outcome.result.measured.verify_exit_code == 0
+    assert outcome.result.measured.inference_requests == 4
+    assert outcome.prompt_tokens == 21
+    assert outcome.completion_tokens == 13
+    assert outcome.last_error is None
+    assert outcome.patch_path is not None
+    patch_bytes = (paths.state_root / outcome.patch_path).read_text(encoding="utf-8")
+    assert "README.md" in patch_bytes
+    assert "changed" in patch_bytes
+    assert "tests/test_new.py" in patch_bytes
+    assert ".pytest_cache" not in patch_bytes
+    assert "__pycache__" not in patch_bytes
+    assert ".commandagent" not in patch_bytes
+    assert ".mypy_cache" not in patch_bytes
+    assert f"TOKEN_LEN={len(RAW_TOKEN)}" in (
+        paths.state_root / "jobs" / "1" / "attempt-1" / "agent.log"
+    ).read_text(encoding="utf-8")
+    assert list(paths.workspaces_dir.iterdir()) == []
+
+    records = read_records(record_path)
+    docker_entries = [entry for entry in records if entry.get("kind") == "docker"]
+    argvs = [entry["argv"] for entry in docker_entries]
+    edit_create = find_create(records, "edit")
+    verify_create = find_create(records, "verify")
+    for create in (edit_create, verify_create):
+        assert "--pull=never" in create
+        assert "--no-healthcheck" in create
+        assert "--entrypoint" in create
+        assert create[create.index("--entrypoint") + 1] == "/bin/sh"
+        assert create[create.index("--memory") + 1] == "4g"
+        assert create[create.index("--cpus") + 1] == "2.0"
+        assert create[create.index("--pids-limit") + 1] == "256"
+        assert "--cap-drop=ALL" in create
+        assert "no-new-privileges:true" in create
+        assert create[create.index("--sysctl") + 1] == "net.ipv6.conf.all.disable_ipv6=1"
+        assert "commandinfer.mode=queue" in create
+        assert any(label.startswith("managed_by=commandinfer") for label in create)
+        assert any(label.startswith("commandinfer.ownership=") for label in create)
+        assert DIGEST_A in create
+        assert "test-image:tag" not in create
+    assert edit_create[edit_create.index("--network") + 1] != "none"
+    assert verify_create[verify_create.index("--network") + 1] == "none"
+    assert "-e" not in verify_create
+    assert all(RAW_TOKEN not in " ".join(argv) for argv in argvs)
+
+    wait_index = next(
+        index
+        for index, entry in enumerate(records)
+        if entry.get("kind") == "proxy" and entry.get("action") == "wait_for_generation"
+    )
+    assert records[wait_index]["loaded"] is True
+    edit_container_name = edit_create[edit_create.index("--name") + 1]
+    agent_exec_indexes = [
+        index
+        for index, entry in enumerate(records)
+        if entry.get("kind") == "docker"
+        and entry["argv"][:1] == ["exec"]
+        and edit_container_name in entry["argv"]
+        and "git" not in entry["argv"]
+    ]
+    assert agent_exec_indexes
+    assert all(index > wait_index for index in agent_exec_indexes)
+
+    network_create_index = next(
+        index
+        for index, entry in enumerate(records)
+        if entry.get("kind") == "docker" and entry["argv"][:2] == ["network", "create"]
+    )
+    assert network_create_index < wait_index < agent_exec_indexes[0]
+    assert any(
+        entry.get("kind") == "proxy" and entry["action"] == "connect_attempt_network"
+        for entry in records
+    )
+    assert session.revoked == ["1:1"]
+    assert session.finalized == [("1:1", 2)]
+
+    metadata_update = runtime_updates[0]
+    assert metadata_update["container_owned"] is True
+    metadata = metadata_update["runner_metadata_json"]
+    assert metadata["edit_container"] == edit_container_name
+    assert metadata["verify_container"] == verify_create[verify_create.index("--name") + 1]
+    assert metadata["network_name"]
+    assert metadata["ownership"]
+    assert metadata["workspaces"]
+    assert runtime_updates[1] == {"proxy_token_id": "1:1"}
+    assert all(RAW_TOKEN not in json.dumps(update) for update in runtime_updates)
+
+    secret_names = {
+        "RUNPOD_API_KEY",
+        "HF_TOKEN",
+        "MY_PROVIDER_SECRET",
+    }
+    secret_values = {
+        "secret-runpod-value",
+        "secret-hf-value",
+        "provider-secret-value",
+    }
+    for entry in docker_entries:
+        argv_text = " ".join(entry["argv"])
+        env_text = "\n".join(f"{k}={v}" for k, v in entry["env"].items())
+        for name in secret_names:
+            assert name not in argv_text
+            assert name not in env_text
+        for value in secret_values:
+            assert value not in argv_text
+            assert value not in env_text
+        assert RAW_TOKEN not in argv_text
+        assert RAW_TOKEN not in env_text
+    agent_exec_argvs = [
+        entry["argv"]
+        for entry in docker_entries
+        if entry["argv"][:1] == ["exec"]
+        and edit_container_name in entry["argv"]
+        and "git" not in entry["argv"]
+    ]
+    assert agent_exec_argvs
+    for argv in agent_exec_argvs:
+        for token_name in ("COMMANDINFER_API_KEY", "OPENAI_API_KEY"):
+            assert any(
+                argv[index] == "-e" and argv[index + 1] == token_name
+                for index in range(len(argv) - 1)
+            )
+        assert RAW_TOKEN not in " ".join(argv)
+    # The token is never persisted anywhere under the queue state root.
+    for path in paths.state_root.rglob("*"):
+        if path.is_file():
+            assert RAW_TOKEN not in path.read_text(encoding="utf-8", errors="ignore")
+    assert not any("pull" in argv for argv in argvs)
+    # Edit container, network and temporary directories were all cleaned up.
+    final_state = read_state(state_path)
+    assert final_state["containers"] == {}
+    assert final_state["networks"] == {}
+
+
+def test_executor_patch_extraction_failure_is_not_an_empty_patch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    script = "rm -rf /workspace/.git\n"
+    request, paths = make_execution_request(tmp_path, repo, base_sha, script=script)
+    executor, session, _, state_path, record_path = make_runner(tmp_path)
+    execution = executor.run_agent(request)
+    assert execution.exit_code == 0
+    with pytest.raises(PatchExtractionError) as excinfo:
+        executor.collect_patch(request)
+    assert (
+        "extraction" in str(excinfo.value) or "verify" in str(excinfo.value) or str(excinfo.value)
+    )
+    assert read_state(state_path)["containers"] == {}
+    assert read_state(state_path)["networks"] == {}
+    assert session.revoked == ["1:1"]
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+
+
+def test_executor_delayed_registration_never_execs_and_revokes_cleans_up(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(tmp_path, repo, base_sha, script="echo ran\n")
+    executor, session, _, state_path, record_path = make_runner(tmp_path, loaded=False)
+    with pytest.raises(RunnerExecutionError, match="generation was not loaded"):
+        executor.run_agent(request)
+    argvs = docker_argvs(record_path)
+    assert not any(argv[:1] == ["exec"] for argv in argvs)
+    assert session.revoked == ["1:1"]
+    assert session.finalized == [("1:1", 2)]
+    assert read_state(state_path)["containers"] == {}
+    assert read_state(state_path)["networks"] == {}
+    assert session.disconnected
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+
+
+def test_executor_missing_stats_records_null_counters(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(tmp_path, repo, base_sha, script="echo ok\n")
+    executor, session, _, _, record_path = make_runner(tmp_path, stats=None)
+    execution = executor.run_agent(request)
+    assert execution.exit_code == 0
+    assert execution.proxy_token_id == "1:1"
+    assert execution.inference_requests is None
+    assert execution.prompt_tokens is None
+    assert execution.bytes_in is None
+    assert execution.audit_counters is not None
+    assert all(value is None for value in execution.audit_counters.values())
+    assert session.revoked == ["1:1"]
+    assert session.finalized == [("1:1", 2)]
+    patch = executor.collect_patch(request)
+    assert patch == b""
+
+
+def test_executor_verify_start_failure_is_reported(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    agent_script = "printf 'x\\n' >> /workspace/README.md\n"
+    request, paths = make_execution_request(
+        tmp_path,
+        repo,
+        base_sha,
+        script=agent_script,
+        verify_cmd="true",
+    )
+    executor, session, _, state_path, record_path = make_runner(
+        tmp_path, fail={"start": ["verify"]}
+    )
+    executor.run_agent(request)
+    patch = executor.collect_patch(request)
+    verify = executor.run_verify(request, patch)
+    assert verify.verify_start_failed is True
+    assert verify.verify_executed is None
+    assert verify.verify_passed is None
+    assert verify.verify_exit_code is None
+    assert "failed to start verify container" in verify.logs
+    assert read_state(state_path)["containers"] == {}
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+    assert session.revoked == ["1:1"]
+
+
+def test_local_repo_runner_verify_start_failure_is_failed_and_cleans_verify_clone(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    job = make_job(
+        repo,
+        base_sha,
+        verify_cmd="true",
+        script="printf 'x\\n' >> /workspace/README.md\n",
+    )
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    attempt = SimpleNamespace(attempt_no=1, job_id=1, drain_id=1)
+    executor, session, _, state_path, _ = make_runner(tmp_path, fail={"start": ["verify"]})
+    runner = LocalRepoRunner(executor=executor)
+    outcome = runner.run_attempt(
+        SimpleNamespace(job=job, attempt=attempt, paths=paths)  # type: ignore[arg-type]
+    )
+    measured = outcome.result.measured
+    assert measured.verify_start_failed is True
+    assert measured.verify_executed is None
+    assert measured.verify_passed is None
+    assert outcome.last_error == "independent verify failed to start"
+    assert list(paths.workspaces_dir.iterdir()) == []
+    assert read_state(state_path)["containers"] == {}
+    assert session.revoked == ["1:1"]
+
+
+def test_executor_verify_cleanup_failure_still_removes_temp_clone(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    job = make_job(
+        repo,
+        base_sha,
+        verify_cmd="true",
+        script="printf 'x\\n' >> /workspace/README.md\n",
+    )
+    request, paths = make_execution_request(tmp_path, repo, base_sha, job=job, verify_cmd="true")
+    executor, session, _, state_path, _ = make_runner(tmp_path, fail={"rm": ["verify"]})
+    executor.run_agent(request)
+    patch = executor.collect_patch(request)
+    verify = executor.run_verify(request, patch)
+    assert verify.verify_executed is True
+    assert verify.verify_passed is True
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+    assert "verify" in json.dumps(read_state(state_path)["containers"])
+
+
+def test_executor_image_tag_change_refused_before_container(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    job = make_job(repo, base_sha, image_digest=DIGEST_A)
+    request, paths = make_execution_request(tmp_path, repo, base_sha, job=job)
+    docker_bin, state_path, record_path = write_fake_docker(tmp_path)
+    state = read_state(state_path)
+    state["images"]["test-image:tag"]["Id"] = DIGEST_B
+    write_state(state_path, state)
+    session = FakeProxySession(record_path)
+    executor = DockerAttemptExecutor(
+        session,
+        config=DockerIsolationConfig(
+            docker_bin=str(docker_bin),
+            register_timeout_s=0.05,
+            stats_timeout_s=0.05,
+            cleanup_timeout_s=1.0,
+            git_timeout_s=5.0,
+        ),
+    )
+    with pytest.raises(RunnerUnavailableError) as excinfo:
+        executor.run_agent(request)
+    assert excinfo.value.exit_code == 2
+    assert all(argv[:1] == ["image"] for argv in docker_argvs(record_path))
+    assert read_state(state_path)["containers"] == {}
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+
+
+def test_executor_partial_cleanup_failure_continues(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(
+        tmp_path,
+        repo,
+        base_sha,
+        script="printf 'x\\n' >> /workspace/README.md\n",
+    )
+    executor, session, _, state_path, record_path = make_runner(
+        tmp_path, fail={"rm": ["edit"], "network_disconnect": True}
+    )
+    execution = executor.run_agent(request)
+    assert execution.exit_code == 0
+    patch = executor.collect_patch(request)
+    assert b"README.md" in patch
+    argvs = docker_argvs(record_path)
+    assert session.disconnected
+    assert any(
+        entry.get("kind") == "proxy" and entry.get("action") == "disconnect_attempt_network"
+        for entry in read_records(record_path)
+    )
+    assert any(argv[:2] == ["network", "rm"] for argv in argvs)
+    assert session.revoked == ["1:1"]
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+    # The edit container removal failed, so it is left for reconcile.
+    assert (
+        "edit" in json.dumps(read_state(state_path)["containers"]).lower()
+        or read_state(state_path)["containers"]
+    )
+
+
+def test_executor_independent_verify_fails_for_dependency_outside_patch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo, extra_files={".gitignore": "local_helper.py\n"})
+    agent_script = (
+        "set -e\n"
+        "printf 'VALUE = 41\\n' > /workspace/local_helper.py\n"
+        "printf 'import unittest\\n\\nimport local_helper\\n\\n"
+        "class NewTest(unittest.TestCase):\\n"
+        "    def test_new(self):\\n"
+        "        self.assertEqual(local_helper.VALUE + 1, 42)\\n' "
+        "> /workspace/tests/test_new.py\n"
+    )
+    job = make_job(
+        repo,
+        base_sha,
+        verify_cmd="python3 -m unittest discover -s tests -q",
+        script=agent_script,
+    )
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    attempt = SimpleNamespace(attempt_no=1, job_id=1, drain_id=1)
+    executor, session, _, _, record_path = make_runner(tmp_path)
+    runner = LocalRepoRunner(executor=executor)
+    outcome = runner.run_attempt(
+        SimpleNamespace(job=job, attempt=attempt, paths=paths)  # type: ignore[arg-type]
+    )
+    assert outcome.patch_path is not None
+    patch_text = (paths.state_root / outcome.patch_path).read_text(encoding="utf-8")
+    assert "tests/test_new.py" in patch_text
+    assert "local_helper.py" not in patch_text
+    assert outcome.result.measured.verify_executed is True
+    assert outcome.result.measured.verify_passed is False
+    assert outcome.result.measured.verify_exit_code not in (0, None)
+    verify_log = (paths.state_root / "jobs" / "1" / "attempt-1" / "verify.log").read_text(
+        encoding="utf-8"
+    )
+    assert "local_helper" in verify_log
+    assert list(paths.workspaces_dir.iterdir()) == []
+    assert session.revoked == ["1:1"]
+
+
+def test_reclaim_owned_docker_resources_matches_labels_and_continues(tmp_path: Path) -> None:
+    docker_bin, state_path, record_path = write_fake_docker(tmp_path)
+    workspaces_dir = tmp_path / "workspaces"
+    workspaces_dir.mkdir()
+    edit_ws = workspaces_dir / "1-a1"
+    temp_ws = workspaces_dir / "1-a1-out"
+    edit_ws.mkdir()
+    temp_ws.mkdir()
+    (temp_ws / "file").write_text("x", encoding="utf-8")
+    ownership = "owner-1"
+    state = read_state(state_path)
+    state["networks"]["ci-net-1"] = {
+        "Name": "ci-net-1",
+        "Internal": True,
+        "EnableIPv6": False,
+        "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
+        "Labels": {"managed_by": "commandinfer", "commandinfer.ownership": ownership},
+        "IPAM": {"Config": [{"Gateway": "172.20.0.1"}]},
+    }
+    state["containers"]["ci-edit-1"] = {
+        "name": "ci-edit-1",
+        "image": DIGEST_A,
+        "network": "ci-net-1",
+        "labels": {"managed_by": "commandinfer", "commandinfer.ownership": ownership},
+        "mounts": [],
+        "env": {},
+        "entrypoint": "/bin/sh",
+        "role": "edit",
+        "ip": "172.20.0.11",
+        "running": True,
+    }
+    state["containers"]["foreign"] = {
+        "name": "foreign",
+        "image": DIGEST_A,
+        "network": "ci-net-1",
+        "labels": {"managed_by": "commandinfer", "commandinfer.ownership": "other-owner"},
+        "mounts": [],
+        "env": {},
+        "entrypoint": "/bin/sh",
+        "role": "edit",
+        "ip": "172.20.0.12",
+        "running": True,
+    }
+    write_state(state_path, state)
+    metadata = {
+        "ownership": ownership,
+        "edit_container": "ci-edit-1",
+        "verify_container": "ci-verify-1",
+        "network_name": "ci-net-1",
+        "workspaces": [str(edit_ws), str(temp_ws), str(tmp_path / "outside")],
+    }
+    assert (
+        reclaim_owned_docker_resources(
+            metadata,
+            docker_bin=str(docker_bin),
+            workspaces_dir=workspaces_dir,
+            cleanup_timeout_s=1.0,
+        )
+        is True
+    )
+    after = read_state(state_path)
+    assert "ci-edit-1" not in after["containers"]
+    assert "foreign" in after["containers"]
+    assert "ci-net-1" not in after["networks"]
+    assert not edit_ws.exists()
+    assert not temp_ws.exists()
+    argvs = docker_argvs(record_path)
+    assert any(argv[0] == "rm" for argv in argvs)
+
+    # Partial failure: continues to remove directories and returns False.
+    workspaces_dir2 = tmp_path / "workspaces-2"
+    workspaces_dir2.mkdir()
+    ws2 = workspaces_dir2 / "1-a2"
+    ws2.mkdir()
+    state = read_state(state_path)
+    state["networks"]["ci-net-2"] = {
+        "Name": "ci-net-2",
+        "Internal": True,
+        "EnableIPv6": False,
+        "Options": {},
+        "Labels": {"managed_by": "commandinfer", "commandinfer.ownership": "owner-2"},
+        "IPAM": {},
+    }
+    state["containers"]["ci-edit-2"] = {
+        "name": "ci-edit-2",
+        "image": DIGEST_A,
+        "network": "ci-net-2",
+        "labels": {"managed_by": "commandinfer", "commandinfer.ownership": "owner-2"},
+        "mounts": [],
+        "env": {},
+        "entrypoint": "/bin/sh",
+        "role": "edit",
+        "ip": "172.20.0.13",
+        "running": True,
+    }
+    state["fail"] = {"rm": ["ci-edit-2"], "network_rm": True}
+    write_state(state_path, state)
+    assert (
+        reclaim_owned_docker_resources(
+            {
+                "ownership": "owner-2",
+                "edit_container": "ci-edit-2",
+                "network_name": "ci-net-2",
+                "workspaces": [str(ws2)],
+            },
+            docker_bin=str(docker_bin),
+            workspaces_dir=workspaces_dir2,
+            cleanup_timeout_s=1.0,
+        )
+        is False
+    )
+    assert not ws2.exists()
+    assert "ci-edit-2" in read_state(state_path)["containers"]
+    # Ownership mismatch never deletes anything.
+    assert (
+        reclaim_owned_docker_resources(
+            {"ownership": "wrong-owner", "edit_container": "ci-edit-2", "network_name": "ci-net-2"},
+            docker_bin=str(docker_bin),
+            workspaces_dir=workspaces_dir2,
+        )
+        is True
+    )
+    assert "ci-edit-2" in read_state(state_path)["containers"]
+
+
+def test_executor_network_ipv6_requires_gateway_isolated_or_fails(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(
+        tmp_path,
+        repo,
+        base_sha,
+        script="printf 'x\\n' >> /workspace/README.md\n",
+    )
+    docker_bin, state_path, record_path = write_fake_docker(tmp_path, network_enable_ipv6=True)
+    session = FakeProxySession(record_path)
+    executor = DockerAttemptExecutor(
+        session,
+        config=DockerIsolationConfig(
+            docker_bin=str(docker_bin),
+            register_timeout_s=0.05,
+            stats_timeout_s=0.05,
+            cleanup_timeout_s=1.0,
+            git_timeout_s=5.0,
+        ),
+    )
+    execution = executor.run_agent(request)
+    assert execution.exit_code == 0
+    argvs = docker_argvs(record_path)
+    creates = [argv for argv in argvs if argv[:2] == ["network", "create"]]
+    assert any("com.docker.network.bridge.gateway_mode_ipv6=isolated" in argv for argv in creates)
+    executor.collect_patch(request)
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+
+    # If the IPv6 gateway option is unsupported, fail closed before a container exists.
+    repo2 = tmp_path / "repo2"
+    base_sha2 = init_repo(repo2)
+    request2, paths2 = make_execution_request(
+        tmp_path / "case2",
+        repo2,
+        base_sha2,
+        script="true\n",
+    )
+    docker_bin2, state_path2, record_path2 = write_fake_docker(
+        tmp_path / "docker2",
+        network_enable_ipv6=True,
+    )
+    state = read_state(state_path2)
+    state["gateway_v6_supported"] = False
+    write_state(state_path2, state)
+    session2 = FakeProxySession(record_path2)
+    executor2 = DockerAttemptExecutor(
+        session2,
+        config=DockerIsolationConfig(
+            docker_bin=str(docker_bin2),
+            register_timeout_s=0.05,
+            stats_timeout_s=0.05,
+            cleanup_timeout_s=1.0,
+            git_timeout_s=5.0,
+        ),
+    )
+    with pytest.raises(RunnerUnavailableError):
+        executor2.run_agent(request2)
+    argvs2 = docker_argvs(record_path2)
+    assert not any(argv[0] == "create" for argv in argvs2)
+    assert read_state(state_path2)["containers"] == {}
+    assert list(paths2.workspaces_dir.iterdir()) == [request2.workspace]
