@@ -932,6 +932,28 @@ def test_complete_attempt_validates_proxy_token_and_container_owned(
     assert row.container_owned == 1
 
 
+def test_complete_attempt_container_owned_false_overrides_recorded_true(
+    store: SqliteQueueStore,
+) -> None:
+    drain_id = new_drain(store)
+    job_id = create_job(store)
+    attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+    assert attempt is not None and attempt.job_id == job_id
+    updated = store.update_attempt_runtime(job_id, 1, container_owned=True)
+    assert updated.container_owned == 1
+    completed = store.complete_attempt(
+        job_id,
+        1,
+        target_status="review_ready",
+        result=result_doc(),
+        container_owned=False,
+        now=ts(2),
+    )
+    assert completed.status == "review_ready"
+    row = store.get_attempt(job_id, 1)
+    assert row.container_owned == 0
+
+
 AUDIT_COUNTER_COLUMNS = (
     "prompt_tokens",
     "completion_tokens",

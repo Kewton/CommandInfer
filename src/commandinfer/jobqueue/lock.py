@@ -540,14 +540,14 @@ def _invoke_reclaim_hook(
         parameter.kind == inspect.Parameter.VAR_POSITIONAL
         for parameter in signature.parameters.values()
     )
-    if has_varargs:
-        return hook(metadata)
     if len(positional) == 1:
         return hook(metadata)
     if len(positional) == 2:
         return hook(attempt, metadata)
     if len(positional) >= 3:
         return hook(job, attempt, metadata)
+    if has_varargs:
+        return hook(metadata)
     keyword_names = {
         name: value
         for name, value in (

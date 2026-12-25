@@ -10,11 +10,12 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from commandinfer.jobqueue import lock as lock_module
+from commandinfer.jobqueue import lock as lock_module, store as store_module
 from commandinfer.jobqueue.lock import (
     IDENTITY_FILENAME,
     QueueLock,
@@ -892,6 +893,38 @@ def _three_param_reclaim_hook(calls: list[tuple[Any, ...]]) -> Any:
     return hook
 
 
+def _one_param_varargs_reclaim_hook(calls: list[tuple[Any, ...]]) -> Any:
+    def hook(attempt_metadata: dict[str, Any], *extra: Any) -> bool:
+        calls.append((attempt_metadata, extra))
+        return True
+
+    return hook
+
+
+def _two_param_varargs_reclaim_hook(calls: list[tuple[Any, ...]]) -> Any:
+    def hook(attempt_arg: Any, attempt_metadata: dict[str, Any], *extra: Any) -> bool:
+        calls.append((attempt_arg, attempt_metadata, extra))
+        return True
+
+    return hook
+
+
+def _three_param_varargs_reclaim_hook(calls: list[tuple[Any, ...]]) -> Any:
+    def hook(job_arg: Any, attempt_arg: Any, attempt_metadata: dict[str, Any], *extra: Any) -> bool:
+        calls.append((job_arg, attempt_arg, attempt_metadata, extra))
+        return True
+
+    return hook
+
+
+def _varargs_only_reclaim_hook(calls: list[tuple[Any, ...]]) -> Any:
+    def hook(*args: Any) -> bool:
+        calls.append(args)
+        return True
+
+    return hook
+
+
 @pytest.mark.parametrize("hook_kind", ["one", "two", "three"])
 def test_reconcile_reclaim_hook_binds_by_positional_count(
     tmp_path: Path, config_dir: Path, hook_kind: str
@@ -949,6 +982,61 @@ def test_reconcile_reclaim_hook_binds_by_positional_count(
             assert calls[0][1].job_id == job_id
             assert calls[0][1].attempt_no == 1
             assert calls[0][2] == metadata
+
+
+@pytest.mark.parametrize(
+    "hook_kind",
+    [
+        "one",
+        "two",
+        "three",
+        "one_varargs",
+        "two_varargs",
+        "three_varargs",
+        "varargs_only",
+    ],
+)
+@pytest.mark.parametrize("invoker", ["lock", "store"])
+def test_reclaim_hook_binders_bind_positional_count_before_varargs(
+    hook_kind: str, invoker: str
+) -> None:
+    job = SimpleNamespace(id=7)
+    attempt = SimpleNamespace(job_id=7, attempt_no=1)
+    metadata = {"ownership": "owner-varargs"}
+    calls: list[tuple[Any, ...]] = []
+    factories = {
+        "one": _one_param_reclaim_hook,
+        "two": _two_param_reclaim_hook,
+        "three": _three_param_reclaim_hook,
+        "one_varargs": _one_param_varargs_reclaim_hook,
+        "two_varargs": _two_param_varargs_reclaim_hook,
+        "three_varargs": _three_param_varargs_reclaim_hook,
+        "varargs_only": _varargs_only_reclaim_hook,
+    }
+    hook = factories[hook_kind](calls)
+    if invoker == "lock":
+        result = lock_module._invoke_reclaim_hook(hook, job=job, attempt=attempt, metadata=metadata)
+    else:
+        result = store_module._call_reclaim_hook(hook, job, attempt, metadata)
+    assert result is True
+    assert len(calls) == 1
+    if hook_kind == "one":
+        expected: tuple[Any, ...] = (metadata,)
+    elif hook_kind == "two":
+        expected = (attempt, metadata)
+    elif hook_kind == "three":
+        expected = (job, attempt, metadata)
+    elif hook_kind == "one_varargs":
+        expected = (metadata, ())
+    elif hook_kind == "two_varargs":
+        expected = (attempt, metadata, ())
+    elif hook_kind == "three_varargs":
+        expected = (job, attempt, metadata, ())
+    elif invoker == "lock":
+        expected = (metadata,)
+    else:
+        expected = (job, attempt, metadata)
+    assert calls[0] == expected
 
 
 def test_reconcile_rejects_unknown_keyword_and_non_callable_reclaim_hook(

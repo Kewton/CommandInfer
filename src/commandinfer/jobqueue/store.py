@@ -397,16 +397,16 @@ def _call_reclaim_hook(
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
         )
     ]
-    if any(
-        parameter.kind == inspect.Parameter.VAR_POSITIONAL
-        for parameter in signature.parameters.values()
-    ):
-        return hook(job, attempt, metadata)
     if len(positional) == 1:
         return hook(metadata)
     if len(positional) == 2:
         return hook(attempt, metadata)
     if len(positional) >= 3:
+        return hook(job, attempt, metadata)
+    if any(
+        parameter.kind == inspect.Parameter.VAR_POSITIONAL
+        for parameter in signature.parameters.values()
+    ):
         return hook(job, attempt, metadata)
     return hook()
 
