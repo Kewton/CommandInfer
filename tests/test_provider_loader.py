@@ -12958,6 +12958,255 @@ def hourly_rate(cls, gpu_type, **options):
     assert started == expected_started
 
 
+def test_python_batch_summary_refreshes_increasing_estimate_with_budget(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level="""
+import threading as _threading
+
+_summary_cost_lock = _threading.Lock()
+_summary_cost_calls = 0
+""",
+        class_members="""
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 1.0
+""",
+        default_instance_id="py-1",
+        cost_body="""
+global _summary_cost_calls
+with _summary_cost_lock:
+    _summary_cost_calls += 1
+    call_no = _summary_cost_calls
+return round(0.025 * call_no * call_no + 0.025 * call_no + 0.05, 6)
+""",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    tasks_path = _write_tasks_file(tmp_path / "tasks.jsonl")
+    capsys.readouterr()
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+            "--max-budget-usd",
+            "0.15",
+            "--drain-timeout",
+            "5",
+            "--progress-interval",
+            "3600",
+        )
+    )
+    capsys.readouterr()
+    assert rc == 1
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    assert summary["stop_reason"] == "budget_exceeded"
+    assert summary["estimated_cost_usd"] == 0.35
+    assert summary["completed_tasks"] == 1
+
+
+def test_python_batch_summary_refreshes_increasing_estimate_without_budget(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    term_log = tmp_path / "term.log"
+    cost_log = tmp_path / "cost.log"
+    cost_called = tmp_path / "cost_called"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+import threading as _threading
+
+_summary_cost_lock = _threading.Lock()
+_summary_cost_calls = 0
+_summary_cost_log = {str(cost_log)!r}
+_summary_cost_called = {str(cost_called)!r}
+""",
+        class_members="""
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 1.0
+""",
+        default_instance_id="py-1",
+        cost_body="""
+global _summary_cost_calls
+with _summary_cost_lock:
+    _summary_cost_calls += 1
+    call_no = _summary_cost_calls
+value = round(0.025 * call_no * call_no + 0.025 * call_no + 0.05, 6)
+with open(_summary_cost_log, "a", encoding="utf-8") as handle:
+    print(value, file=handle)
+if call_no == 1:
+    with open(_summary_cost_called, "w", encoding="utf-8") as handle:
+        print("called", file=handle)
+return value
+""",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    task_script = (
+        "import pathlib, time\n"
+        f"called = pathlib.Path({str(cost_called)!r})\n"
+        "deadline = time.monotonic() + 5\n"
+        "while not called.exists():\n"
+        "    if time.monotonic() > deadline:\n"
+        "        raise SystemExit(2)\n"
+        "    time.sleep(0.001)\n"
+    )
+    tasks_path = tmp_path / "tasks.jsonl"
+    tasks_path.write_text(
+        json.dumps({"id": "t1", "cmd": [sys.executable, "-c", task_script]}) + "\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+            "--drain-timeout",
+            "5",
+            "--progress-interval",
+            "0.01",
+        )
+    )
+    capsys.readouterr()
+    assert rc == 0
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    assert summary["stop_reason"] == "completed"
+    values = [float(line) for line in cost_log.read_text(encoding="utf-8").splitlines()]
+    assert len(values) >= 2
+    assert values == sorted(values)
+    assert values[-1] > values[0]
+    assert summary["estimated_cost_usd"] == values[-1]
+
+
+def test_python_batch_summary_refreshes_finite_estimate_after_nan(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level="""
+import threading as _threading
+
+_summary_cost_lock = _threading.Lock()
+_summary_cost_calls = 0
+""",
+        class_members="""
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 1.0
+""",
+        default_instance_id="py-1",
+        cost_body="""
+global _summary_cost_calls
+with _summary_cost_lock:
+    _summary_cost_calls += 1
+    call_no = _summary_cost_calls
+if call_no == 1:
+    return 0.10
+if call_no == 2:
+    return float("nan")
+return 0.25
+""",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    tasks_path = _write_tasks_file(tmp_path / "tasks.jsonl")
+    capsys.readouterr()
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+            "--max-budget-usd",
+            "0.50",
+            "--drain-timeout",
+            "5",
+            "--progress-interval",
+            "3600",
+        )
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    assert summary["stop_reason"] == "completed"
+    assert summary["estimated_cost_usd"] == 0.25
+
+
 def test_python_up_second_interrupt_during_cleanup_propagates_keyboard_interrupt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

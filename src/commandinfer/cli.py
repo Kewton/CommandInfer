@@ -4658,15 +4658,16 @@ def cmd_batch(
                 return provider.get_cost_estimate(instance.instance_id)
 
             def _summary_cost() -> float | None:
+                try:
+                    raw = _cost_fn()
+                    value = float(raw) if raw is not None else None
+                except Exception:
+                    value = None
+                if value is not None and math.isfinite(value):
+                    return value
                 with capability_lock:
                     if last_finite_python_estimate:
                         return last_finite_python_estimate[0]
-                try:
-                    estimate = _cost_fn()
-                except Exception:
-                    return None
-                if type(estimate) is float and math.isfinite(estimate):
-                    return estimate
                 return None
 
             exit_code, _summary = batch.run_batch_pool(
