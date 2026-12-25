@@ -27,6 +27,7 @@ from commandinfer.runners.base import (
 )
 from commandinfer.runners.docker_base import (
     DEFAULT_PROBE_IMAGE,
+    PREFLIGHT_LISTENER_PORT,
     DockerAttemptExecutor,
     DockerIsolationConfig,
     DrainProxySession,
@@ -47,6 +48,7 @@ PASS_PROBE = {
     "external_dns_resolved": False,
     "external_ip_reachable": False,
     "proxy_reachable": True,
+    "other_attempt_reachable": False,
 }
 
 FAKE_DOCKER_SCRIPT = r"""#!/usr/bin/env python3
@@ -200,7 +202,7 @@ def main():
         emit(0, stdout="{}\n")
 
     if argv[0] == "pull":
-        emit(1, stderr="docker pull is forbidden in tests\n")
+        emit(1, stderr="pull is forbidden in tests\n")
 
     if argv[0] == "image" and len(argv) >= 2 and argv[1] == "inspect":
         ref = argv[-1]
@@ -262,13 +264,16 @@ def main():
                 emit(1, stderr="Error response from daemon: network create failed\n")
             if name in state.setdefault("networks", {}):
                 emit(1, stderr="network with name " + name + " already exists\n")
+            ipam_config = state.get("network_ipam_config")
+            if not isinstance(ipam_config, list):
+                ipam_config = [{"Gateway": "172.20.0.1"}]
             network = {
                 "Name": name,
                 "Internal": internal,
                 "EnableIPv6": bool(state.get("network_enable_ipv6", False)),
                 "Options": opts,
                 "Labels": labels,
-                "IPAM": {"Config": [{"Gateway": "172.20.0.1"}]},
+                "IPAM": {"Config": [dict(item) for item in ipam_config if isinstance(item, dict)]},
             }
             state.setdefault("networks", {})[name] = network
             save_state(state)
@@ -369,6 +374,15 @@ def main():
         }
         state.setdefault("containers", {})[name] = container
         save_state(state)
+        record(
+            {
+                "kind": "fake_container",
+                "name": name,
+                "role": role,
+                "network": info["network"],
+                "ip": ip,
+            }
+        )
         emit(0, stdout="ctr-" + name + "\n")
 
     if argv[0] == "start":
@@ -403,7 +417,20 @@ def main():
         if "NetworkSettings.Networks" in fmt:
             nets = {}
             if container.get("ip"):
-                nets[container.get("network")] = {"IPAddress": container["ip"]}
+                gateway = None
+                network_obj = state.get("networks", {}).get(container.get("network"), {})
+                configs = network_obj.get("IPAM", {}).get("Config", [])
+                for item in configs:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_gateway = item.get("Gateway")
+                    if isinstance(raw_gateway, str) and ":" not in raw_gateway:
+                        gateway = raw_gateway
+                        break
+                nets[container.get("network")] = {
+                    "IPAddress": container["ip"],
+                    "Gateway": gateway,
+                }
             emit(0, stdout=json.dumps(nets) + "\n")
         if "State.OOMKilled" in fmt:
             oom = bool(state.get("oom", {}).get(name, False))
@@ -467,6 +494,8 @@ def main():
         if container.get("role") == "preflight":
             probe = state.get("probe", {})
             emit(int(probe.get("rc", 0)), stdout=probe.get("stdout", ""), stderr=probe.get("stderr", ""))
+        if container.get("role") == "preflight-listener":
+            emit(0, stdout="ready\n")
         mounts = {m["container"]: m["host"] for m in container.get("mounts", [])}
         child_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/tmp")}
         for spec in env_specs:
@@ -1290,6 +1319,213 @@ def test_preflight_gateway_unsupported_probe_success_allows_fallback(
     assert read_state(state_path)["networks"] == {}
 
 
+def test_preflight_fallback_probes_other_attempt_network_ip_and_cleans_both(
+    tmp_path: Path,
+) -> None:
+    docker_bin, state_path, record_path = write_fake_docker(
+        tmp_path,
+        gateway_supported=False,
+        probe={"rc": 0, "stdout": json.dumps(PASS_PROBE) + "\n", "stderr": ""},
+    )
+    state = read_state(state_path)
+    state["network_ipam_config"] = [{"Gateway": "fd00::1"}, {"Gateway": "172.20.0.1"}]
+    write_state(state_path, state)
+    result = preflight_strict_isolation(
+        config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+        proxy_container="ci-proxy-test",
+    )
+    assert result.ok is True
+    assert result.method == "fallback_probe"
+    records = read_records(record_path)
+    containers = [entry for entry in records if entry.get("kind") == "fake_container"]
+    probe_container = next(entry for entry in containers if entry.get("role") == "preflight")
+    listener_container = next(
+        entry for entry in containers if entry.get("role") == "preflight-listener"
+    )
+    assert probe_container["network"] != listener_container["network"]
+    assert listener_container["ip"]
+    probe_execs = [
+        entry["argv"]
+        for entry in records
+        if entry.get("kind") == "docker"
+        and entry["argv"][:2] == ["exec", "-i"]
+        and probe_container["name"] in entry["argv"]
+        and "python3" in entry["argv"]
+    ]
+    assert len(probe_execs) == 1
+    probe_args = json.loads(probe_execs[0][-1])
+    assert probe_args["gateway_ip"] == "172.20.0.1"
+    assert (
+        probe_args["other_attempt_target"]
+        == f"{listener_container['ip']}:{PREFLIGHT_LISTENER_PORT}"
+    )
+    assert {probe_container["network"], listener_container["network"]} and (
+        probe_container["network"] != listener_container["network"]
+    )
+    argvs = [entry["argv"] for entry in records if entry.get("kind") == "docker"]
+    assert len([argv for argv in argvs if argv[:2] == ["network", "create"]]) == 3
+    assert len([argv for argv in argvs if argv[:2] == ["network", "rm"]]) == 2
+    assert len([argv for argv in argvs if argv[:1] == ["rm"]]) >= 2
+    final_state = read_state(state_path)
+    assert final_state["networks"] == {}
+    assert final_state["containers"] == {}
+
+
+@pytest.mark.parametrize(
+    "probe_payload",
+    [
+        dict(PASS_PROBE, other_attempt_reachable=True),
+        {key: value for key, value in PASS_PROBE.items() if key != "other_attempt_reachable"},
+    ],
+    ids=["reachable", "missing"],
+)
+def test_preflight_fallback_rejects_reachable_or_missing_other_attempt_network(
+    tmp_path: Path, probe_payload: dict[str, Any]
+) -> None:
+    docker_bin, state_path, record_path = write_fake_docker(
+        tmp_path,
+        gateway_supported=False,
+        probe={"rc": 0, "stdout": json.dumps(probe_payload) + "\n", "stderr": ""},
+    )
+    with pytest.raises(RunnerUnavailableError) as excinfo:
+        preflight_strict_isolation(
+            config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+            proxy_container="ci-proxy-test",
+        )
+    assert excinfo.value.exit_code == 2
+    assert "other_attempt_reachable" in str(excinfo.value)
+    records = read_records(record_path)
+    containers = [entry for entry in records if entry.get("kind") == "fake_container"]
+    assert any(entry.get("role") == "preflight-listener" for entry in containers)
+    assert len({entry["network"] for entry in containers}) == 2
+    argvs = [entry["argv"] for entry in records if entry.get("kind") == "docker"]
+    assert len([argv for argv in argvs if argv[:2] == ["network", "create"]]) == 3
+    final_state = read_state(state_path)
+    assert final_state["networks"] == {}
+    assert final_state["containers"] == {}
+
+
+def test_extra_secret_envs_without_secret_suffix_are_stripped_from_all_docker_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMLX_KEY", "omlx-secret-value")
+    monkeypatch.setenv("CUSTOM_ENDPOINT_AUTH", "custom-auth-value")
+    extra = ("OMLX_KEY", "CUSTOM_ENDPOINT_AUTH")
+    docker_bin, state_path, record_path = write_fake_docker(tmp_path)
+    pinned = inspect_and_pin_image(
+        "test-image:tag", docker_bin=str(docker_bin), extra_secret_envs=extra
+    )
+    assert pinned.image_id == DIGEST_A
+    preflight = preflight_strict_isolation(
+        config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+        extra_secret_envs=extra,
+    )
+    assert preflight.ok is True
+
+    handle = SimpleNamespace(
+        network_name="ci-net-session",
+        container_name="ci-proxy-session",
+        proxy_alias="ci-vllm-proxy",
+        proxy_url="http://ci-vllm-proxy:8080/v1",
+        stats_mounted=True,
+        shutdown_grace_seconds=10.0,
+        docker_bin=str(docker_bin),
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_start(**kwargs: Any) -> Any:
+        captured["start"] = dict(kwargs)
+        return handle
+
+    def fake_teardown(handle_arg: Any, **kwargs: Any) -> dict[str, Any]:
+        captured["teardown"] = (handle_arg, kwargs)
+        return {"container_removed": True, "network_removed": True}
+
+    monkeypatch.setattr(vllm_proxy, "start_isolated_proxy", fake_start)
+    monkeypatch.setattr(vllm_proxy, "teardown_isolated_proxy", fake_teardown)
+    session = DrainProxySession(
+        upstream_url="http://127.0.0.1:8000/v1",
+        config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+    )
+    session.add_extra_secret_envs(extra)
+    session.start()
+    try:
+        host_env = captured["start"]["host_env"]
+        for name in extra:
+            assert name not in host_env
+        for value in ("omlx-secret-value", "custom-auth-value"):
+            assert value not in host_env.values()
+        session.connect_attempt_network("ci-net-session")
+        assert session.disconnect_attempt_network("ci-net-session") is True
+        assert session.remove_attempt_network("ci-net-session") is True
+    finally:
+        session.stop()
+
+    state = read_state(state_path)
+    ownership = "owner-extra"
+    state["networks"]["ci-net-extra"] = {
+        "Name": "ci-net-extra",
+        "Internal": True,
+        "EnableIPv6": False,
+        "Options": {},
+        "Labels": {"managed_by": "commandinfer", "commandinfer.ownership": ownership},
+        "IPAM": {"Config": [{"Gateway": "172.20.0.1"}]},
+    }
+    state["containers"]["ci-edit-extra"] = {
+        "name": "ci-edit-extra",
+        "image": DIGEST_A,
+        "network": "ci-net-extra",
+        "labels": {"managed_by": "commandinfer", "commandinfer.ownership": ownership},
+        "mounts": [],
+        "env": {},
+        "entrypoint": "/bin/sh",
+        "role": "edit",
+        "ip": "172.20.0.11",
+        "running": True,
+    }
+    write_state(state_path, state)
+    assert (
+        reclaim_owned_docker_resources(
+            {
+                "ownership": ownership,
+                "edit_container": "ci-edit-extra",
+                "network_name": "ci-net-extra",
+            },
+            docker_bin=str(docker_bin),
+            extra_secret_envs=extra,
+        )
+        is True
+    )
+    records = docker_records(record_path)
+    assert any(entry["argv"][:2] == ["image", "inspect"] for entry in records)
+    assert any(entry["argv"][:1] == ["info"] for entry in records)
+    assert any(entry["argv"][:2] == ["network", "connect"] for entry in records)
+    assert any(entry["argv"][:1] == ["rm"] for entry in records)
+    markers = (
+        "OMLX_KEY",
+        "CUSTOM_ENDPOINT_AUTH",
+        "omlx-secret-value",
+        "custom-auth-value",
+    )
+    fallback_bin, _, fallback_record_path = write_fake_docker(
+        tmp_path / "fallback",
+        gateway_supported=False,
+        probe={"rc": 0, "stdout": json.dumps(PASS_PROBE) + "\n", "stderr": ""},
+    )
+    fallback_result = preflight_strict_isolation(
+        config=DockerIsolationConfig(docker_bin=str(fallback_bin)),
+        proxy_container="ci-proxy-test",
+        extra_secret_envs=extra,
+    )
+    assert fallback_result.method == "fallback_probe"
+    for entry in records + docker_records(fallback_record_path):
+        argv_text = " ".join(entry["argv"])
+        env_text = "\n".join(f"{key}={value}" for key, value in entry["env"].items())
+        for marker in markers:
+            assert marker not in argv_text
+            assert marker not in env_text
+
+
 def test_drain_proxy_session_uses_proxy_functions_and_handles_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1427,6 +1663,8 @@ def test_executor_end_to_end_call_order_patch_extraction_and_secret_hygiene(
     monkeypatch.setenv("RUNPOD_API_KEY", "secret-runpod-value")
     monkeypatch.setenv("HF_TOKEN", "secret-hf-value")
     monkeypatch.setenv("MY_PROVIDER_SECRET", "provider-secret-value")
+    monkeypatch.setenv("OMLX_KEY", "omlx-secret-value")
+    monkeypatch.setenv("CUSTOM_ENDPOINT_AUTH", "custom-auth-value")
 
     agent_script = (
         "set -e\n"
@@ -1476,6 +1714,7 @@ def test_executor_end_to_end_call_order_patch_extraction_and_secret_hygiene(
         extra_secret_envs=("MY_PROVIDER_SECRET",),
         on_runtime_update=lambda request, update: runtime_updates.append(dict(update)),
     )
+    executor.add_extra_secret_envs(("OMLX_KEY", "CUSTOM_ENDPOINT_AUTH"))
     job = make_job(
         repo,
         base_sha,
@@ -1485,6 +1724,8 @@ def test_executor_end_to_end_call_order_patch_extraction_and_secret_hygiene(
             "COMMANDAGENT_EVAL_EVENTS": "/out/events.jsonl",
             "ALLOWED_FLAG": "yes",
             "MY_PROVIDER_SECRET": "provider-secret-value",
+            "OMLX_KEY": "omlx-secret-value",
+            "CUSTOM_ENDPOINT_AUTH": "custom-auth-value",
         },
     )
     paths = resolve_queue_paths(tmp_path / "queue.db")
@@ -1589,11 +1830,15 @@ def test_executor_end_to_end_call_order_patch_extraction_and_secret_hygiene(
         "RUNPOD_API_KEY",
         "HF_TOKEN",
         "MY_PROVIDER_SECRET",
+        "OMLX_KEY",
+        "CUSTOM_ENDPOINT_AUTH",
     }
     secret_values = {
         "secret-runpod-value",
         "secret-hf-value",
         "provider-secret-value",
+        "omlx-secret-value",
+        "custom-auth-value",
     }
     for entry in docker_entries:
         argv_text = " ".join(entry["argv"])

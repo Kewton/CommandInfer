@@ -160,6 +160,11 @@ def dns_resolves(host):
 host_port = int(args["host_port"])
 proxy_host = str(args["proxy_host"])
 proxy_port = int(args["proxy_port"])
+other_target = args.get("other_attempt_target")
+other_reachable = True
+if isinstance(other_target, str) and ":" in other_target:
+    other_host, _, other_port = other_target.rpartition(":")
+    other_reachable = tcp_reachable(other_host, other_port)
 result = {
     "host_gateway_reachable": tcp_reachable(args.get("gateway_ip"), host_port),
     "host_docker_internal_reachable": dns_resolves("host.docker.internal")
@@ -169,11 +174,8 @@ result = {
         str(args.get("external_host", "1.1.1.1")), int(args.get("external_port", 443))
     ),
     "proxy_reachable": tcp_reachable(proxy_host, proxy_port),
+    "other_attempt_reachable": other_reachable,
 }
-other_target = args.get("other_attempt_target")
-if isinstance(other_target, str) and ":" in other_target:
-    other_host, _, other_port = other_target.rpartition(":")
-    result["other_attempt_reachable"] = tcp_reachable(other_host, other_port)
 print(json.dumps(result))
 """.strip()
 
@@ -183,6 +185,30 @@ _REQUIRED_PROBE_KEYS = (
     "external_dns_resolved",
     "external_ip_reachable",
     "proxy_reachable",
+    "other_attempt_reachable",
+)
+
+PREFLIGHT_LISTENER_PORT = 18080
+_PREFLIGHT_LISTENER_SCRIPT = (
+    "import socket\n"
+    "s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)\n"
+    "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+    's.bind(("0.0.0.0",' + str(PREFLIGHT_LISTENER_PORT) + "))\n"
+    "s.listen(16)\n"
+    "while True:\n"
+    "    c,_=s.accept()\n"
+    "    try:\n"
+    '        c.sendall(b"listener")\n'
+    "    except OSError:\n"
+    "        pass\n"
+    "    finally:\n"
+    "        c.close()\n"
+)
+_PREFLIGHT_LISTENER_SHELL_COMMAND = f"python3 -u -c '{_PREFLIGHT_LISTENER_SCRIPT}'"
+_PREFLIGHT_READY_SCRIPT = (
+    'import socket; socket.create_connection(("127.0.0.1", '
+    + str(PREFLIGHT_LISTENER_PORT)
+    + "), 1).close()"
 )
 
 
@@ -623,6 +649,7 @@ def inspect_and_pin_image(
     docker_bin: str = "docker",
     expected_digest: str | None = None,
     timeout: float = 30.0,
+    extra_secret_envs: Iterable[str] = (),
 ) -> PinnedImage:
     """Inspect a local image and pin its immutable ``.Id``.
 
@@ -637,6 +664,7 @@ def inspect_and_pin_image(
         raise RunnerUnavailableError(f"image reference {ref!r} must not start with '-'")
     if not isinstance(docker_bin, str) or not docker_bin.strip():
         raise RunnerUnavailableError("docker_bin must be a non-empty string")
+    extra_secrets = _sanitize_extra_secret_names(extra_secret_envs)
     result = _run_docker_text(
         [
             docker_bin,
@@ -646,7 +674,7 @@ def inspect_and_pin_image(
             "{{json .}}",
             ref,
         ],
-        env=_safe_child_env(()),
+        env=_safe_child_env(extra_secrets),
         timeout=timeout,
     )
     if not result.ok:
@@ -923,11 +951,23 @@ class DrainProxySession:
     user_agent: str | None = None
     proxy_pids_limit: int = vllm_proxy.DEFAULT_PIDS_LIMIT
     revoke_grace_seconds: float | None = None
+    extra_secret_envs: Iterable[str] = ()
     _handle: Any = field(default=None, init=False, repr=False)
     _auto_base: Path | None = field(default=None, init=False, repr=False)
     _control_dir: Path | None = field(default=None, init=False, repr=False)
     _stats_dir: Path | None = field(default=None, init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.extra_secret_envs = _sanitize_extra_secret_names(self.extra_secret_envs)
+
+    def add_extra_secret_envs(self, names: Iterable[str]) -> None:
+        """Add provider secret variable names to strip from future child processes."""
+        combined = list(self.extra_secret_envs)
+        for name in _sanitize_extra_secret_names(names):
+            if name not in combined:
+                combined.append(name)
+        self.extra_secret_envs = tuple(combined)
 
     @property
     def handle(self) -> Any:
@@ -990,10 +1030,11 @@ class DrainProxySession:
         self._control_dir = ctrl
         self._stats_dir = stats
         self._auto_base = base
+        extra_secrets = _sanitize_extra_secret_names(self.extra_secret_envs)
         host_env = (
-            _safe_child_env((), base_env=self.host_env)
+            _safe_child_env(extra_secrets, base_env=self.host_env)
             if self.host_env is not None
-            else _safe_child_env(())
+            else _safe_child_env(extra_secrets)
         )
         try:
             handle = vllm_proxy.start_isolated_proxy(
@@ -1148,7 +1189,7 @@ class DrainProxySession:
                 network_name,
                 self.proxy_container_name,
             ],
-            env=_safe_child_env(()),
+            env=_safe_child_env(self.extra_secret_envs),
             timeout=effective_timeout,
         )
         if not result.ok:
@@ -1172,7 +1213,7 @@ class DrainProxySession:
         cmd.extend([network_name, self.proxy_container_name])
         result = _run_docker_text(
             cmd,
-            env=_safe_child_env(()),
+            env=_safe_child_env(self.extra_secret_envs),
             timeout=effective_timeout,
         )
         return result.ok or result.missing("is not connected", "no such network")
@@ -1186,7 +1227,7 @@ class DrainProxySession:
         effective_timeout = self.config.cleanup_timeout_s if timeout is None else float(timeout)
         result = _run_docker_text(
             [self.config.docker_bin, "network", "rm", network_name],
-            env=_safe_child_env(()),
+            env=_safe_child_env(self.extra_secret_envs),
             timeout=effective_timeout,
         )
         return result.ok or result.missing("no such network")
@@ -1403,6 +1444,7 @@ def _container_create_command(
     ownership: str,
     job_id: int | None = None,
     attempt_no: int | None = None,
+    shell_command: str | None = None,
 ) -> list[str]:
     cmd = [
         config.docker_bin,
@@ -1445,11 +1487,12 @@ def _container_create_command(
         cmd.extend(["--label", f"commandinfer.attempt={attempt_no}"])
     for mount in mounts:
         cmd.extend(["-v", mount.argv_value()])
+    idle_command = "trap 'exit 0' TERM INT; while :; do sleep 1; done"
     cmd.extend(
         [
             image_id,
             "-c",
-            "trap 'exit 0' TERM INT; while :; do sleep 1; done",
+            idle_command if shell_command is None else shell_command,
         ]
     )
     return cmd
@@ -1512,19 +1555,168 @@ def _probe_result_ok(data: Mapping[str, Any]) -> tuple[bool, str | None]:
     for key in _REQUIRED_PROBE_KEYS:
         if not isinstance(data.get(key), bool):
             return False, f"probe result is missing boolean {key}"
-    if data.get("other_attempt_reachable") not in (None, False):
-        return False, "another attempt network is reachable"
     for key in (
         "host_gateway_reachable",
         "host_docker_internal_reachable",
         "external_dns_resolved",
         "external_ip_reachable",
+        "other_attempt_reachable",
     ):
         if data.get(key) is True:
             return False, f"{key} is reachable"
     if data.get("proxy_reachable") is not True:
         return False, "authenticated proxy is not reachable"
     return True, None
+
+
+def _ipv4_gateway_from_network(data: Mapping[str, Any]) -> str | None:
+    ipam = data.get("IPAM")
+    if not isinstance(ipam, Mapping):
+        return None
+    configs = ipam.get("Config")
+    if not isinstance(configs, list):
+        return None
+    for item in configs:
+        if not isinstance(item, Mapping):
+            continue
+        raw_gateway = item.get("Gateway")
+        if not isinstance(raw_gateway, str) or not raw_gateway.strip():
+            continue
+        candidate = raw_gateway.strip()
+        try:
+            if ipaddress.ip_address(candidate).version == 4:
+                return candidate
+        except ValueError:
+            continue
+    return None
+
+
+def _container_network_gateway(
+    docker_bin: str,
+    container_name: str,
+    network_name: str,
+    *,
+    env: Mapping[str, str],
+    timeout: float,
+) -> str | None:
+    result = _run_docker_text(
+        [
+            docker_bin,
+            "inspect",
+            "--format",
+            "{{json .NetworkSettings.Networks}}",
+            container_name,
+        ],
+        env=env,
+        timeout=timeout,
+    )
+    if not result.ok:
+        return None
+    try:
+        networks = json.loads(result.stdout)
+    except ValueError:
+        return None
+    if not isinstance(networks, Mapping):
+        return None
+    network = networks.get(network_name)
+    if not isinstance(network, Mapping):
+        return None
+    raw_gateway = network.get("Gateway")
+    if not isinstance(raw_gateway, str) or not raw_gateway.strip():
+        return None
+    candidate = raw_gateway.strip()
+    try:
+        if ipaddress.ip_address(candidate).version != 4:
+            return None
+    except ValueError:
+        return None
+    return candidate
+
+
+def _create_fallback_internal_network(
+    *,
+    docker_bin: str,
+    config: DockerIsolationConfig,
+    name: str,
+    ownership: str,
+    role: str,
+    env: Mapping[str, str],
+    timeout: float,
+) -> dict[str, Any]:
+    created = False
+    try:
+        create = _run_docker_text(
+            _network_create_command(
+                docker_bin,
+                name,
+                ownership,
+                role=role,
+                gateway_isolated=False,
+                ipv6_isolated=False,
+            ),
+            env=env,
+            timeout=timeout,
+        )
+        if not create.ok:
+            raise RunnerUnavailableError(
+                f"failed to create internal network ({role}): {create.detail()}"
+            )
+        created = True
+        inspect_result, data = _inspect_network(docker_bin, name, env=env, timeout=timeout)
+        if not inspect_result.ok or data is None:
+            raise RunnerUnavailableError(
+                f"failed to inspect internal network ({role}): {inspect_result.detail()}"
+            )
+        if data.get("Internal") is not True:
+            raise RunnerUnavailableError(f"internal network ({role}) is not --internal")
+        if data.get("EnableIPv6") is True:
+            options = data.get("Options")
+            if not isinstance(options, Mapping) or (
+                options.get("com.docker.network.bridge.gateway_mode_ipv6") != "isolated"
+            ):
+                if not _remove_network_quietly(docker_bin, name, env=env, timeout=timeout):
+                    raise RunnerUnavailableError(
+                        f"failed to recreate network ({role}) for IPv6 gateway isolation"
+                    )
+                created = False
+                recreate = _run_docker_text(
+                    _network_create_command(
+                        docker_bin,
+                        name,
+                        ownership,
+                        role=role,
+                        gateway_isolated=False,
+                        ipv6_isolated=True,
+                    ),
+                    env=env,
+                    timeout=timeout,
+                )
+                if not recreate.ok:
+                    raise RunnerUnavailableError(
+                        f"IPv6 is enabled and gateway_mode_ipv6=isolated was rejected ({role}): "
+                        f"{recreate.detail()}"
+                    )
+                created = True
+                inspect_result, data = _inspect_network(docker_bin, name, env=env, timeout=timeout)
+                if not inspect_result.ok or data is None:
+                    raise RunnerUnavailableError(
+                        f"failed to inspect IPv6-isolated network ({role}): "
+                        f"{inspect_result.detail()}"
+                    )
+                if data.get("Internal") is not True:
+                    raise RunnerUnavailableError(f"internal network ({role}) is not --internal")
+                options = data.get("Options")
+                if not isinstance(options, Mapping) or (
+                    options.get("com.docker.network.bridge.gateway_mode_ipv6") != "isolated"
+                ):
+                    raise RunnerUnavailableError(
+                        f"internal network ({role}) did not confirm gateway_mode_ipv6=isolated"
+                    )
+        return data
+    except BaseException:
+        if created:
+            _remove_network_quietly(docker_bin, name, env=env, timeout=config.cleanup_timeout_s)
+        raise
 
 
 def _start_host_probe_listener() -> tuple[ThreadingHTTPServer, int]:
@@ -1553,6 +1745,7 @@ def preflight_strict_isolation(
     proxy_port: int = vllm_proxy.DEFAULT_PROXY_PORT,
     probe_image: str | None = None,
     timeout: float = 30.0,
+    extra_secret_envs: Iterable[str] = (),
 ) -> IsolationPreflight:
     """Fail-closed preflight for strict Docker isolation.
 
@@ -1574,7 +1767,8 @@ def preflight_strict_isolation(
     ):
         raise RunnerUnavailableError("proxy_port must be a valid TCP port")
     docker_bin = effective.docker_bin
-    env = _safe_child_env(())
+    extra_secrets = _sanitize_extra_secret_names(extra_secret_envs)
+    env = _safe_child_env(extra_secrets)
     info = _run_docker_text(
         [docker_bin, "info", "--format", "{{json .}}"],
         env=env,
@@ -1672,11 +1866,16 @@ def preflight_strict_isolation(
         probe_ref,
         docker_bin=docker_bin,
         timeout=timeout,
+        extra_secret_envs=extra_secrets,
     )
 
     network_created = False
     proxy_connected = False
     probe_created = False
+    other_network_created = False
+    listener_created = False
+    other_network_name = f"ci-preflight-other-{suffix}"
+    listener_name = f"ci-preflight-listener-{suffix}"
     host_server: ThreadingHTTPServer | None = None
     try:
         create = _run_docker_text(
@@ -1792,16 +1991,89 @@ def preflight_strict_isolation(
             raise RunnerUnavailableError(
                 f"failed to start isolation probe container: {start_probe.detail()}"
             )
-        ipam = data.get("IPAM")
-        gateway_ip: str | None = None
-        if isinstance(ipam, Mapping):
-            configs = ipam.get("Config")
-            if isinstance(configs, list) and configs and isinstance(configs[0], Mapping):
-                raw_gateway = configs[0].get("Gateway")
-                if isinstance(raw_gateway, str) and raw_gateway.strip():
-                    gateway_ip = raw_gateway.strip()
+        _create_fallback_internal_network(
+            docker_bin=docker_bin,
+            config=effective,
+            name=other_network_name,
+            ownership=ownership,
+            role="preflight-other",
+            env=env,
+            timeout=timeout,
+        )
+        other_network_created = True
+        create_listener = _run_docker_text(
+            _container_create_command(
+                effective,
+                role="preflight-listener",
+                name=listener_name,
+                image_id=pinned.digest,
+                network=other_network_name,
+                mounts=(),
+                ownership=ownership,
+                shell_command=_PREFLIGHT_LISTENER_SHELL_COMMAND,
+            ),
+            env=env,
+            timeout=timeout,
+        )
+        if not create_listener.ok:
+            raise RunnerUnavailableError(
+                f"failed to create isolation listener container: {create_listener.detail()}"
+            )
+        listener_created = True
+        start_listener = _run_docker_text(
+            [docker_bin, "start", listener_name],
+            env=env,
+            timeout=timeout,
+        )
+        if not start_listener.ok:
+            raise RunnerUnavailableError(
+                f"failed to start isolation listener container: {start_listener.detail()}"
+            )
+        ready_deadline = time.monotonic() + 5.0
+        listener_ready = False
+        while time.monotonic() < ready_deadline:
+            ready = _run_docker_text(
+                [
+                    docker_bin,
+                    "exec",
+                    "-i",
+                    listener_name,
+                    "python3",
+                    "-c",
+                    _PREFLIGHT_READY_SCRIPT,
+                ],
+                env=env,
+                timeout=min(2.0, timeout),
+            )
+            if ready.ok:
+                listener_ready = True
+                break
+            time.sleep(0.05)
+        if not listener_ready:
+            raise RunnerUnavailableError("isolation listener container did not become ready")
+        listener_ip = _container_ip(
+            docker_bin,
+            listener_name,
+            other_network_name,
+            env=env,
+            timeout=timeout,
+        )
+        if listener_ip is None:
+            raise RunnerUnavailableError(
+                "isolation listener container did not receive an IP address"
+            )
+        other_attempt_target = f"{listener_ip}:{PREFLIGHT_LISTENER_PORT}"
+        gateway_ip = _ipv4_gateway_from_network(data)
         if gateway_ip is None:
-            raise RunnerUnavailableError("preflight network did not expose a gateway IP")
+            gateway_ip = _container_network_gateway(
+                docker_bin,
+                probe_name,
+                probe_network,
+                env=env,
+                timeout=timeout,
+            )
+        if gateway_ip is None:
+            raise RunnerUnavailableError("preflight network did not expose an IPv4 gateway IP")
         try:
             host_server, host_port = _start_host_probe_listener()
         except OSError as exc:
@@ -1814,6 +2086,7 @@ def preflight_strict_isolation(
                 "host_port": host_port,
                 "proxy_host": proxy_alias,
                 "proxy_port": proxy_port,
+                "other_attempt_target": other_attempt_target,
             }
         )
         probe_run = _run_streaming(
@@ -1866,6 +2139,12 @@ def preflight_strict_isolation(
                 env=env,
                 timeout=effective.cleanup_timeout_s,
             )
+        if listener_created:
+            _run_docker_text(
+                [docker_bin, "rm", "-f", listener_name],
+                env=env,
+                timeout=effective.cleanup_timeout_s,
+            )
         if proxy_connected:
             disconnect_cmd = [docker_bin, "network", "disconnect", "-f"]
             disconnect_cmd.extend([probe_network, proxy_container.strip()])  # type: ignore[union-attr]
@@ -1874,6 +2153,13 @@ def preflight_strict_isolation(
             _remove_network_quietly(
                 docker_bin,
                 probe_network,
+                env=env,
+                timeout=effective.cleanup_timeout_s,
+            )
+        if other_network_created:
+            _remove_network_quietly(
+                docker_bin,
+                other_network_name,
                 env=env,
                 timeout=effective.cleanup_timeout_s,
             )
@@ -1913,14 +2199,14 @@ class _AgentExecResult:
     last_error: str | None
 
 
-def _process_start_time(pid: int) -> str | None:
+def _process_start_time(pid: int, extra_secret_envs: Iterable[str] = ()) -> str | None:
     try:
         result = subprocess.run(
             ["ps", "-o", "lstart=", "-p", str(pid)],
             capture_output=True,
             text=True,
             check=False,
-            env=_safe_child_env(()),
+            env=_safe_child_env(extra_secret_envs),
             shell=False,
             timeout=5.0,
         )
@@ -2013,10 +2299,24 @@ class DockerAttemptExecutor:
         self._lock = threading.Lock()
         self._states: dict[tuple[int, int], _EditState] = {}
         self._attempt_info: dict[tuple[int, int], _AttemptInfo] = {}
+        updater = getattr(self._proxy, "add_extra_secret_envs", None)
+        if callable(updater):
+            updater(self._extra_secret_envs)
 
     @property
     def proxy_session(self) -> Any:
         return self._proxy
+
+    def add_extra_secret_envs(self, names: Iterable[str]) -> None:
+        """Add provider secret variable names to strip from future child processes."""
+        combined = list(self._extra_secret_envs)
+        for name in _sanitize_extra_secret_names(names):
+            if name not in combined:
+                combined.append(name)
+        self._extra_secret_envs = tuple(combined)
+        updater = getattr(self._proxy, "add_extra_secret_envs", None)
+        if callable(updater):
+            updater(self._extra_secret_envs)
 
     def _control_env(self) -> dict[str, str]:
         return _safe_child_env(self._extra_secret_envs)
@@ -2335,6 +2635,7 @@ class DockerAttemptExecutor:
             platform=getattr(job, "docker_platform", None),
             docker_bin=self.config.docker_bin,
             expected_digest=getattr(job, "image_digest", None),
+            extra_secret_envs=self._extra_secret_envs,
         )
         assets = resolve_agent_assets(job, request.invocation, image)
         proxy_url = str(self._proxy.proxy_url)
@@ -2354,7 +2655,7 @@ class DockerAttemptExecutor:
         metadata: dict[str, Any] = {
             "host": socket.gethostname(),
             "pid": os.getpid(),
-            "start_time": _process_start_time(os.getpid()),
+            "start_time": _process_start_time(os.getpid(), self._extra_secret_envs),
             "ownership": ownership,
             "drain_id": getattr(attempt, "drain_id", None),
             "edit_container": edit_container,
@@ -2786,6 +3087,7 @@ class DockerAttemptExecutor:
                 platform=getattr(job, "docker_platform", None),
                 docker_bin=self.config.docker_bin,
                 expected_digest=expected_digest,
+                extra_secret_envs=self._extra_secret_envs,
             )
             repo_path_raw = getattr(job, "repo_path", None)
             base_sha = getattr(request, "base_sha", None)
@@ -2919,6 +3221,7 @@ def reclaim_owned_docker_resources(
     docker_bin: str = "docker",
     workspaces_dir: str | Path | None = None,
     cleanup_timeout_s: float = 15.0,
+    extra_secret_envs: Iterable[str] = (),
 ) -> bool:
     """Reclaim leftover containers, network and temp dirs owned by one attempt.
 
@@ -2936,7 +3239,7 @@ def reclaim_owned_docker_resources(
         return False
     if not isinstance(docker_bin, str) or not docker_bin.strip():
         return False
-    env = _safe_child_env(())
+    env = _safe_child_env(extra_secret_envs)
     timeout = max(0.001, float(cleanup_timeout_s))
     failed = False
     containers: list[str] = []
@@ -3047,6 +3350,7 @@ __all__ = [
     "DEFAULT_PROBE_IMAGE",
     "EXCLUDED_DIR_NAMES",
     "OUT_CONTAINER_DIR",
+    "PREFLIGHT_LISTENER_PORT",
     "TOKEN_ENV_NAMES",
     "AgentAssets",
     "ContainerMount",
