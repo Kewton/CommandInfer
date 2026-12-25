@@ -814,3 +814,134 @@ def test_reconcile_failed_job_clears_stale_patch_artifacts(
         assert first_row.patch_sha256 == old_sha
         assert first_row.patch_path == "drains/old.diff"
         assert first_row.result_path == "drains/old.json"
+
+
+def test_reconcile_stopped_orphan_triggers_reclaim_hook(tmp_path: Path, config_dir: Path) -> None:
+    db_path = tmp_path / "queue.db"
+    metadata = {
+        "host": socket.gethostname(),
+        "pid": 1234,
+        "start_time": "Mon Jan  1 00:00:00 2026",
+        "ownership": "owner-90",
+        "drain_id": 1,
+        "edit_container": "ci-edit-90",
+        "verify_container": "ci-verify-90",
+        "network_name": "ci-net-90",
+        "workspaces": ["/state/workspaces/1-a1"],
+    }
+    with SqliteQueueStore(db_path) as store:
+        drain_id = new_running_drain(store)
+        job_id = create_job(store)
+        attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+        assert attempt is not None and attempt.job_id == job_id
+        store.update_attempt_runtime(
+            job_id,
+            1,
+            runner_metadata_json=metadata,
+            proxy_token_id="job-90:1",
+            container_owned=True,
+        )
+        calls: list[dict[str, Any]] = []
+
+        def reclaim(metadata_arg: dict[str, Any]) -> bool:
+            calls.append(dict(metadata_arg))
+            return True
+
+        paths = resolve_queue_paths(db_path)
+        with QueueLock(paths) as lock:
+            result = reconcile(
+                store,
+                lock,
+                process_probe=lambda value: PROCESS_STOPPED,
+                now=ts(2),
+                reclaim_hook=reclaim,
+            )
+        assert calls == [metadata]
+        assert result.requeued_job_ids == (job_id,)
+        assert result.unconfirmed_job_ids == ()
+        job = store.get_job(job_id)
+        assert job.status == "queued"
+        assert job.current_drain_id is None
+        assert job.last_error == RECONCILED_ORPHAN_RUNNING
+        attempt_row = store.get_attempt(job_id, 1)
+        assert attempt_row.status == "failed"
+        assert attempt_row.stop_reason == RECONCILED_ORPHAN_RUNNING
+
+
+@pytest.mark.parametrize("failure", ["raise", "false"])
+def test_reconcile_failed_reclaim_leaves_orphan_unconfirmed(
+    tmp_path: Path, config_dir: Path, failure: str
+) -> None:
+    db_path = tmp_path / "queue.db"
+    metadata = {
+        "host": socket.gethostname(),
+        "pid": 1234,
+        "start_time": "Mon Jan  1 00:00:00 2026",
+        "ownership": "owner-90-fail",
+        "edit_container": "ci-edit-90-fail",
+        "workspaces": ["/state/workspaces/1-a1"],
+    }
+    with SqliteQueueStore(db_path) as store:
+        drain_id = new_running_drain(store)
+        job_id = create_job(store)
+        attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+        assert attempt is not None and attempt.job_id == job_id
+        store.update_attempt_runtime(
+            job_id,
+            1,
+            runner_metadata_json=metadata,
+            container_owned=True,
+        )
+
+        def reclaim(value: dict[str, Any]) -> bool:
+            del value
+            if failure == "raise":
+                raise RuntimeError("ownership mismatch")
+            return False
+
+        paths = resolve_queue_paths(db_path)
+        with QueueLock(paths) as lock:
+            result = reconcile(
+                store,
+                lock,
+                process_probe=lambda value: PROCESS_STOPPED,
+                now=ts(2),
+                reclaim_hook=reclaim,
+            )
+        assert result.unconfirmed_job_ids == (job_id,)
+        assert result.requeued_job_ids == ()
+        assert result.failed_job_ids == ()
+        job = store.get_job(job_id)
+        assert job.status == "running"
+        assert job.current_drain_id == drain_id
+        assert ORPHAN_STOP_UNCONFIRMED in (job.last_error or "")
+        attempt_row = store.get_attempt(job_id, 1)
+        assert attempt_row.status == "running"
+        assert attempt_row.finished_at is None
+        assert store.get_drain_run(drain_id).status == "failed"
+
+
+def test_reconcile_owned_orphan_without_hook_fails_closed(tmp_path: Path, config_dir: Path) -> None:
+    db_path = tmp_path / "queue.db"
+    with SqliteQueueStore(db_path) as store:
+        drain_id = new_running_drain(store)
+        job_id = create_job(store)
+        attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+        assert attempt is not None and attempt.job_id == job_id
+        store.update_attempt_runtime(
+            job_id,
+            1,
+            runner_metadata_json={"ownership": "owner-no-hook"},
+            container_owned=True,
+        )
+        paths = resolve_queue_paths(db_path)
+        with QueueLock(paths) as lock:
+            result = reconcile(
+                store,
+                lock,
+                process_probe=lambda value: PROCESS_STOPPED,
+                now=ts(2),
+            )
+        assert result.unconfirmed_job_ids == (job_id,)
+        assert store.get_job(job_id).status == "running"
+        assert store.get_attempt(job_id, 1).status == "running"

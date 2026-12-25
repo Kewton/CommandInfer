@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import shutil
 import stat
 import subprocess
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,11 +29,15 @@ from commandinfer.jobqueue.policy import kev_enabled_from_env
 from commandinfer.jobqueue.store import AttemptRecord, JobRecord
 from commandinfer.providers.registry import child_secret_env_names
 from commandinfer.runners.base import (
+    AUDIT_COUNTER_FIELDS,
+    CONTAINER_EVENTS_PATH,
+    CONTAINER_WORKDIR,
     AgentExecution,
     AttemptExecutor,
     AttemptOutcome,
     AttemptRequest,
     ExecutionRequest,
+    PatchExtractionError,
     PreparedAttempt,
     RunnerExecutionError,
     RunnerUnavailableError,
@@ -258,6 +264,74 @@ def _validate_env_mapping(
     return result
 
 
+@dataclass(frozen=True)
+class _QuarantinedPatch:
+    extracted: bool
+    data: bytes
+    sha256: str | None
+    size: int
+    path: Path | None
+    safety_passed: bool
+    violations: tuple[str, ...]
+    error: str | None = None
+
+
+def _write_private_file(path: Path, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write while storing attempt artifact")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _prepare_attempt_dir(path: Path) -> None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            path.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            info = os.lstat(path)
+        except OSError as exc:
+            raise RunnerExecutionError(f"failed to create attempt directory: {exc}") from exc
+        else:
+            os.chmod(path, 0o700)
+            return
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise RunnerExecutionError("attempt directory must be a real directory")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        os.chmod(path, 0o700)
+
+
+def _resolve_audit_counters(edit: AgentExecution) -> dict[str, int | None]:
+    mapping = edit.audit_counters if isinstance(edit.audit_counters, Mapping) else {}
+    resolved: dict[str, int | None] = {}
+    for field in AUDIT_COUNTER_FIELDS:
+        explicit = getattr(edit, field, None)
+        mapped = mapping.get(field)
+        if explicit is not None and mapped is not None and explicit != mapped:
+            raise RunnerExecutionError(
+                f"{field} disagrees between AgentExecution and audit_counters"
+            )
+        value = explicit if explicit is not None else mapped
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise RunnerExecutionError(f"{field} must be a non-negative integer or null")
+        resolved[field] = value
+    return resolved
+
+
 class LocalRepoRunner:
     """Run one attempt in a disposable, hook-free local clone.
 
@@ -275,11 +349,31 @@ class LocalRepoRunner:
         executor: AttemptExecutor | None = None,
         *,
         extra_secret_envs: Iterable[str] = (),
+        container_paths: bool = False,
+        workdir_in_container: str | None = None,
+        events_path_in_container: str | None = None,
+        adapter_workdir: str | None = None,
+        adapter_events_path: str | None = None,
     ) -> None:
         if executor is not None and not isinstance(executor, AttemptExecutor):
             raise TypeError("executor must implement AttemptExecutor")
         self._executor = executor
         self._extra_secret_envs = tuple(str(name) for name in extra_secret_envs)
+        self._container_paths = bool(container_paths)
+        for label, value in (
+            ("workdir_in_container", workdir_in_container),
+            ("events_path_in_container", events_path_in_container),
+            ("adapter_workdir", adapter_workdir),
+            ("adapter_events_path", adapter_events_path),
+        ):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{label} must be a non-empty string or null")
+        self._workdir_in_container = (
+            adapter_workdir if adapter_workdir is not None else workdir_in_container
+        )
+        self._events_path_in_container = (
+            adapter_events_path if adapter_events_path is not None else events_path_in_container
+        )
 
     @property
     def executor(self) -> AttemptExecutor | None:
@@ -316,6 +410,48 @@ class LocalRepoRunner:
 
     def _attempt_dir(self, paths: QueuePaths, job: JobRecord, attempt: AttemptRecord) -> Path:
         return paths.jobs_dir / str(job.id) / f"attempt-{attempt.attempt_no}"
+
+    def _adapter_paths(
+        self,
+        executor: AttemptExecutor,
+        workspace: Path,
+        attempt_dir: Path,
+        job: JobRecord | None = None,
+    ) -> tuple[str, str]:
+        workdir = self._workdir_in_container
+        events_path = self._events_path_in_container
+        job_workdir = getattr(job, "workdir_in_container", None) if job is not None else None
+        job_workdir = (
+            job_workdir.strip() if isinstance(job_workdir, str) and job_workdir.strip() else None
+        )
+        container_mode = (
+            self._container_paths
+            or job_workdir is not None
+            or bool(
+                getattr(executor, "container_paths", False)
+                or getattr(executor, "use_container_paths", False)
+            )
+        )
+        if workdir is None:
+            workdir = (
+                job_workdir
+                or getattr(executor, "adapter_workdir", None)
+                or getattr(executor, "workdir_in_container", None)
+            )
+        if events_path is None:
+            events_path = getattr(executor, "adapter_events_path", None) or getattr(
+                executor, "events_path_in_container", None
+            )
+        if container_mode:
+            if not workdir:
+                workdir = CONTAINER_WORKDIR
+            if not events_path:
+                events_path = CONTAINER_EVENTS_PATH
+        if not isinstance(workdir, str) or not workdir.strip():
+            workdir = str(workspace)
+        if not isinstance(events_path, str) or not events_path.strip():
+            events_path = str(attempt_dir / ARTIFACT_EVENTS_FILENAME)
+        return workdir, events_path
 
     def _relative_artifact(self, paths: QueuePaths, path: Path) -> str:
         try:
@@ -395,13 +531,17 @@ class LocalRepoRunner:
             parent.mkdir(parents=True, mode=0o700, exist_ok=True)
 
         attempt_dir = self._attempt_dir(request.paths, job, attempt)
+        executor = self._require_executor()
+        adapter_workdir, adapter_events_path = self._adapter_paths(
+            executor, workspace, attempt_dir, job
+        )
         options = _load_json_object(getattr(job, "harness_options_json", None), "harness_options")
         max_iterations = getattr(job, "max_iterations", None)
         if max_iterations is not None:
             if isinstance(max_iterations, bool) or not isinstance(max_iterations, int):
                 raise RunnerExecutionError("max_iterations must be a positive integer")
             options["max_iterations"] = max_iterations
-        options.setdefault("events_path", str(attempt_dir / ARTIFACT_EVENTS_FILENAME))
+        options.setdefault("events_path", adapter_events_path)
 
         prompt = job.prompt
         if not isinstance(prompt, str) or not prompt.strip():
@@ -417,7 +557,7 @@ class LocalRepoRunner:
             invocation: Invocation = adapter.build_invocation(
                 InvocationRequest(
                     prompt=prompt,
-                    workdir=str(workspace),
+                    workdir=adapter_workdir,
                     options=options,
                 )
             )
@@ -443,15 +583,13 @@ class LocalRepoRunner:
         ):
             raise RunnerExecutionError("timeout_seconds must be a positive integer or null")
 
-        created_attempt_dir = False
+        attempt_dir_existed = os.path.lexists(attempt_dir)
         try:
             self._clone_workspace(Path(job.repo_path).expanduser(), workspace, job.base_sha, env)
-            attempt_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-            os.chmod(attempt_dir, 0o700)
-            created_attempt_dir = True
+            _prepare_attempt_dir(attempt_dir)
         except BaseException:
             self._remove_workspace(workspace)
-            if created_attempt_dir:
+            if not attempt_dir_existed:
                 shutil.rmtree(attempt_dir, ignore_errors=True)
             raise
 
@@ -468,6 +606,8 @@ class LocalRepoRunner:
             target_mode=job.target_mode,
             prompt=prompt,
             retry_meta_prompt=retry_meta_prompt,
+            adapter_workdir=adapter_workdir,
+            adapter_events_path=adapter_events_path,
         )
         return PreparedAttempt(
             request=request,
@@ -490,27 +630,140 @@ class LocalRepoRunner:
     def collect_candidates(self, prepared: PreparedAttempt) -> bytes:
         executor = self._require_executor()
         patch = executor.collect_patch(prepared.execution_request)
+        if patch is None:
+            raise PatchExtractionError("patch extraction failed")
         if isinstance(patch, (bytearray, memoryview)):
             patch = bytes(patch)
         if not isinstance(patch, bytes):
             raise RunnerExecutionError("executor.collect_patch must return bytes")
         return patch
 
-    def verify(self, prepared: PreparedAttempt, edit: AgentExecution) -> VerifyExecution:
+    def _collect_patch_for_attempt(
+        self, prepared: PreparedAttempt, edit: AgentExecution
+    ) -> tuple[bool, bytes, str | None]:
+        if edit.patch_extracted is False:
+            return False, b"", "patch extraction failed"
+        executor = self._require_executor()
+        try:
+            patch = executor.collect_patch(prepared.execution_request)
+        except PatchExtractionError as exc:
+            detail = str(exc).strip() or "patch extraction failed"
+            return False, b"", detail
+        except RunnerExecutionError as exc:
+            detail = str(exc).strip() or "patch extraction failed"
+            return False, b"", detail
+        if patch is None:
+            return False, b"", "patch extraction failed"
+        if isinstance(patch, (bytearray, memoryview)):
+            patch = bytes(patch)
+        if not isinstance(patch, bytes):
+            raise RunnerExecutionError("executor.collect_patch must return bytes")
+        return True, patch, None
+
+    def _quarantine_patch(self, prepared: PreparedAttempt, patch: bytes) -> _QuarantinedPatch:
+        if not patch:
+            return _QuarantinedPatch(
+                extracted=True,
+                data=b"",
+                sha256=None,
+                size=0,
+                path=None,
+                safety_passed=True,
+                violations=(),
+            )
+        try:
+            inspected = inspect_patch_bytes(patch)
+        except PatchInspectionError as exc:
+            detail = str(exc).strip() or "patch failed safety inspection"
+            return _QuarantinedPatch(
+                extracted=True,
+                data=patch,
+                sha256=hashlib.sha256(patch).hexdigest(),
+                size=len(patch),
+                path=None,
+                safety_passed=False,
+                violations=(detail,),
+                error=detail,
+            )
+        attempt_dir = self._attempt_dir(
+            prepared.request.paths, prepared.request.job, prepared.request.attempt
+        )
+        patch_path = attempt_dir / ARTIFACT_PATCH_FILENAME
+        try:
+            _write_private_file(patch_path, inspected.data)
+        except OSError as exc:
+            detail = f"failed to quarantine patch: {exc.strerror or exc}"
+            return _QuarantinedPatch(
+                extracted=True,
+                data=inspected.data,
+                sha256=inspected.sha256,
+                size=inspected.size,
+                path=None,
+                safety_passed=False,
+                violations=(detail,),
+                error=detail,
+            )
+        return _QuarantinedPatch(
+            extracted=True,
+            data=inspected.data,
+            sha256=inspected.sha256,
+            size=inspected.size,
+            path=patch_path,
+            safety_passed=True,
+            violations=(),
+        )
+
+    def _call_run_verify(
+        self, executor: AttemptExecutor, request: ExecutionRequest, patch: bytes
+    ) -> VerifyExecution:
+        method = executor.run_verify
+        try:
+            signature = inspect.signature(method)
+        except (TypeError, ValueError):
+            return method(request, patch)
+        try:
+            signature.bind(request, patch)
+        except TypeError:
+            for keyword in ("patch", "patch_bytes", "quarantined_patch"):
+                if keyword not in signature.parameters:
+                    continue
+                try:
+                    signature.bind(request, **{keyword: patch})
+                except TypeError:
+                    continue
+                return method(request, **{keyword: patch})
+            try:
+                signature.bind(request)
+            except TypeError:
+                return method(request, patch)
+            return method(request)
+        return method(request, patch)
+
+    def verify(
+        self,
+        prepared: PreparedAttempt,
+        edit: AgentExecution,
+        patch: bytes | None = None,
+    ) -> VerifyExecution:
         del edit
         if prepared.execution_request.verify_cmd is None:
             return VerifyExecution(verify_executed=False)
         executor = self._require_executor()
-        verify = executor.run_verify(prepared.execution_request)
+        quarantined = b"" if patch is None else patch
+        if isinstance(quarantined, (bytearray, memoryview)):
+            quarantined = bytes(quarantined)
+        if not isinstance(quarantined, bytes):
+            raise RunnerExecutionError("verify patch must be bytes")
+        verify = self._call_run_verify(executor, prepared.execution_request, quarantined)
         if not isinstance(verify, VerifyExecution):
             raise RunnerExecutionError("executor.run_verify must return VerifyExecution")
         return verify
 
-    def collect_verify(
+    def _assemble_outcome(
         self,
         prepared: PreparedAttempt,
         edit: AgentExecution,
-        patch: bytes,
+        quarantine: _QuarantinedPatch,
         verify: VerifyExecution,
     ) -> AttemptOutcome:
         paths = prepared.request.paths
@@ -518,27 +771,12 @@ class LocalRepoRunner:
         attempt = prepared.request.attempt
         attempt_dir = self._attempt_dir(paths, job, attempt)
 
-        patch_sha256: str | None = None
-        patch_bytes = 0
-        patch_path: Path | None = None
-        security_passed = True
-        security_violations: tuple[str, ...] = ()
-        patch_extracted = True
-
-        if patch:
-            patch_bytes = len(patch)
-            try:
-                inspected = inspect_patch_bytes(patch)
-            except PatchInspectionError as exc:
-                security_passed = False
-                security_violations = (str(exc),)
-                patch_sha256 = hashlib.sha256(patch).hexdigest()
-            else:
-                patch_sha256 = inspected.sha256
-                patch_path = attempt_dir / ARTIFACT_PATCH_FILENAME
-                patch_path.write_bytes(patch)
-        else:
-            patch_bytes = 0
+        patch_sha256 = quarantine.sha256
+        patch_bytes = quarantine.size
+        patch_path = quarantine.path
+        security_passed = quarantine.safety_passed
+        security_violations = quarantine.violations
+        patch_extracted = quarantine.extracted
 
         report = edit.report
         if report is None:
@@ -546,6 +784,7 @@ class LocalRepoRunner:
                 schema_version=RESULT_SCHEMA_VERSION,
                 stop_reason=edit.stop_reason,
             )
+        audit_counters = _resolve_audit_counters(edit)
         measured = MeasuredOutcome(
             exit_code=edit.exit_code,
             patch_extracted=patch_extracted,
@@ -557,7 +796,7 @@ class LocalRepoRunner:
             verify_start_failed=verify.verify_start_failed,
             security_passed=security_passed,
             security_violations=security_violations,
-            inference_requests=edit.inference_requests,
+            inference_requests=audit_counters.get("inference_requests"),
             agent_executed_after_last_edit=edit.agent_executed_after_last_edit,
             interrupted=edit.interrupted,
             deadline_exceeded=edit.deadline_exceeded,
@@ -567,13 +806,19 @@ class LocalRepoRunner:
         result: AgentResult = prepared.adapter.normalize_result(report, measured=measured)
         result_path = attempt_dir / ARTIFACT_RESULT_FILENAME
         try:
-            result_path.write_text(result.to_json(), encoding="utf-8")
-            (attempt_dir / ARTIFACT_AGENT_LOG_FILENAME).write_text(edit.logs, encoding="utf-8")
-            (attempt_dir / ARTIFACT_VERIFY_LOG_FILENAME).write_text(verify.logs, encoding="utf-8")
+            _write_private_file(result_path, result.to_json().encode("utf-8"))
+            _write_private_file(
+                attempt_dir / ARTIFACT_AGENT_LOG_FILENAME, edit.logs.encode("utf-8")
+            )
+            _write_private_file(
+                attempt_dir / ARTIFACT_VERIFY_LOG_FILENAME, verify.logs.encode("utf-8")
+            )
         except OSError as exc:
             raise RunnerExecutionError(f"failed to write attempt artifacts: {exc}") from exc
 
-        if not security_passed:
+        if not patch_extracted:
+            last_error = quarantine.error or "patch extraction failed"
+        elif not security_passed:
             last_error = security_violations[0] if security_violations else "patch failed safety"
         elif verify.verify_start_failed:
             last_error = "independent verify failed to start"
@@ -593,7 +838,36 @@ class LocalRepoRunner:
             patch_bytes=patch_bytes,
             patch_safety_passed=security_passed,
             last_error=last_error,
+            patch_extracted=patch_extracted,
+            proxy_token_id=edit.proxy_token_id,
+            inference_requests=audit_counters.get("inference_requests"),
+            prompt_tokens=audit_counters.get("prompt_tokens"),
+            completion_tokens=audit_counters.get("completion_tokens"),
+            allowed_requests=audit_counters.get("allowed_requests"),
+            rejected_403=audit_counters.get("rejected_403"),
+            rejected_redirect=audit_counters.get("rejected_redirect"),
+            upstream_timeout=audit_counters.get("upstream_timeout"),
+            upstream_error=audit_counters.get("upstream_error"),
+            client_disconnect=audit_counters.get("client_disconnect"),
+            kev_requests=audit_counters.get("kev_requests"),
+            bytes_in=audit_counters.get("bytes_in"),
+            bytes_out=audit_counters.get("bytes_out"),
+            container_owned=edit.container_owned,
+            audit_counters=audit_counters,
         )
+
+    def collect_verify(
+        self,
+        prepared: PreparedAttempt,
+        edit: AgentExecution,
+        patch: bytes | _QuarantinedPatch,
+        verify: VerifyExecution,
+    ) -> AttemptOutcome:
+        if isinstance(patch, _QuarantinedPatch):
+            quarantine = patch
+        else:
+            quarantine = self._quarantine_patch(prepared, bytes(patch))
+        return self._assemble_outcome(prepared, edit, quarantine, verify)
 
     def cleanup(self, prepared: PreparedAttempt) -> None:
         self._remove_workspace(prepared.workspace)
@@ -602,9 +876,28 @@ class LocalRepoRunner:
         prepared = self.prepare(request)
         try:
             execution = self.edit(prepared)
-            patch = self.collect_candidates(prepared)
-            verify = self.verify(prepared, execution)
-            return self.collect_verify(prepared, execution, patch, verify)
+            extracted, patch, extraction_error = self._collect_patch_for_attempt(
+                prepared, execution
+            )
+            if extracted:
+                quarantine = self._quarantine_patch(prepared, patch)
+            else:
+                detail = extraction_error or "patch extraction failed"
+                quarantine = _QuarantinedPatch(
+                    extracted=False,
+                    data=b"",
+                    sha256=None,
+                    size=0,
+                    path=None,
+                    safety_passed=False,
+                    violations=(detail,),
+                    error=detail,
+                )
+            if quarantine.extracted and quarantine.safety_passed:
+                verify = self.verify(prepared, execution, quarantine.data)
+            else:
+                verify = VerifyExecution(verify_executed=False)
+            return self._assemble_outcome(prepared, execution, quarantine, verify)
         finally:
             self.cleanup(prepared)
 

@@ -19,6 +19,24 @@ EVENT_PATCH_COLLECTED = "patch_collected"
 EVENT_VERIFY_STARTED = "verify_started"
 EVENT_VERIFY_FINISHED = "verify_finished"
 
+CONTAINER_WORKDIR = "/workspace"
+CONTAINER_EVENTS_PATH = "/out/events.jsonl"
+
+AUDIT_COUNTER_FIELDS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "allowed_requests",
+    "inference_requests",
+    "rejected_403",
+    "rejected_redirect",
+    "upstream_timeout",
+    "upstream_error",
+    "client_disconnect",
+    "kev_requests",
+    "bytes_in",
+    "bytes_out",
+)
+
 
 class RunnerError(RuntimeError):
     """Base exception for job runner failures."""
@@ -32,6 +50,10 @@ class RunnerUnavailableError(RunnerError):
 
 class RunnerExecutionError(RunnerError):
     """Raised when an attempt execution step fails (exit 1)."""
+
+
+class PatchExtractionError(RunnerExecutionError):
+    """Raised when the executor cannot extract a patch from the workspace."""
 
 
 @dataclass(frozen=True)
@@ -59,6 +81,8 @@ class ExecutionRequest:
     target_mode: str
     prompt: str
     retry_meta_prompt: str | None = None
+    adapter_workdir: str | None = None
+    adapter_events_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +100,21 @@ class AgentExecution:
     oom: bool = False
     logs: str = ""
     last_error: str | None = None
+    proxy_token_id: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    allowed_requests: int | None = None
+    rejected_403: int | None = None
+    rejected_redirect: int | None = None
+    upstream_timeout: int | None = None
+    upstream_error: int | None = None
+    client_disconnect: int | None = None
+    kev_requests: int | None = None
+    bytes_in: int | None = None
+    bytes_out: int | None = None
+    patch_extracted: bool = True
+    container_owned: bool = False
+    audit_counters: Mapping[str, int | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +151,22 @@ class AttemptOutcome:
     patch_bytes: int | None = None
     patch_safety_passed: bool | None = None
     last_error: str | None = None
+    patch_extracted: bool = True
+    proxy_token_id: str | None = None
+    inference_requests: int | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    allowed_requests: int | None = None
+    rejected_403: int | None = None
+    rejected_redirect: int | None = None
+    upstream_timeout: int | None = None
+    upstream_error: int | None = None
+    client_disconnect: int | None = None
+    kev_requests: int | None = None
+    bytes_in: int | None = None
+    bytes_out: int | None = None
+    container_owned: bool = False
+    audit_counters: Mapping[str, int | None] | None = None
 
 
 @runtime_checkable
@@ -122,7 +177,7 @@ class AttemptExecutor(Protocol):
 
     def collect_patch(self, request: ExecutionRequest) -> bytes: ...
 
-    def run_verify(self, request: ExecutionRequest) -> VerifyExecution: ...
+    def run_verify(self, request: ExecutionRequest, patch: bytes) -> VerifyExecution: ...
 
 
 @runtime_checkable
@@ -222,6 +277,9 @@ class RunnerStepLog:
 
 
 __all__ = [
+    "AUDIT_COUNTER_FIELDS",
+    "CONTAINER_EVENTS_PATH",
+    "CONTAINER_WORKDIR",
     "EVENT_AGENT_STARTED",
     "EVENT_PATCH_COLLECTED",
     "EVENT_VERIFY_FINISHED",
@@ -233,6 +291,7 @@ __all__ = [
     "AttemptRequest",
     "ExecutionRequest",
     "JobRunner",
+    "PatchExtractionError",
     "PreparedAttempt",
     "RunnerError",
     "RunnerExecutionError",

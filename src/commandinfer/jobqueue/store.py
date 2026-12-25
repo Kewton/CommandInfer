@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import json
 import math
@@ -362,6 +363,58 @@ _RESOURCE_TRANSITIONS: dict[str, frozenset[str]] = {
 }
 _COMPLETION_TARGET_STATUSES = ("verified_ready", "review_ready", "retry_pending", "failed")
 _ATTEMPT_FINISHED_STATUSES = tuple(s for s in ATTEMPT_STATUSES if s != "running")
+_ATTEMPT_AUDIT_COUNTER_COLUMNS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "allowed_requests",
+    "rejected_403",
+    "rejected_redirect",
+    "upstream_timeout",
+    "upstream_error",
+    "client_disconnect",
+    "kev_requests",
+    "bytes_in",
+    "bytes_out",
+)
+_ALL_AUDIT_COUNTER_NAMES = frozenset(_ATTEMPT_AUDIT_COUNTER_COLUMNS) | {"inference_requests"}
+_ATTEMPT_RUNTIME_FIELDS = frozenset({"runner_metadata_json", "proxy_token_id", "container_owned"})
+_ORPHAN_RECLAIM_FAILED = "orphan_stop_unconfirmed:reclaim_failed"
+
+
+def _call_reclaim_hook(
+    hook: Any, job: JobRecord, attempt: AttemptRecord, metadata: Mapping[str, Any]
+) -> Any:
+    try:
+        signature = inspect.signature(hook)
+    except (TypeError, ValueError):
+        return hook(job, attempt, metadata)
+    positional = [
+        parameter
+        for parameter in signature.parameters.values()
+        if parameter.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    if any(
+        parameter.kind == inspect.Parameter.VAR_POSITIONAL
+        for parameter in signature.parameters.values()
+    ):
+        return hook(job, attempt, metadata)
+    if len(positional) == 1:
+        return hook(metadata)
+    if len(positional) == 2:
+        return hook(attempt, metadata)
+    if len(positional) >= 3:
+        return hook(job, attempt, metadata)
+    return hook()
+
+
+def _validate_audit_counter(value: Any, field: str) -> int | None:
+    if value is None:
+        return None
+    return _int_value(value, field, 0)
 
 
 def _validate_job_field(field: str, value: Any) -> Any:
@@ -532,6 +585,10 @@ class QueueStore(Protocol):
 
     def complete_attempt(self, job_id: int, attempt_no: int, **kwargs: Any) -> JobRecord: ...
 
+    def update_attempt_runtime(
+        self, job_id: int, attempt_no: int, **kwargs: Any
+    ) -> AttemptRecord: ...
+
     def retry_job(
         self, job_id: int, *, extra_attempts: int = 1, now: str | None = None
     ) -> JobRecord: ...
@@ -588,6 +645,7 @@ class QueueStore(Protocol):
         process_probe: _PROCESS_PROBE,
         reconcile_policy: str = "requeue",
         now: str | None = None,
+        reclaim_hook: Any = None,
     ) -> ReconcileOutcome: ...
 
 
@@ -970,6 +1028,20 @@ class SqliteQueueStore:
         verify_passed: bool | None = None,
         verify_exit_code: int | None = None,
         inference_requests: int | None = None,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        allowed_requests: int | None = None,
+        rejected_403: int | None = None,
+        rejected_redirect: int | None = None,
+        upstream_timeout: int | None = None,
+        upstream_error: int | None = None,
+        client_disconnect: int | None = None,
+        kev_requests: int | None = None,
+        bytes_in: int | None = None,
+        bytes_out: int | None = None,
+        audit_counters: Mapping[str, int | None] | None = None,
+        proxy_token_id: Any = _UNSET,
+        container_owned: bool | int | None = None,
         stop_reason: str | None = None,
         stop_class: str | None = None,
         retry_reason: str | None = None,
@@ -1029,8 +1101,42 @@ class SqliteQueueStore:
             verify_passed = _optional_bool(verify_passed, "verify_passed")
         if verify_exit_code is not None:
             _int_value(verify_exit_code, "verify_exit_code")
+        counter_values: dict[str, Any] = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "allowed_requests": allowed_requests,
+            "rejected_403": rejected_403,
+            "rejected_redirect": rejected_redirect,
+            "upstream_timeout": upstream_timeout,
+            "upstream_error": upstream_error,
+            "client_disconnect": client_disconnect,
+            "kev_requests": kev_requests,
+            "bytes_in": bytes_in,
+            "bytes_out": bytes_out,
+        }
+        if audit_counters is not None:
+            if not isinstance(audit_counters, Mapping):
+                raise QueueStoreError("audit_counters must be a mapping")
+            unknown_counters = set(audit_counters) - _ALL_AUDIT_COUNTER_NAMES
+            if unknown_counters:
+                raise QueueStoreError(f"unknown audit counters: {sorted(unknown_counters)}")
+            for name, value in audit_counters.items():
+                if name == "inference_requests":
+                    if inference_requests is None:
+                        inference_requests = value
+                    elif value is not None and value != inference_requests:
+                        raise QueueStoreError("inference_requests disagrees with audit_counters")
+                    continue
+                current = counter_values[name]
+                if current is None:
+                    counter_values[name] = value
+                elif value is not None and value != current:
+                    raise QueueStoreError(f"{name} disagrees with audit_counters")
         if inference_requests is not None:
             _int_value(inference_requests, "inference_requests", 0)
+        counters = {
+            name: _validate_audit_counter(value, name) for name, value in counter_values.items()
+        }
         if verify_executed is True:
             if verify_passed is None or verify_exit_code is None:
                 raise QueueStoreError("an executed verify must report passed and exit_code")
@@ -1096,12 +1202,22 @@ class SqliteQueueStore:
                     verify_exit_code=verify_exit_code,
                     inference_requests=inference_requests,
                 )
+            attempt_proxy_token_id = (
+                attempt.proxy_token_id if proxy_token_id is _UNSET else proxy_token_id
+            )
+            attempt_container_owned = (
+                attempt.container_owned if container_owned is None else container_owned
+            )
             try:
                 updated_attempt = conn.execute(
                     "UPDATE job_attempts SET status = ?, finished_at = ?, exit_code = ?,"
                     " patch_safety_passed = ?, patch_sha256 = ?, patch_bytes = ?,"
                     " result_path = ?, patch_path = ?, verify_executed = ?, verify_passed = ?,"
-                    " verify_exit_code = ?, inference_requests = ?, stop_reason = ?,"
+                    " verify_exit_code = ?, inference_requests = ?, prompt_tokens = ?,"
+                    " completion_tokens = ?, allowed_requests = ?, rejected_403 = ?,"
+                    " rejected_redirect = ?, upstream_timeout = ?, upstream_error = ?,"
+                    " client_disconnect = ?, kev_requests = ?, bytes_in = ?, bytes_out = ?,"
+                    " proxy_token_id = ?, container_owned = ?, stop_reason = ?,"
                     " stop_class = ?, retry_reason = ?"
                     " WHERE job_id = ? AND attempt_no = ? AND status = 'running'"
                     " AND finished_at IS NULL",
@@ -1118,6 +1234,19 @@ class SqliteQueueStore:
                         _bool_to_db(verify_passed),
                         verify_exit_code,
                         inference_requests,
+                        counters["prompt_tokens"],
+                        counters["completion_tokens"],
+                        counters["allowed_requests"],
+                        counters["rejected_403"],
+                        counters["rejected_redirect"],
+                        counters["upstream_timeout"],
+                        counters["upstream_error"],
+                        counters["client_disconnect"],
+                        counters["kev_requests"],
+                        counters["bytes_in"],
+                        counters["bytes_out"],
+                        attempt_proxy_token_id,
+                        attempt_container_owned,
                         stop_reason,
                         stop_class,
                         retry_reason,
@@ -1159,6 +1288,84 @@ class SqliteQueueStore:
                 return self._fetch_job(conn, job_id)
             except sqlite3.IntegrityError as exc:
                 raise QueueStoreError(f"invalid completion: {exc}") from exc
+
+    def update_attempt_runtime(
+        self,
+        job_id: int,
+        attempt_no: int,
+        *,
+        runner_metadata_json: Any = _UNSET,
+        proxy_token_id: Any = _UNSET,
+        container_owned: Any = _UNSET,
+        now: str | None = None,
+    ) -> AttemptRecord:
+        """Record runner metadata while an attempt is still running."""
+        _int_value(job_id, "job_id", 1)
+        _int_value(attempt_no, "attempt_no", 1)
+        if now is not None:
+            _parse_timestamp(now, "updated_at")
+        unknown = {
+            name
+            for name, value in (
+                ("runner_metadata_json", runner_metadata_json),
+                ("proxy_token_id", proxy_token_id),
+                ("container_owned", container_owned),
+            )
+            if value is not _UNSET and name not in _ATTEMPT_RUNTIME_FIELDS
+        }
+        if unknown:
+            raise QueueStoreError(f"unknown attempt runtime fields: {sorted(unknown)}")
+        values: dict[str, Any] = {}
+        if runner_metadata_json is not _UNSET:
+            if runner_metadata_json is None:
+                values["runner_metadata_json"] = None
+            else:
+                values["runner_metadata_json"] = _canonical_json(
+                    runner_metadata_json, "runner_metadata_json", "object"
+                )
+        if proxy_token_id is not _UNSET:
+            values["proxy_token_id"] = (
+                None if proxy_token_id is None else _non_blank(proxy_token_id, "proxy_token_id")
+            )
+        if container_owned is not _UNSET:
+            values["container_owned"] = _flag_value(container_owned, "container_owned")
+        with self.write_transaction() as conn:
+            job = self._fetch_job(conn, job_id)
+            attempt = self._fetch_attempt(conn, job_id, attempt_no)
+            if attempt is None:
+                raise JobNotFoundError(f"attempt {attempt_no} for job {job_id} not found")
+            if job.status != "running" or job.current_drain_id is None:
+                raise InvalidTransitionError("job is not running; runtime update is stale")
+            if job.attempt_count != attempt_no:
+                raise ConflictError("runtime update is not for the latest attempt")
+            if attempt.status != "running" or attempt.finished_at is not None:
+                raise InvalidTransitionError("attempt is not running")
+            if (
+                attempt.drain_id is not None
+                and job.current_drain_id is not None
+                and attempt.drain_id != job.current_drain_id
+            ):
+                raise ConflictError("attempt drain does not match the job's current drain")
+            if not values:
+                return attempt
+            assignments = ", ".join(f"{column} = ?" for column in values)
+            try:
+                cursor = conn.execute(
+                    f"UPDATE job_attempts SET {assignments}"
+                    " WHERE job_id = ? AND attempt_no = ? AND status = 'running'"
+                    " AND finished_at IS NULL",
+                    (*values.values(), job_id, attempt_no),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise QueueStoreError(f"invalid attempt runtime update: {exc}") from exc
+            if cursor.rowcount != 1:
+                raise ConflictError("attempt runtime update lost a concurrent update")
+            updated = self._fetch_attempt(conn, job_id, attempt_no)
+            if updated is None:
+                raise QueueStoreError("updated attempt row disappeared")
+            return updated
+
+    record_attempt_runtime = update_attempt_runtime
 
     def _validate_verified_ready(
         self,
@@ -1482,6 +1689,7 @@ class SqliteQueueStore:
         process_probe: _PROCESS_PROBE,
         reconcile_policy: str = "requeue",
         now: str | None = None,
+        reclaim_hook: Any = None,
     ) -> ReconcileOutcome:
         if reconcile_policy not in RECONCILE_POLICIES:
             raise ValueError(f"reconcile_policy must be one of {RECONCILE_POLICIES}")
@@ -1521,6 +1729,21 @@ class SqliteQueueStore:
                 except Exception:
                     outcome = PROCESS_UNKNOWN
                 if outcome == PROCESS_STOPPED:
+                    if attempt is not None and reclaim_hook is not None:
+                        try:
+                            reclaimed = _call_reclaim_hook(
+                                reclaim_hook, job, attempt, metadata or {}
+                            )
+                        except Exception:
+                            reclaimed = False
+                        if reclaimed is False:
+                            conn.execute(
+                                "UPDATE jobs SET last_error = ?, updated_at = ?"
+                                " WHERE id = ? AND status = 'running' AND attempt_count = ?",
+                                (_ORPHAN_RECLAIM_FAILED, timestamp, job.id, job.attempt_count),
+                            )
+                            unconfirmed_jobs.append(job.id)
+                            continue
                     if attempt is not None:
                         conn.execute(
                             "UPDATE job_attempts SET status = 'failed', finished_at = ?,"
