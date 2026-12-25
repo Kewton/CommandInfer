@@ -979,6 +979,12 @@ class DrainProxySession:
     _control_dir: Path | None = field(default=None, init=False, repr=False)
     _stats_dir: Path | None = field(default=None, init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
+    _token_lock: Any = field(
+        default_factory=threading.RLock,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         self.extra_secret_envs = _sanitize_extra_secret_names(self.extra_secret_envs)
@@ -1105,13 +1111,14 @@ class DrainProxySession:
     ) -> Any:
         if not self._started:
             raise RuntimeError("DrainProxySession is not started")
-        return vllm_proxy.register_proxy_token(
-            self.tokens_file,
-            job_id=str(job_id),
-            attempt=int(attempt),
-            container_ip=container_ip,
-            token_id=token_id,
-        )
+        with self._token_lock:
+            return vllm_proxy.register_proxy_token(
+                self.tokens_file,
+                job_id=str(job_id),
+                attempt=int(attempt),
+                container_ip=container_ip,
+                token_id=token_id,
+            )
 
     def wait_for_generation(
         self,
@@ -1169,11 +1176,46 @@ class DrainProxySession:
     ) -> int:
         if not self._started:
             raise RuntimeError("DrainProxySession is not started")
-        return vllm_proxy.revoke_proxy_token(
-            self.tokens_file,
-            token=token,
-            token_id=token_id,
-        )
+        with self._token_lock:
+            return vllm_proxy.revoke_proxy_token(
+                self.tokens_file,
+                token=token,
+                token_id=token_id,
+            )
+
+    def _refresh_token_table(self) -> bool:
+        """Rewrite the current token table unchanged to force a fresh proxy read.
+
+        Docker Desktop bind mounts can briefly expose new file metadata together
+        with the previous file content after an atomic replace.  The proxy's
+        signature cache then latches that metadata without applying the table.
+        Replacing the file again with the same valid content and generation
+        changes only its inode/mtime so the proxy's monitor re-reads it.
+        """
+        with self._token_lock:
+            try:
+                table = vllm_proxy.read_proxy_tokens(self.tokens_file)
+            except Exception:
+                return False
+            tokens = {
+                raw_token: {
+                    "token_id": entry.token_id,
+                    "job_id": entry.job_id,
+                    "attempt": entry.attempt,
+                    "container_ip": entry.container_ip,
+                }
+                for raw_token, entry in table.tokens.items()
+            }
+            try:
+                vllm_proxy.write_proxy_tokens_file(
+                    self.tokens_file,
+                    generation=table.generation,
+                    tokens=tokens,
+                    updated_at=table.updated_at,
+                )
+            except Exception:
+                return False
+            return True
 
     def finalize_stats(
         self,
@@ -1185,12 +1227,31 @@ class DrainProxySession:
         if not self._started:
             raise RuntimeError("DrainProxySession is not started")
         effective_timeout = self.config.stats_timeout_s if timeout is None else float(timeout)
-        return vllm_proxy.wait_for_finalized_proxy_stats(
-            self.stats_file,
-            token_id=token_id,
-            expected_generation=expected_generation,
-            timeout=max(0.0, effective_timeout),
-        )
+        deadline = time.monotonic() + max(0.0, effective_timeout)
+        next_refresh = time.monotonic() + 0.25
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return vllm_proxy.wait_for_finalized_proxy_stats(
+                    self.stats_file,
+                    token_id=token_id,
+                    expected_generation=expected_generation,
+                    timeout=0.0,
+                )
+            stats = vllm_proxy.wait_for_finalized_proxy_stats(
+                self.stats_file,
+                token_id=token_id,
+                expected_generation=expected_generation,
+                timeout=min(remaining, 0.25),
+            )
+            if stats is not None:
+                return stats
+            now = time.monotonic()
+            if now >= deadline:
+                return None
+            if now >= next_refresh:
+                self._refresh_token_table()
+                next_refresh = now + 0.5
 
     def connect_attempt_network(
         self,

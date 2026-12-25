@@ -1755,6 +1755,69 @@ def test_drain_proxy_session_uses_proxy_functions_and_handles_generation(
     assert calls["teardown"]["handle"] is handle
 
 
+def test_drain_proxy_session_finalize_stats_refreshes_stale_proxy_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctrl_dir = tmp_path / "ctrl"
+    stats_dir = tmp_path / "stats"
+    ctrl_dir.mkdir()
+    stats_dir.mkdir()
+    session = DrainProxySession(
+        upstream_url="http://127.0.0.1:8000/v1",
+        config=DockerIsolationConfig(docker_bin="docker"),
+    )
+    session._started = True  # type: ignore[attr-defined]
+    session._control_dir = ctrl_dir  # type: ignore[attr-defined]
+    session._stats_dir = stats_dir  # type: ignore[attr-defined]
+    reg_a = session.register_token(
+        job_id="1", attempt=1, container_ip="172.20.0.11", token_id="1:1"
+    )
+    reg_b = session.register_token(
+        job_id="2", attempt=1, container_ip="172.20.0.12", token_id="2:1"
+    )
+    stale_table = vllm_proxy.read_proxy_tokens(session.tokens_file)
+    assert stale_table.generation == reg_b.generation
+    generation = session.revoke_token(token=reg_a.token, token_id=reg_a.token_id)
+    assert generation == stale_table.generation + 1
+    real_loader = vllm_proxy._load_tokens_table_from_path
+    stale_used = threading.Event()
+
+    def load_stale_once(path: Path) -> vllm_proxy.ProxyTokenTable:
+        if not stale_used.is_set():
+            stale_used.set()
+            return stale_table
+        return real_loader(path)
+
+    monkeypatch.setattr(vllm_proxy, "_load_tokens_table_from_path", load_stale_once)
+    controller = vllm_proxy.ProxyAuditController(
+        tokens_file=session.tokens_file,
+        stats_dir=stats_dir,
+        table_poll_seconds=0.01,
+    )
+    assert stale_used.is_set()
+    controller.start()
+    try:
+        assert (
+            vllm_proxy.read_proxy_stats(
+                session.stats_file,
+                expected_generation=generation,
+                token_id=reg_a.token_id,
+            )
+            is None
+        )
+        finalized = session.finalize_stats(reg_a.token_id, generation, timeout=1.0)
+        assert finalized is not None
+        attempt = finalized["attempts"][reg_a.token_id]
+        assert attempt["finalized"] is True
+        assert attempt["finalized_generation"] == generation
+        table = vllm_proxy.read_proxy_tokens(session.tokens_file)
+        assert table.generation == generation
+        assert [entry.token_id for entry in table.tokens.values()] == [reg_b.token_id]
+        assert stat.S_IMODE(os.stat(session.tokens_file).st_mode) == 0o600
+    finally:
+        controller.stop()
+
+
 def test_drain_proxy_session_missing_stats_returns_none(tmp_path: Path) -> None:
     session = DrainProxySession(
         upstream_url="http://127.0.0.1:8000/v1",
