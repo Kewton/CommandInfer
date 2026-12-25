@@ -1162,6 +1162,10 @@ class SqliteQueueStore:
             _non_blank(last_error, "last_error")
         if retry_meta_prompt is not None:
             _non_blank(retry_meta_prompt, "retry_meta_prompt")
+        if proxy_token_id is not _UNSET and proxy_token_id is not None:
+            proxy_token_id = _non_blank(proxy_token_id, "proxy_token_id")
+        if container_owned is not None:
+            container_owned = _flag_value(container_owned, "container_owned")
         if target_status == "retry_pending":
             if retry_reason is None:
                 raise InvalidTransitionError("retry_pending requires a retry_reason")

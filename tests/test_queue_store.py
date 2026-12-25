@@ -884,6 +884,54 @@ def test_update_attempt_runtime_records_metadata_token_and_ownership(
         store.update_attempt_runtime(job_id, 1, proxy_token_id="late-token")
 
 
+def test_complete_attempt_validates_proxy_token_and_container_owned(
+    store: SqliteQueueStore,
+) -> None:
+    drain_id = new_drain(store)
+    job_id = create_job(store)
+    attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+    assert attempt is not None and attempt.job_id == job_id
+    store.update_attempt_runtime(
+        job_id,
+        1,
+        proxy_token_id="job-1:1",
+        container_owned=True,
+    )
+    job_before = store.get_job(job_id).to_dict()
+    attempt_before = store.get_attempt(job_id, 1).to_dict()
+    for invalid in (
+        {"proxy_token_id": 123},
+        {"proxy_token_id": True},
+        {"proxy_token_id": "   "},
+        {"container_owned": 1.0},
+        {"container_owned": "yes"},
+    ):
+        with pytest.raises(QueueStoreError):
+            store.complete_attempt(
+                job_id,
+                1,
+                target_status="review_ready",
+                result=result_doc(),
+                now=ts(2),
+                **invalid,
+            )
+        assert store.get_job(job_id).to_dict() == job_before
+        assert store.get_attempt(job_id, 1).to_dict() == attempt_before
+
+    completed = store.complete_attempt(
+        job_id,
+        1,
+        target_status="review_ready",
+        result=result_doc(),
+        container_owned=None,
+        now=ts(2),
+    )
+    assert completed.status == "review_ready"
+    row = store.get_attempt(job_id, 1)
+    assert row.proxy_token_id == "job-1:1"
+    assert row.container_owned == 1
+
+
 AUDIT_COUNTER_COLUMNS = (
     "prompt_tokens",
     "completion_tokens",
