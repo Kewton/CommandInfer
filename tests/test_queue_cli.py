@@ -22,9 +22,10 @@ from commandinfer.contracts.agent_result import (
     MeasuredOutcome,
     build_result,
 )
+from commandinfer.jobqueue import cli as jobqueue_cli
 from commandinfer.jobqueue.apply import inspect_patch_bytes
 from commandinfer.jobqueue.lock import QueueLock, resolve_queue_paths
-from commandinfer.jobqueue.store import SqliteQueueStore
+from commandinfer.jobqueue.store import SqliteQueueStore, utc_now
 from commandinfer.providers.base import (
     ComputeProvider,
     InstanceInfo,
@@ -1435,3 +1436,323 @@ def test_queue_cli_with_local_repo_runner_and_executor(
     assert run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
     assert run_git(repo, "rev-parse", "HEAD").stdout.strip() == base_sha
     assert run_git(repo, "status", "--porcelain").stdout == ""
+
+
+def test_queue_drain_interrupt_records_interrupted_attempt_and_next_drain_proceeds(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    db = tmp_path / "queue.db"
+    write_destinations(isolate_commandinfer_config_dir)
+    for prompt in ("interrupted job", "verified job"):
+        rc = run_queue(
+            [
+                "add",
+                "--db",
+                str(db),
+                "--repo",
+                str(repo),
+                "--prompt",
+                prompt,
+                "--verify-cmd",
+                "pytest -q",
+            ]
+        )
+        assert rc == 0
+    capsys.readouterr()
+    jobs = jobs_by_id(db)
+    assert len(jobs) == 2
+    first_id, second_id = sorted(jobs)
+
+    class InterruptOnceRunner(FakeJobRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.interrupted = False
+
+        def run_attempt(self, request: AttemptRequest) -> AttemptOutcome:
+            if not self.interrupted:
+                self.interrupted = True
+                self.calls.append((request.job.id, request.attempt.attempt_no, request.job.prompt))
+                raise KeyboardInterrupt
+            return super().run_attempt(request)
+
+    provider = FakeEndpointProvider()
+    interrupting = InterruptOnceRunner()
+    rc = run_queue(
+        drain_args(db),
+        runner_factory=lambda mode: interrupting,
+        provider_factory=lambda **_: provider,
+    )
+    assert rc == 130
+    capsys.readouterr()
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        first_job = store.get_job(first_id)
+        assert first_job.status == "failed"
+        assert first_job.last_error == "interrupted"
+        assert store.get_attempt(first_id, 1).status == "interrupted"
+        second_job = store.get_job(second_id)
+        assert second_job.status == "queued"
+        assert second_job.attempt_count == 0
+        drains = store.list_drain_runs()
+        assert len(drains) == 1
+        assert drains[0].status == "interrupted"
+        assert json.loads(drains[0].summary_json or "{}") == {
+            "processed": 0,
+            "failed": 0,
+            "claimed": 1,
+        }
+
+    runner = FakeJobRunner()
+    rc = run_queue(
+        drain_args(db),
+        runner_factory=lambda mode: runner,
+        provider_factory=lambda **_: FakeEndpointProvider(),
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert jobs_by_id(db)[second_id].status == "verified_ready"
+    assert jobs_by_id(db)[first_id].status == "failed"
+    assert len(runner.calls) == 1 and runner.calls[0][0] == second_id
+
+    rc = run_queue(["retry", str(first_id), "--db", str(db)])
+    assert rc == 0
+    capsys.readouterr()
+    assert jobs_by_id(db)[first_id].status == "queued"
+
+
+def test_queue_add_and_import_reject_reserved_harness_options_env(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    db = tmp_path / "queue.db"
+    providers_dir = isolate_commandinfer_config_dir / "providers"
+    providers_dir.mkdir(exist_ok=True)
+    (providers_dir / "custom.yaml").write_text(
+        "kind: command\n"
+        "provision: ['true']\n"
+        "status: ['true']\n"
+        "terminate: ['true']\n"
+        "secret_env: ['CUSTOM_PROVIDER_SECRET']\n",
+        encoding="utf-8",
+    )
+
+    bad_envs: list[Any] = [
+        {"COMMANDINFER_X": "1"},
+        {"GIT_DIR": "/tmp/escape"},
+        {"KEV_TOKEN": "1"},
+        {"RUNPOD_API_KEY": "secret"},
+        {"HF_TOKEN": "secret"},
+        {"CUSTOM_PROVIDER_SECRET": "secret"},
+        "not-a-mapping",
+    ]
+    for bad_env in bad_envs:
+        rc = run_queue(
+            [
+                "add",
+                "--db",
+                str(db),
+                "--repo",
+                str(repo),
+                "--prompt",
+                "p",
+                "--harness",
+                "generic",
+                "--harness-option",
+                'command=["tool"]',
+                "--harness-option",
+                f"env={json.dumps(bad_env)}",
+            ]
+        )
+        assert rc == 2, bad_env
+        capsys.readouterr()
+        assert jobs_by_id(db) == {}
+
+    for bad_env in bad_envs:
+        valid = {
+            "repo": str(repo),
+            "prompt": "valid line",
+            "harness": "generic",
+            "harness_options": {"command": ["tool"]},
+        }
+        bad = {
+            "repo": str(repo),
+            "prompt": "bad line",
+            "harness": "generic",
+            "harness_options": {"command": ["tool"], "env": bad_env},
+        }
+        path = tmp_path / "import.jsonl"
+        path.write_text(json.dumps(valid) + "\n" + json.dumps(bad) + "\n", encoding="utf-8")
+        rc = run_queue(["import", "--db", str(db), str(path)])
+        assert rc == 2, bad_env
+        capsys.readouterr()
+        assert jobs_by_id(db) == {}
+
+
+def _store_patch_job(db: Path, repo: Path, patch: bytes) -> int:
+    paths = resolve_queue_paths(db)
+    base_sha = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = store.create_job(
+            target_mode="repo",
+            repo_path=str(repo),
+            base_ref="HEAD",
+            base_sha=base_sha,
+            prompt="patch inspection",
+            agent_harness="commandagent",
+        )
+        drain_id = store.record_drain_run(
+            status="running", resource_status="none", started_at=utc_now()
+        )
+        attempt = store.claim_next_job(
+            drain_id=drain_id,
+            policy_checker=lambda job: (True, ("local-inference",)),
+        )
+        assert attempt is not None
+        attempt_dir = paths.state_root / "jobs" / str(job_id) / "attempt-1"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        (attempt_dir / "patch.diff").write_bytes(patch)
+        store.complete_attempt(
+            job_id,
+            attempt.attempt_no,
+            target_status="failed",
+            drain_id=drain_id,
+            attempt_status="failed",
+            patch_path=f"jobs/{job_id}/attempt-1/patch.diff",
+            patch_sha256=hashlib.sha256(patch).hexdigest(),
+            patch_bytes=len(patch),
+            patch_safety_passed=True,
+            last_error="stored for inspection",
+        )
+    return job_id
+
+
+def test_queue_show_detects_test_deletions_from_inspected_patch(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    db = tmp_path / "queue.db"
+    write_destinations(isolate_commandinfer_config_dir)
+    cases: list[tuple[bytes, list[str]]] = [
+        (
+            (
+                "diff --git a/tests/test_empty.py b/tests/test_empty.py\n"
+                "deleted file mode 100644\n"
+                "index e69de29..0000000\n"
+            ).encode("utf-8"),
+            ["tests/test_empty.py"],
+        ),
+        (
+            (
+                'diff --git "a/tests/test_caf\\303\\251.py" "b/tests/test_caf\\303\\251.py"\n'
+                "deleted file mode 100644\n"
+                "index e69de29..0000000\n"
+                '--- "a/tests/test_caf\\303\\251.py"\n'
+                "+++ /dev/null\n"
+            ).encode("utf-8"),
+            ["tests/test_café.py"],
+        ),
+        (
+            (
+                "diff --git a/tests/test_fake.py b/tests/test_fake.py\n"
+                "--- a/tests/test_fake.py\n"
+                "+++ b/tests/test_fake.py\n"
+                "@@ -1 +1,2 @@\n"
+                " keep\n"
+                "+++ /dev/null\n"
+                "diff --git a/README.md b/README.md\n"
+                "--- a/README.md\n"
+                "+++ b/README.md\n"
+                "@@ -1,2 +1,2 @@\n"
+                " hello\n"
+                "--- a/tests/test_fake.py\n"
+                "+++ /dev/null\n"
+            ).encode("utf-8"),
+            [],
+        ),
+    ]
+    for patch, expected in cases:
+        job_id = _store_patch_job(db, repo, patch)
+        rc = run_queue(["show", str(job_id), "--db", str(db), "--json"])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["test_deletions"] == expected
+        inspected = inspect_patch_bytes(patch)
+        assert list(inspected.deleted_paths) == expected
+
+
+def test_queue_logs_follow_flushes_tail_with_split_multibyte_utf8(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    db = tmp_path / "queue.db"
+    paths = resolve_queue_paths(db)
+    completion_text = "日本語ログ完了\n"
+    completion_bytes = completion_text.encode("utf-8")
+    initial = b"start\n" + completion_bytes[:2]
+    tail = completion_bytes[2:]
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = store.create_job(
+            target_mode="repo",
+            repo_path=str(repo),
+            base_ref="HEAD",
+            base_sha=base_sha,
+            prompt="follow logs",
+            agent_harness="commandagent",
+        )
+        drain_id = store.record_drain_run(
+            status="running", resource_status="none", started_at=utc_now()
+        )
+        attempt = store.claim_next_job(
+            drain_id=drain_id,
+            policy_checker=lambda job: (True, ("local-inference",)),
+        )
+        assert attempt is not None
+        attempt_no = attempt.attempt_no
+        attempt_dir = paths.state_root / "jobs" / str(job_id) / f"attempt-{attempt_no}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        agent_log_path = attempt_dir / "agent.log"
+        agent_log_path.write_bytes(initial)
+
+    real_read = jobqueue_cli._read_optional_artifact
+    triggered = False
+    agent_ref = f"jobs/{job_id}/attempt-{attempt_no}/agent.log"
+
+    def hooked_read(queue_paths: Any, relative_ref: str) -> bytes | None:
+        nonlocal triggered
+        data = real_read(queue_paths, relative_ref)
+        if not triggered and relative_ref == agent_ref:
+            triggered = True
+            with agent_log_path.open("ab") as handle:
+                handle.write(tail)
+            with SqliteQueueStore(paths.db_path) as writer:
+                writer.complete_attempt(
+                    job_id,
+                    attempt_no,
+                    target_status="failed",
+                    drain_id=drain_id,
+                    attempt_status="failed",
+                    last_error="completed just before tail read",
+                )
+        return data
+
+    monkeypatch.setattr(jobqueue_cli, "_read_optional_artifact", hooked_read)
+    rc = run_queue(["logs", str(job_id), "--db", str(db), "-f"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert triggered is True
+    assert "\ufffd" not in out
+    assert "start\n" in out
+    assert completion_text in out

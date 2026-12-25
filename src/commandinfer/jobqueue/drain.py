@@ -463,6 +463,7 @@ def run_drain(
         )
         processed = 0
         failed = 0
+        claimed = 0
         interrupted = False
         drain_error = False
         try:
@@ -470,53 +471,69 @@ def run_drain(
                 attempt = store.claim_next_job(drain_id=drain_id, policy_checker=policy_checker)
                 if attempt is None:
                     break
-                job = store.get_job(attempt.job_id)
-                runner = runners.get(job.target_mode)
-                if runner is None:
-                    raise RunnerUnavailableError(
-                        f"no runner is available for target_mode {job.target_mode!r}"
-                    )
+                claimed += 1
+                attempt_completed = False
                 try:
-                    outcome: AttemptOutcome = runner.run_attempt(
-                        AttemptRequest(job=job, attempt=attempt, paths=paths)
+                    job = store.get_job(attempt.job_id)
+                    runner = runners.get(job.target_mode)
+                    if runner is None:
+                        raise RunnerUnavailableError(
+                            f"no runner is available for target_mode {job.target_mode!r}"
+                        )
+                    try:
+                        outcome: AttemptOutcome = runner.run_attempt(
+                            AttemptRequest(job=job, attempt=attempt, paths=paths)
+                        )
+                    except (KeyboardInterrupt, SystemExit):
+                        raise
+                    except Exception as exc:
+                        store.complete_attempt(
+                            attempt.job_id,
+                            attempt.attempt_no,
+                            target_status="failed",
+                            drain_id=drain_id,
+                            attempt_status="failed",
+                            last_error=str(exc) or type(exc).__name__,
+                        )
+                        attempt_completed = True
+                        processed += 1
+                        failed += 1
+                        continue
+                    decision = decide_attempt(
+                        outcome.result,
+                        allow_empty_patch=bool(job.allow_empty_patch),
+                        attempt_count=job.attempt_count,
+                        max_attempts=job.max_attempts,
+                        verify_cmd=job.verify_cmd,
                     )
-                except (KeyboardInterrupt, SystemExit):
-                    raise
-                except Exception as exc:
+                    attempt_status = _attempt_status(outcome.result, decision)
                     store.complete_attempt(
-                        job.id,
+                        attempt.job_id,
                         attempt.attempt_no,
-                        target_status="failed",
+                        target_status=decision.status,
                         drain_id=drain_id,
-                        attempt_status="failed",
-                        last_error=str(exc) or type(exc).__name__,
+                        attempt_status=attempt_status,
+                        result=outcome.result,
+                        result_path=outcome.result_path,
+                        patch_path=outcome.patch_path,
+                        retry_reason=decision.retry_reason,
+                        last_error=outcome.last_error,
                     )
+                    attempt_completed = True
                     processed += 1
-                    failed += 1
-                    continue
-                decision = decide_attempt(
-                    outcome.result,
-                    allow_empty_patch=bool(job.allow_empty_patch),
-                    attempt_count=job.attempt_count,
-                    max_attempts=job.max_attempts,
-                    verify_cmd=job.verify_cmd,
-                )
-                attempt_status = _attempt_status(outcome.result, decision)
-                store.complete_attempt(
-                    job.id,
-                    attempt.attempt_no,
-                    target_status=decision.status,
-                    drain_id=drain_id,
-                    attempt_status=attempt_status,
-                    result=outcome.result,
-                    result_path=outcome.result_path,
-                    patch_path=outcome.patch_path,
-                    retry_reason=decision.retry_reason,
-                    last_error=outcome.last_error,
-                )
-                processed += 1
-                if decision.status == "failed":
-                    failed += 1
+                    if decision.status == "failed":
+                        failed += 1
+                except KeyboardInterrupt:
+                    if not attempt_completed:
+                        store.complete_attempt(
+                            attempt.job_id,
+                            attempt.attempt_no,
+                            target_status="failed",
+                            drain_id=drain_id,
+                            attempt_status="interrupted",
+                            last_error="interrupted",
+                        )
+                    raise
         except KeyboardInterrupt:
             interrupted = True
             raise
@@ -529,13 +546,13 @@ def run_drain(
                 if interrupted
                 else ("failed" if (failed or drain_error) else "completed")
             )
-            summary = {"processed": processed, "failed": failed, "claimed": processed}
+            summary = {"processed": processed, "failed": failed, "claimed": claimed}
             store.finish_drain_run(drain_id, status=status, summary_json=summary)
         return DrainOutcome(
             exit_code=1 if failed else 0,
             processed=processed,
             failed=failed,
-            claimed=processed,
+            claimed=claimed,
             drain_id=drain_id,
         )
     finally:
