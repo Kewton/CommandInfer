@@ -4613,6 +4613,7 @@ def cmd_batch(
             capability_failure: list[BaseException] = []
             capability_lock = threading.Lock()
             last_python_estimate: list[Any] = []
+            last_finite_python_estimate: list[float] = []
 
             def _capability_failed() -> bool:
                 with capability_lock:
@@ -4646,10 +4647,27 @@ def cmd_batch(
                                         last_python_estimate[0] = estimate
                                     else:
                                         last_python_estimate.append(estimate)
+                                if type(estimate) is float and math.isfinite(estimate):
+                                    if last_finite_python_estimate:
+                                        last_finite_python_estimate[0] = estimate
+                                    else:
+                                        last_finite_python_estimate.append(estimate)
                         if returned:
                             return estimate
                         return None
                 return provider.get_cost_estimate(instance.instance_id)
+
+            def _summary_cost() -> float | None:
+                with capability_lock:
+                    if last_finite_python_estimate:
+                        return last_finite_python_estimate[0]
+                try:
+                    estimate = _cost_fn()
+                except Exception:
+                    return None
+                if type(estimate) is float and math.isfinite(estimate):
+                    return estimate
+                return None
 
             exit_code, _summary = batch.run_batch_pool(
                 pending_tasks,
@@ -4667,6 +4685,7 @@ def cmd_batch(
                 progress_interval=args.progress_interval,
                 cost_fn=_cost_fn,
                 stop_check_fn=(_capability_failed if python_instance_id is not None else None),
+                summary_cost_fn=(_summary_cost if python_instance_id is not None else None),
                 health_check_fn=lambda: batch.check_vllm_health(
                     connection_base_url, connection_api_key, **endpoint_http_options
                 ),

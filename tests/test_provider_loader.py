@@ -12735,16 +12735,129 @@ return _SecondCost(0.60)
 
 
 @pytest.mark.parametrize(
-    ("second_action", "expected_reason"),
+    (
+        "change_capabilities",
+        "first_action",
+        "second_action",
+        "expected_rc",
+        "expected_reason",
+        "expected_started",
+        "expected_unstarted",
+        "expected_cost",
+        "expect_capability_error",
+    ),
     [
-        ('return float("nan")', "provider_capability_changed"),
-        ('return float("-inf")', "provider_capability_changed"),
-        ('return float("inf")', "budget_exceeded"),
+        (
+            True,
+            "return 0.10",
+            'return float("nan")',
+            2,
+            "provider_capability_changed",
+            ["t1"],
+            1,
+            0.1,
+            True,
+        ),
+        (
+            True,
+            "return 0.10",
+            'return float("-inf")',
+            2,
+            "provider_capability_changed",
+            ["t1"],
+            1,
+            0.1,
+            True,
+        ),
+        (
+            True,
+            "return 0.10",
+            'return float("inf")',
+            2,
+            "budget_exceeded",
+            ["t1"],
+            1,
+            0.1,
+            True,
+        ),
+        (
+            False,
+            "return 0.10",
+            'return float("inf")',
+            1,
+            "budget_exceeded",
+            ["t1"],
+            1,
+            0.1,
+            False,
+        ),
+        (
+            False,
+            "return 0.10",
+            'return float("nan")',
+            0,
+            "completed",
+            ["t1", "t2"],
+            0,
+            0.1,
+            False,
+        ),
+        (
+            False,
+            "return 0.10",
+            'return float("-inf")',
+            0,
+            "completed",
+            ["t1", "t2"],
+            0,
+            0.1,
+            False,
+        ),
+        (
+            False,
+            'return float("nan")',
+            'return float("nan")',
+            0,
+            "completed",
+            ["t1", "t2"],
+            0,
+            None,
+            False,
+        ),
+        (
+            False,
+            'return float("-inf")',
+            'return float("-inf")',
+            0,
+            "completed",
+            ["t1", "t2"],
+            0,
+            None,
+            False,
+        ),
+        (
+            False,
+            'return float("inf")',
+            'return float("inf")',
+            1,
+            "budget_exceeded",
+            [],
+            2,
+            None,
+            False,
+        ),
     ],
 )
 def test_python_batch_non_finite_cost_estimate_keeps_strict_json_summary(
+    change_capabilities: bool,
+    first_action: str,
     second_action: str,
+    expected_rc: int,
     expected_reason: str,
+    expected_started: list[str],
+    expected_unstarted: int,
+    expected_cost: float | None,
+    expect_capability_error: bool,
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -12755,15 +12868,20 @@ def test_python_batch_non_finite_cost_estimate_keeps_strict_json_summary(
     _install_fake_timer(monkeypatch)
     monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
     monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    change_code = (
+        """self.capabilities = ProviderCapabilities(
+    billing=False, managed_lifecycle=True, default_concurrency=2
+)
+"""
+        if change_capabilities
+        else ""
+    )
     cost_body = f"""
 count = getattr(self, "_cost_calls", 0) + 1
 self._cost_calls = count
 if count == 1:
-    return 0.10
-self.capabilities = ProviderCapabilities(
-    billing=False, managed_lifecycle=True, default_concurrency=2
-)
-{second_action}
+    {first_action}
+{change_code}{second_action}
 """
     term_log = tmp_path / "term.log"
     provider = _write_provider(
@@ -12821,17 +12939,23 @@ def hourly_rate(cls, gpu_type, **options):
         )
     )
     captured = capsys.readouterr()
-    assert rc == 2
+    assert rc == expected_rc
     assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
     assert cli.load_state(state) == {}
     summary_text = (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
     summary = json.loads(summary_text, parse_constant=_reject_json_constant)
-    assert summary["estimated_cost_usd"] == 0.1
+    if expected_cost is None:
+        assert summary["estimated_cost_usd"] is None
+    else:
+        assert summary["estimated_cost_usd"] == expected_cost
     assert summary["stop_reason"] == expected_reason
-    assert summary["unstarted"] == 1
-    assert "changed capabilities" in captured.err
+    assert summary["unstarted"] == expected_unstarted
+    if expect_capability_error:
+        assert "changed capabilities" in captured.err
+    else:
+        assert "changed capabilities" not in captured.err
     started = tasks_log.read_text(encoding="utf-8").splitlines() if tasks_log.exists() else []
-    assert started == ["t1"]
+    assert started == expected_started
 
 
 def test_python_up_second_interrupt_during_cleanup_propagates_keyboard_interrupt(

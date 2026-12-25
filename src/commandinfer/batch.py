@@ -13,7 +13,6 @@ Manages fixed-concurrency continuous task dispatch against a vLLM endpoint with:
 from __future__ import annotations
 
 import json
-import math
 import os
 import queue
 import re
@@ -859,6 +858,7 @@ def run_batch_pool(
     terminate_grace_seconds: float = 5.0,
     cost_fn: Callable[[], float | None] | None = None,
     stop_check_fn: Callable[[], bool] | None = None,
+    summary_cost_fn: Callable[[], float | None] | None = None,
     health_check_fn: Callable[[], bool] | None = None,
     metrics_fetch_fn: Callable[[], str | None] | None = None,
     docker_cleanup_fn: Callable[[str], dict[str, Any]] | None = None,
@@ -1475,9 +1475,10 @@ def run_batch_pool(
             )
 
     vllm_metrics = compute_vllm_metrics_diff(metrics_start_text, metrics_end_text, wall_s=wall_s)
-    est_cost = _safe_cost()
-    if stop_check_fn is not None and est_cost is not None and not math.isfinite(est_cost):
-        est_cost = None
+    if summary_cost_fn is not None:
+        est_cost = summary_cost_fn()
+    else:
+        est_cost = _safe_cost()
 
     with state_lock:
         done_count = state["done"]
