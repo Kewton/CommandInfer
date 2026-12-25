@@ -383,7 +383,6 @@ class QueueLock:
         reconcile_policy: str = "requeue",
         now: str | None = None,
         reclaim_hook: Any = None,
-        **hook_aliases: Any,
     ) -> ReconcileResult:
         return reconcile(
             store,
@@ -392,7 +391,6 @@ class QueueLock:
             reconcile_policy=reconcile_policy,
             now=now,
             reclaim_hook=reclaim_hook,
-            **hook_aliases,
         )
 
 
@@ -544,24 +542,12 @@ def _invoke_reclaim_hook(
     )
     if has_varargs:
         return hook(metadata)
-    if positional:
-        fallback = {
-            1: [metadata],
-            2: [attempt, metadata],
-        }.get(len(positional), [job, attempt, metadata])
-
-        def value_for(parameter: inspect.Parameter, index: int) -> Any:
-            name = (parameter.name or "").lower()
-            if "job" in name:
-                return job
-            if "attempt" in name or "record" in name:
-                return attempt
-            if "meta" in name or "runner" in name:
-                return metadata
-            return fallback[min(index, len(fallback) - 1)]
-
-        args = [value_for(parameter, index) for index, parameter in enumerate(positional)]
-        return hook(*args)
+    if len(positional) == 1:
+        return hook(metadata)
+    if len(positional) == 2:
+        return hook(attempt, metadata)
+    if len(positional) >= 3:
+        return hook(job, attempt, metadata)
     keyword_names = {
         name: value
         for name, value in (
@@ -577,26 +563,12 @@ def _invoke_reclaim_hook(
     return hook()
 
 
-def _resolve_reclaim_hook(
-    reclaim_hook: Any,
-    aliases: Mapping[str, Any],
-) -> Any:
-    candidates = [reclaim_hook]
-    for name, value in aliases.items():
-        if value is not None and not callable(value):
-            raise QueueLockError(f"unknown reconcile option: {name!r}")
-        candidates.append(value)
-    selected = [candidate for candidate in candidates if candidate is not None]
-    if not selected:
+def _resolve_reclaim_hook(reclaim_hook: Any) -> Any:
+    if reclaim_hook is None:
         return None
-    if len(selected) > 1:
-        first = selected[0]
-        if any(candidate is not first for candidate in selected[1:]):
-            raise QueueLockError("multiple reclaim hooks were supplied")
-    hook = selected[0]
-    if not callable(hook):
+    if not callable(reclaim_hook):
         raise QueueLockError("reclaim_hook must be callable")
-    return hook
+    return reclaim_hook
 
 
 def reconcile(
@@ -607,14 +579,13 @@ def reconcile(
     reconcile_policy: str = "requeue",
     now: str | None = None,
     reclaim_hook: Any = None,
-    **hook_aliases: Any,
 ) -> ReconcileResult:
     """Reconcile crash leftovers; requires the per-database drain lock."""
     require_queue_lock(store, lock)
     probe: ProcessProbe = process_probe if process_probe is not None else default_process_probe
     if not callable(probe):
         raise QueueLockError("process_probe must be callable")
-    hook = _resolve_reclaim_hook(reclaim_hook, hook_aliases)
+    hook = _resolve_reclaim_hook(reclaim_hook)
 
     def stopped_orphan_hook(job: Any, attempt: Any, metadata: Mapping[str, Any]) -> bool:
         if not _attempt_requires_reclaim(attempt, metadata):
