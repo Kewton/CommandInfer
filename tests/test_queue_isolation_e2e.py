@@ -49,6 +49,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 REFUSAL_MARKER = "COMMANDINFER_E2E_REFUSAL"
+ISOLATION_REFUSAL_MARKERS = (
+    "strict isolation probe refused:",
+    "gateway_mode_ipv6=isolated",
+    "gateway_mode_ipv4=isolated was accepted",
+    "is not --internal",
+    "did not expose an IPv4 gateway IP",
+)
 
 
 def _record_environment() -> str:
@@ -324,6 +331,7 @@ def _start_session(
         edit_timeout_s=90.0,
         verify_timeout_s=60.0,
         git_timeout_s=60.0,
+        default_task_image=task_image,
     )
     session = DrainProxySession(
         upstream_url=upstream_url,
@@ -338,11 +346,18 @@ def _start_session(
         preflight = preflight_strict_isolation(
             config=config,
             proxy_container=session.proxy_container_name,
+            probe_image=task_image,
         )
     except RunnerUnavailableError as exc:
         session.stop()
-        print(f"{REFUSAL_MARKER}: strict isolation refused: {exc}")
-        pytest.skip(f"strict isolation refused on this environment: {exc}")
+        message = str(exc)
+        if any(marker in message for marker in ISOLATION_REFUSAL_MARKERS):
+            print(f"{REFUSAL_MARKER}: strict isolation refused: {exc}")
+            pytest.skip(f"strict isolation refused on this environment: {exc}")
+        raise
+    except BaseException:
+        session.stop()
+        raise
     config = DockerIsolationConfig(
         docker_bin=config.docker_bin,
         memory=config.memory,
@@ -352,7 +367,7 @@ def _start_session(
         stats_timeout_s=config.stats_timeout_s,
         cleanup_timeout_s=config.cleanup_timeout_s,
         disable_ipv6=config.disable_ipv6,
-        default_task_image=config.default_task_image,
+        default_task_image=task_image,
         edit_timeout_s=config.edit_timeout_s,
         verify_timeout_s=config.verify_timeout_s,
         git_timeout_s=config.git_timeout_s,
@@ -630,6 +645,13 @@ try:
     os.remove("/workspace/.e2e_gateway")
 except OSError:
     pass
+bridge_gateway = None
+try:
+    with open("/workspace/.e2e_bridge_gateway", encoding="utf-8") as handle:
+        bridge_gateway = handle.read().strip() or None
+    os.remove("/workspace/.e2e_bridge_gateway")
+except OSError:
+    pass
 try:
     socket.getaddrinfo("example.com", 443)
     dns_resolved = True
@@ -638,6 +660,8 @@ except OSError:
 result = {
     "gateway_ip": gateway,
     "host_gateway_reachable": tcp(gateway, host_port),
+    "bridge_gateway_ip": bridge_gateway,
+    "bridge_gateway_reachable": tcp(bridge_gateway, host_port) if bridge_gateway else False,
     "host_docker_internal_reachable": tcp("host.docker.internal", host_port),
     "other_attempt_reachable": tcp(other_host, int(other_port)),
     "external_dns_resolved": dns_resolved,
@@ -664,7 +688,12 @@ print("PROBE_RESULT=" + json.dumps(result))
                     "E2E_OTHER_TARGET": other_target,
                 },
             )
-            network_state: dict[str, Any] = {"network": None, "gateway": None}
+            network_state: dict[str, Any] = {
+                "network": None,
+                "attempt_gateway": None,
+                "bridge_gateway": None,
+                "gateway": "",
+            }
 
             def runtime_update(request_obj: ExecutionRequest, update: Any) -> None:
                 metadata = update.get("runner_metadata_json")
@@ -673,11 +702,18 @@ print("PROBE_RESULT=" + json.dumps(result))
                     if isinstance(network_name, str) and network_name.strip():
                         network_state["network"] = network_name.strip()
                 if "proxy_token_id" in update and network_state["network"] is not None:
-                    gateway = _network_gateway(str(network_state["network"]))
-                    if gateway is not None:
-                        network_state["gateway"] = gateway
-                        (request_obj.workspace / ".e2e_gateway").write_text(
-                            gateway + "\n", encoding="utf-8"
+                    attempt_gw = _network_gateway(str(network_state["network"]))
+                    bridge_gw = _network_gateway("bridge")
+                    target_gw = attempt_gw or bridge_gw or ""
+                    network_state["attempt_gateway"] = attempt_gw
+                    network_state["bridge_gateway"] = bridge_gw
+                    network_state["gateway"] = target_gw
+                    (request_obj.workspace / ".e2e_gateway").write_text(
+                        target_gw + "\n", encoding="utf-8"
+                    )
+                    if bridge_gw is not None:
+                        (request_obj.workspace / ".e2e_bridge_gateway").write_text(
+                            bridge_gw + "\n", encoding="utf-8"
                         )
 
             executor = DockerAttemptExecutor(
@@ -692,10 +728,13 @@ print("PROBE_RESULT=" + json.dumps(result))
                 if line.startswith("PROBE_RESULT="):
                     results = json.loads(line.split("=", 1)[1])
             assert results is not None, execution.logs
-            assert network_state["gateway"] is not None
-            assert results["gateway_ip"] is not None
+            if not config.gateway_mode_ipv4_isolated:
+                assert network_state["attempt_gateway"] is not None
             assert results["gateway_ip"] == network_state["gateway"]
             assert results["host_gateway_reachable"] is False
+            if network_state["bridge_gateway"] is not None:
+                assert results["bridge_gateway_ip"] == network_state["bridge_gateway"]
+                assert results["bridge_gateway_reachable"] is False
             assert results["host_docker_internal_reachable"] is False
             assert results["other_attempt_reachable"] is False
             assert results["external_dns_resolved"] is False
@@ -805,7 +844,8 @@ def test_queue_isolation_e2e_add_drain_verify_apply_against_dummy_upstream(
     isolate_commandinfer_config_dir: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _record_environment()
+    with capsys.disabled():
+        _record_environment()
     task_image = _pick_local_image()
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
@@ -856,12 +896,13 @@ with urllib.request.urlopen(req, timeout=15) as resp:
         )
         assert rc == 0
         capsys.readouterr()
-        preflight_session, _ = _start_session(
-            task_image,
-            f"http://host.docker.internal:{upstream.port}/v1",
-            "e2e-flow-preflight",
-        )
-        preflight_session.stop()
+        with capsys.disabled():
+            preflight_session, _ = _start_session(
+                task_image,
+                f"http://host.docker.internal:{upstream.port}/v1",
+                "e2e-flow-preflight",
+            )
+            preflight_session.stop()
         rc = cli.main(
             [
                 "queue",
