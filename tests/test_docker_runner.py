@@ -19,7 +19,7 @@ import pytest
 
 from commandinfer import vllm_proxy
 from commandinfer.adapters.base import Invocation
-from commandinfer.contracts.agent_result import parse_result_json
+from commandinfer.contracts.agent_result import MeasuredOutcome, build_result, parse_result_json
 from commandinfer.jobqueue.lock import resolve_queue_paths
 from commandinfer.runners.base import (
     AUDIT_COUNTER_FIELDS,
@@ -2204,6 +2204,55 @@ def test_read_agent_report_rejects_symlinked_and_hard_linked_events(tmp_path: Pa
     regular_dir.mkdir()
     (regular_dir / "events.jsonl").write_text('{"stop_reason": "completed"}\n', encoding="utf-8")
     assert _read_agent_report(regular_dir).stop_reason == "completed"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_read_agent_report_fifo_returns_no_stop_reason_without_blocking(tmp_path: Path) -> None:
+    out_dir = tmp_path / "fifo-out"
+    out_dir.mkdir()
+    os.mkfifo(out_dir / "events.jsonl")
+    reports: list[Any] = []
+    failures: list[BaseException] = []
+
+    def read_report() -> None:
+        try:
+            reports.append(_read_agent_report(out_dir))
+        except BaseException as exc:  # pragma: no cover - diagnostic path
+            failures.append(exc)
+
+    reader = threading.Thread(target=read_report, daemon=True)
+    reader.start()
+    reader.join(timeout=5.0)
+    assert not reader.is_alive(), "_read_agent_report blocked on a FIFO events.jsonl"
+    assert failures == []
+    assert len(reports) == 1
+    assert reports[0].stop_reason is None
+
+
+@pytest.mark.parametrize(
+    ("raw_stop_reason", "expected_stop_reason"),
+    [
+        ("\ud800", "?"),
+        ("\ud800" + "x" * 1024, "?" + "x" * 1023),
+    ],
+)
+def test_read_agent_report_replaces_lone_surrogate_in_stop_reason(
+    tmp_path: Path, raw_stop_reason: str, expected_stop_reason: str
+) -> None:
+    out_dir = tmp_path / "surrogate-out"
+    out_dir.mkdir()
+    (out_dir / "events.jsonl").write_text(
+        json.dumps({"stop_reason": raw_stop_reason}) + "\n", encoding="utf-8"
+    )
+    report = _read_agent_report(out_dir)
+    assert report.stop_reason == expected_stop_reason
+    encoded = report.stop_reason.encode("utf-8")
+    assert len(encoded) <= 1024
+    result = build_result(
+        report,
+        MeasuredOutcome(exit_code=0, patch_extracted=True, patch_bytes=0),
+    )
+    assert json.loads(result.to_json())["stop_reason"] == expected_stop_reason
 
 
 def test_executor_verify_start_failure_is_reported(tmp_path: Path) -> None:

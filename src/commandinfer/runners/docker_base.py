@@ -34,6 +34,7 @@ Security invariants implemented here:
 
 from __future__ import annotations
 
+import fcntl
 import ipaddress
 import json
 import math
@@ -220,9 +221,9 @@ def _truncate(text: str, limit: int = 240) -> str:
 
 
 def _truncate_utf8(text: str, limit_bytes: int) -> str:
-    encoded = text.encode("utf-8")
+    encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= limit_bytes:
-        return text
+        return encoded.decode("utf-8")
     return encoded[:limit_bytes].decode("utf-8", errors="ignore")
 
 
@@ -2352,12 +2353,14 @@ def _read_agent_report(out_dir: Path) -> Any:
 
     stop_reason: str | None = None
     events_path = out_dir / "events.jsonl"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd: int | None = None
     try:
         fd = os.open(events_path, flags)
         info = os.fstat(fd)
         if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 8 * 1024 * 1024:
+            current_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, current_flags & ~os.O_NONBLOCK)
             with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
                 fd = None
                 for line in handle:
