@@ -219,6 +219,13 @@ def _truncate(text: str, limit: int = 240) -> str:
     return cleaned[: limit - 3] + "..."
 
 
+def _truncate_utf8(text: str, limit_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit_bytes:
+        return text
+    return encoded[:limit_bytes].decode("utf-8", errors="ignore")
+
+
 def _safe_child_env(
     extra_secret_envs: Iterable[str] = (),
     *,
@@ -884,8 +891,13 @@ def resolve_agent_assets(
 
     if use_host_binary:
         assert host_path is not None
-        validate_elf_binary(host_path, expected_arch=pinned_image.architecture)
-        source = Path(host_path).expanduser().resolve()
+        source = Path(host_path).expanduser()
+        if ":" in str(source):
+            raise RunnerUnavailableError("agent_bin_host_path must not contain ':'")
+        validate_elf_binary(source, expected_arch=pinned_image.architecture)
+        source = source.resolve()
+        if ":" in str(source):
+            raise RunnerUnavailableError("agent_bin_host_path must not contain ':'")
         container_bin = f"{AGENT_BIN_CONTAINER_DIR}/{source.name}"
         mounts.append(ContainerMount(source=source, target=container_bin, read_only=True))
         container_argv = (container_bin, *argv[1:])
@@ -1839,12 +1851,18 @@ def preflight_strict_isolation(
                         f"failed to inspect IPv6-isolated preflight network: "
                         f"{inspect_result.detail()}"
                     )
+                if data.get("Internal") is not True:
+                    raise RunnerUnavailableError("preflight network is not --internal")
                 options = data.get("Options")
                 if not isinstance(options, Mapping) or (
                     options.get("com.docker.network.bridge.gateway_mode_ipv6") != "isolated"
                 ):
                     raise RunnerUnavailableError(
                         "preflight network did not confirm gateway_mode_ipv6=isolated"
+                    )
+                if options.get("com.docker.network.bridge.gateway_mode_ipv4") != "isolated":
+                    raise RunnerUnavailableError(
+                        "preflight network did not confirm gateway_mode_ipv4=isolated"
                     )
             return IsolationPreflight(
                 method="gateway_mode_ipv4_isolated",
@@ -2029,7 +2047,7 @@ def preflight_strict_isolation(
             raise RunnerUnavailableError(
                 f"failed to start isolation listener container: {start_listener.detail()}"
             )
-        ready_deadline = time.monotonic() + 5.0
+        ready_deadline = time.monotonic() + min(5.0, float(timeout))
         listener_ready = False
         while time.monotonic() < ready_deadline:
             ready = _run_docker_text(
@@ -2189,6 +2207,7 @@ class _AttemptInfo:
     ownership: str
     verify_container: str
     image: PinnedImage
+    verify_root: Path
 
 
 @dataclass(frozen=True)
@@ -2246,15 +2265,30 @@ def _diff_exclude_pathspecs() -> tuple[str, ...]:
     return tuple(specs)
 
 
+def _reserve_verify_root(workspace: Path, job_id: int, attempt_no: int) -> Path:
+    parent = workspace.parent
+    if not parent.is_dir():
+        raise RunnerExecutionError("verify workspace parent directory is missing")
+    for _ in range(32):
+        candidate = parent / f"{job_id}-a{attempt_no}-verify-{secrets.token_hex(4)}"
+        if not os.path.lexists(candidate):
+            return candidate
+    raise RunnerExecutionError("failed to reserve verify directory")
+
+
 def _read_agent_report(out_dir: Path) -> Any:
-    from commandinfer.contracts.agent_result import AgentReport
+    from commandinfer.contracts.agent_result import MAX_STOP_REASON_BYTES, AgentReport
 
     stop_reason: str | None = None
     events_path = out_dir / "events.jsonl"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd: int | None = None
     try:
-        info = os.lstat(events_path)
-        if stat.S_ISREG(info.st_mode) and info.st_size <= 8 * 1024 * 1024:
-            with events_path.open("r", encoding="utf-8", errors="replace") as handle:
+        fd = os.open(events_path, flags)
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 8 * 1024 * 1024:
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
+                fd = None
                 for line in handle:
                     line = line.strip()
                     if not line:
@@ -2269,6 +2303,14 @@ def _read_agent_report(out_dir: Path) -> Any:
                             stop_reason = candidate.strip()
     except OSError:
         pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if stop_reason is not None:
+        stop_reason = _truncate_utf8(stop_reason, MAX_STOP_REASON_BYTES)
     return AgentReport(schema_version="1.0", stop_reason=stop_reason)
 
 
@@ -2649,6 +2691,7 @@ class DockerAttemptExecutor:
         )
         edit_container = f"ci-edit-{job_id}-{attempt_no}-{suffix}"
         verify_container = f"ci-verify-{job_id}-{attempt_no}-{suffix}"
+        verify_root = _reserve_verify_root(workspace, job_id, attempt_no)
         out_dir, config_dir, temp_dirs = self._create_temp_dirs(
             workspace, assets, job_id, attempt_no
         )
@@ -2661,7 +2704,11 @@ class DockerAttemptExecutor:
             "edit_container": edit_container,
             "verify_container": verify_container,
             "network_name": network_name,
-            "workspaces": [str(workspace.resolve()), *[str(path.resolve()) for path in temp_dirs]],
+            "workspaces": [
+                str(workspace.resolve()),
+                *[str(path.resolve()) for path in temp_dirs],
+                str(verify_root.resolve()),
+            ],
         }
         state = _EditState(
             key=key,
@@ -2775,6 +2822,7 @@ class DockerAttemptExecutor:
                 ownership=ownership,
                 verify_container=verify_container,
                 image=image,
+                verify_root=verify_root,
             )
         return execution
 
@@ -2852,6 +2900,8 @@ class DockerAttemptExecutor:
             raise PatchExtractionError(
                 f"failed to list untracked files in edit container: {_truncate(detail)}"
             )
+        if untracked.truncated:
+            raise PatchExtractionError("untracked file listing exceeded the size limit")
         raw_paths = [
             part
             for part in untracked.stdout.decode("utf-8", errors="surrogateescape").split("\x00")
@@ -3099,13 +3149,19 @@ class DockerAttemptExecutor:
             parent = workspace.parent
             if not parent.is_dir():
                 raise RunnerExecutionError("verify workspace parent directory is missing")
-            verify_root = Path(
-                tempfile.mkdtemp(
-                    prefix=f"{job_id}-a{attempt_no}-verify-",
-                    dir=str(parent),
+            reserved_verify_root = info.verify_root if info is not None else None
+            if reserved_verify_root is not None:
+                os.mkdir(reserved_verify_root, 0o700)
+                verify_root = reserved_verify_root
+                os.chmod(verify_root, 0o700)
+            else:
+                verify_root = Path(
+                    tempfile.mkdtemp(
+                        prefix=f"{job_id}-a{attempt_no}-verify-",
+                        dir=str(parent),
+                    )
                 )
-            )
-            os.chmod(verify_root, 0o700)
+                os.chmod(verify_root, 0o700)
             repo_dir = verify_root / "repo"
             git_env = _safe_child_env(self._extra_secret_envs)
             self._clone_repo_at_base(
