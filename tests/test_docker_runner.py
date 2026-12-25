@@ -9,6 +9,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,6 +18,7 @@ import pytest
 
 from commandinfer import vllm_proxy
 from commandinfer.adapters.base import Invocation
+from commandinfer.contracts.agent_result import parse_result_json
 from commandinfer.jobqueue.lock import resolve_queue_paths
 from commandinfer.runners.base import (
     AUDIT_COUNTER_FIELDS,
@@ -25,12 +27,14 @@ from commandinfer.runners.base import (
     RunnerExecutionError,
     RunnerUnavailableError,
 )
+from commandinfer.runners import docker_base
 from commandinfer.runners.docker_base import (
     DEFAULT_PROBE_IMAGE,
     PREFLIGHT_LISTENER_PORT,
     DockerAttemptExecutor,
     DockerIsolationConfig,
     DrainProxySession,
+    _read_agent_report,
     inspect_and_pin_image,
     preflight_strict_isolation,
     reclaim_owned_docker_resources,
@@ -491,6 +495,8 @@ def main():
         container = state.get("containers", {}).get(container_name)
         if container is None:
             emit(1, stderr="Error response from daemon: No such container: " + str(container_name) + "\n")
+        if failing(state, "exec", container.get("role")):
+            emit(1, stderr="Error response from daemon: exec failed\n")
         if container.get("role") == "preflight":
             probe = state.get("probe", {})
             emit(int(probe.get("rc", 0)), stdout=probe.get("stdout", ""), stderr=probe.get("stderr", ""))
@@ -508,8 +514,6 @@ def main():
         translated = [translate(str(part), mounts) for part in command]
         translated_workdir = translate(workdir, mounts)
         cwd = translated_workdir if os.path.isdir(translated_workdir) else os.getcwd()
-        if failing(state, "exec", container.get("role")):
-            emit(1, stderr="Error response from daemon: exec failed\n")
         try:
             completed = subprocess.run(
                 translated,
@@ -1216,6 +1220,43 @@ def test_resolve_agent_assets_modes_and_config(tmp_path: Path) -> None:
     assert auto_assets.mounts == ()
 
 
+def test_resolve_agent_assets_expands_home_and_rejects_colon_host_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pinned = inspect_and_pin_image(
+        "test-image:tag", docker_bin=str(write_fake_docker(tmp_path / "docker")[0])
+    )
+    home = tmp_path / "home"
+    agent_dir = home / "bin"
+    agent_dir.mkdir(parents=True)
+    elf = agent_dir / "agent"
+    elf.write_bytes(make_elf("x86_64"))
+    monkeypatch.setenv("HOME", str(home))
+    invocation = Invocation(argv=("/bin/agent",), env={})
+    home_job = SimpleNamespace(
+        agent_bin_mode="mount",
+        agent_bin_path=None,
+        agent_bin_host_path="~/bin/agent",
+        agent_config_mode="inject",
+    )
+    home_assets = resolve_agent_assets(home_job, invocation, pinned)
+    assert home_assets.mounts[0].source == elf.resolve()
+    assert home_assets.container_argv[0] == f"/opt/commandinfer/agent/{elf.name}"
+
+    colon_dir = tmp_path / "bad:dir"
+    colon_dir.mkdir()
+    colon_elf = colon_dir / "agent"
+    colon_elf.write_bytes(make_elf("x86_64"))
+    colon_job = SimpleNamespace(
+        agent_bin_mode="mount",
+        agent_bin_path=None,
+        agent_bin_host_path=str(colon_elf),
+        agent_config_mode="inject",
+    )
+    with pytest.raises(RunnerUnavailableError, match="must not contain"):
+        resolve_agent_assets(colon_job, invocation, pinned)
+
+
 def test_preflight_gateway_isolated_success_and_cleanup(tmp_path: Path) -> None:
     docker_bin, state_path, record_path = write_fake_docker(tmp_path)
     result = preflight_strict_isolation(
@@ -1403,6 +1444,75 @@ def test_preflight_fallback_rejects_reachable_or_missing_other_attempt_network(
     final_state = read_state(state_path)
     assert final_state["networks"] == {}
     assert final_state["containers"] == {}
+
+
+def test_preflight_listener_exec_failure_is_bounded_by_timeout_and_cleans_up(
+    tmp_path: Path,
+) -> None:
+    docker_bin, state_path, record_path = write_fake_docker(
+        tmp_path,
+        gateway_supported=False,
+        fail={"exec": ["preflight-listener"]},
+    )
+    started = time.monotonic()
+    with pytest.raises(RunnerUnavailableError, match="listener container did not become ready"):
+        preflight_strict_isolation(
+            config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+            proxy_container="ci-proxy-test",
+            timeout=1.0,
+        )
+    assert time.monotonic() - started < 4.0
+    state = read_state(state_path)
+    assert state["networks"] == {}
+    assert state["containers"] == {}
+    argvs = docker_argvs(record_path)
+    assert any(argv[:2] == ["network", "disconnect"] for argv in argvs)
+    assert len([argv for argv in argvs if argv[:1] == ["rm"]]) >= 2
+
+
+@pytest.mark.parametrize("corruption", ["internal", "gateway_ipv4"])
+def test_preflight_ipv6_recreate_rechecks_internal_and_gateway_mode_ipv4(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    corruption: str,
+) -> None:
+    docker_bin, state_path, record_path = write_fake_docker(tmp_path, network_enable_ipv6=True)
+    real_inspect = docker_base._inspect_network
+    inspect_calls: list[dict[str, Any]] = []
+
+    def _corrupted_inspect(
+        docker_bin_arg: str,
+        name: str,
+        *,
+        env: Any,
+        timeout: float,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        result, data = real_inspect(docker_bin_arg, name, env=env, timeout=timeout)
+        if data is not None:
+            inspect_calls.append(dict(data))
+        if len(inspect_calls) == 2 and data is not None:
+            data = dict(data)
+            if corruption == "internal":
+                data["Internal"] = False
+            else:
+                options = dict(data.get("Options") or {})
+                options.pop("com.docker.network.bridge.gateway_mode_ipv4", None)
+                data["Options"] = options
+        return result, data
+
+    monkeypatch.setattr(docker_base, "_inspect_network", _corrupted_inspect)
+    with pytest.raises(RunnerUnavailableError) as excinfo:
+        preflight_strict_isolation(
+            config=DockerIsolationConfig(docker_bin=str(docker_bin)),
+        )
+    assert excinfo.value.exit_code == 2
+    expected = "not --internal" if corruption == "internal" else "gateway_mode_ipv4=isolated"
+    assert expected in str(excinfo.value)
+    assert len(inspect_calls) == 2
+    creates = [argv for argv in docker_argvs(record_path) if argv[:2] == ["network", "create"]]
+    assert len(creates) == 2
+    assert "com.docker.network.bridge.gateway_mode_ipv6=isolated" in creates[1]
+    assert read_state(state_path)["networks"] == {}
 
 
 def test_extra_secret_envs_without_secret_suffix_are_stripped_from_all_docker_children(
@@ -1896,6 +2006,45 @@ def test_executor_patch_extraction_failure_is_not_an_empty_patch(tmp_path: Path)
     assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
 
 
+def test_extract_patch_rejects_truncated_untracked_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(tmp_path, repo, base_sha, script="true\n")
+    executor, _, _, _, _ = make_runner(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_run_in_edit(state: Any, argv: list[str], *, timeout: float, max_stdout: int) -> Any:
+        del state, timeout, max_stdout
+        calls.append(list(argv))
+        if "rev-parse" in argv:
+            return SimpleNamespace(
+                timed_out=False,
+                error=None,
+                returncode=0,
+                stdout=(base_sha + "\n").encode(),
+            )
+        if "ls-files" in argv:
+            return SimpleNamespace(
+                timed_out=False,
+                error=None,
+                returncode=0,
+                stdout=b"new.py\x00",
+                truncated=True,
+                stderr=b"",
+            )
+        raise AssertionError(f"unexpected git command after truncated listing: {argv}")
+
+    monkeypatch.setattr(executor, "_run_in_edit", fake_run_in_edit)
+    with pytest.raises(PatchExtractionError, match="untracked file listing exceeded"):
+        executor._extract_patch_from_container(
+            SimpleNamespace(edit_container="ci-edit-truncated"), request
+        )
+    assert not any("add" in argv for argv in calls)
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+
+
 def test_executor_delayed_registration_never_execs_and_revokes_cleans_up(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     base_sha = init_repo(repo)
@@ -1930,6 +2079,63 @@ def test_executor_missing_stats_records_null_counters(tmp_path: Path) -> None:
     assert session.finalized == [("1:1", 2)]
     patch = executor.collect_patch(request)
     assert patch == b""
+
+
+def test_executor_long_stop_reason_yields_valid_truncated_result_json(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    agent_script = (
+        "python3 - <<'PY'\n"
+        "import json, os\n"
+        'with open(os.environ["COMMANDAGENT_EVAL_EVENTS"], "w", encoding="utf-8") as handle:\n'
+        '    handle.write(json.dumps({"stop_reason": "x" * 2048}) + "\\n")\n'
+        "PY\n"
+    )
+    job = make_job(
+        repo,
+        base_sha,
+        script=agent_script,
+        extra_env={"COMMANDAGENT_EVAL_EVENTS": "/out/events.jsonl"},
+    )
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    attempt = SimpleNamespace(attempt_no=1, job_id=1, drain_id=1)
+    executor, session, _, state_path, _ = make_runner(tmp_path)
+    runner = LocalRepoRunner(executor=executor)
+    outcome = runner.run_attempt(
+        SimpleNamespace(job=job, attempt=attempt, paths=paths)  # type: ignore[arg-type]
+    )
+    expected = "x" * 1024
+    assert outcome.result.stop_reason == expected
+    assert len(outcome.result.stop_reason.encode("utf-8")) == 1024
+    result_text = (paths.state_root / "jobs" / "1" / "attempt-1" / "result.json").read_text(
+        encoding="utf-8"
+    )
+    parsed = parse_result_json(result_text)
+    assert parsed.stop_reason == expected
+    assert session.revoked == ["1:1"]
+    assert read_state(state_path)["containers"] == {}
+    assert read_state(state_path)["networks"] == {}
+    assert list(paths.workspaces_dir.iterdir()) == []
+
+
+def test_read_agent_report_rejects_symlinked_and_hard_linked_events(tmp_path: Path) -> None:
+    target = tmp_path / "events-target.jsonl"
+    target.write_text('{"stop_reason": "completed"}\n', encoding="utf-8")
+
+    symlink_dir = tmp_path / "symlink-out"
+    symlink_dir.mkdir()
+    (symlink_dir / "events.jsonl").symlink_to(target)
+    assert _read_agent_report(symlink_dir).stop_reason is None
+
+    hardlink_dir = tmp_path / "hardlink-out"
+    hardlink_dir.mkdir()
+    os.link(target, hardlink_dir / "events.jsonl")
+    assert _read_agent_report(hardlink_dir).stop_reason is None
+
+    regular_dir = tmp_path / "regular-out"
+    regular_dir.mkdir()
+    (regular_dir / "events.jsonl").write_text('{"stop_reason": "completed"}\n', encoding="utf-8")
+    assert _read_agent_report(regular_dir).stop_reason == "completed"
 
 
 def test_executor_verify_start_failure_is_reported(tmp_path: Path) -> None:
@@ -2105,6 +2311,48 @@ def test_executor_independent_verify_fails_for_dependency_outside_patch(tmp_path
     assert "local_helper" in verify_log
     assert list(paths.workspaces_dir.iterdir()) == []
     assert session.revoked == ["1:1"]
+
+
+def test_reclaim_removes_verify_root_recorded_at_run_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(
+        tmp_path,
+        repo,
+        base_sha,
+        script="printf 'x\\n' >> /workspace/README.md\n",
+        verify_cmd="true",
+    )
+    executor, session, _, state_path, _ = make_runner(tmp_path)
+    runtime_updates: list[dict[str, Any]] = []
+    executor._on_runtime_update = lambda _request, update: runtime_updates.append(dict(update))
+    execution = executor.run_agent(request)
+    assert execution.exit_code == 0
+    metadata = runtime_updates[0]["runner_metadata_json"]
+    patch = executor.collect_patch(request)
+    assert patch
+    monkeypatch.setattr(executor, "_cleanup_verify", lambda *_args, **_kwargs: None)
+    verify = executor.run_verify(request, patch)
+    assert verify.verify_executed is True
+    leftovers = [path for path in paths.workspaces_dir.iterdir() if path != request.workspace]
+    assert len(leftovers) == 1
+    verify_root = leftovers[0]
+    assert str(verify_root.resolve()) in metadata["workspaces"]
+    assert (
+        reclaim_owned_docker_resources(
+            metadata,
+            docker_bin=str(executor.config.docker_bin),
+            workspaces_dir=paths.workspaces_dir,
+            cleanup_timeout_s=1.0,
+        )
+        is True
+    )
+    assert not verify_root.exists()
+    assert list(paths.workspaces_dir.iterdir()) == []
+    assert session.revoked == ["1:1"]
+    assert read_state(state_path)["containers"] == {}
 
 
 def test_reclaim_owned_docker_resources_matches_labels_and_continues(tmp_path: Path) -> None:
