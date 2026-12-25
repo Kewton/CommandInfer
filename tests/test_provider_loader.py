@@ -12573,6 +12573,640 @@ def hourly_rate(cls, gpu_type, **options):
     assert "cost-body-secret" not in captured.err
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise AssertionError(f"non-strict JSON constant {token}")
+
+
+def test_python_batch_concurrent_capability_change_over_budget_stops_with_budget_exceeded(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    sync = _install_provider_sync(monkeypatch)
+    sync.cost_second_cached = threading.Event()  # type: ignore[attr-defined]
+    sync.cost_stop_printed = threading.Event()  # type: ignore[attr-defined]
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+{_SYNC_IMPORT}
+import threading as _threading
+
+_cost_lock = _threading.Lock()
+_cost_calls = 0
+
+
+class _FirstCost:
+    def __init__(self, value):
+        self.value = value
+        self._done = False
+        self._lock = _threading.Lock()
+
+    def __float__(self):
+        with self._lock:
+            if self._done:
+                return self.value
+            self._done = True
+        if not _sync_module.sync.cost_second_cached.wait(10):
+            raise AssertionError("second estimate never arrived")
+        return self.value
+
+
+class _SecondCost:
+    def __init__(self, value):
+        self.value = value
+        self._done = False
+        self._lock = _threading.Lock()
+
+    def __float__(self):
+        with self._lock:
+            first = not self._done
+            self._done = True
+        if first:
+            _sync_module.sync.cost_second_cached.set()
+            if not _sync_module.sync.cost_stop_printed.wait(10):
+                raise AssertionError("stop was never triggered")
+        return self.value
+""",
+        class_members="""
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 1.0
+""",
+        default_instance_id="py-1",
+        cost_body="""
+global _cost_calls
+with _cost_lock:
+    _cost_calls += 1
+    call_no = _cost_calls
+if call_no == 1:
+    return _FirstCost(0.10)
+self.capabilities = ProviderCapabilities(
+    billing=False, managed_lifecycle=True, default_concurrency=2
+)
+return _SecondCost(0.60)
+""",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    tasks_log = tmp_path / "tasks.log"
+    tasks_path = tmp_path / "tasks.jsonl"
+    tasks_path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "id": task_id,
+                    "cmd": [
+                        sys.executable,
+                        "-c",
+                        f"open({str(tasks_log)!r}, 'a', encoding='utf-8').write("
+                        f"{(task_id + chr(10))!r})",
+                    ],
+                }
+            )
+            + "\n"
+            for task_id in ("t1", "t2")
+        ),
+        encoding="utf-8",
+    )
+    original_stderr = sys.stderr
+
+    class _StopStream:
+        def __init__(self) -> None:
+            self._buffer = ""
+
+        def write(self, text: str) -> int:
+            self._buffer += text
+            if (
+                "Budget limit reached" in self._buffer
+                or "Python provider capabilities changed" in self._buffer
+            ):
+                sync.cost_stop_printed.set()  # type: ignore[attr-defined]
+                self._buffer = ""
+            return original_stderr.write(text)
+
+        def flush(self) -> None:
+            original_stderr.flush()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(original_stderr, name)
+
+    monkeypatch.setattr(sys, "stderr", _StopStream())
+    capsys.readouterr()
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "2",
+            "--max-budget-usd",
+            "0.50",
+            "--drain-timeout",
+            "5",
+            "--progress-interval",
+            "3600",
+        )
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+    summary_text = (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
+    summary = json.loads(summary_text, parse_constant=_reject_json_constant)
+    assert summary["stop_reason"] == "budget_exceeded"
+    assert "changed capabilities" in captured.err
+    started = tasks_log.read_text(encoding="utf-8").splitlines() if tasks_log.exists() else []
+    assert started == []
+
+
+@pytest.mark.parametrize(
+    (
+        "change_capabilities",
+        "first_action",
+        "second_action",
+        "expected_rc",
+        "expected_reason",
+        "expected_started",
+        "expected_unstarted",
+        "expected_cost",
+        "expect_capability_error",
+    ),
+    [
+        (
+            True,
+            "return 0.10",
+            'return float("nan")',
+            2,
+            "provider_capability_changed",
+            ["t1"],
+            1,
+            0.1,
+            True,
+        ),
+        (
+            True,
+            "return 0.10",
+            'return float("-inf")',
+            2,
+            "provider_capability_changed",
+            ["t1"],
+            1,
+            0.1,
+            True,
+        ),
+        (
+            True,
+            "return 0.10",
+            'return float("inf")',
+            2,
+            "budget_exceeded",
+            ["t1"],
+            1,
+            0.1,
+            True,
+        ),
+        (
+            False,
+            "return 0.10",
+            'return float("inf")',
+            1,
+            "budget_exceeded",
+            ["t1"],
+            1,
+            0.1,
+            False,
+        ),
+        (
+            False,
+            "return 0.10",
+            'return float("nan")',
+            0,
+            "completed",
+            ["t1", "t2"],
+            0,
+            0.1,
+            False,
+        ),
+        (
+            False,
+            "return 0.10",
+            'return float("-inf")',
+            0,
+            "completed",
+            ["t1", "t2"],
+            0,
+            0.1,
+            False,
+        ),
+        (
+            False,
+            'return float("nan")',
+            'return float("nan")',
+            0,
+            "completed",
+            ["t1", "t2"],
+            0,
+            None,
+            False,
+        ),
+        (
+            False,
+            'return float("-inf")',
+            'return float("-inf")',
+            0,
+            "completed",
+            ["t1", "t2"],
+            0,
+            None,
+            False,
+        ),
+        (
+            False,
+            'return float("inf")',
+            'return float("inf")',
+            1,
+            "budget_exceeded",
+            [],
+            2,
+            None,
+            False,
+        ),
+    ],
+)
+def test_python_batch_non_finite_cost_estimate_keeps_strict_json_summary(
+    change_capabilities: bool,
+    first_action: str,
+    second_action: str,
+    expected_rc: int,
+    expected_reason: str,
+    expected_started: list[str],
+    expected_unstarted: int,
+    expected_cost: float | None,
+    expect_capability_error: bool,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    change_code = (
+        """self.capabilities = ProviderCapabilities(
+    billing=False, managed_lifecycle=True, default_concurrency=2
+)
+"""
+        if change_capabilities
+        else ""
+    )
+    cost_body = f"""
+count = getattr(self, "_cost_calls", 0) + 1
+self._cost_calls = count
+if count == 1:
+    {first_action}
+{change_code}{second_action}
+"""
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        class_members="""
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 1.0
+""",
+        default_instance_id="py-1",
+        cost_body=cost_body,
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    tasks_log = tmp_path / "tasks.log"
+    tasks_path = tmp_path / "tasks.jsonl"
+    tasks_path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "id": task_id,
+                    "cmd": [
+                        sys.executable,
+                        "-c",
+                        f"open({str(tasks_log)!r}, 'a', encoding='utf-8').write("
+                        f"{(task_id + chr(10))!r})",
+                    ],
+                }
+            )
+            + "\n"
+            for task_id in ("t1", "t2")
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+            "--max-budget-usd",
+            "0.50",
+            "--drain-timeout",
+            "5",
+        )
+    )
+    captured = capsys.readouterr()
+    assert rc == expected_rc
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+    summary_text = (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
+    summary = json.loads(summary_text, parse_constant=_reject_json_constant)
+    if expected_cost is None:
+        assert summary["estimated_cost_usd"] is None
+    else:
+        assert summary["estimated_cost_usd"] == expected_cost
+    assert summary["stop_reason"] == expected_reason
+    assert summary["unstarted"] == expected_unstarted
+    if expect_capability_error:
+        assert "changed capabilities" in captured.err
+    else:
+        assert "changed capabilities" not in captured.err
+    started = tasks_log.read_text(encoding="utf-8").splitlines() if tasks_log.exists() else []
+    assert started == expected_started
+
+
+def test_python_batch_summary_refreshes_increasing_estimate_with_budget(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level="""
+import threading as _threading
+
+_summary_cost_lock = _threading.Lock()
+_summary_cost_calls = 0
+""",
+        class_members="""
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 1.0
+""",
+        default_instance_id="py-1",
+        cost_body="""
+global _summary_cost_calls
+with _summary_cost_lock:
+    _summary_cost_calls += 1
+    call_no = _summary_cost_calls
+return round(0.025 * call_no * call_no + 0.025 * call_no + 0.05, 6)
+""",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    tasks_path = _write_tasks_file(tmp_path / "tasks.jsonl")
+    capsys.readouterr()
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+            "--max-budget-usd",
+            "0.15",
+            "--drain-timeout",
+            "5",
+            "--progress-interval",
+            "3600",
+        )
+    )
+    capsys.readouterr()
+    assert rc == 1
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    assert summary["stop_reason"] == "budget_exceeded"
+    assert summary["estimated_cost_usd"] == 0.35
+    assert summary["completed_tasks"] == 1
+
+
+def test_python_batch_summary_refreshes_increasing_estimate_without_budget(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    term_log = tmp_path / "term.log"
+    cost_log = tmp_path / "cost.log"
+    cost_called = tmp_path / "cost_called"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level=f"""
+import threading as _threading
+
+_summary_cost_lock = _threading.Lock()
+_summary_cost_calls = 0
+_summary_cost_log = {str(cost_log)!r}
+_summary_cost_called = {str(cost_called)!r}
+""",
+        class_members="""
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 1.0
+""",
+        default_instance_id="py-1",
+        cost_body="""
+global _summary_cost_calls
+with _summary_cost_lock:
+    _summary_cost_calls += 1
+    call_no = _summary_cost_calls
+value = round(0.025 * call_no * call_no + 0.025 * call_no + 0.05, 6)
+with open(_summary_cost_log, "a", encoding="utf-8") as handle:
+    print(value, file=handle)
+if call_no == 1:
+    with open(_summary_cost_called, "w", encoding="utf-8") as handle:
+        print("called", file=handle)
+return value
+""",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    task_script = (
+        "import pathlib, time\n"
+        f"called = pathlib.Path({str(cost_called)!r})\n"
+        "deadline = time.monotonic() + 5\n"
+        "while not called.exists():\n"
+        "    if time.monotonic() > deadline:\n"
+        "        raise SystemExit(2)\n"
+        "    time.sleep(0.001)\n"
+    )
+    tasks_path = tmp_path / "tasks.jsonl"
+    tasks_path.write_text(
+        json.dumps({"id": "t1", "cmd": [sys.executable, "-c", task_script]}) + "\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+            "--drain-timeout",
+            "5",
+            "--progress-interval",
+            "0.01",
+        )
+    )
+    capsys.readouterr()
+    assert rc == 0
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    assert summary["stop_reason"] == "completed"
+    values = [float(line) for line in cost_log.read_text(encoding="utf-8").splitlines()]
+    assert len(values) >= 2
+    assert values == sorted(values)
+    assert values[-1] > values[0]
+    assert summary["estimated_cost_usd"] == values[-1]
+
+
+def test_python_batch_summary_refreshes_finite_estimate_after_nan(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _block_network(monkeypatch)
+    _install_fake_timer(monkeypatch)
+    monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
+    monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
+    term_log = tmp_path / "term.log"
+    provider = _write_provider(
+        tmp_path / "p.py",
+        top_level="""
+import threading as _threading
+
+_summary_cost_lock = _threading.Lock()
+_summary_cost_calls = 0
+""",
+        class_members="""
+@classmethod
+def hourly_rate(cls, gpu_type, **options):
+    return 1.0
+""",
+        default_instance_id="py-1",
+        cost_body="""
+global _summary_cost_calls
+with _summary_cost_lock:
+    _summary_cost_calls += 1
+    call_no = _summary_cost_calls
+if call_no == 1:
+    return 0.10
+if call_no == 2:
+    return float("nan")
+return 0.25
+""",
+        terminate_body=_logging_body(term_log, "str(instance_id)"),
+    )
+    _write_yaml_definition(isolate_commandinfer_config_dir, "my-py", path=str(provider))
+    state = tmp_path / "state.json"
+    tasks_path = _write_tasks_file(tmp_path / "tasks.jsonl")
+    capsys.readouterr()
+    rc = cli.main(
+        _state_args(
+            state,
+            "batch",
+            "--provider",
+            "my-py",
+            "--config",
+            "qwen3.8-27b",
+            "--tasks",
+            str(tasks_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--concurrency",
+            "1",
+            "--max-budget-usd",
+            "0.50",
+            "--drain-timeout",
+            "5",
+            "--progress-interval",
+            "3600",
+        )
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
+    assert cli.load_state(state) == {}
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    assert summary["stop_reason"] == "completed"
+    assert summary["estimated_cost_usd"] == 0.25
+
+
 def test_python_up_second_interrupt_during_cleanup_propagates_keyboard_interrupt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

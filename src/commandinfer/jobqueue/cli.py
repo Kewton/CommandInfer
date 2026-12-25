@@ -1085,6 +1085,18 @@ def _cmd_logs(args: argparse.Namespace, db: str | None) -> int:
         decoders = [codecs.getincrementaldecoder("utf-8")("replace") for _ in stream_refs]
         emitted = [False for _ in stream_refs]
         ended_with_newline = [True for _ in stream_refs]
+
+        def _emit(index: int, text: str) -> None:
+            if not text:
+                return
+            for earlier in range(index):
+                if emitted[earlier] and not ended_with_newline[earlier]:
+                    print("", flush=True)
+                    ended_with_newline[earlier] = True
+            print(text, end="", flush=True)
+            emitted[index] = True
+            ended_with_newline[index] = text.endswith("\n")
+
         while True:
             attempt_now = store.get_attempt(job.id, attempt_no)
             job_now = store.get_job(job.id)
@@ -1101,18 +1113,15 @@ def _cmd_logs(args: argparse.Namespace, db: str | None) -> int:
                 if chunk:
                     text = decoders[index].decode(chunk, final=False)
                     if text:
-                        print(text, end="", flush=True)
-                        emitted[index] = True
-                        ended_with_newline[index] = text.endswith("\n")
+                        _emit(index, text)
             if done:
                 for index in range(len(stream_refs)):
                     tail_text = decoders[index].decode(b"", final=True)
                     if tail_text:
-                        print(tail_text, end="", flush=True)
-                        emitted[index] = True
-                        ended_with_newline[index] = tail_text.endswith("\n")
+                        _emit(index, tail_text)
                     if emitted[index] and not ended_with_newline[index]:
                         print("", flush=True)
+                        ended_with_newline[index] = True
                     emitted[index] = False
                 break
             time.sleep(0.2)

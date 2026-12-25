@@ -858,6 +858,7 @@ def run_batch_pool(
     terminate_grace_seconds: float = 5.0,
     cost_fn: Callable[[], float | None] | None = None,
     stop_check_fn: Callable[[], bool] | None = None,
+    summary_cost_fn: Callable[[], float | None] | None = None,
     health_check_fn: Callable[[], bool] | None = None,
     metrics_fetch_fn: Callable[[], str | None] | None = None,
     docker_cleanup_fn: Callable[[str], dict[str, Any]] | None = None,
@@ -982,15 +983,25 @@ def run_batch_pool(
             return False
         if not changed:
             return False
-        if max_budget_usd is not None and estimate is not None and estimate >= max_budget_usd:
-            _trigger_stop("budget_exceeded", abort_active=False)
-            print(
-                f"[batch] Budget limit reached (${estimate:.4f} >= ${max_budget_usd:.4f}); "
-                f"stopping new dispatches and draining active tasks (up to "
-                f"{effective_drain_timeout:.0f}s).",
-                file=sys.stderr,
-            )
-            return True
+        if changed:
+            exceeded = False
+            latest = estimate
+            if max_budget_usd is not None:
+                refreshed = _safe_cost()
+                if refreshed is not None and refreshed >= max_budget_usd:
+                    exceeded = True
+                    latest = refreshed
+                elif estimate is not None and estimate >= max_budget_usd:
+                    exceeded = True
+            if exceeded:
+                _trigger_stop("budget_exceeded", abort_active=False)
+                print(
+                    f"[batch] Budget limit reached (${latest:.4f} >= ${max_budget_usd:.4f}); "
+                    f"stopping new dispatches and draining active tasks (up to "
+                    f"{effective_drain_timeout:.0f}s).",
+                    file=sys.stderr,
+                )
+                return True
         _trigger_stop("provider_capability_changed", abort_active=False)
         print(
             "[batch] Python provider capabilities changed; stopping new dispatches and "
@@ -1464,7 +1475,10 @@ def run_batch_pool(
             )
 
     vllm_metrics = compute_vllm_metrics_diff(metrics_start_text, metrics_end_text, wall_s=wall_s)
-    est_cost = _safe_cost()
+    if summary_cost_fn is not None:
+        est_cost = summary_cost_fn()
+    else:
+        est_cost = _safe_cost()
 
     with state_lock:
         done_count = state["done"]
