@@ -3167,6 +3167,33 @@ def create_proxy_server(
 # Host-side Docker internal network & proxy sidecar orchestration helpers
 # ---------------------------------------------------------------------------
 
+_SECRET_ENV_NAMES = frozenset({"RUNPOD_API_KEY", "HF_TOKEN"})
+_SECRET_ENV_SUFFIXES = (
+    "_API_KEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_PASSWORD",
+    "_SECRET",
+    "_TOKEN",
+)
+_KEV_ENABLED_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _sanitized_docker_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a Docker child environment without provider secrets, tokens or GIT_*."""
+    env = dict(os.environ if base_env is None else base_env)
+    kev_enabled = str(env.get("KEV_ENABLED", "")).strip().lower() in _KEV_ENABLED_VALUES
+    for key in list(env):
+        upper = key.upper()
+        if (
+            key in _SECRET_ENV_NAMES
+            or upper.endswith(_SECRET_ENV_SUFFIXES)
+            or key.startswith("GIT_")
+            or (not kev_enabled and key.startswith("KEV_"))
+        ):
+            env.pop(key, None)
+    return env
+
 
 @dataclass
 class IsolatedProxyHandle:
@@ -3181,6 +3208,7 @@ class IsolatedProxyHandle:
     log_file: Any = None
     stats_mounted: bool = False
     shutdown_grace_seconds: float = DEFAULT_REVOKE_GRACE_SECONDS
+    docker_env: Mapping[str, str] | None = field(default=None, repr=False)
 
 
 def _sanitize_docker_token(raw: str, max_len: int = 32) -> str:
@@ -3497,9 +3525,11 @@ def _wait_for_proxy_ready(
     listen_port: int = DEFAULT_PROXY_PORT,
     docker_bin: str = "docker",
     timeout: float = 30.0,
+    env: Mapping[str, str] | None = None,
 ) -> None:
     """Wait until the sidecar container is running and accepting TCP connections."""
     deadline = time.monotonic() + float(timeout)
+    docker_env = _sanitized_docker_env(env)
     probe_code = (
         "import socket; "
         f"s = socket.create_connection(('127.0.0.1', {int(listen_port)}), 1.0); "
@@ -3513,6 +3543,7 @@ def _wait_for_proxy_ready(
             text=True,
             timeout=5.0,
             check=False,
+            env=docker_env,
         )
         if insp.returncode == 0 and insp.stdout.strip().lower() == "false":
             logs = subprocess.run(
@@ -3521,6 +3552,7 @@ def _wait_for_proxy_ready(
                 text=True,
                 timeout=5.0,
                 check=False,
+                env=docker_env,
             )
             detail = (logs.stderr or logs.stdout or "").strip()
             raise RuntimeError(f"vLLM proxy sidecar {container_name} exited prematurely: {detail}")
@@ -3531,6 +3563,7 @@ def _wait_for_proxy_ready(
             text=True,
             timeout=5.0,
             check=False,
+            env=docker_env,
         )
         if probe.returncode == 0:
             return
@@ -3624,6 +3657,7 @@ def start_isolated_proxy(
     network_name = build_isolated_network_name(tag)
     container_name = build_proxy_container_name(tag)
     proxy_url = f"http://{proxy_alias}:{int(listen_port)}/v1"
+    docker_env = _sanitized_docker_env(host_env)
 
     handle = IsolatedProxyHandle(
         network_name=network_name,
@@ -3633,6 +3667,7 @@ def start_isolated_proxy(
         docker_bin=docker_bin,
         stats_mounted=stats_dir is not None,
         shutdown_grace_seconds=grace_seconds,
+        docker_env=docker_env,
     )
 
     net_created = False
@@ -3655,7 +3690,14 @@ def start_isolated_proxy(
             net_cmd.extend(["--label", f"{DOCKER_BATCH_LABEL}={batch_id}"])
         net_cmd.append(network_name)
 
-        net_res = subprocess.run(net_cmd, capture_output=True, text=True, timeout=30.0, check=False)
+        net_res = subprocess.run(
+            net_cmd,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+            env=docker_env,
+        )
         if net_res.returncode != 0:
             raise RuntimeError(
                 f"Failed to create internal Docker network {network_name}: "
@@ -3690,15 +3732,15 @@ def start_isolated_proxy(
             approved_kev_upstream_addrs=approved_kev_upstream_addrs,
             revoke_grace_seconds=revoke_grace_seconds,
         )
-        docker_env = dict(os.environ if host_env is None else host_env)
+        create_env = dict(docker_env)
         if api_key:
-            docker_env["COMMANDINFER_API_KEY"] = api_key
+            create_env["COMMANDINFER_API_KEY"] = api_key
         else:
-            docker_env.pop("COMMANDINFER_API_KEY", None)
+            create_env.pop("COMMANDINFER_API_KEY", None)
 
         create_res = subprocess.run(
             create_cmd,
-            env=docker_env,
+            env=create_env,
             capture_output=True,
             text=True,
             timeout=60.0,
@@ -3725,6 +3767,7 @@ def start_isolated_proxy(
             text=True,
             timeout=30.0,
             check=False,
+            env=docker_env,
         )
         if conn_res.returncode != 0:
             raise RuntimeError(
@@ -3738,6 +3781,7 @@ def start_isolated_proxy(
             text=True,
             timeout=30.0,
             check=False,
+            env=docker_env,
         )
         if start_res.returncode != 0:
             raise RuntimeError(
@@ -3753,6 +3797,7 @@ def start_isolated_proxy(
                 [docker_bin, "logs", "-f", container_name],
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
+                env=docker_env,
             )
 
         _wait_for_proxy_ready(
@@ -3760,6 +3805,7 @@ def start_isolated_proxy(
             listen_port=listen_port,
             docker_bin=docker_bin,
             timeout=ready_timeout,
+            env=docker_env,
         )
         return handle
     except BaseException:
@@ -3799,6 +3845,8 @@ def teardown_isolated_proxy(
             pass
         handle.log_file = None
 
+    docker_env = _sanitized_docker_env(getattr(handle, "docker_env", None))
+
     container_removed = True
     if remove_container:
         if handle.stats_mounted:
@@ -3818,6 +3866,7 @@ def teardown_isolated_proxy(
                     text=True,
                     timeout=stop_timeout,
                     check=False,
+                    env=docker_env,
                 )
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -3829,6 +3878,7 @@ def teardown_isolated_proxy(
                 text=True,
                 timeout=timeout,
                 check=False,
+                env=docker_env,
             )
             container_removed = res.returncode == 0 or "no such container" in res.stderr.lower()
         except (OSError, subprocess.SubprocessError):
@@ -3845,6 +3895,7 @@ def teardown_isolated_proxy(
                     text=True,
                     timeout=timeout,
                     check=False,
+                    env=docker_env,
                 )
                 if res.returncode == 0 or "no such network" in res.stderr.lower():
                     network_removed = True
@@ -3902,6 +3953,7 @@ def create_attempt_network(
             text=True,
             timeout=timeout,
             check=False,
+            env=_sanitized_docker_env(),
         )
     except (OSError, subprocess.SubprocessError):
         raise RuntimeError("Failed to create attempt Docker network") from None
@@ -3938,6 +3990,7 @@ def connect_container_to_network(
             text=True,
             timeout=timeout,
             check=False,
+            env=_sanitized_docker_env(),
         )
     except (OSError, subprocess.SubprocessError):
         raise RuntimeError("Failed to connect container to attempt network") from None
@@ -3964,6 +4017,7 @@ def disconnect_container_from_network(
             text=True,
             timeout=timeout,
             check=False,
+            env=_sanitized_docker_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -3983,6 +4037,7 @@ def remove_attempt_network(
             text=True,
             timeout=timeout,
             check=False,
+            env=_sanitized_docker_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -4009,6 +4064,7 @@ def get_container_ip_on_network(
             text=True,
             timeout=timeout,
             check=False,
+            env=_sanitized_docker_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -4054,6 +4110,7 @@ def cleanup_managed_docker_networks(
             text=True,
             timeout=timeout,
             check=False,
+            env=_sanitized_docker_env(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {
@@ -4084,6 +4141,7 @@ def cleanup_managed_docker_networks(
                     text=True,
                     timeout=timeout,
                     check=False,
+                    env=_sanitized_docker_env(),
                 )
                 if rm_res.returncode == 0:
                     swept.append(nid)
@@ -4105,6 +4163,7 @@ def cleanup_managed_docker_networks(
                 text=True,
                 timeout=timeout,
                 check=False,
+                env=_sanitized_docker_env(),
             )
             if chk.returncode == 0:
                 leftover = [line.strip() for line in chk.stdout.splitlines() if line.strip()]

@@ -4078,6 +4078,90 @@ def test_start_isolated_proxy_new_args_and_failure_cleanup(
     assert stop_call[1]["timeout"] > stop_seconds
 
 
+@pytest.mark.parametrize("host_env_mode", ["ambient", "explicit"])
+def test_isolated_proxy_docker_subprocesses_use_sanitized_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_env_mode: str
+) -> None:
+    upstream = MockUpstream()
+    recorded: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> Any:
+        recorded.append((list(argv), dict(kwargs)))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    class _FakePopen:
+        def __init__(self, argv: list[str], **kwargs: Any) -> None:
+            recorded.append((list(argv), dict(kwargs)))
+
+        def poll(self) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(vllm_proxy.subprocess, "run", _fake_run)
+    monkeypatch.setattr(vllm_proxy.subprocess, "Popen", _FakePopen)
+    secrets = {
+        "RUNPOD_API_KEY": "runpod-secret-value",
+        "HF_TOKEN": "hf-secret-value",
+        "OPENAI_API_KEY": "openai-secret-value",
+        "MY_PROVIDER_SECRET": "provider-secret-value",
+        "GIT_ASKPASS": "git-secret-value",
+        "KEV_API_TOKEN": "kev-secret-value",
+    }
+    for key, value in secrets.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("COMMANDINFER_API_KEY", "ambient-commandinfer-key")
+    monkeypatch.setenv("KEEP_ME", "ambient-keep-value")
+    if host_env_mode == "explicit":
+        host_env: dict[str, str] | None = {
+            **secrets,
+            "COMMANDINFER_API_KEY": "explicit-commandinfer-key",
+            "KEEP_ME": "explicit-keep-value",
+            "PATH": os.environ.get("PATH", ""),
+        }
+        expected_keep = "explicit-keep-value"
+    else:
+        host_env = None
+        expected_keep = "ambient-keep-value"
+    try:
+        handle = vllm_proxy.start_isolated_proxy(
+            upstream_url=f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            tag="sanitized-env",
+            allow_local_upstream=True,
+            log_path=tmp_path / "proxy.log",
+            ready_timeout=0.5,
+            host_env=host_env,
+        )
+        teardown = vllm_proxy.teardown_isolated_proxy(handle)
+    finally:
+        upstream.close()
+    assert teardown["container_removed"] is True
+    assert teardown["network_removed"] is True
+    assert recorded
+    create_calls = [entry for entry in recorded if entry[0][:2] == ["docker", "create"]]
+    assert len(create_calls) == 1
+    for argv, kwargs in recorded:
+        assert argv and argv[0] == "docker"
+        env = kwargs.get("env")
+        assert isinstance(env, dict)
+        assert env.get("KEEP_ME") == expected_keep
+        for name in secrets:
+            assert name not in env
+        if argv[:2] != ["docker", "create"]:
+            assert "COMMANDINFER_API_KEY" not in env
+    assert create_calls[0][1]["env"]["COMMANDINFER_API_KEY"] == REAL_API_KEY
+    assert any(argv[:2] == ["docker", "rm"] for argv, _kwargs in recorded)
+    assert any(argv[:3] == ["docker", "network", "rm"] for argv, _kwargs in recorded)
+
+
 def test_lowercase_http_methods_are_forbidden_when_auth_enabled(tmp_path: Path) -> None:
     upstream = MockUpstream()
     tokens_file = tmp_path / "ctrl" / "tokens.json"

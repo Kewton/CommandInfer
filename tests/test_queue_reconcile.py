@@ -868,6 +868,128 @@ def test_reconcile_stopped_orphan_triggers_reclaim_hook(tmp_path: Path, config_d
         assert attempt_row.stop_reason == RECONCILED_ORPHAN_RUNNING
 
 
+def _one_param_reclaim_hook(calls: list[tuple[Any, ...]]) -> Any:
+    def hook(attempt_metadata: dict[str, Any]) -> bool:
+        calls.append((attempt_metadata,))
+        return True
+
+    return hook
+
+
+def _two_param_reclaim_hook(calls: list[tuple[Any, ...]]) -> Any:
+    def hook(attempt_arg: Any, attempt_metadata: dict[str, Any]) -> bool:
+        calls.append((attempt_arg, attempt_metadata))
+        return True
+
+    return hook
+
+
+def _three_param_reclaim_hook(calls: list[tuple[Any, ...]]) -> Any:
+    def hook(job_arg: Any, attempt_arg: Any, attempt_metadata: dict[str, Any]) -> bool:
+        calls.append((job_arg, attempt_arg, attempt_metadata))
+        return True
+
+    return hook
+
+
+@pytest.mark.parametrize("hook_kind", ["one", "two", "three"])
+def test_reconcile_reclaim_hook_binds_by_positional_count(
+    tmp_path: Path, config_dir: Path, hook_kind: str
+) -> None:
+    db_path = tmp_path / "queue.db"
+    metadata = {
+        "host": socket.gethostname(),
+        "pid": 1234,
+        "start_time": "Mon Jan  1 00:00:00 2026",
+        "ownership": "owner-94",
+        "drain_id": 1,
+        "edit_container": "ci-edit-94",
+        "verify_container": "ci-verify-94",
+        "network_name": "ci-net-94",
+        "workspaces": ["/state/workspaces/1-a1"],
+    }
+    with SqliteQueueStore(db_path) as store:
+        drain_id = new_running_drain(store)
+        job_id = create_job(store)
+        attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+        assert attempt is not None and attempt.job_id == job_id
+        store.update_attempt_runtime(
+            job_id,
+            1,
+            runner_metadata_json=metadata,
+            container_owned=True,
+        )
+        calls: list[tuple[Any, ...]] = []
+        factories = {
+            "one": _one_param_reclaim_hook,
+            "two": _two_param_reclaim_hook,
+            "three": _three_param_reclaim_hook,
+        }
+        hook = factories[hook_kind](calls)
+
+        paths = resolve_queue_paths(db_path)
+        with QueueLock(paths) as lock:
+            result = reconcile(
+                store,
+                lock,
+                process_probe=lambda value: PROCESS_STOPPED,
+                now=ts(2),
+                reclaim_hook=hook,
+            )
+        assert result.requeued_job_ids == (job_id,)
+        assert len(calls) == 1
+        if hook_kind == "one":
+            assert calls[0] == (metadata,)
+        elif hook_kind == "two":
+            assert calls[0][0].job_id == job_id
+            assert calls[0][0].attempt_no == 1
+            assert calls[0][1] == metadata
+        else:
+            assert calls[0][0].id == job_id
+            assert calls[0][1].job_id == job_id
+            assert calls[0][1].attempt_no == 1
+            assert calls[0][2] == metadata
+
+
+def test_reconcile_rejects_unknown_keyword_and_non_callable_reclaim_hook(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    db_path = tmp_path / "queue.db"
+    with SqliteQueueStore(db_path) as store:
+        paths = resolve_queue_paths(db_path)
+        with QueueLock(paths) as lock:
+            with pytest.raises(TypeError):
+                reconcile(
+                    store,
+                    lock,
+                    process_probe=lambda value: PROCESS_STOPPED,
+                    now=ts(1),
+                    metadata_hook=lambda value: True,
+                )
+            with pytest.raises(TypeError):
+                lock.reconcile(
+                    store,
+                    process_probe=lambda value: PROCESS_STOPPED,
+                    now=ts(1),
+                    metadata_hook=lambda value: True,
+                )
+            with pytest.raises(QueueLockError):
+                reconcile(
+                    store,
+                    lock,
+                    process_probe=lambda value: PROCESS_STOPPED,
+                    now=ts(1),
+                    reclaim_hook="not callable",
+                )
+            with pytest.raises(QueueLockError):
+                lock.reconcile(
+                    store,
+                    process_probe=lambda value: PROCESS_STOPPED,
+                    now=ts(1),
+                    reclaim_hook=123,
+                )
+
+
 @pytest.mark.parametrize("failure", ["raise", "false"])
 def test_reconcile_failed_reclaim_leaves_orphan_unconfirmed(
     tmp_path: Path, config_dir: Path, failure: str
