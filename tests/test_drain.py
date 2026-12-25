@@ -133,6 +133,7 @@ def make_job(
     agent_bin_mode: str = "auto",
     agent_bin_host_path: str | None = None,
     agent_bin_path: str | None = None,
+    priority: int = 0,
 ) -> tuple[Any, SqliteQueueStore, int]:
     paths = resolve_queue_paths(tmp_path / "queue.db")
     store = SqliteQueueStore(paths.db_path)
@@ -149,6 +150,7 @@ def make_job(
         agent_bin_mode=agent_bin_mode,
         agent_bin_host_path=agent_bin_host_path,
         agent_bin_path=agent_bin_path,
+        priority=priority,
         verify_cmd=None,
         created_at=utc_now(),
         updated_at=utc_now(),
@@ -179,6 +181,36 @@ class RecordingProvider:
     def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
         self.ready_calls.append((instance_id, timeout))
         return DEST_URL
+
+
+class FailingRunner:
+    runner_name = "failing"
+    target_modes = frozenset({"repo"})
+
+    def is_available(self) -> bool:
+        return True
+
+    def prepare(self, request: AttemptRequest) -> Any:
+        raise NotImplementedError
+
+    def edit(self, prepared: Any) -> Any:
+        raise NotImplementedError
+
+    def collect_candidates(self, prepared: Any) -> bytes:
+        raise NotImplementedError
+
+    def verify(self, prepared: Any, edit: Any) -> Any:
+        raise NotImplementedError
+
+    def collect_verify(self, prepared: Any, edit: Any, patch: bytes, verify: Any) -> Any:
+        raise NotImplementedError
+
+    def cleanup(self, prepared: Any) -> None:
+        raise NotImplementedError
+
+    def run_attempt(self, request: AttemptRequest) -> AttemptOutcome:
+        del request
+        raise RuntimeError("intentional attempt failure for test")
 
 
 class RecordingDrainSession(FakeProxySession):
@@ -487,7 +519,7 @@ def test_drain_pins_approved_destination_and_kev_addresses_into_session(
             )
         session = RecordingDrainSession.created[-1]
         assert session.init_kwargs["allow_local_upstream"] is True
-        assert session.init_kwargs["approved_upstream_addrs"] == ("192.168.65.254:8000",)
+        assert session.init_kwargs["approved_upstream_addrs"] is None
         assert session.init_kwargs["kev_upstream_url"] == "http://host.docker.internal:9100/v1"
         assert session.init_kwargs["approved_kev_upstream_addrs"] == ("192.168.65.254:9100",)
     finally:
@@ -823,3 +855,239 @@ def test_drain_partial_failure_preserves_runtime_proxy_token_and_ownership(
         assert state["networks"] == {}
     finally:
         store.close()
+
+
+def test_drain_missing_proxy_image_exits_2_before_preflight_provider_and_pin(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_destinations(isolate_commandinfer_config_dir)
+    docker_bin, state_path, _ = install_fake_docker(
+        tmp_path,
+        images={
+            "test-image:tag": {
+                "Id": DIGEST_A,
+                "Architecture": "amd64",
+                "Os": "linux",
+            }
+        },
+    )
+    monkeypatch.setenv("PATH", f"{Path(docker_bin).parent}:{os.environ.get('PATH', '')}")
+    configure_recording_session(monkeypatch, tmp_path)
+    paths, store, job_id = make_job(tmp_path, docker_image="test-image:tag")
+    provider_calls: list[Any] = []
+    try:
+        with pytest.raises(RunnerUnavailableError) as excinfo:
+            run_drain(
+                paths=paths,
+                store=store,
+                provider_key="endpoint",
+                provider_name="endpoint",
+                build_provider=lambda: provider_calls.append("built"),
+                endpoint_url=DEST_URL,
+                task_image="test-image:tag",
+                proxy_image="missing-proxy:tag",
+            )
+        assert excinfo.value.exit_code == 2
+        assert provider_calls == []
+        assert RecordingDrainSession.created == []
+        job = store.get_job(job_id)
+        assert job.status == "queued"
+        assert job.attempt_count == 0
+        assert job.image_digest is None
+        state = read_state(state_path)
+        assert state["containers"] == {}
+        assert state["networks"] == {}
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("resolved_host_docker", [("198.51.100.10",), ("127.0.1.1",)])
+def test_build_proxy_targets_does_not_resolve_host_docker_for_loopback_destination(
+    monkeypatch: pytest.MonkeyPatch,
+    resolved_host_docker: tuple[str, ...],
+) -> None:
+    from commandinfer.jobqueue.policy import Destination
+
+    destination = Destination(
+        id="local-inference",
+        url="http://127.0.0.1:8000/v1",
+        scheme="http",
+        host="127.0.0.1",
+        port=8000,
+        kind="inference",
+        locality="local",
+        owner="admin",
+        route="direct",
+        admin_verified_local=True,
+        allowed_ips=("127.0.0.1/32",),
+    )
+
+    queried: list[str] = []
+
+    def fake_resolve(host: str, port: int) -> tuple[str, ...]:
+        queried.append(host)
+        del port
+        if host == "127.0.0.1":
+            return ("127.0.0.1",)
+        if host == "host.docker.internal":
+            return resolved_host_docker
+        return ()
+
+    monkeypatch.setattr(drain_module, "_resolve_host_addresses", fake_resolve)
+    targets = drain_module._build_proxy_targets(
+        [destination],
+        [],
+        endpoint_url="http://127.0.0.1:8000/v1",
+        endpoint_port=8000,
+        effective_kev=False,
+        check_cache={},
+    )
+    assert targets.allow_local_upstream is True
+    assert targets.approved_upstream_addrs is None
+    assert "host.docker.internal" not in queried
+
+
+def test_build_proxy_targets_excludes_all_loopback_for_host_docker_destination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer.jobqueue.policy import Destination
+
+    destination = Destination(
+        id="host-docker-inference",
+        url="https://host.docker.internal/v1",
+        scheme="https",
+        host="host.docker.internal",
+        port=443,
+        kind="inference",
+        locality="local",
+        owner="admin",
+        route="direct",
+        admin_verified_local=True,
+    )
+    monkeypatch.setattr(
+        drain_module,
+        "_resolve_host_addresses",
+        lambda host, port: ("127.0.1.1", "198.51.100.10"),
+    )
+    targets = drain_module._build_proxy_targets(
+        [destination],
+        [],
+        endpoint_url="https://host.docker.internal/v1",
+        endpoint_port=443,
+        effective_kev=False,
+        check_cache={},
+    )
+    assert targets.approved_upstream_addrs == ("198.51.100.10:443",)
+
+
+def test_drain_kev_destination_binding_prevents_cross_policy_claim(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_destinations(
+        isolate_commandinfer_config_dir,
+        extra={
+            "a-cloud-kev": {
+                "url": "https://kev.cloud.example:443",
+                "kind": "kev",
+                "locality": "cloud",
+                "owner": "admin",
+                "route": "provider",
+                "admin_verified_local": False,
+            },
+            "z-local-kev": {
+                "url": "http://127.0.0.1:9100",
+                "kind": "kev",
+                "locality": "local",
+                "owner": "admin",
+                "route": "direct",
+                "admin_verified_local": True,
+            },
+        },
+    )
+
+    def fake_resolve(host: str, port: int) -> tuple[str, ...]:
+        del port
+        if host == "127.0.0.1":
+            return ("127.0.0.1",)
+        if host == "kev.cloud.example":
+            return ("203.0.113.5",)
+        return ()
+
+    monkeypatch.setattr(drain_module, "_resolve_host_addresses", fake_resolve)
+
+    # Cloud-allowed job first: a-cloud-kev is chosen for the drain, so the
+    # local_only job (which cannot authorize that cloud Kev) stays queued.
+    case1 = tmp_path / "case1"
+    case1.mkdir()
+    paths, store, cloud_id = make_job(case1, data_policy="cloud_allowed", priority=10)
+    local_id = store.create_job(
+        target_mode="repo",
+        repo_path=str(case1 / "repo"),
+        base_ref="HEAD",
+        base_sha="a" * 40,
+        data_policy="local_only",
+        prompt="local job",
+        agent_harness="commandagent",
+        priority=5,
+        created_at=utc_now(),
+        updated_at=utc_now(),
+    )
+    try:
+        outcome = run_drain(
+            paths=paths,
+            store=store,
+            provider_key="endpoint",
+            provider_name="endpoint",
+            build_provider=lambda: RecordingProvider(),
+            runner_factory=lambda mode: FailingRunner(),
+            endpoint_url=DEST_URL,
+            kev_enabled=True,
+        )
+        assert outcome.exit_code == 1
+        observed = json.loads(store.get_attempt(cloud_id, 1).destination_ids_json or "[]")
+        assert observed == ["local-inference", "a-cloud-kev"]
+        local_job = store.get_job(local_id)
+        assert local_job.status == "queued"
+        assert local_job.attempt_count == 0
+        assert store.list_attempts(local_id) == []
+    finally:
+        store.close()
+
+    # Local-only job first: z-local-kev is chosen and both jobs are authorized.
+    case2 = tmp_path / "case2"
+    case2.mkdir()
+    paths2, store2, local_id2 = make_job(case2, data_policy="local_only", priority=10)
+    cloud_id2 = store2.create_job(
+        target_mode="repo",
+        repo_path=str(case2 / "repo"),
+        base_ref="HEAD",
+        base_sha="a" * 40,
+        data_policy="cloud_allowed",
+        prompt="cloud job",
+        agent_harness="commandagent",
+        priority=5,
+        created_at=utc_now(),
+        updated_at=utc_now(),
+    )
+    try:
+        outcome2 = run_drain(
+            paths=paths2,
+            store=store2,
+            provider_key="endpoint",
+            provider_name="endpoint",
+            build_provider=lambda: RecordingProvider(),
+            runner_factory=lambda mode: FailingRunner(),
+            endpoint_url=DEST_URL,
+            kev_enabled=True,
+        )
+        assert outcome2.exit_code == 1
+        assert outcome2.processed == 2
+        for job_id in (local_id2, cloud_id2):
+            observed = json.loads(store2.get_attempt(job_id, 1).destination_ids_json or "[]")
+            assert observed == ["local-inference", "z-local-kev"]
+    finally:
+        store2.close()

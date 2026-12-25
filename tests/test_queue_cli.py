@@ -1994,7 +1994,7 @@ def test_queue_drain_mocked_docker_vertical_default_runner_wiring(
     assert session.started is True
     assert session.stopped is True
     assert session.init_kwargs["allow_local_upstream"] is True
-    assert session.init_kwargs["approved_upstream_addrs"] == ("192.0.2.10:8000",)
+    assert session.init_kwargs["approved_upstream_addrs"] is None
     assert session.init_kwargs["approved_kev_upstream_addrs"] is None
     assert session.init_kwargs["kev_upstream_url"] is None
     state = json.loads(state_path.read_text(encoding="utf-8"))

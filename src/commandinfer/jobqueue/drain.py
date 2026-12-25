@@ -386,27 +386,16 @@ def _container_view_addrs(
     allow_local: bool,
 ) -> tuple[str, ...] | None:
     if destination.host in _LOOPBACK_HOSTS and allow_local:
-        container_addrs = _resolve_host_addresses("host.docker.internal", destination.port)
-        usable = [
-            address
-            for address in container_addrs
-            if ipaddress.ip_address(address)
-            not in (
-                ipaddress.ip_address("127.0.0.1"),
-                ipaddress.ip_address("::1"),
-            )
-        ]
-        if not usable:
-            return None
-        return tuple(_format_pinned_address(address, destination.port) for address in usable)
+        # The proxy rewrites loopback upstreams to host.docker.internal.  Never
+        # resolve that name on the host (external DNS could return an
+        # unapproved address); let vllm_proxy resolve it once inside the
+        # sidecar container where host-gateway/Docker Desktop DNS is managed.
+        return None
     if destination.host == "host.docker.internal":
         usable = []
         for address in resolved_addresses:
             parsed = ipaddress.ip_address(address)
-            if parsed in (
-                ipaddress.ip_address("127.0.0.1"),
-                ipaddress.ip_address("::1"),
-            ):
+            if parsed.is_loopback:
                 continue
             usable.append(address)
         if not usable:
@@ -633,6 +622,7 @@ def build_policy_checker(
     endpoint_url: str,
     port: int,
     kev_enabled: bool,
+    kev_destination_id: str | None = None,
     check_cache: dict[tuple[str, str, int, bool], tuple[bool, str | None, tuple[str, ...]]]
     | None = None,
     selected_destinations: list[Destination] | None = None,
@@ -693,9 +683,21 @@ def build_policy_checker(
                     break
         if chosen is None:
             return _deny()
+        destination_ids = (chosen.id,)
+        if kev_enabled and kev_destination_id is not None:
+            try:
+                authorize_destination(
+                    decision,
+                    kev_destination_id,
+                    kind="kev",
+                    kev_enabled=True,
+                )
+            except PolicyViolationError:
+                return _deny()
+            destination_ids = (chosen.id, kev_destination_id)
         if selected_destinations is not None:
             selected_destinations.append(chosen)
-        return True, (chosen.id,)
+        return True, destination_ids
 
     return policy_checker
 
@@ -939,15 +941,91 @@ def run_drain(
             if explicit_error is not None:
                 raise DrainConfigError(explicit_error)
             selected_destinations: list[Destination] = []
-            policy_checker = build_policy_checker(
+            preliminary_checker = build_policy_checker(
                 registry,
                 destination_id=destination_id,
                 endpoint_url=normalized_endpoint_url,
                 port=endpoint_port,
                 kev_enabled=effective_kev,
                 check_cache=check_cache,
-                selected_destinations=selected_destinations,
             )
+            preliminary_jobs: list[JobRecord] = []
+            for job in store.list_jobs():
+                if (
+                    job.status in ("queued", "retry_pending")
+                    and job.attempt_count < job.max_attempts
+                ):
+                    allowed, _destination_ids = preliminary_checker(job)
+                    if allowed:
+                        preliminary_jobs.append(job)
+            if not preliminary_jobs:
+                return DrainOutcome(exit_code=0, no_candidates=True)
+            chosen_kev: Destination | None = None
+            if effective_kev:
+                last_kev_failure: str | None = None
+                for job in preliminary_jobs:
+                    decision = evaluate_job_policy(
+                        data_policy=job.data_policy,
+                        approved_destination_ids=job.approved_destination_ids_json,
+                        destination_policy_version=job.destination_policy_version,
+                        registry=registry,
+                        kev_enabled=True,
+                    )
+                    if not decision.allowed:
+                        continue
+                    kev_candidates = sorted(
+                        filter_allowed_destinations(decision, kind="kev", kev_enabled=True),
+                        key=lambda item: item.id,
+                    )
+                    for candidate in kev_candidates:
+                        try:
+                            authorize_destination(
+                                decision,
+                                candidate.id,
+                                kind="kev",
+                                kev_enabled=True,
+                            )
+                        except PolicyViolationError:
+                            continue
+                        allowed, reason, _resolved = _cached_destination_check(
+                            candidate,
+                            endpoint_url=candidate.url,
+                            port=candidate.port,
+                            kev_enabled=True,
+                            cache=check_cache,
+                        )
+                        if allowed:
+                            chosen_kev = candidate
+                            break
+                        last_kev_failure = f"{candidate.id}: {reason or 'not allowed'}"
+                    if chosen_kev is not None:
+                        break
+                if chosen_kev is None:
+                    detail = f": {last_kev_failure}" if last_kev_failure else ""
+                    raise DrainConfigError(
+                        "no host-verified approved Kev destination is available for "
+                        f"this drain{detail}"
+                    )
+                policy_checker = build_policy_checker(
+                    registry,
+                    destination_id=destination_id,
+                    endpoint_url=normalized_endpoint_url,
+                    port=endpoint_port,
+                    kev_enabled=True,
+                    kev_destination_id=chosen_kev.id,
+                    check_cache=check_cache,
+                    selected_destinations=selected_destinations,
+                )
+            else:
+                policy_checker = build_policy_checker(
+                    registry,
+                    destination_id=destination_id,
+                    endpoint_url=normalized_endpoint_url,
+                    port=endpoint_port,
+                    kev_enabled=False,
+                    check_cache=check_cache,
+                    selected_destinations=selected_destinations,
+                )
             candidate_jobs: list[JobRecord] = []
             for job in store.list_jobs():
                 if (
@@ -1026,24 +1104,14 @@ def run_drain(
                     pinned_by_job[int(job.id)] = pinned
                     _validate_job_agent_binary(job, pinned)
 
-                kev_destinations: list[Destination] = []
-                if effective_kev:
-                    for job in candidate_jobs:
-                        decision = evaluate_job_policy(
-                            data_policy=job.data_policy,
-                            approved_destination_ids=job.approved_destination_ids_json,
-                            destination_policy_version=job.destination_policy_version,
-                            registry=registry,
-                            kev_enabled=effective_kev,
-                        )
-                        if decision.allowed:
-                            kev_destinations.extend(
-                                filter_allowed_destinations(
-                                    decision,
-                                    kind="kev",
-                                    kev_enabled=True,
-                                )
-                            )
+                requested_proxy_image = (proxy_image or DEFAULT_PROXY_IMAGE).strip()
+                pinned_proxy = _docker_symbol("inspect_and_pin_image", inspect_and_pin_image)(
+                    requested_proxy_image,
+                    docker_bin=effective_config.docker_bin,
+                    extra_secret_envs=secrets,
+                )
+
+                kev_destinations: list[Destination] = [chosen_kev] if chosen_kev is not None else []
                 targets = _build_proxy_targets(
                     selected_destinations,
                     kev_destinations,
@@ -1060,7 +1128,7 @@ def run_drain(
                             api_key=upstream_api_key or "",
                             drain_id=None,
                             tag="queue",
-                            proxy_image=proxy_image or DEFAULT_PROXY_IMAGE,
+                            proxy_image=pinned_proxy.digest,
                             config=effective_config,
                             approved_upstream_addrs=targets.approved_upstream_addrs,
                             approved_kev_upstream_addrs=targets.approved_kev_upstream_addrs,

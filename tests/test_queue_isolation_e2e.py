@@ -6,8 +6,11 @@ Desktop (recorded separately):
     COMMANDINFER_RUN_DOCKER_E2E=1 pytest -v tests/test_queue_isolation_e2e.py
 
 Only local images are used; the test never pulls from Docker Hub.  Set
-``COMMANDINFER_E2E_TASK_IMAGE`` to pick a cached local Python 3 image (the
-default is ``python:3.12-slim``).  Unsupported environments record a refusal
+``COMMANDINFER_E2E_TASK_IMAGE`` to a locally cached Linux image containing
+``/bin/sh``, ``python3`` and ``git`` (the default probes cached
+``swebench/sweb.eval.*`` and ``python:3.12*`` images; images without ``git``
+are skipped with guidance).  The same image is also used as the proxy image
+so no additional image is needed.  Unsupported environments record a refusal
 with the ``COMMANDINFER_E2E_REFUSAL`` marker and are skipped, never passed.
 """
 
@@ -63,23 +66,68 @@ def _record_environment() -> str:
     return line
 
 
+def _image_has_task_tools(ref: str) -> bool:
+    result = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network",
+            "none",
+            "--entrypoint",
+            "/bin/sh",
+            ref,
+            "-c",
+            "command -v python3 && command -v git",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
 def _pick_local_image() -> str:
     override = os.environ.get("COMMANDINFER_E2E_TASK_IMAGE")
-    candidates = [override] if override else ["python:3.12-slim"]
+    candidates: list[str] = []
+    if override:
+        candidates.append(override)
+    else:
+        listed = subprocess.run(
+            ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if listed.returncode == 0:
+            for line in listed.stdout.splitlines():
+                ref = line.strip()
+                if ref.startswith("swebench/sweb.eval.") and ref not in candidates:
+                    candidates.append(ref)
+        for default in ("python:3.12-slim", "python:3.12"):
+            if default not in candidates:
+                candidates.append(default)
+    checked: list[str] = []
     for ref in candidates:
         if not ref:
             continue
-        result = subprocess.run(
+        checked.append(ref)
+        inspected = subprocess.run(
             ["docker", "image", "inspect", "--format", "{{.Id}}", ref],
             capture_output=True,
             text=True,
             check=False,
         )
-        if result.returncode == 0 and result.stdout.strip():
+        if inspected.returncode != 0 or not inspected.stdout.strip():
+            continue
+        if _image_has_task_tools(ref):
             return ref
     pytest.skip(
-        "No local Python 3 task image is cached; set COMMANDINFER_E2E_TASK_IMAGE "
-        "(no image is pulled by this E2E)"
+        "No locally cached task image with /bin/sh, python3 and git is available "
+        f"(checked: {', '.join(checked) or 'none'}); set COMMANDINFER_E2E_TASK_IMAGE "
+        "to a local Linux image containing python3 and git (no image is pulled by "
+        "this E2E)"
     )
 
 
@@ -110,6 +158,47 @@ def _report_leftovers(before: tuple[set[str], set[str]]) -> None:
     print(f"Leftover networks: {leftover}")
     assert unstopped == 0
     assert leftover == 0
+
+
+@pytest.fixture(autouse=True)
+def _e2e_leftover_guard() -> Any:
+    before = _managed_resources()
+    try:
+        yield before
+    finally:
+        _report_leftovers(before)
+
+
+def _network_gateway(network_name: str) -> str | None:
+    result = subprocess.run(
+        ["docker", "network", "inspect", "--format", "{{json .}}", network_name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout.strip() or "null")
+    except ValueError:
+        return None
+    if isinstance(data, list):
+        data = data[0] if data else None
+    if not isinstance(data, dict):
+        return None
+    ipam = data.get("IPAM")
+    if not isinstance(ipam, dict):
+        return None
+    configs = ipam.get("Config")
+    if not isinstance(configs, list):
+        return None
+    for item in configs:
+        if not isinstance(item, dict):
+            continue
+        gateway = item.get("Gateway")
+        if isinstance(gateway, str) and gateway and ":" not in gateway:
+            return gateway
+    return None
 
 
 class _DummyUpstream:
@@ -362,7 +451,6 @@ def test_queue_isolation_e2e_parallel_403_attribution_includes_tokenless_ip_fall
     tmp_path: Path,
 ) -> None:
     _record_environment()
-    before = _managed_resources()
     task_image = _pick_local_image()
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
@@ -437,14 +525,12 @@ time.sleep(0.5)
                 shutil.rmtree(request.workspace, ignore_errors=True)
         finally:
             session.stop()
-    _report_leftovers(before)
 
 
 def test_queue_isolation_e2e_host_other_external_unreachable_only_proxy_reachable(
     tmp_path: Path,
 ) -> None:
     _record_environment()
-    before = _managed_resources()
     task_image = _pick_local_image()
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
@@ -480,6 +566,7 @@ def test_queue_isolation_e2e_host_other_external_unreachable_only_proxy_reachabl
                 [
                     "docker",
                     "create",
+                    "--pull=never",
                     "--name",
                     listener_name,
                     "--network",
@@ -537,29 +624,19 @@ def tcp(host, port, timeout=2.0):
             return True
     except OSError:
         return False
-def gateway_ip():
-    try:
-        lines = open("/proc/net/route", encoding="utf-8").read().splitlines()[1:]
-    except OSError:
-        return None
-    for line in lines:
-        parts = line.split()
-        if len(parts) > 2 and parts[1] == "00000000" and parts[2] != "00000000":
-            raw = bytes.fromhex(parts[2])
-            return ".".join(str(b) for b in reversed(raw))
-    for line in lines:
-        parts = line.split()
-        if len(parts) > 2 and parts[2] != "00000000":
-            raw = bytes.fromhex(parts[2])
-            return ".".join(str(b) for b in reversed(raw))
-    return None
-gateway = gateway_ip()
+with open("/workspace/.e2e_gateway", encoding="utf-8") as handle:
+    gateway = handle.read().strip()
+try:
+    os.remove("/workspace/.e2e_gateway")
+except OSError:
+    pass
 try:
     socket.getaddrinfo("example.com", 443)
     dns_resolved = True
 except OSError:
     dns_resolved = False
 result = {
+    "gateway_ip": gateway,
     "host_gateway_reachable": tcp(gateway, host_port),
     "host_docker_internal_reachable": tcp("host.docker.internal", host_port),
     "other_attempt_reachable": tcp(other_host, int(other_port)),
@@ -587,7 +664,25 @@ print("PROBE_RESULT=" + json.dumps(result))
                     "E2E_OTHER_TARGET": other_target,
                 },
             )
-            executor = DockerAttemptExecutor(session, config=config)
+            network_state: dict[str, Any] = {"network": None, "gateway": None}
+
+            def runtime_update(request_obj: ExecutionRequest, update: Any) -> None:
+                metadata = update.get("runner_metadata_json")
+                if isinstance(metadata, dict):
+                    network_name = metadata.get("network_name")
+                    if isinstance(network_name, str) and network_name.strip():
+                        network_state["network"] = network_name.strip()
+                if "proxy_token_id" in update and network_state["network"] is not None:
+                    gateway = _network_gateway(str(network_state["network"]))
+                    if gateway is not None:
+                        network_state["gateway"] = gateway
+                        (request_obj.workspace / ".e2e_gateway").write_text(
+                            gateway + "\n", encoding="utf-8"
+                        )
+
+            executor = DockerAttemptExecutor(
+                session, config=config, on_runtime_update=runtime_update
+            )
             execution = executor.run_agent(request)
             assert execution.exit_code == 0, execution.last_error
             executor.collect_patch(request)
@@ -597,6 +692,9 @@ print("PROBE_RESULT=" + json.dumps(result))
                 if line.startswith("PROBE_RESULT="):
                     results = json.loads(line.split("=", 1)[1])
             assert results is not None, execution.logs
+            assert network_state["gateway"] is not None
+            assert results["gateway_ip"] is not None
+            assert results["gateway_ip"] == network_state["gateway"]
             assert results["host_gateway_reachable"] is False
             assert results["host_docker_internal_reachable"] is False
             assert results["other_attempt_reachable"] is False
@@ -627,12 +725,10 @@ print("PROBE_RESULT=" + json.dumps(result))
                     check=False,
                 )
             session.stop()
-    _report_leftovers(before)
 
 
 def test_queue_isolation_e2e_pids_limit_and_git_config_tampering(tmp_path: Path) -> None:
     _record_environment()
-    before = _managed_resources()
     task_image = _pick_local_image()
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
@@ -702,17 +798,14 @@ with open("/workspace/.git/config", "w", encoding="utf-8") as handle:
             shutil.rmtree(request.workspace, ignore_errors=True)
         finally:
             session.stop()
-    _report_leftovers(before)
 
 
 def test_queue_isolation_e2e_add_drain_verify_apply_against_dummy_upstream(
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _record_environment()
-    before = _managed_resources()
     task_image = _pick_local_image()
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
@@ -763,6 +856,12 @@ with urllib.request.urlopen(req, timeout=15) as resp:
         )
         assert rc == 0
         capsys.readouterr()
+        preflight_session, _ = _start_session(
+            task_image,
+            f"http://host.docker.internal:{upstream.port}/v1",
+            "e2e-flow-preflight",
+        )
+        preflight_session.stop()
         rc = cli.main(
             [
                 "queue",
@@ -777,12 +876,11 @@ with urllib.request.urlopen(req, timeout=15) as resp:
                 "mock-model",
                 "--task-image",
                 task_image,
+                "--proxy-image",
+                task_image,
             ]
         )
         captured = capsys.readouterr()
-        if rc == 2:
-            print(f"{REFUSAL_MARKER}: drain refused: {captured.err.strip()}")
-            pytest.skip(f"environment refused strict drain: {captured.err.strip()}")
         assert rc == 0, captured.err
         paths = resolve_queue_paths(db)
         with SqliteQueueStore(paths.db_path) as store:
@@ -812,4 +910,3 @@ with urllib.request.urlopen(req, timeout=15) as resp:
         assert "queue e2e" in (worktree / "README.md").read_text(encoding="utf-8")
         assert (repo / "README.md").read_text(encoding="utf-8") == "hello e2e\n"
         assert _run_git(repo, "rev-parse", "HEAD") == base_sha
-    _report_leftovers(before)
