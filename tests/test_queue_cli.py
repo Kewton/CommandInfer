@@ -532,6 +532,7 @@ def test_queue_cli_full_flow_and_other_cwd(
     provider = FakeEndpointProvider()
     rc = run_queue(
         drain_args(db),
+        runner_factory=lambda mode: FakeJobRunner(available=False),
         provider_factory=lambda **_: provider,
     )
     assert rc == 2
@@ -1127,10 +1128,10 @@ def test_queue_drain_rejects_unavailable_runner_and_unsupported_providers(
             DEST_URL,
         ],
     ]
-    # First case: endpoint provider without a connected runner (default runner is unavailable).
+    # First case: endpoint provider without a connected runner (injected unavailable runner).
     rc = run_queue(
         provider_cases[0],
-        runner_factory=None,
+        runner_factory=lambda mode: FakeJobRunner(available=False),
         provider_factory=recording_provider_factory,
     )
     assert rc == 2
@@ -1872,3 +1873,146 @@ def test_queue_drain_interrupt_after_attempt_commit_records_it_once(
             "failed": expected_failed,
             "claimed": 1,
         }
+
+
+def test_queue_drain_mocked_docker_vertical_default_runner_wiring(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from types import SimpleNamespace
+
+    from test_docker_runner import DIGEST_A, FakeProxySession, write_fake_docker
+
+    from commandinfer.jobqueue import drain as drain_module
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    db = tmp_path / "queue.db"
+    write_destinations(isolate_commandinfer_config_dir)
+    fake_docker, state_path, record_path = write_fake_docker(tmp_path / "fake-docker")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "docker").symlink_to(fake_docker)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(
+        drain_module,
+        "_resolve_host_addresses",
+        lambda host, port: (
+            ("127.0.0.1",)
+            if host == "127.0.0.1"
+            else ("192.0.2.10",)
+            if host == "host.docker.internal"
+            else ()
+        ),
+    )
+
+    sessions: list[Any] = []
+
+    class RecordingSession(FakeProxySession):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(record_path)
+            self.init_kwargs = dict(kwargs)
+            self.config = kwargs.get("config")
+            self.extra_secret_envs = tuple(kwargs.get("extra_secret_envs") or ())
+            self.proxy_container_name = "ci-proxy-test"
+            self.started = False
+            self.stopped = False
+            sessions.append(self)
+
+        def start(self) -> Any:
+            self.started = True
+            return SimpleNamespace(container_name=self.proxy_container_name)
+
+        def stop(self) -> dict[str, Any]:
+            self.stopped = True
+            return {
+                "container_removed": True,
+                "network_removed": True,
+                "dirs_removed": True,
+            }
+
+        def add_extra_secret_envs(self, names: Any) -> None:
+            combined = list(self.extra_secret_envs)
+            for name in names:
+                if isinstance(name, str) and name and name not in combined:
+                    combined.append(name)
+            self.extra_secret_envs = tuple(combined)
+
+    monkeypatch.setattr(drain_module, "DrainProxySession", RecordingSession)
+
+    agent_script = "printf 'hello from container\\n' >> /workspace/README.md"
+    harness_option = "command=" + json.dumps(["sh", "-c", agent_script])
+    rc = run_queue(
+        [
+            "add",
+            "--db",
+            str(db),
+            "--repo",
+            str(repo),
+            "--prompt",
+            "vertical docker drain",
+            "--verify-cmd",
+            "test -f README.md && grep -q 'hello from container' README.md",
+            "--harness",
+            "generic",
+            "--harness-option",
+            harness_option,
+        ]
+    )
+    assert rc == 0
+    job_id = job_ids_from_stdout(capsys.readouterr().out, "Added job")[0]
+
+    provider = FakeEndpointProvider()
+    rc = run_queue(
+        [*drain_args(db), "--task-image", "test-image:tag"],
+        provider_factory=lambda **_: provider,
+    )
+    assert rc == 0, capsys.readouterr().err
+    capsys.readouterr()
+
+    paths = resolve_queue_paths(db)
+    job = jobs_by_id(db)[job_id]
+    assert job.status == "verified_ready"
+    assert job.attempt_count == 1
+    assert job.image_digest == DIGEST_A
+    with SqliteQueueStore(paths.db_path) as store:
+        attempt = store.get_attempt(job_id, 1)
+    assert attempt.status == "succeeded"
+    assert attempt.proxy_token_id == f"{job_id}:1"
+    assert attempt.container_owned == 1
+    assert attempt.inference_requests == 2
+    assert attempt.rejected_403 == 1
+    assert attempt.allowed_requests == 3
+    assert attempt.prompt_tokens == 11
+    assert attempt.completion_tokens == 7
+    assert attempt.bytes_in == 100
+    assert attempt.bytes_out == 200
+    assert sessions
+    session = sessions[0]
+    assert session.started is True
+    assert session.stopped is True
+    assert session.init_kwargs["allow_local_upstream"] is True
+    assert session.init_kwargs["approved_upstream_addrs"] == ("192.0.2.10:8000",)
+    assert session.init_kwargs["approved_kev_upstream_addrs"] is None
+    assert session.init_kwargs["kev_upstream_url"] is None
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["containers"] == {}
+    assert state["networks"] == {}
+    assert list(paths.workspaces_dir.iterdir()) == []
+
+    worktree = tmp_path / "vertical-worktree"
+    rc = run_queue(
+        [
+            "apply",
+            str(job_id),
+            "--db",
+            str(db),
+            "--worktree",
+            str(worktree),
+        ]
+    )
+    assert rc == 0
+    assert "hello from container" in (worktree / "README.md").read_text(encoding="utf-8")
+    assert (repo / "README.md").read_text(encoding="utf-8") == "hello\n"

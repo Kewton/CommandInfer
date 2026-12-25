@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import json
+import os
 import re
 import sys
 import time
@@ -276,6 +277,14 @@ def _build_queue_parser(
         help="Network isolation is always enabled in Phase 1.",
     )
     drain_parser.add_argument("--proxy-image", default=DEFAULT_PROXY_IMAGE)
+    drain_parser.add_argument(
+        "--task-image",
+        default=None,
+        help=(
+            "Local task image for repo jobs without --image "
+            "(default: python:3.12-slim; never pulled)."
+        ),
+    )
     drain_parser.add_argument("--reconcile-policy", choices=RECONCILE_POLICIES, default="requeue")
     drain_parser.add_argument("--reconcile-terminate-orphans", action="store_true", default=False)
 
@@ -1160,6 +1169,10 @@ def _cmd_drain(
                 return entry()
             raise ProviderConfigError(f"provider {provider_key!r} cannot be instantiated")
 
+        upstream_api_key = None
+        key_env_name = getattr(args, "endpoint_api_key_env", None)
+        if isinstance(key_env_name, str) and key_env_name.strip():
+            upstream_api_key = os.environ.get(key_env_name.strip()) or None
         outcome = run_drain(
             paths=paths,
             store=store,
@@ -1175,6 +1188,8 @@ def _cmd_drain(
             docker_concurrency=args.docker_concurrency,
             isolate_network=args.isolate_network,
             proxy_image=args.proxy_image,
+            task_image=args.task_image,
+            upstream_api_key=upstream_api_key,
         )
     if outcome.no_candidates:
         print("No claimable jobs matched the destination policy.")

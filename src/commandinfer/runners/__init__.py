@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any
 
 from commandinfer.runners.base import (
     EVENT_AGENT_STARTED,
@@ -27,14 +28,33 @@ from commandinfer.runners.base import (
 )
 from commandinfer.runners.local_repo import LocalRepoRunner, resolve_base_sha
 
+DEFAULT_TASK_IMAGE = "python:3.12-slim"
 
-def default_runner_registry(*, extra_secret_envs: Iterable[str] = ()) -> RunnerRegistry:
-    """Build the Phase 1 registry: only an injected LocalRepoRunner can run."""
+
+def default_runner_registry(
+    *,
+    extra_secret_envs: Iterable[str] = (),
+    docker_config: Any = None,
+    proxy_session: Any = None,
+    task_image: str | None = None,
+    on_runtime_update: Callable[[Any, Mapping[str, Any]], None] | None = None,
+) -> RunnerRegistry:
+    """Build the default registry backed by the Docker-isolated LocalRepoRunner.
+
+    Without an attached ``proxy_session`` the default runner stays unavailable
+    until a drain runs its isolation preflight and calls ``configure_docker``.
+    """
     registry = RunnerRegistry()
     secrets = tuple(extra_secret_envs)
     registry.register(
         "repo",
-        lambda: LocalRepoRunner(extra_secret_envs=secrets),
+        lambda: LocalRepoRunner(
+            extra_secret_envs=secrets,
+            docker_config=docker_config,
+            proxy_session=proxy_session,
+            task_image=task_image,
+            on_runtime_update=on_runtime_update,
+        ),
         name="local_repo",
     )
     return registry
@@ -50,6 +70,7 @@ __all__ = [
     "AttemptExecutor",
     "AttemptOutcome",
     "AttemptRequest",
+    "DEFAULT_TASK_IMAGE",
     "ExecutionRequest",
     "JobRunner",
     "LocalRepoRunner",

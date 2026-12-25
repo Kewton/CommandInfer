@@ -7,11 +7,12 @@ import inspect
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -277,9 +278,37 @@ class _QuarantinedPatch:
 
 
 def _write_private_file(path: Path, data: bytes) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(path, flags, 0o600)
+    """Atomically store an artifact with 0600 permissions.
+
+    A unique temporary file is created next to ``path`` with
+    ``O_CREAT | O_EXCL | O_NOFOLLOW``, fsynced and renamed into place.  An
+    existing hard link at ``path`` is replaced as a directory entry rather than
+    written through, and a non-regular destination (for example a symlink) is
+    refused before anything is written.
+    """
     try:
+        existing = os.lstat(path)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and not stat.S_ISREG(existing.st_mode):
+        raise OSError(f"refusing to write through non-regular artifact path {path.name!r}")
+    parent = path.parent
+    fd: int | None = None
+    temp_path: Path | None = None
+    try:
+        for _ in range(32):
+            candidate = parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+            flags = (
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                fd = os.open(candidate, flags, 0o600)
+            except FileExistsError:
+                continue
+            temp_path = candidate
+            break
+        if fd is None or temp_path is None:
+            raise OSError("failed to allocate a temporary artifact file")
         os.fchmod(fd, 0o600)
         view = memoryview(data)
         while view:
@@ -288,11 +317,21 @@ def _write_private_file(path: Path, data: bytes) -> None:
                 raise OSError("short write while storing attempt artifact")
             view = view[written:]
         os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(temp_path, path)
+        temp_path = None
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 
 def _prepare_attempt_dir(path: Path) -> None:
@@ -332,13 +371,23 @@ def _resolve_audit_counters(edit: AgentExecution) -> dict[str, int | None]:
     return resolved
 
 
+class _PendingDockerProxy:
+    """Placeholder proxy used before a drain attaches its Docker proxy session."""
+
+    def add_extra_secret_envs(self, names: Iterable[str]) -> None:
+        del names
+
+
 class LocalRepoRunner:
     """Run one attempt in a disposable, hook-free local clone.
 
-    The runner never falls back to host execution: it is available only when an
-    :class:`AttemptExecutor` is injected (a test fixture in Phase 1, a Docker-backed
-    executor in Phase 2).  The clone lives under the state root's ``workspaces/``
-    and is always removed in ``finally``.
+    Without an explicitly injected :class:`AttemptExecutor`, the runner is
+    Docker-backed by default through :class:`DockerAttemptExecutor`.  A
+    drain attaches its :class:`DrainProxySession` with
+    :meth:`configure_docker`; until then the default runner is unavailable so
+    a bare runner can never fall back to host execution.  Tests may still
+    inject any executor implementation.  The clone lives under the state
+    root's ``workspaces/`` and is always removed in ``finally``.
     """
 
     runner_name = "local_repo"
@@ -354,9 +403,15 @@ class LocalRepoRunner:
         events_path_in_container: str | None = None,
         adapter_workdir: str | None = None,
         adapter_events_path: str | None = None,
+        docker_config: Any = None,
+        proxy_session: Any = None,
+        task_image: str | None = None,
+        on_runtime_update: Callable[[ExecutionRequest, Mapping[str, Any]], None] | None = None,
     ) -> None:
         if executor is not None and not isinstance(executor, AttemptExecutor):
             raise TypeError("executor must implement AttemptExecutor")
+        if task_image is not None and (not isinstance(task_image, str) or not task_image.strip()):
+            raise ValueError("task_image must be a non-empty string or null")
         self._executor = executor
         self._extra_secret_envs = tuple(str(name) for name in extra_secret_envs)
         self._container_paths = bool(container_paths)
@@ -374,27 +429,124 @@ class LocalRepoRunner:
         self._events_path_in_container = (
             adapter_events_path if adapter_events_path is not None else events_path_in_container
         )
+        self._docker_config = docker_config
+        self._proxy_session = proxy_session
+        self._task_image = task_image.strip() if isinstance(task_image, str) else None
+        self._on_runtime_update = on_runtime_update
+        self._pending_docker = False
+        self._requires_docker = executor is None
+        if executor is None:
+            if proxy_session is None:
+                self._pending_docker = True
+                from commandinfer.runners.docker_base import (
+                    DockerAttemptExecutor,
+                    DockerIsolationConfig,
+                )
+
+                base_config = (
+                    docker_config if docker_config is not None else DockerIsolationConfig()
+                )
+                if not isinstance(base_config, DockerIsolationConfig):
+                    raise TypeError("docker_config must be a DockerIsolationConfig")
+                if self._task_image is not None:
+                    base_config = replace(base_config, default_task_image=self._task_image)
+                self._docker_config = base_config
+                self._executor = DockerAttemptExecutor(
+                    _PendingDockerProxy(),
+                    config=base_config,
+                    extra_secret_envs=self._extra_secret_envs,
+                    on_runtime_update=on_runtime_update,
+                )
+            else:
+                self._build_docker_executor()
+
+    def _build_docker_executor(self) -> AttemptExecutor:
+        from commandinfer.runners.docker_base import (
+            DockerAttemptExecutor,
+            DockerIsolationConfig,
+        )
+
+        if self._proxy_session is None:
+            raise RunnerUnavailableError("LocalRepoRunner Docker executor requires a proxy session")
+        config = self._docker_config if self._docker_config is not None else DockerIsolationConfig()
+        if not isinstance(config, DockerIsolationConfig):
+            raise TypeError("docker_config must be a DockerIsolationConfig")
+        if self._task_image is not None:
+            config = replace(config, default_task_image=self._task_image)
+        self._docker_config = config
+        self._executor = DockerAttemptExecutor(
+            self._proxy_session,
+            config=config,
+            extra_secret_envs=self._extra_secret_envs,
+            on_runtime_update=self._on_runtime_update,
+        )
+        self._pending_docker = False
+        return self._executor
+
+    def configure_docker(
+        self,
+        proxy_session: Any,
+        *,
+        docker_config: Any = None,
+        task_image: str | None = None,
+        on_runtime_update: Callable[[ExecutionRequest, Mapping[str, Any]], None] | None = None,
+    ) -> LocalRepoRunner:
+        """Attach a drain's proxy session and build the default Docker executor."""
+        if not self._requires_docker:
+            return self
+        if proxy_session is None:
+            raise ValueError("proxy_session is required")
+        if task_image is not None:
+            if not isinstance(task_image, str) or not task_image.strip():
+                raise ValueError("task_image must be a non-empty string or null")
+            self._task_image = task_image.strip()
+        if docker_config is not None:
+            from commandinfer.runners.docker_base import DockerIsolationConfig
+
+            if not isinstance(docker_config, DockerIsolationConfig):
+                raise TypeError("docker_config must be a DockerIsolationConfig")
+            self._docker_config = docker_config
+        if on_runtime_update is not None:
+            self._on_runtime_update = on_runtime_update
+        self._proxy_session = proxy_session
+        self._build_docker_executor()
+        return self
 
     @property
     def executor(self) -> AttemptExecutor | None:
         return self._executor
 
+    @property
+    def docker_config(self) -> Any:
+        return self._docker_config
+
+    @property
+    def requires_docker(self) -> bool:
+        return self._requires_docker
+
     def add_extra_secret_envs(self, names: Iterable[str]) -> None:
         """Add provider secret variable names to strip from future child environments."""
         combined = list(self._extra_secret_envs)
+        added: list[str] = []
         for name in names:
             if isinstance(name, str) and name and name not in combined:
                 combined.append(name)
+                added.append(name)
         self._extra_secret_envs = tuple(combined)
+        if added and self._executor is not None:
+            updater = getattr(self._executor, "add_extra_secret_envs", None)
+            if callable(updater):
+                updater(added)
 
     def is_available(self) -> bool:
-        return self._executor is not None
+        return self._executor is not None and not self._pending_docker
 
     def _require_executor(self) -> AttemptExecutor:
         executor = self._executor
-        if executor is None:
+        if executor is None or self._pending_docker:
             raise RunnerUnavailableError(
-                "LocalRepoRunner has no injected executor; refusing host direct execution"
+                "LocalRepoRunner has no configured Docker isolation session or injected "
+                "executor; refusing host direct execution"
             )
         return executor
 
@@ -754,6 +906,14 @@ class LocalRepoRunner:
             quarantined = bytes(quarantined)
         if not isinstance(quarantined, bytes):
             raise RunnerExecutionError("verify patch must be bytes")
+        if quarantined:
+            try:
+                inspect_patch_bytes(quarantined)
+            except PatchInspectionError as exc:
+                return VerifyExecution(
+                    verify_start_failed=True,
+                    logs=f"patch failed safety inspection before verify: {exc}",
+                )
         verify = self._call_run_verify(executor, prepared.execution_request, quarantined)
         if not isinstance(verify, VerifyExecution):
             raise RunnerExecutionError("executor.run_verify must return VerifyExecution")
@@ -869,8 +1029,43 @@ class LocalRepoRunner:
             quarantine = self._quarantine_patch(prepared, bytes(patch))
         return self._assemble_outcome(prepared, edit, quarantine, verify)
 
+    def _cleanup_executor_state(self, prepared: PreparedAttempt) -> None:
+        executor = self._executor
+        if executor is None or self._pending_docker:
+            return
+        request = getattr(prepared, "execution_request", None)
+        cleanup_attempt = getattr(executor, "cleanup_attempt", None)
+        if callable(cleanup_attempt):
+            try:
+                cleanup_attempt(request)
+            except Exception:
+                pass
+            return
+        states = getattr(executor, "_states", None)
+        if not isinstance(states, dict):
+            return
+        request_obj = getattr(prepared, "request", None)
+        job = getattr(request_obj, "job", None)
+        attempt = getattr(request_obj, "attempt", None)
+        if job is None or attempt is None:
+            return
+        key = (int(getattr(job, "id", 0)), int(getattr(attempt, "attempt_no", 0)))
+        state = states.pop(key, None)
+        attempt_info = getattr(executor, "_attempt_info", None)
+        if isinstance(attempt_info, dict):
+            attempt_info.pop(key, None)
+        cleanup_state = getattr(executor, "_cleanup_edit_state", None)
+        if state is not None and callable(cleanup_state):
+            try:
+                cleanup_state(state)
+            except Exception:
+                pass
+
     def cleanup(self, prepared: PreparedAttempt) -> None:
-        self._remove_workspace(prepared.workspace)
+        try:
+            self._remove_workspace(prepared.workspace)
+        finally:
+            self._cleanup_executor_state(prepared)
 
     def run_attempt(self, request: AttemptRequest) -> AttemptOutcome:
         prepared = self.prepare(request)
