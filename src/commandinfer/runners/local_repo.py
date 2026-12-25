@@ -175,12 +175,31 @@ def _remove_path(path: Path) -> None:
         return True
 
     def _on_remove_error(func: Any, failed_path: Any, exc: BaseException) -> None:
-        if isinstance(exc, FileNotFoundError) and func is os.rmdir:
-            return
+        if isinstance(exc, FileNotFoundError):
+            if func in (os.rmdir, os.lstat):
+                return
+            raise exc
         if not isinstance(exc, PermissionError):
             raise exc
         failed = Path(failed_path)
         _chmod_real_dir(failed.parent)
+        if func is os.lstat:
+            try:
+                info = os.lstat(failed)
+            except FileNotFoundError:
+                return
+            if stat.S_ISDIR(info.st_mode):
+                _chmod_real_dir(failed)
+                try:
+                    shutil.rmtree(failed, onexc=_on_remove_error)
+                except FileNotFoundError:
+                    pass
+            else:
+                try:
+                    os.unlink(failed)
+                except FileNotFoundError:
+                    pass
+            return
         target_is_dir = _chmod_real_dir(failed)
         if func in (os.unlink, os.remove, os.rmdir):
             try:

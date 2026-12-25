@@ -591,3 +591,52 @@ def test_local_repo_runner_removes_read_only_workspace_directories_without_follo
         assert os.stat(outside).st_mode & 0o777 == outside_mode
     finally:
         store.close()
+
+
+class NoSearchReadOnlyWorkspaceExecutor:
+    def __init__(self, outside: Path) -> None:
+        self.outside = outside
+
+    def run_agent(self, request: ExecutionRequest) -> AgentExecution:
+        workspace = request.workspace
+        ro_444 = workspace / "ro_444"
+        sub = ro_444 / "sub"
+        sub.mkdir(parents=True)
+        target = sub / "f.txt"
+        target.write_text("hidden\n", encoding="utf-8")
+        target.chmod(0o444)
+        ro_444.chmod(0o444)
+        ro_555 = workspace / "ro_555"
+        ro_555.mkdir()
+        (ro_555 / "outside_link").symlink_to(self.outside, target_is_directory=True)
+        ro_555.chmod(0o555)
+        return default_agent()
+
+    def collect_patch(self, request: ExecutionRequest) -> bytes:
+        del request
+        return valid_patch()
+
+    def run_verify(self, request: ExecutionRequest) -> VerifyExecution:
+        del request
+        return default_verify()
+
+
+def test_local_repo_runner_removes_read_only_directory_without_search_permission(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    sha = init_repo(repo)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o555)
+    outside_mode = os.stat(outside).st_mode & 0o777
+    paths, store, job, attempt = make_records(tmp_path, repo, base_sha=sha)
+    try:
+        executor = NoSearchReadOnlyWorkspaceExecutor(outside)
+        runner = LocalRepoRunner(executor=executor)
+        outcome = runner.run_attempt(AttemptRequest(job=job, attempt=attempt, paths=paths))
+        assert outcome.result.measured.exit_code == 0
+        assert list(paths.workspaces_dir.iterdir()) == []
+        assert os.stat(outside).st_mode & 0o777 == outside_mode
+    finally:
+        store.close()

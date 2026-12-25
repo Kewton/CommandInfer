@@ -525,14 +525,20 @@ def run_drain(
                         failed += 1
                 except KeyboardInterrupt:
                     if not attempt_completed:
-                        store.complete_attempt(
-                            attempt.job_id,
-                            attempt.attempt_no,
-                            target_status="failed",
-                            drain_id=drain_id,
-                            attempt_status="interrupted",
-                            last_error="interrupted",
-                        )
+                        current_attempt = store.get_attempt(attempt.job_id, attempt.attempt_no)
+                        if current_attempt.status == "running":
+                            store.complete_attempt(
+                                attempt.job_id,
+                                attempt.attempt_no,
+                                target_status="failed",
+                                drain_id=drain_id,
+                                attempt_status="interrupted",
+                                last_error="interrupted",
+                            )
+                        else:
+                            processed += 1
+                            if store.get_job(attempt.job_id).status == "failed":
+                                failed += 1
                     raise
         except KeyboardInterrupt:
             interrupted = True

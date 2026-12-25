@@ -910,6 +910,31 @@ def _python_rate_number(value: Any) -> float | None:
     return python_hourly_rate_number(value)
 
 
+def _python_cost_estimate_for_budget(value: Any, *, budget_enabled: bool) -> tuple[Any, bool]:
+    """Normalize a Python provider cost estimate for the batch budget guard.
+
+    Returns ``(estimate, remember)``.  ``NaN`` and ``-inf`` are unknown (``None``) and
+    never replace the last finite estimate.  ``+inf`` still reports over budget when a
+    budget cap is configured, without replacing the last finite estimate.  Other values
+    keep their previous pass-through behavior for ``batch._safe_cost()`` to convert.
+    """
+    if type(value) is float:
+        if math.isfinite(value):
+            return value, True
+        if value == math.inf and budget_enabled:
+            return value, False
+        return None, False
+    if type(value) is int:
+        try:
+            number = float(value)
+        except OverflowError:
+            return None, False
+        if math.isfinite(number):
+            return number, True
+        return None, False
+    return value, True
+
+
 def _python_static_rate_number(value: Any) -> float | None:
     """Rate for the provisional record: built-in int/float only, no user ``__float__``.
 
@@ -4598,28 +4623,32 @@ def cmd_batch(
                     with capability_lock:
                         if capability_failure:
                             return last_python_estimate[0] if last_python_estimate else None
-                    returned = False
-                    estimate: Any = None
-                    try:
-                        with _python_code(provider, python=True):
-                            estimate = provider.get_cost_estimate(python_instance_id)
-                        returned = True
-                    finally:
-                        if not isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit)):
-                            try:
-                                _python_check_capabilities(provider, provider_cls)
-                            except PythonProviderValidationError as exc:
-                                with capability_lock:
+                        returned = False
+                        estimate: Any = None
+                        try:
+                            with _python_code(provider, python=True):
+                                estimate = provider.get_cost_estimate(python_instance_id)
+                            returned = True
+                        finally:
+                            if not isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit)):
+                                try:
+                                    _python_check_capabilities(provider, provider_cls)
+                                except PythonProviderValidationError as exc:
                                     if not capability_failure:
                                         capability_failure.append(exc)
+                            if returned:
+                                estimate, remember = _python_cost_estimate_for_budget(
+                                    estimate,
+                                    budget_enabled=args.max_budget_usd is not None,
+                                )
+                                if remember:
+                                    if last_python_estimate:
+                                        last_python_estimate[0] = estimate
+                                    else:
+                                        last_python_estimate.append(estimate)
                         if returned:
-                            with capability_lock:
-                                if last_python_estimate:
-                                    last_python_estimate[0] = estimate
-                                else:
-                                    last_python_estimate.append(estimate)
-                    if returned:
-                        return estimate
+                            return estimate
+                        return None
                 return provider.get_cost_estimate(instance.instance_id)
 
             exit_code, _summary = batch.run_batch_pool(
