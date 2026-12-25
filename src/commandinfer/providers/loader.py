@@ -890,6 +890,27 @@ def python_class_capabilities(provider_cls: Any) -> PythonClassCapabilities | No
         return _USER_CLASS_CAPABILITIES.get(id(provider_cls))
 
 
+def _check_python_instance_name(raw_name: Any, *, label: str) -> None:
+    if not isinstance(raw_name, str):
+        raise _PythonOwnValidationError(f"{label} name must be a non-empty string.")
+    try:
+        stripped_name = raw_name.strip()
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise _PythonOwnValidationError(
+            f"{label} name could not be read ({type(exc).__name__})."
+        ) from None
+    if not stripped_name:
+        raise _PythonOwnValidationError(f"{label} name must be a non-empty string.")
+    from commandinfer.providers.registry import builtin_provider_names
+
+    if stripped_name in builtin_provider_names():
+        raise _PythonOwnValidationError(
+            f"{label} name {stripped_name!r} is reserved by a built-in provider."
+        )
+
+
 def check_python_provider_instance(provider: Any, provider_cls: Any) -> None:
     """Check that an instance from ``from_cli_args()`` is the approved class or its subclass.
 
@@ -902,36 +923,56 @@ def check_python_provider_instance(provider: Any, provider_cls: Any) -> None:
         raise _PythonOwnValidationError(
             "Python provider class was not checked; refusing to use its instance."
         )
-    try:
-        instance_cls = type(provider)
-        mro = _TYPE_MRO.__get__(instance_cls, type)
-    except BaseException as exc:
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            raise
-        raise _PythonOwnValidationError(
-            f"Python provider instance could not be checked ({type(exc).__name__})."
-        ) from None
-    if not any(item is provider_cls for item in mro):
-        raise _PythonOwnValidationError(
-            "from_cli_args() returned an instance whose class is unrelated to the approved "
-            "Python provider class; refusing to use it."
-        )
-    if instance_cls is provider_cls:
-        return
-    for attr_name in _FORBIDDEN_OVERRIDES:
+    with restore_working_directory():
         try:
-            candidate = getattr(instance_cls, attr_name)
-            base_attr = getattr(ComputeProvider, attr_name)
-            candidate_fn = getattr(candidate, "__func__", candidate)
-            base_fn = getattr(base_attr, "__func__", base_attr)
+            instance_cls = type(provider)
+            mro = _TYPE_MRO.__get__(instance_cls, type)
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            raise _PythonOwnValidationError(
+                f"Python provider instance could not be checked ({type(exc).__name__})."
+            ) from None
+        if not any(item is provider_cls for item in mro):
+            raise _PythonOwnValidationError(
+                "from_cli_args() returned an instance whose class is unrelated to the approved "
+                "Python provider class; refusing to use it."
+            )
+        if instance_cls is not provider_cls:
+            try:
+                subclass_name = getattr(instance_cls, "name")
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:
+                raise _PythonOwnValidationError(
+                    f"Python provider instance could not be checked ({type(exc).__name__})."
+                ) from None
+            _check_python_instance_name(subclass_name, label="Python provider class")
+        try:
+            instance_name = getattr(provider, "name")
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
             raise _PythonOwnValidationError(
                 f"Python provider instance could not be checked ({type(exc).__name__})."
             ) from None
-        if candidate_fn is not base_fn:
-            raise _PythonOwnValidationError(f"Python providers cannot override {attr_name}().")
+        _check_python_instance_name(instance_name, label="Python provider instance")
+        if instance_cls is provider_cls:
+            return
+        for attr_name in _FORBIDDEN_OVERRIDES:
+            try:
+                candidate = getattr(instance_cls, attr_name)
+                base_attr = getattr(ComputeProvider, attr_name)
+                candidate_fn = getattr(candidate, "__func__", candidate)
+                base_fn = getattr(base_attr, "__func__", base_attr)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:
+                raise _PythonOwnValidationError(
+                    f"Python provider instance could not be checked ({type(exc).__name__})."
+                ) from None
+            if candidate_fn is not base_fn:
+                raise _PythonOwnValidationError(f"Python providers cannot override {attr_name}().")
 
 
 def _same_value(left: Any, right: Any) -> bool:

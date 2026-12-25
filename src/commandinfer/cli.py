@@ -4586,20 +4586,40 @@ def cmd_batch(
                 allow_local_upstream = allow_local_upstream or local_upstream
             python_instance_id = _python_tracked_instance_id(python_context) if is_python else None
             capability_failure: list[BaseException] = []
+            capability_lock = threading.Lock()
+            last_python_estimate: list[Any] = []
 
-            def _cost_fn() -> float:
+            def _capability_failed() -> bool:
+                with capability_lock:
+                    return bool(capability_failure)
+
+            def _cost_fn() -> float | None:
                 if python_instance_id is not None:
+                    with capability_lock:
+                        if capability_failure:
+                            return last_python_estimate[0] if last_python_estimate else None
+                    returned = False
+                    estimate: Any = None
                     try:
                         with _python_code(provider, python=True):
-                            return provider.get_cost_estimate(python_instance_id)
+                            estimate = provider.get_cost_estimate(python_instance_id)
+                        returned = True
                     finally:
                         if not isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit)):
                             try:
                                 _python_check_capabilities(provider, provider_cls)
                             except PythonProviderValidationError as exc:
-                                if not capability_failure:
-                                    capability_failure.append(exc)
-                                raise
+                                with capability_lock:
+                                    if not capability_failure:
+                                        capability_failure.append(exc)
+                        if returned:
+                            with capability_lock:
+                                if last_python_estimate:
+                                    last_python_estimate[0] = estimate
+                                else:
+                                    last_python_estimate.append(estimate)
+                    if returned:
+                        return estimate
                 return provider.get_cost_estimate(instance.instance_id)
 
             exit_code, _summary = batch.run_batch_pool(
@@ -4617,6 +4637,7 @@ def cmd_batch(
                 max_consecutive_errors=args.max_consecutive_errors,
                 progress_interval=args.progress_interval,
                 cost_fn=_cost_fn,
+                stop_check_fn=(_capability_failed if python_instance_id is not None else None),
                 health_check_fn=lambda: batch.check_vllm_health(
                     connection_base_url, connection_api_key, **endpoint_http_options
                 ),

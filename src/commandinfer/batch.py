@@ -857,6 +857,7 @@ def run_batch_pool(
     budget_check_interval: float = 5.0,
     terminate_grace_seconds: float = 5.0,
     cost_fn: Callable[[], float | None] | None = None,
+    stop_check_fn: Callable[[], bool] | None = None,
     health_check_fn: Callable[[], bool] | None = None,
     metrics_fetch_fn: Callable[[], str | None] | None = None,
     docker_cleanup_fn: Callable[[str], dict[str, Any]] | None = None,
@@ -972,6 +973,32 @@ def run_batch_pool(
             if abort_active:
                 abort_running.set()
 
+    def _stop_for_capability_change(estimate: float | None = None) -> bool:
+        if stop_check_fn is None or stop_dispatch.is_set():
+            return False
+        try:
+            changed = bool(stop_check_fn())
+        except Exception:
+            return False
+        if not changed:
+            return False
+        if max_budget_usd is not None and estimate is not None and estimate >= max_budget_usd:
+            _trigger_stop("budget_exceeded", abort_active=False)
+            print(
+                f"[batch] Budget limit reached (${estimate:.4f} >= ${max_budget_usd:.4f}); "
+                f"stopping new dispatches and draining active tasks (up to "
+                f"{effective_drain_timeout:.0f}s).",
+                file=sys.stderr,
+            )
+            return True
+        _trigger_stop("provider_capability_changed", abort_active=False)
+        print(
+            "[batch] Python provider capabilities changed; stopping new dispatches and "
+            f"draining active tasks (up to {effective_drain_timeout:.0f}s).",
+            file=sys.stderr,
+        )
+        return True
+
     def _kill_all_active_procs() -> None:
         with state_lock:
             procs = list(state["active_procs"].values())
@@ -988,6 +1015,7 @@ def run_batch_pool(
     def _worker() -> None:
         while not stop_dispatch.is_set():
             # Pre-dispatch budget check
+            est: float | None = None
             if max_budget_usd is not None:
                 est = _safe_cost()
                 if est is not None and est >= max_budget_usd:
@@ -998,6 +1026,8 @@ def run_batch_pool(
                         file=sys.stderr,
                     )
                     break
+            if _stop_for_capability_change(est):
+                break
 
             try:
                 task = task_queue.get_nowait()
@@ -1156,6 +1186,8 @@ def run_batch_pool(
                         f"stopping new dispatches and draining active tasks.",
                         file=sys.stderr,
                     )
+                else:
+                    _stop_for_capability_change(est)
 
             # Drain timeout enforcement when stopped gracefully (budget / circuit breaker)
             with state_lock:
@@ -1213,6 +1245,8 @@ def run_batch_pool(
                     snap_active = state["active"]
                     snap_ok = state["succeeded"]
                     snap_fail = state["failed"]
+                est_cost_usd = _safe_cost()
+                _stop_for_capability_change(est_cost_usd)
                 print(
                     format_progress_line(
                         done=snap_done,
@@ -1221,7 +1255,7 @@ def run_batch_pool(
                         succeeded=snap_ok,
                         failed=snap_fail,
                         elapsed_s=now - started_mono,
-                        est_cost_usd=_safe_cost(),
+                        est_cost_usd=est_cost_usd,
                     ),
                     file=sys.stderr,
                 )
