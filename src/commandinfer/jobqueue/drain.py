@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+import base64
+import hashlib
+import ipaddress
+import socket
+import ssl
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from commandinfer.contracts.agent_result import AgentResult, AttemptDecision, decide_attempt
@@ -14,6 +19,7 @@ from commandinfer.jobqueue.policy import (
     DestinationRegistry,
     authorize_destination,
     evaluate_job_policy,
+    filter_allowed_destinations,
     kev_enabled_from_env,
     load_destination_registry,
     verify_connection_target,
@@ -36,12 +42,48 @@ from commandinfer.providers.registry import (
     resolve_provider,
 )
 from commandinfer.runners import (
+    DEFAULT_TASK_IMAGE,
     AttemptOutcome,
     AttemptRequest,
     JobRunner,
     RunnerUnavailableError,
     default_runner_registry,
 )
+from commandinfer.runners.base import AUDIT_COUNTER_FIELDS
+from commandinfer.runners import docker_base as _docker_base
+from commandinfer.runners.docker_base import (
+    DockerIsolationConfig,
+    DrainProxySession,
+    IsolationPreflight,
+    PinnedImage,
+    inspect_and_pin_image,
+    preflight_strict_isolation,
+    reclaim_owned_docker_resources,
+    validate_elf_binary,
+)
+from commandinfer import vllm_proxy
+from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
+
+TLS_PROBE_TIMEOUT_SECONDS = 5.0
+_DOCKER_ORIGINALS = {
+    "DrainProxySession": _docker_base.DrainProxySession,
+    "inspect_and_pin_image": _docker_base.inspect_and_pin_image,
+    "preflight_strict_isolation": _docker_base.preflight_strict_isolation,
+    "reclaim_owned_docker_resources": _docker_base.reclaim_owned_docker_resources,
+    "validate_elf_binary": _docker_base.validate_elf_binary,
+}
+
+
+def _docker_symbol(name: str, current: Any) -> Any:
+    original = _DOCKER_ORIGINALS[name]
+    if current is not original:
+        return current
+    candidate = getattr(_docker_base, name, original)
+    return candidate if candidate is not original else current
+
+
+_LOCAL_UPSTREAM_HOSTS = frozenset({"host.docker.internal", "127.0.0.1", "localhost", "::1"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class DrainError(RuntimeError):
@@ -116,11 +158,344 @@ def resolve_drain_provider(provider_name: str | None) -> tuple[str, Any]:
     return provider_key, entry
 
 
+@dataclass(frozen=True)
+class _ProxyTargets:
+    approved_upstream_addrs: tuple[str, ...] | None
+    approved_kev_upstream_addrs: tuple[str, ...] | None
+    kev_upstream_url: str | None
+    allow_local_upstream: bool
+
+
+def _format_pinned_address(address: str, port: int) -> str:
+    if ":" in address and not address.startswith("["):
+        return f"[{address}]:{int(port)}"
+    return f"{address}:{int(port)}"
+
+
+def _resolve_host_addresses(host: str, port: int) -> tuple[str, ...]:
+    try:
+        infos = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
+    except OSError:
+        return ()
+    addresses: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not isinstance(sockaddr, tuple) or not sockaddr:
+            continue
+        raw = sockaddr[0]
+        try:
+            parsed = ipaddress.ip_address(str(raw))
+        except ValueError:
+            continue
+        if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+            parsed = parsed.ipv4_mapped
+        canonical = str(parsed)
+        if canonical not in addresses:
+            addresses.append(canonical)
+    return tuple(addresses)
+
+
+def _der_tlv(data: bytes, offset: int) -> tuple[int, int, int, int]:
+    if offset + 2 > len(data):
+        raise ValueError("truncated DER element")
+    tag = data[offset]
+    first = data[offset + 1]
+    index = offset + 2
+    if first & 0x80:
+        length_bytes = first & 0x7F
+        if length_bytes == 0 or length_bytes > 4 or index + length_bytes > len(data):
+            raise ValueError("invalid DER length")
+        length = int.from_bytes(data[index : index + length_bytes], "big")
+        index += length_bytes
+    else:
+        length = first
+    end = index + length
+    if end > len(data):
+        raise ValueError("DER element exceeds certificate")
+    return tag, offset, index, end
+
+
+def _extract_spki_der(certificate_der: bytes) -> bytes:
+    tag, _, content_start, end = _der_tlv(certificate_der, 0)
+    if tag != 0x30 or end != len(certificate_der):
+        raise ValueError("certificate is not a DER sequence")
+    tag, _, tbs_start, _ = _der_tlv(certificate_der, content_start)
+    if tag != 0x30:
+        raise ValueError("certificate tbsCertificate is missing")
+    pos = tbs_start
+    first_tag, _, _, first_end = _der_tlv(certificate_der, pos)
+    if first_tag == 0xA0:
+        pos = first_end
+    # serialNumber, signature, issuer, validity and subject precede SPKI.
+    for _ in range(5):
+        _, _, _, pos = _der_tlv(certificate_der, pos)
+    tag, spki_start, _, spki_end = _der_tlv(certificate_der, pos)
+    if tag != 0x30:
+        raise ValueError("certificate subjectPublicKeyInfo is missing")
+    return certificate_der[spki_start:spki_end]
+
+
+def _spki_sha256_matches(expected: str, certificate_der: bytes) -> bool:
+    spki = _extract_spki_der(certificate_der)
+    digest = hashlib.sha256(spki).digest()
+    expected_text = expected.strip()
+    base64_digest = base64.b64encode(digest).decode("ascii")
+    candidates = {
+        digest.hex(),
+        digest.hex().upper(),
+        base64_digest,
+        f"sha256/{base64_digest}",
+        f"sha256-{base64_digest}",
+    }
+    return expected_text in candidates or expected_text.lower() == digest.hex()
+
+
+def _probe_tls_spki_identity(
+    destination: Destination,
+    resolved_addresses: Sequence[str],
+    *,
+    timeout: float = TLS_PROBE_TIMEOUT_SECONDS,
+) -> tuple[bool, str | None]:
+    identity = destination.tls_identity
+    if identity is None:
+        return True, None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    matched = False
+    last_error: str | None = None
+    for address in resolved_addresses:
+        try:
+            with socket.create_connection((address, destination.port), timeout=timeout) as raw_sock:
+                with context.wrap_socket(
+                    raw_sock, server_hostname=identity.server_name
+                ) as tls_sock:
+                    certificate = tls_sock.getpeercert(binary_form=True)
+            if not isinstance(certificate, bytes) or not certificate:
+                raise ValueError("peer did not provide a DER certificate")
+            if not _spki_sha256_matches(identity.spki_sha256, certificate):
+                return False, "TLS spki_sha256 does not match"
+            matched = True
+        except (OSError, ssl.SSLError, ValueError) as exc:
+            last_error = str(exc)
+            continue
+    if matched:
+        return True, None
+    return False, f"TLS identity probe failed: {last_error or 'no reachable address'}"
+
+
+def _check_destination_target(
+    destination: Destination,
+    *,
+    url: str,
+    port: int,
+    kev_enabled: bool,
+    resolver: Callable[[str], Sequence[str]] | None = None,
+) -> tuple[bool, str | None, tuple[str, ...]]:
+    raw_addresses = (
+        resolver(destination.host)
+        if resolver is not None
+        else _resolve_host_addresses(destination.host, port)
+    )
+    resolved: list[str] = []
+    for raw in raw_addresses:
+        if not isinstance(raw, str) or not raw.strip():
+            return False, "invalid resolved address", ()
+        try:
+            parsed = ipaddress.ip_address(raw.strip())
+        except ValueError:
+            return False, f"invalid resolved address {raw!r}", ()
+        canonical = str(parsed)
+        if canonical not in resolved:
+            resolved.append(canonical)
+    if not resolved:
+        return False, "no resolved addresses", ()
+    addresses = tuple(resolved)
+    if destination.tls_identity is not None:
+        precheck_destination = replace(destination, tls_identity=None)
+        precheck = verify_connection_target(
+            precheck_destination,
+            url=url,
+            port=port,
+            resolved_addresses=addresses,
+            kev_enabled=kev_enabled,
+        )
+        if not precheck.allowed:
+            return False, precheck.reason, ()
+        ok, reason = _probe_tls_spki_identity(destination, addresses)
+        if not ok:
+            return False, reason, ()
+        check = verify_connection_target(
+            destination,
+            url=url,
+            port=port,
+            resolved_addresses=addresses,
+            tls_server_name=destination.tls_identity.server_name,
+            tls_spki_sha256=destination.tls_identity.spki_sha256,
+            kev_enabled=kev_enabled,
+        )
+        if not check.allowed:
+            return False, check.reason, ()
+        return True, None, addresses
+    check = verify_connection_target(
+        destination,
+        url=url,
+        port=port,
+        resolved_addresses=addresses,
+        kev_enabled=kev_enabled,
+    )
+    if not check.allowed:
+        return False, check.reason, ()
+    return True, None, addresses
+
+
+def _cached_destination_check(
+    destination: Destination,
+    *,
+    endpoint_url: str,
+    port: int,
+    kev_enabled: bool,
+    cache: dict[tuple[str, str, int, bool], tuple[bool, str | None, tuple[str, ...]]] | None,
+) -> tuple[bool, str | None, tuple[str, ...]]:
+    key = (destination.id, endpoint_url, int(port), bool(kev_enabled))
+    if cache is not None and key in cache:
+        return cache[key]
+    result = _check_destination_target(
+        destination,
+        url=endpoint_url,
+        port=port,
+        kev_enabled=kev_enabled,
+    )
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _allow_local_upstream(destination: Destination) -> bool:
+    return (
+        destination.locality == "local"
+        and destination.admin_verified_local
+        and (destination.host in _LOCAL_UPSTREAM_HOSTS or destination.scheme == "http")
+    )
+
+
+def _container_view_addrs(
+    destination: Destination,
+    resolved_addresses: Sequence[str],
+    *,
+    allow_local: bool,
+) -> tuple[str, ...] | None:
+    if destination.host in _LOOPBACK_HOSTS and allow_local:
+        # The proxy rewrites loopback upstreams to host.docker.internal.  Never
+        # resolve that name on the host (external DNS could return an
+        # unapproved address); let vllm_proxy resolve it once inside the
+        # sidecar container where host-gateway/Docker Desktop DNS is managed.
+        return None
+    if destination.host == "host.docker.internal":
+        usable = []
+        for address in resolved_addresses:
+            parsed = ipaddress.ip_address(address)
+            if parsed.is_loopback:
+                continue
+            usable.append(address)
+        if not usable:
+            return None
+        return tuple(_format_pinned_address(address, destination.port) for address in usable)
+    return tuple(
+        _format_pinned_address(address, destination.port) for address in resolved_addresses
+    )
+
+
+def _build_proxy_targets(
+    selected_destinations: Sequence[Destination],
+    kev_destinations: Sequence[Destination],
+    *,
+    endpoint_url: str,
+    endpoint_port: int,
+    effective_kev: bool,
+    check_cache: dict[tuple[str, str, int, bool], tuple[bool, str | None, tuple[str, ...]]],
+) -> _ProxyTargets:
+    approved_addrs: list[str] = []
+    allow_local = False
+    seen_inference: set[str] = set()
+    for destination in selected_destinations:
+        if destination.id in seen_inference:
+            continue
+        seen_inference.add(destination.id)
+        allowed, reason, resolved = _cached_destination_check(
+            destination,
+            endpoint_url=endpoint_url,
+            port=endpoint_port,
+            kev_enabled=effective_kev,
+            cache=check_cache,
+        )
+        if not allowed:
+            raise DrainConfigError(
+                f"approved destination {destination.id!r} failed host-side connection "
+                f"verification: {reason or 'not allowed'}"
+            )
+        local = _allow_local_upstream(destination)
+        allow_local = allow_local or local
+        pinned = _container_view_addrs(destination, resolved, allow_local=local)
+        if pinned is not None:
+            for address in pinned:
+                if address not in approved_addrs:
+                    approved_addrs.append(address)
+
+    kev_url: str | None = None
+    approved_kev: list[str] = []
+    if effective_kev:
+        ordered_kev = sorted(
+            {destination.id: destination for destination in kev_destinations}.values(),
+            key=lambda item: item.id,
+        )
+        if ordered_kev:
+            kev_destination = ordered_kev[0]
+            allowed, reason, resolved = _cached_destination_check(
+                kev_destination,
+                endpoint_url=kev_destination.url,
+                port=kev_destination.port,
+                kev_enabled=True,
+                cache=check_cache,
+            )
+            if not allowed:
+                raise DrainConfigError(
+                    f"approved Kev destination {kev_destination.id!r} failed host-side "
+                    f"connection verification: {reason or 'not allowed'}"
+                )
+            kev_url = kev_destination.url
+            pinned_kev = _container_view_addrs(kev_destination, resolved, allow_local=True)
+            if pinned_kev is not None:
+                approved_kev.extend(pinned_kev)
+    return _ProxyTargets(
+        approved_upstream_addrs=tuple(approved_addrs) or None,
+        approved_kev_upstream_addrs=tuple(approved_kev) or None,
+        kev_upstream_url=kev_url,
+        allow_local_upstream=allow_local,
+    )
+
+
+def _provider_secret_names(provider: Any) -> list[str]:
+    secret_fn = getattr(provider, "secret_env_names", None)
+    if not callable(secret_fn):
+        return []
+    try:
+        raw_secret_names = secret_fn()
+    except Exception:
+        return []
+    if isinstance(raw_secret_names, str):
+        raw_secret_names = (raw_secret_names,)
+    if isinstance(raw_secret_names, Iterable):
+        return [name for name in raw_secret_names if isinstance(name, str) and name.strip()]
+    return []
+
+
 def _resolve_runner(
     target_mode: str,
     runner_factory: Callable[[str], Any] | None,
     *,
     extra_secret_envs: Iterable[str],
+    allow_pending_docker: bool = False,
 ) -> JobRunner:
     if runner_factory is None:
         try:
@@ -147,9 +522,14 @@ def _resolve_runner(
         if not isinstance(runner, JobRunner):
             raise RunnerUnavailableError("runner_factory did not return a JobRunner")
     if not runner.is_available():
-        raise RunnerUnavailableError(
-            f"no runnable execution backend is connected for target_mode {target_mode!r}"
-        )
+        if not (
+            allow_pending_docker
+            and getattr(runner, "requires_docker", False)
+            and callable(getattr(runner, "configure_docker", None))
+        ):
+            raise RunnerUnavailableError(
+                f"no runnable execution backend is connected for target_mode {target_mode!r}"
+            )
     if target_mode not in getattr(runner, "target_modes", frozenset()):
         raise RunnerUnavailableError(
             f"runner {getattr(runner, 'runner_name', '?')!r} does not support "
@@ -163,6 +543,7 @@ def preflight_runners(
     runner_factory: Callable[[str], Any] | None,
     *,
     extra_secret_envs: Iterable[str] = (),
+    allow_pending_docker: bool = False,
 ) -> dict[str, JobRunner]:
     """Resolve and verify runners before the drain lock or any claim."""
     modes: set[str] = set()
@@ -174,7 +555,12 @@ def preflight_runners(
     secrets = tuple(extra_secret_envs)
     runners: dict[str, JobRunner] = {}
     for mode in sorted(modes):
-        runners[mode] = _resolve_runner(mode, runner_factory, extra_secret_envs=secrets)
+        runners[mode] = _resolve_runner(
+            mode,
+            runner_factory,
+            extra_secret_envs=secrets,
+            allow_pending_docker=allow_pending_docker,
+        )
     return runners
 
 
@@ -188,14 +574,17 @@ def _destination_matches(
     endpoint_url: str,
     port: int,
     kev_enabled: bool,
+    check_cache: dict[tuple[str, str, int, bool], tuple[bool, str | None, tuple[str, ...]]]
+    | None = None,
 ) -> bool:
-    check = verify_connection_target(
+    result = _cached_destination_check(
         destination,
-        url=endpoint_url,
+        endpoint_url=endpoint_url,
         port=port,
         kev_enabled=kev_enabled,
+        cache=check_cache,
     )
-    return bool(check.allowed)
+    return bool(result[0])
 
 
 def _explicit_destination_error(
@@ -205,6 +594,8 @@ def _explicit_destination_error(
     endpoint_url: str,
     port: int,
     kev_enabled: bool,
+    check_cache: dict[tuple[str, str, int, bool], tuple[bool, str | None, tuple[str, ...]]]
+    | None = None,
 ) -> str | None:
     if destination_id is None:
         return None
@@ -214,7 +605,11 @@ def _explicit_destination_error(
     if destination.kind != "inference":
         return f"destination {destination_id!r} is not an inference destination"
     if not _destination_matches(
-        destination, endpoint_url=endpoint_url, port=port, kev_enabled=kev_enabled
+        destination,
+        endpoint_url=endpoint_url,
+        port=port,
+        kev_enabled=kev_enabled,
+        check_cache=check_cache,
     ):
         return f"destination {destination_id!r} does not match --endpoint-url"
     return None
@@ -227,6 +622,10 @@ def build_policy_checker(
     endpoint_url: str,
     port: int,
     kev_enabled: bool,
+    kev_destination_id: str | None = None,
+    check_cache: dict[tuple[str, str, int, bool], tuple[bool, str | None, tuple[str, ...]]]
+    | None = None,
+    selected_destinations: list[Destination] | None = None,
 ) -> Callable[[JobRecord], tuple[bool, tuple[str, ...]]]:
     """Bind policy evaluation, destination authorization and URL verification."""
 
@@ -252,7 +651,11 @@ def build_policy_checker(
             except PolicyViolationError:
                 return _deny()
             if not _destination_matches(
-                candidate, endpoint_url=endpoint_url, port=port, kev_enabled=kev_enabled
+                candidate,
+                endpoint_url=endpoint_url,
+                port=port,
+                kev_enabled=kev_enabled,
+                check_cache=check_cache,
             ):
                 return _deny()
             chosen = candidate
@@ -274,12 +677,27 @@ def build_policy_checker(
                     endpoint_url=endpoint_url,
                     port=port,
                     kev_enabled=kev_enabled,
+                    check_cache=check_cache,
                 ):
                     chosen = authorized
                     break
         if chosen is None:
             return _deny()
-        return True, (chosen.id,)
+        destination_ids = (chosen.id,)
+        if kev_enabled and kev_destination_id is not None:
+            try:
+                authorize_destination(
+                    decision,
+                    kev_destination_id,
+                    kind="kev",
+                    kev_enabled=True,
+                )
+            except PolicyViolationError:
+                return _deny()
+            destination_ids = (chosen.id, kev_destination_id)
+        if selected_destinations is not None:
+            selected_destinations.append(chosen)
+        return True, destination_ids
 
     return policy_checker
 
@@ -328,6 +746,54 @@ def _prepare_provider(provider: Any) -> Any:
     return instance
 
 
+def _validate_job_agent_binary(job: JobRecord, pinned: PinnedImage) -> None:
+    bin_mode = getattr(job, "agent_bin_mode", None) or "auto"
+    raw_bin_path = getattr(job, "agent_bin_path", None)
+    bin_path = (
+        raw_bin_path.strip() if isinstance(raw_bin_path, str) and raw_bin_path.strip() else None
+    )
+    raw_host_path = getattr(job, "agent_bin_host_path", None)
+    host_path = (
+        raw_host_path.strip() if isinstance(raw_host_path, str) and raw_host_path.strip() else None
+    )
+    if bin_mode == "mount":
+        if host_path is None:
+            raise RunnerUnavailableError(
+                "agent_bin_mode=mount requires agent_bin_host_path before any container"
+            )
+        _docker_symbol("validate_elf_binary", validate_elf_binary)(
+            host_path, expected_arch=pinned.architecture
+        )
+    elif bin_mode == "auto" and bin_path is None and host_path is not None:
+        _docker_symbol("validate_elf_binary", validate_elf_binary)(
+            host_path, expected_arch=pinned.architecture
+        )
+
+
+def _attempt_completion_fields(outcome: AttemptOutcome) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if outcome.proxy_token_id is not None:
+        fields["proxy_token_id"] = outcome.proxy_token_id
+    if outcome.container_owned:
+        fields["container_owned"] = True
+    counters: dict[str, int | None] = {}
+    for name in AUDIT_COUNTER_FIELDS:
+        value = getattr(outcome, name, None)
+        if value is not None:
+            counters[name] = value
+    if isinstance(outcome.audit_counters, Mapping):
+        for name in AUDIT_COUNTER_FIELDS:
+            if name in counters:
+                continue
+            if name in outcome.audit_counters:
+                counters[name] = outcome.audit_counters.get(name)
+            else:
+                counters[name] = None
+    if counters:
+        fields["audit_counters"] = counters
+    return fields
+
+
 def run_drain(
     *,
     paths: QueuePaths,
@@ -344,6 +810,9 @@ def run_drain(
     docker_concurrency: int | None = None,
     isolate_network: bool = True,
     proxy_image: str | None = None,
+    task_image: str | None = None,
+    docker_config: DockerIsolationConfig | None = None,
+    upstream_api_key: str | None = None,
     extra_secret_envs: Iterable[str] = (),
     kev_enabled: bool | None = None,
 ) -> DrainOutcome:
@@ -366,6 +835,10 @@ def run_drain(
         raise DrainConfigError("--docker-concurrency must be a positive integer")
     if proxy_image is not None and (not isinstance(proxy_image, str) or not proxy_image.strip()):
         raise DrainConfigError("--proxy-image must be a non-empty string")
+    if task_image is not None and (not isinstance(task_image, str) or not task_image.strip()):
+        raise DrainConfigError("--task-image must be a non-empty string")
+    if docker_config is not None and not isinstance(docker_config, DockerIsolationConfig):
+        raise DrainConfigError("docker_config must be a DockerIsolationConfig")
     if not isinstance(endpoint_url, str) or not endpoint_url.strip():
         raise DrainConfigError(
             "--endpoint-url is required for queue drain so the destination policy can be checked"
@@ -377,190 +850,561 @@ def run_drain(
     normalized_endpoint_url = parsed_endpoint.base_url
     endpoint_port = parsed_endpoint.port
     effective_kev = kev_enabled_from_env() if kev_enabled is None else bool(kev_enabled)
+    secrets = tuple(str(name) for name in extra_secret_envs)
 
-    runners = preflight_runners(store, runner_factory, extra_secret_envs=tuple(extra_secret_envs))
+    runners = preflight_runners(
+        store,
+        runner_factory,
+        extra_secret_envs=secrets,
+        allow_pending_docker=True,
+    )
+    base_docker_config = docker_config
+    if base_docker_config is None:
+        for runner in runners.values():
+            candidate_config = getattr(runner, "docker_config", None)
+            if isinstance(candidate_config, DockerIsolationConfig):
+                base_docker_config = candidate_config
+                break
+    if base_docker_config is None:
+        base_docker_config = DockerIsolationConfig()
 
     lock = QueueLock(paths)
     lock.acquire()
     try:
-        reconciled = lock.reconcile(store, reconcile_policy=reconcile_policy)
-        if reconciled.unreclaimed_resources or reconciled.unconfirmed_job_ids:
-            resources = ", ".join(str(item.id) for item in reconciled.unreclaimed_resources)
-            orphan_jobs = ", ".join(str(item) for item in reconciled.unconfirmed_job_ids)
-            raise DrainExecutionError(
-                "reconcile left unconfirmed work; refusing to claim new jobs "
-                f"(unreclaimed drains: [{resources}], unconfirmed jobs: [{orphan_jobs}])"
-            )
-        try:
-            registry = load_destination_registry()
-        except ValueError as exc:
-            raise DrainConfigError(str(exc)) from None
-        explicit_error = _explicit_destination_error(
-            registry,
-            destination_id,
-            endpoint_url=normalized_endpoint_url,
-            port=endpoint_port,
-            kev_enabled=effective_kev,
-        )
-        if explicit_error is not None:
-            raise DrainConfigError(explicit_error)
-        policy_checker = build_policy_checker(
-            registry,
-            destination_id=destination_id,
-            endpoint_url=normalized_endpoint_url,
-            port=endpoint_port,
-            kev_enabled=effective_kev,
-        )
-        has_candidate = False
-        for job in store.list_jobs():
-            if job.status in ("queued", "retry_pending") and job.attempt_count < job.max_attempts:
-                allowed, _destination_ids = policy_checker(job)
-                if allowed:
-                    has_candidate = True
-                    break
-        if not has_candidate:
-            return DrainOutcome(exit_code=0, no_candidates=True)
+        proxy_session: Any = None
 
-        try:
-            provider = build_provider()
-        except ProviderConfigError as exc:
-            raise DrainConfigError(str(exc)) from None
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except ProviderError as exc:
-            raise DrainExecutionError(str(exc)) from exc
-        except Exception as exc:
-            raise DrainExecutionError(f"provider creation failed: {exc}") from exc
-        _prepare_provider(provider)
-        secret_names: list[str] = []
-        secret_fn = getattr(provider, "secret_env_names", None)
-        if callable(secret_fn):
-            try:
-                raw_secret_names = secret_fn()
-            except Exception:
-                raw_secret_names = ()
-            if isinstance(raw_secret_names, str):
-                raw_secret_names = (raw_secret_names,)
-            if isinstance(raw_secret_names, Iterable):
-                secret_names = [
-                    name for name in raw_secret_names if isinstance(name, str) and name.strip()
-                ]
-        if secret_names:
-            applied: set[int] = set()
-            for runner in runners.values():
-                if id(runner) in applied:
-                    continue
-                applied.add(id(runner))
-                updater = getattr(runner, "add_extra_secret_envs", None)
-                if callable(updater):
-                    updater(secret_names)
-
-        drain_id = store.record_drain_run(
-            status="running",
-            resource_status="none",
-            started_at=utc_now(),
-            provider_name=provider_key,
-        )
-        processed = 0
-        failed = 0
-        claimed = 0
-        interrupted = False
-        drain_error = False
-        try:
-            while True:
-                attempt = store.claim_next_job(drain_id=drain_id, policy_checker=policy_checker)
-                if attempt is None:
-                    break
-                claimed += 1
-                attempt_completed = False
+        def reclaim_hook(metadata: Mapping[str, Any]) -> bool:
+            network_name = metadata.get("network_name")
+            proxy_container = metadata.get("proxy_container")
+            if (
+                isinstance(network_name, str)
+                and network_name.strip()
+                and isinstance(proxy_container, str)
+                and proxy_container.strip()
+            ):
                 try:
-                    job = store.get_job(attempt.job_id)
-                    runner = runners.get(job.target_mode)
-                    if runner is None:
-                        raise RunnerUnavailableError(
-                            f"no runner is available for target_mode {job.target_mode!r}"
-                        )
-                    try:
-                        outcome: AttemptOutcome = runner.run_attempt(
-                            AttemptRequest(job=job, attempt=attempt, paths=paths)
-                        )
-                    except (KeyboardInterrupt, SystemExit):
-                        raise
-                    except Exception as exc:
-                        store.complete_attempt(
-                            attempt.job_id,
-                            attempt.attempt_no,
-                            target_status="failed",
-                            drain_id=drain_id,
-                            attempt_status="failed",
-                            last_error=str(exc) or type(exc).__name__,
-                        )
-                        attempt_completed = True
-                        processed += 1
-                        failed += 1
+                    vllm_proxy.disconnect_container_from_network(
+                        network_name.strip(),
+                        proxy_container.strip(),
+                        docker_bin=base_docker_config.docker_bin,
+                        force=True,
+                        timeout=base_docker_config.cleanup_timeout_s,
+                    )
+                except Exception:
+                    pass
+            return bool(
+                _docker_symbol("reclaim_owned_docker_resources", reclaim_owned_docker_resources)(
+                    metadata,
+                    docker_bin=base_docker_config.docker_bin,
+                    workspaces_dir=paths.workspaces_dir,
+                    cleanup_timeout_s=base_docker_config.cleanup_timeout_s,
+                    extra_secret_envs=secrets,
+                )
+            )
+
+        def stop_proxy_quietly(session: Any) -> None:
+            if session is None:
+                return
+            try:
+                session.stop()
+            except Exception:
+                pass
+
+        try:
+            reconciled = lock.reconcile(
+                store,
+                reconcile_policy=reconcile_policy,
+                reclaim_hook=reclaim_hook,
+            )
+            if reconciled.unreclaimed_resources or reconciled.unconfirmed_job_ids:
+                resources = ", ".join(str(item.id) for item in reconciled.unreclaimed_resources)
+                orphan_jobs = ", ".join(str(item) for item in reconciled.unconfirmed_job_ids)
+                raise DrainExecutionError(
+                    "reconcile left unconfirmed work; refusing to claim new jobs "
+                    f"(unreclaimed drains: [{resources}], unconfirmed jobs: [{orphan_jobs}])"
+                )
+            try:
+                registry = load_destination_registry()
+            except ValueError as exc:
+                raise DrainConfigError(str(exc)) from None
+            check_cache: dict[
+                tuple[str, str, int, bool], tuple[bool, str | None, tuple[str, ...]]
+            ] = {}
+            explicit_error = _explicit_destination_error(
+                registry,
+                destination_id,
+                endpoint_url=normalized_endpoint_url,
+                port=endpoint_port,
+                kev_enabled=effective_kev,
+                check_cache=check_cache,
+            )
+            if explicit_error is not None:
+                raise DrainConfigError(explicit_error)
+            selected_destinations: list[Destination] = []
+            preliminary_checker = build_policy_checker(
+                registry,
+                destination_id=destination_id,
+                endpoint_url=normalized_endpoint_url,
+                port=endpoint_port,
+                kev_enabled=effective_kev,
+                check_cache=check_cache,
+            )
+            preliminary_jobs: list[JobRecord] = []
+            for job in store.list_jobs():
+                if (
+                    job.status in ("queued", "retry_pending")
+                    and job.attempt_count < job.max_attempts
+                ):
+                    allowed, _destination_ids = preliminary_checker(job)
+                    if allowed:
+                        preliminary_jobs.append(job)
+            if not preliminary_jobs:
+                return DrainOutcome(exit_code=0, no_candidates=True)
+            chosen_kev: Destination | None = None
+            if effective_kev:
+                last_kev_failure: str | None = None
+                for job in preliminary_jobs:
+                    decision = evaluate_job_policy(
+                        data_policy=job.data_policy,
+                        approved_destination_ids=job.approved_destination_ids_json,
+                        destination_policy_version=job.destination_policy_version,
+                        registry=registry,
+                        kev_enabled=True,
+                    )
+                    if not decision.allowed:
                         continue
-                    decision = decide_attempt(
-                        outcome.result,
-                        allow_empty_patch=bool(job.allow_empty_patch),
-                        attempt_count=job.attempt_count,
-                        max_attempts=job.max_attempts,
-                        verify_cmd=job.verify_cmd,
+                    kev_candidates = sorted(
+                        filter_allowed_destinations(decision, kind="kev", kev_enabled=True),
+                        key=lambda item: item.id,
                     )
-                    attempt_status = _attempt_status(outcome.result, decision)
-                    store.complete_attempt(
-                        attempt.job_id,
-                        attempt.attempt_no,
-                        target_status=decision.status,
-                        drain_id=drain_id,
-                        attempt_status=attempt_status,
-                        result=outcome.result,
-                        result_path=outcome.result_path,
-                        patch_path=outcome.patch_path,
-                        retry_reason=decision.retry_reason,
-                        last_error=outcome.last_error,
+                    for candidate in kev_candidates:
+                        try:
+                            authorize_destination(
+                                decision,
+                                candidate.id,
+                                kind="kev",
+                                kev_enabled=True,
+                            )
+                        except PolicyViolationError:
+                            continue
+                        allowed, reason, _resolved = _cached_destination_check(
+                            candidate,
+                            endpoint_url=candidate.url,
+                            port=candidate.port,
+                            kev_enabled=True,
+                            cache=check_cache,
+                        )
+                        if allowed:
+                            chosen_kev = candidate
+                            break
+                        last_kev_failure = f"{candidate.id}: {reason or 'not allowed'}"
+                    if chosen_kev is not None:
+                        break
+                if chosen_kev is None:
+                    detail = f": {last_kev_failure}" if last_kev_failure else ""
+                    raise DrainConfigError(
+                        "no host-verified approved Kev destination is available for "
+                        f"this drain{detail}"
                     )
-                    attempt_completed = True
-                    processed += 1
-                    if decision.status == "failed":
-                        failed += 1
-                except KeyboardInterrupt:
-                    if not attempt_completed:
-                        current_attempt = store.get_attempt(attempt.job_id, attempt.attempt_no)
-                        if current_attempt.status == "running":
+                policy_checker = build_policy_checker(
+                    registry,
+                    destination_id=destination_id,
+                    endpoint_url=normalized_endpoint_url,
+                    port=endpoint_port,
+                    kev_enabled=True,
+                    kev_destination_id=chosen_kev.id,
+                    check_cache=check_cache,
+                    selected_destinations=selected_destinations,
+                )
+            else:
+                policy_checker = build_policy_checker(
+                    registry,
+                    destination_id=destination_id,
+                    endpoint_url=normalized_endpoint_url,
+                    port=endpoint_port,
+                    kev_enabled=False,
+                    check_cache=check_cache,
+                    selected_destinations=selected_destinations,
+                )
+            candidate_jobs: list[JobRecord] = []
+            for job in store.list_jobs():
+                if (
+                    job.status in ("queued", "retry_pending")
+                    and job.attempt_count < job.max_attempts
+                ):
+                    allowed, _destination_ids = policy_checker(job)
+                    if allowed:
+                        candidate_jobs.append(job)
+            if not candidate_jobs:
+                return DrainOutcome(exit_code=0, no_candidates=True)
+
+            docker_runners = {
+                mode: runner
+                for mode, runner in runners.items()
+                if getattr(runner, "requires_docker", False)
+            }
+            secret_names: list[str] = []
+            if docker_runners:
+                effective_config = docker_config
+                if effective_config is None:
+                    for runner in docker_runners.values():
+                        candidate_config = getattr(runner, "docker_config", None)
+                        if isinstance(candidate_config, DockerIsolationConfig):
+                            effective_config = candidate_config
+                            break
+                if effective_config is None:
+                    effective_config = DockerIsolationConfig()
+                effective_config = replace(effective_config)
+                docker_jobs = [job for job in candidate_jobs if job.target_mode in docker_runners]
+                if task_image is not None:
+                    effective_config = replace(
+                        effective_config, default_task_image=task_image.strip()
+                    )
+                elif effective_config.default_task_image is None:
+                    job_images: list[str] = []
+                    for job in docker_jobs:
+                        raw_image = getattr(job, "docker_image", None)
+                        if isinstance(raw_image, str) and raw_image.strip():
+                            job_images.append(raw_image.strip())
+                    if docker_jobs and len(job_images) == len(docker_jobs):
+                        effective_config = replace(
+                            effective_config, default_task_image=job_images[0]
+                        )
+                    else:
+                        effective_config = replace(
+                            effective_config, default_task_image=DEFAULT_TASK_IMAGE
+                        )
+                pinned_cache: dict[tuple[Any, ...], PinnedImage] = {}
+                pinned_by_job: dict[int, PinnedImage] = {}
+                for job in docker_jobs:
+                    raw_image = getattr(job, "docker_image", None)
+                    image_ref = (
+                        raw_image.strip()
+                        if isinstance(raw_image, str) and raw_image.strip()
+                        else effective_config.default_task_image
+                    )
+                    if not isinstance(image_ref, str) or not image_ref.strip():
+                        raise RunnerUnavailableError(
+                            "a local task image is required for repo jobs (job image or "
+                            "--task-image); no image is pulled"
+                        )
+                    platform = getattr(job, "docker_platform", None)
+                    expected_digest = getattr(job, "image_digest", None)
+                    cache_key = (image_ref.strip(), platform, expected_digest)
+                    pinned = pinned_cache.get(cache_key)
+                    if pinned is None:
+                        pinned = _docker_symbol("inspect_and_pin_image", inspect_and_pin_image)(
+                            image_ref.strip(),
+                            platform=platform,
+                            docker_bin=effective_config.docker_bin,
+                            expected_digest=expected_digest,
+                            extra_secret_envs=secrets,
+                        )
+                        pinned_cache[cache_key] = pinned
+                    pinned_by_job[int(job.id)] = pinned
+                    _validate_job_agent_binary(job, pinned)
+
+                requested_proxy_image = (proxy_image or DEFAULT_PROXY_IMAGE).strip()
+                pinned_proxy = _docker_symbol("inspect_and_pin_image", inspect_and_pin_image)(
+                    requested_proxy_image,
+                    docker_bin=effective_config.docker_bin,
+                    extra_secret_envs=secrets,
+                )
+
+                kev_destinations: list[Destination] = [chosen_kev] if chosen_kev is not None else []
+                targets = _build_proxy_targets(
+                    selected_destinations,
+                    kev_destinations,
+                    endpoint_url=normalized_endpoint_url,
+                    endpoint_port=endpoint_port,
+                    effective_kev=effective_kev,
+                    check_cache=check_cache,
+                )
+
+                def make_session(extra_secrets: Iterable[str]) -> Any:
+                    try:
+                        return _docker_symbol("DrainProxySession", DrainProxySession)(
+                            upstream_url=normalized_endpoint_url,
+                            api_key=upstream_api_key or "",
+                            drain_id=None,
+                            tag="queue",
+                            proxy_image=pinned_proxy.digest,
+                            config=effective_config,
+                            approved_upstream_addrs=targets.approved_upstream_addrs,
+                            approved_kev_upstream_addrs=targets.approved_kev_upstream_addrs,
+                            kev_upstream_url=targets.kev_upstream_url,
+                            allow_local_upstream=targets.allow_local_upstream,
+                            extra_secret_envs=tuple(extra_secrets),
+                        )
+                    except (TypeError, ValueError) as exc:
+                        raise DrainConfigError(str(exc)) from None
+
+                def start_session(session: Any) -> None:
+                    try:
+                        session.start()
+                    except (KeyboardInterrupt, SystemExit):
+                        stop_proxy_quietly(session)
+                        raise
+                    except RunnerUnavailableError:
+                        stop_proxy_quietly(session)
+                        raise
+                    except (ValueError, ProviderConfigError) as exc:
+                        stop_proxy_quietly(session)
+                        raise DrainConfigError(str(exc)) from None
+                    except Exception as exc:
+                        stop_proxy_quietly(session)
+                        raise RunnerUnavailableError(
+                            f"failed to start isolated proxy sidecar: {exc}"
+                        ) from None
+
+                try:
+                    preflight: IsolationPreflight = _docker_symbol(
+                        "preflight_strict_isolation", preflight_strict_isolation
+                    )(
+                        config=effective_config,
+                        proxy_container=None,
+                        extra_secret_envs=secrets,
+                    )
+                except RunnerUnavailableError as exc:
+                    if "requires an authenticated proxy container" not in str(exc):
+                        raise
+                    proxy_session = make_session(secrets)
+                    start_session(proxy_session)
+                    try:
+                        preflight = _docker_symbol(
+                            "preflight_strict_isolation", preflight_strict_isolation
+                        )(
+                            config=effective_config,
+                            proxy_container=proxy_session.proxy_container_name,
+                            extra_secret_envs=secrets,
+                        )
+                    except BaseException:
+                        stop_proxy_quietly(proxy_session)
+                        proxy_session = None
+                        raise
+                effective_config = replace(
+                    effective_config,
+                    gateway_mode_ipv4_isolated=bool(preflight.gateway_mode_ipv4_isolated),
+                )
+                if proxy_session is not None:
+                    try:
+                        proxy_session.config = effective_config
+                    except Exception:
+                        pass
+                for job in docker_jobs:
+                    pinned = pinned_by_job[int(job.id)]
+                    if job.image_digest is None and job.attempt_count == 0:
+                        store.update_job(int(job.id), image_digest=pinned.digest)
+
+                try:
+                    provider = build_provider()
+                except ProviderConfigError as exc:
+                    raise DrainConfigError(str(exc)) from None
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except ProviderError as exc:
+                    raise DrainExecutionError(str(exc)) from exc
+                except Exception as exc:
+                    raise DrainExecutionError(f"provider creation failed: {exc}") from exc
+                secret_names = _provider_secret_names(provider)
+                merged_secrets = list(secrets)
+                for name in secret_names:
+                    if name not in merged_secrets:
+                        merged_secrets.append(name)
+                if proxy_session is not None:
+                    existing_secrets = tuple(getattr(proxy_session, "extra_secret_envs", ()) or ())
+                    if any(name not in existing_secrets for name in merged_secrets):
+                        stop_proxy_quietly(proxy_session)
+                        proxy_session = None
+                    else:
+                        updater = getattr(proxy_session, "add_extra_secret_envs", None)
+                        if callable(updater):
+                            updater(secret_names)
+                if proxy_session is None:
+                    proxy_session = make_session(merged_secrets)
+                    start_session(proxy_session)
+                    try:
+                        proxy_session.config = effective_config
+                    except Exception:
+                        pass
+
+                def runtime_update(request: Any, update: Mapping[str, Any]) -> None:
+                    payload = dict(update)
+                    metadata = payload.get("runner_metadata_json")
+                    if isinstance(metadata, Mapping) and proxy_session is not None:
+                        proxy_name = getattr(proxy_session, "proxy_container_name", None)
+                        if isinstance(proxy_name, str) and proxy_name.strip():
+                            enriched = dict(metadata)
+                            enriched.setdefault("proxy_container", proxy_name.strip())
+                            payload["runner_metadata_json"] = enriched
+                    store.update_attempt_runtime(
+                        request.job.id,
+                        request.attempt.attempt_no,
+                        **payload,
+                    )
+
+                configured_ids: set[int] = set()
+                for runner in docker_runners.values():
+                    if id(runner) in configured_ids:
+                        continue
+                    configured_ids.add(id(runner))
+                    configure = getattr(runner, "configure_docker", None)
+                    if callable(configure):
+                        try:
+                            configure(
+                                proxy_session,
+                                docker_config=effective_config,
+                                task_image=effective_config.default_task_image,
+                                on_runtime_update=runtime_update,
+                            )
+                        except (TypeError, ValueError) as exc:
+                            raise DrainConfigError(str(exc)) from None
+
+                applied_secret_ids: set[int] = set()
+                for runner in runners.values():
+                    if id(runner) in applied_secret_ids or not secret_names:
+                        continue
+                    applied_secret_ids.add(id(runner))
+                    updater = getattr(runner, "add_extra_secret_envs", None)
+                    if callable(updater):
+                        updater(secret_names)
+                if secret_names:
+                    updater = getattr(proxy_session, "add_extra_secret_envs", None)
+                    if callable(updater):
+                        updater(secret_names)
+                _prepare_provider(provider)
+            else:
+                try:
+                    provider = build_provider()
+                except ProviderConfigError as exc:
+                    raise DrainConfigError(str(exc)) from None
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except ProviderError as exc:
+                    raise DrainExecutionError(str(exc)) from exc
+                except Exception as exc:
+                    raise DrainExecutionError(f"provider creation failed: {exc}") from exc
+                _prepare_provider(provider)
+                secret_names = _provider_secret_names(provider)
+                if secret_names:
+                    applied_secret_ids = set()
+                    for runner in runners.values():
+                        if id(runner) in applied_secret_ids:
+                            continue
+                        applied_secret_ids.add(id(runner))
+                        updater = getattr(runner, "add_extra_secret_envs", None)
+                        if callable(updater):
+                            updater(secret_names)
+
+            drain_id = store.record_drain_run(
+                status="running",
+                resource_status="none",
+                started_at=utc_now(),
+                provider_name=provider_key,
+            )
+            processed = 0
+            failed = 0
+            claimed = 0
+            interrupted = False
+            drain_error = False
+            try:
+                while True:
+                    attempt = store.claim_next_job(drain_id=drain_id, policy_checker=policy_checker)
+                    if attempt is None:
+                        break
+                    claimed += 1
+                    attempt_completed = False
+                    try:
+                        job = store.get_job(attempt.job_id)
+                        runner = runners.get(job.target_mode)
+                        if runner is None:
+                            raise RunnerUnavailableError(
+                                f"no runner is available for target_mode {job.target_mode!r}"
+                            )
+                        try:
+                            outcome: AttemptOutcome = runner.run_attempt(
+                                AttemptRequest(job=job, attempt=attempt, paths=paths)
+                            )
+                        except (KeyboardInterrupt, SystemExit):
+                            raise
+                        except Exception as exc:
                             store.complete_attempt(
                                 attempt.job_id,
                                 attempt.attempt_no,
                                 target_status="failed",
                                 drain_id=drain_id,
-                                attempt_status="interrupted",
-                                last_error="interrupted",
+                                attempt_status="failed",
+                                last_error=str(exc) or type(exc).__name__,
                             )
-                        else:
+                            attempt_completed = True
                             processed += 1
-                            if store.get_job(attempt.job_id).status == "failed":
-                                failed += 1
-                    raise
-        except KeyboardInterrupt:
-            interrupted = True
-            raise
-        except BaseException:
-            drain_error = True
-            raise
-        finally:
-            status = (
-                "interrupted"
-                if interrupted
-                else ("failed" if (failed or drain_error) else "completed")
+                            failed += 1
+                            continue
+                        decision = decide_attempt(
+                            outcome.result,
+                            allow_empty_patch=bool(job.allow_empty_patch),
+                            attempt_count=job.attempt_count,
+                            max_attempts=job.max_attempts,
+                            verify_cmd=job.verify_cmd,
+                        )
+                        attempt_status = _attempt_status(outcome.result, decision)
+                        store.complete_attempt(
+                            attempt.job_id,
+                            attempt.attempt_no,
+                            target_status=decision.status,
+                            drain_id=drain_id,
+                            attempt_status=attempt_status,
+                            result=outcome.result,
+                            result_path=outcome.result_path,
+                            patch_path=outcome.patch_path,
+                            retry_reason=decision.retry_reason,
+                            last_error=outcome.last_error,
+                            **_attempt_completion_fields(outcome),
+                        )
+                        attempt_completed = True
+                        processed += 1
+                        if decision.status == "failed":
+                            failed += 1
+                    except KeyboardInterrupt:
+                        if not attempt_completed:
+                            current_attempt = store.get_attempt(attempt.job_id, attempt.attempt_no)
+                            if current_attempt.status == "running":
+                                store.complete_attempt(
+                                    attempt.job_id,
+                                    attempt.attempt_no,
+                                    target_status="failed",
+                                    drain_id=drain_id,
+                                    attempt_status="interrupted",
+                                    last_error="interrupted",
+                                )
+                            else:
+                                processed += 1
+                                if store.get_job(attempt.job_id).status == "failed":
+                                    failed += 1
+                        raise
+            except KeyboardInterrupt:
+                interrupted = True
+                raise
+            except BaseException:
+                drain_error = True
+                raise
+            finally:
+                status = (
+                    "interrupted"
+                    if interrupted
+                    else ("failed" if (failed or drain_error) else "completed")
+                )
+                summary = {"processed": processed, "failed": failed, "claimed": claimed}
+                store.finish_drain_run(drain_id, status=status, summary_json=summary)
+            return DrainOutcome(
+                exit_code=1 if failed else 0,
+                processed=processed,
+                failed=failed,
+                claimed=claimed,
+                drain_id=drain_id,
             )
-            summary = {"processed": processed, "failed": failed, "claimed": claimed}
-            store.finish_drain_run(drain_id, status=status, summary_json=summary)
-        return DrainOutcome(
-            exit_code=1 if failed else 0,
-            processed=processed,
-            failed=failed,
-            claimed=claimed,
-            drain_id=drain_id,
-        )
+        finally:
+            stop_proxy_quietly(proxy_session)
     finally:
         lock.release()
 

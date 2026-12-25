@@ -917,6 +917,16 @@ def _canonical_ip(raw_ip: str) -> str:
     return str(ipaddress.ip_address(raw_ip))
 
 
+def _attempt_stats_finalized(stats: Any, token_id: str) -> bool:
+    if not isinstance(stats, Mapping):
+        return False
+    attempts = stats.get("attempts")
+    if not isinstance(attempts, Mapping):
+        return False
+    attempt = attempts.get(token_id)
+    return isinstance(attempt, Mapping) and attempt.get("finalized") is True
+
+
 def _extract_audit_counters(
     stats: Mapping[str, Any] | None,
     token_id: str,
@@ -969,6 +979,12 @@ class DrainProxySession:
     _control_dir: Path | None = field(default=None, init=False, repr=False)
     _stats_dir: Path | None = field(default=None, init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
+    _token_lock: Any = field(
+        default_factory=threading.RLock,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         self.extra_secret_envs = _sanitize_extra_secret_names(self.extra_secret_envs)
@@ -1095,13 +1111,14 @@ class DrainProxySession:
     ) -> Any:
         if not self._started:
             raise RuntimeError("DrainProxySession is not started")
-        return vllm_proxy.register_proxy_token(
-            self.tokens_file,
-            job_id=str(job_id),
-            attempt=int(attempt),
-            container_ip=container_ip,
-            token_id=token_id,
-        )
+        with self._token_lock:
+            return vllm_proxy.register_proxy_token(
+                self.tokens_file,
+                job_id=str(job_id),
+                attempt=int(attempt),
+                container_ip=container_ip,
+                token_id=token_id,
+            )
 
     def wait_for_generation(
         self,
@@ -1159,11 +1176,46 @@ class DrainProxySession:
     ) -> int:
         if not self._started:
             raise RuntimeError("DrainProxySession is not started")
-        return vllm_proxy.revoke_proxy_token(
-            self.tokens_file,
-            token=token,
-            token_id=token_id,
-        )
+        with self._token_lock:
+            return vllm_proxy.revoke_proxy_token(
+                self.tokens_file,
+                token=token,
+                token_id=token_id,
+            )
+
+    def _refresh_token_table(self) -> bool:
+        """Rewrite the current token table unchanged to force a fresh proxy read.
+
+        Docker Desktop bind mounts can briefly expose new file metadata together
+        with the previous file content after an atomic replace.  The proxy's
+        signature cache then latches that metadata without applying the table.
+        Replacing the file again with the same valid content and generation
+        changes only its inode/mtime so the proxy's monitor re-reads it.
+        """
+        with self._token_lock:
+            try:
+                table = vllm_proxy.read_proxy_tokens(self.tokens_file)
+            except Exception:
+                return False
+            tokens = {
+                raw_token: {
+                    "token_id": entry.token_id,
+                    "job_id": entry.job_id,
+                    "attempt": entry.attempt,
+                    "container_ip": entry.container_ip,
+                }
+                for raw_token, entry in table.tokens.items()
+            }
+            try:
+                vllm_proxy.write_proxy_tokens_file(
+                    self.tokens_file,
+                    generation=table.generation,
+                    tokens=tokens,
+                    updated_at=table.updated_at,
+                )
+            except Exception:
+                return False
+            return True
 
     def finalize_stats(
         self,
@@ -1175,12 +1227,31 @@ class DrainProxySession:
         if not self._started:
             raise RuntimeError("DrainProxySession is not started")
         effective_timeout = self.config.stats_timeout_s if timeout is None else float(timeout)
-        return vllm_proxy.wait_for_finalized_proxy_stats(
-            self.stats_file,
-            token_id=token_id,
-            expected_generation=expected_generation,
-            timeout=max(0.0, effective_timeout),
-        )
+        deadline = time.monotonic() + max(0.0, effective_timeout)
+        next_refresh = time.monotonic() + 0.25
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return vllm_proxy.wait_for_finalized_proxy_stats(
+                    self.stats_file,
+                    token_id=token_id,
+                    expected_generation=expected_generation,
+                    timeout=0.0,
+                )
+            stats = vllm_proxy.wait_for_finalized_proxy_stats(
+                self.stats_file,
+                token_id=token_id,
+                expected_generation=expected_generation,
+                timeout=min(remaining, 0.25),
+            )
+            if stats is not None:
+                return stats
+            now = time.monotonic()
+            if now >= deadline:
+                return None
+            if now >= next_refresh:
+                self._refresh_token_table()
+                next_refresh = now + 0.5
 
     def connect_attempt_network(
         self,
@@ -2339,6 +2410,7 @@ class DockerAttemptExecutor:
         self._extra_secret_envs = _sanitize_extra_secret_names(extra_secret_envs)
         self._on_runtime_update = on_runtime_update
         self._lock = threading.Lock()
+        self._proxy_token_lock = threading.Lock()
         self._states: dict[tuple[int, int], _EditState] = {}
         self._attempt_info: dict[tuple[int, int], _AttemptInfo] = {}
         updater = getattr(self._proxy, "add_extra_secret_envs", None)
@@ -2561,21 +2633,39 @@ class DockerAttemptExecutor:
     def _revoke_and_finalize(self, reg: Any) -> dict[str, int | None]:
         token_id = str(getattr(reg, "token_id", ""))
         raw_token = getattr(reg, "token", None)
-        generation: int | None = None
-        try:
-            generation = self._proxy.revoke_token(token=raw_token, token_id=token_id)
-        except Exception:
-            generation = None
+        timeout = max(0.001, float(self.config.stats_timeout_s))
+        deadline = time.monotonic() + timeout
         stats: Mapping[str, Any] | None = None
-        try:
-            stats = self._proxy.finalize_stats(
-                token_id,
-                generation,
-                timeout=self.config.stats_timeout_s,
-            )
-        except Exception:
-            stats = None
-        return _extract_audit_counters(stats, token_id)
+        generation: int | None = None
+        extended = False
+        has_stats_file = hasattr(self._proxy, "stats_file")
+        while True:
+            remaining = max(0.0, deadline - time.monotonic())
+            if generation is None:
+                try:
+                    generation = self._proxy.revoke_token(token=raw_token, token_id=token_id)
+                except Exception:
+                    generation = None
+            try:
+                stats = self._proxy.finalize_stats(
+                    token_id,
+                    generation,
+                    timeout=remaining,
+                )
+            except Exception:
+                stats = None
+            if _attempt_stats_finalized(stats, token_id):
+                break
+            if stats is None and not has_stats_file:
+                break
+            if stats is None and not extended:
+                deadline = time.monotonic() + min(5.0, max(1.0, timeout))
+                extended = True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.02, remaining))
+        return _extract_audit_counters(stats if isinstance(stats, Mapping) else None, token_id)
 
     def _exec_agent(
         self,
@@ -2692,42 +2782,49 @@ class DockerAttemptExecutor:
         edit_container = f"ci-edit-{job_id}-{attempt_no}-{suffix}"
         verify_container = f"ci-verify-{job_id}-{attempt_no}-{suffix}"
         verify_root = _reserve_verify_root(workspace, job_id, attempt_no)
-        out_dir, config_dir, temp_dirs = self._create_temp_dirs(
-            workspace, assets, job_id, attempt_no
-        )
-        metadata: dict[str, Any] = {
-            "host": socket.gethostname(),
-            "pid": os.getpid(),
-            "start_time": _process_start_time(os.getpid(), self._extra_secret_envs),
-            "ownership": ownership,
-            "drain_id": getattr(attempt, "drain_id", None),
-            "edit_container": edit_container,
-            "verify_container": verify_container,
-            "network_name": network_name,
-            "workspaces": [
-                str(workspace.resolve()),
-                *[str(path.resolve()) for path in temp_dirs],
-                str(verify_root.resolve()),
-            ],
-        }
-        state = _EditState(
-            key=key,
-            image=image,
-            assets=assets,
-            ownership=ownership,
-            network_name=network_name,
-            edit_container=edit_container,
-            verify_container=verify_container,
-            workspace=workspace,
-            out_dir=out_dir,
-            config_dir=config_dir,
-            temp_dirs=temp_dirs,
-        )
+        out_dir: Path | None = None
+        config_dir: Path | None = None
+        temp_dirs: tuple[Path, ...] = ()
+        state: _EditState | None = None
+        reg: Any = None
+        counters_finalized = False
         try:
+            out_dir, config_dir, temp_dirs = self._create_temp_dirs(
+                workspace, assets, job_id, attempt_no
+            )
+            metadata: dict[str, Any] = {
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "start_time": _process_start_time(os.getpid(), self._extra_secret_envs),
+                "ownership": ownership,
+                "drain_id": getattr(attempt, "drain_id", None),
+                "edit_container": edit_container,
+                "verify_container": verify_container,
+                "network_name": network_name,
+                "workspaces": [
+                    str(workspace.resolve()),
+                    *[str(path.resolve()) for path in temp_dirs],
+                    str(verify_root.resolve()),
+                ],
+            }
+            state = _EditState(
+                key=key,
+                image=image,
+                assets=assets,
+                ownership=ownership,
+                network_name=network_name,
+                edit_container=edit_container,
+                verify_container=verify_container,
+                workspace=workspace,
+                out_dir=out_dir,
+                config_dir=config_dir,
+                temp_dirs=temp_dirs,
+            )
             self._emit_runtime(
                 request,
                 {"runner_metadata_json": metadata, "container_owned": True},
             )
+            state.network_created = True
             self._create_attempt_network(state)
             state.proxy_connected = True
             self._proxy.connect_attempt_network(network_name)
@@ -2736,6 +2833,7 @@ class DockerAttemptExecutor:
             if config_dir is not None:
                 mounts.append(ContainerMount(config_dir, CONFIG_CONTAINER_DIR, True))
             mounts.extend(assets.mounts)
+            state.container_created = True
             if not self._create_idle_container(
                 state,
                 role="edit",
@@ -2744,7 +2842,6 @@ class DockerAttemptExecutor:
                 mounts=mounts,
             ):
                 raise RunnerExecutionError("failed to create edit container")
-            state.container_created = True
             start = self._start_container(edit_container)
             if not start.ok:
                 raise RunnerExecutionError(f"failed to start edit container: {start.detail()}")
@@ -2757,35 +2854,44 @@ class DockerAttemptExecutor:
             )
             if container_ip is None:
                 raise RunnerExecutionError("edit container did not receive an IP address")
-            reg = self._proxy.register_token(
-                job_id=str(job_id),
-                attempt=attempt_no,
-                container_ip=container_ip,
-                token_id=f"{job_id}:{attempt_no}",
-            )
-            state.token_id = str(getattr(reg, "token_id", f"{job_id}:{attempt_no}"))
-            self._emit_runtime(request, {"proxy_token_id": state.token_id})
-            generation = int(getattr(reg, "generation", 0))
-            loaded = self._proxy.wait_for_generation(
-                generation,
-                token_id=state.token_id,
-                container_ip=container_ip,
-                timeout=self.config.register_timeout_s,
-            )
+            with self._proxy_token_lock:
+                reg = self._proxy.register_token(
+                    job_id=str(job_id),
+                    attempt=attempt_no,
+                    container_ip=container_ip,
+                    token_id=f"{job_id}:{attempt_no}",
+                )
+                state.token_id = str(getattr(reg, "token_id", f"{job_id}:{attempt_no}"))
+                self._emit_runtime(request, {"proxy_token_id": state.token_id})
+                generation = int(getattr(reg, "generation", 0))
+                loaded = self._proxy.wait_for_generation(
+                    generation,
+                    token_id=state.token_id,
+                    container_ip=container_ip,
+                    timeout=self.config.register_timeout_s,
+                )
             if not loaded:
                 raise RunnerExecutionError(
                     "proxy token generation was not loaded before timeout; refusing docker exec"
                 )
             exec_result = self._exec_agent(state, request, agent_env, reg)
             counters = self._revoke_and_finalize(reg)
+            counters_finalized = True
         except BaseException:
-            if "reg" in locals() and reg is not None and "counters" not in locals():
-                try:
-                    self._revoke_and_finalize(reg)
-                except Exception:
-                    pass
-            self._cleanup_edit_state(state)
+            try:
+                if reg is not None and not counters_finalized:
+                    try:
+                        self._revoke_and_finalize(reg)
+                    except BaseException:
+                        pass
+            finally:
+                if state is not None:
+                    self._cleanup_edit_state(state)
+                else:
+                    for path in temp_dirs:
+                        _remove_path_with_timeout(path, self.config.cleanup_timeout_s)
             raise
+        assert state is not None and out_dir is not None
         oom = self._inspect_oom(edit_container)
         report = _read_agent_report(out_dir)
         execution = AgentExecution(

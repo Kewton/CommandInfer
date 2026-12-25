@@ -9,6 +9,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from commandinfer.contracts.agent_result import parse_result_json
 from commandinfer.jobqueue.lock import resolve_queue_paths
 from commandinfer.runners.base import (
     AUDIT_COUNTER_FIELDS,
+    AgentExecution,
     ExecutionRequest,
     PatchExtractionError,
     RunnerExecutionError,
@@ -56,6 +58,7 @@ PASS_PROBE = {
 }
 
 FAKE_DOCKER_SCRIPT = r"""#!/usr/bin/env python3
+import fcntl
 import json
 import os
 import subprocess
@@ -195,6 +198,8 @@ def translate(text, mounts):
 
 def main():
     argv = sys.argv[1:]
+    lock_handle = open(str(STATE_PATH) + ".lock", "a+", encoding="utf-8")
+    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
     record({"kind": "docker", "argv": argv, "env": dict(os.environ)})
     state = load_state()
     if not argv:
@@ -1750,6 +1755,69 @@ def test_drain_proxy_session_uses_proxy_functions_and_handles_generation(
     assert calls["teardown"]["handle"] is handle
 
 
+def test_drain_proxy_session_finalize_stats_refreshes_stale_proxy_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctrl_dir = tmp_path / "ctrl"
+    stats_dir = tmp_path / "stats"
+    ctrl_dir.mkdir()
+    stats_dir.mkdir()
+    session = DrainProxySession(
+        upstream_url="http://127.0.0.1:8000/v1",
+        config=DockerIsolationConfig(docker_bin="docker"),
+    )
+    session._started = True  # type: ignore[attr-defined]
+    session._control_dir = ctrl_dir  # type: ignore[attr-defined]
+    session._stats_dir = stats_dir  # type: ignore[attr-defined]
+    reg_a = session.register_token(
+        job_id="1", attempt=1, container_ip="172.20.0.11", token_id="1:1"
+    )
+    reg_b = session.register_token(
+        job_id="2", attempt=1, container_ip="172.20.0.12", token_id="2:1"
+    )
+    stale_table = vllm_proxy.read_proxy_tokens(session.tokens_file)
+    assert stale_table.generation == reg_b.generation
+    generation = session.revoke_token(token=reg_a.token, token_id=reg_a.token_id)
+    assert generation == stale_table.generation + 1
+    real_loader = vllm_proxy._load_tokens_table_from_path
+    stale_used = threading.Event()
+
+    def load_stale_once(path: Path) -> vllm_proxy.ProxyTokenTable:
+        if not stale_used.is_set():
+            stale_used.set()
+            return stale_table
+        return real_loader(path)
+
+    monkeypatch.setattr(vllm_proxy, "_load_tokens_table_from_path", load_stale_once)
+    controller = vllm_proxy.ProxyAuditController(
+        tokens_file=session.tokens_file,
+        stats_dir=stats_dir,
+        table_poll_seconds=0.01,
+    )
+    assert stale_used.is_set()
+    controller.start()
+    try:
+        assert (
+            vllm_proxy.read_proxy_stats(
+                session.stats_file,
+                expected_generation=generation,
+                token_id=reg_a.token_id,
+            )
+            is None
+        )
+        finalized = session.finalize_stats(reg_a.token_id, generation, timeout=1.0)
+        assert finalized is not None
+        attempt = finalized["attempts"][reg_a.token_id]
+        assert attempt["finalized"] is True
+        assert attempt["finalized_generation"] == generation
+        table = vllm_proxy.read_proxy_tokens(session.tokens_file)
+        assert table.generation == generation
+        assert [entry.token_id for entry in table.tokens.values()] == [reg_b.token_id]
+        assert stat.S_IMODE(os.stat(session.tokens_file).st_mode) == 0o600
+    finally:
+        controller.stop()
+
+
 def test_drain_proxy_session_missing_stats_returns_none(tmp_path: Path) -> None:
     session = DrainProxySession(
         upstream_url="http://127.0.0.1:8000/v1",
@@ -2542,3 +2610,272 @@ def test_executor_network_ipv6_requires_gateway_isolated_or_fails(tmp_path: Path
     assert not any(argv[0] == "create" for argv in argvs2)
     assert read_state(state_path2)["containers"] == {}
     assert list(paths2.workspaces_dir.iterdir()) == [request2.workspace]
+
+
+def _make_parallel_execution_request(
+    tmp_path: Path,
+    repo: Path,
+    base_sha: str,
+    *,
+    job_id: int,
+) -> ExecutionRequest:
+    request, _paths = make_execution_request(
+        tmp_path / f"case-{job_id}",
+        repo,
+        base_sha,
+        script="printf 'parallel\\n' >> /workspace/README.md\n",
+    )
+    request.job.id = job_id  # type: ignore[attr-defined]
+    request.attempt.job_id = job_id  # type: ignore[attr-defined]
+    return request
+
+
+def test_executor_serializes_parallel_token_registration_and_generation_wait(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    docker_bin, state_path, record_path = write_fake_docker(tmp_path)
+
+    class OverlapTrackingSession(FakeProxySession):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path, loaded=True)
+            self.tracking_lock = threading.Lock()
+            self.active = 0
+            self.max_active = 0
+            self.latest_registered_generation = 0
+
+        def register_token(self, **kwargs: Any) -> Any:
+            with self.tracking_lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            time.sleep(0.1)
+            try:
+                with self.tracking_lock:
+                    reg = super().register_token(**kwargs)
+                    self.latest_registered_generation = reg.generation
+                    return reg
+            except BaseException:
+                with self.tracking_lock:
+                    self.active -= 1
+                raise
+
+        def wait_for_generation(
+            self,
+            generation: int,
+            *args: Any,
+            **kwargs: Any,
+        ) -> bool:
+            time.sleep(0.1)
+            try:
+                with self.tracking_lock:
+                    overtaken = generation != self.latest_registered_generation
+                if overtaken:
+                    return False
+                return super().wait_for_generation(generation, *args, **kwargs)
+            finally:
+                with self.tracking_lock:
+                    self.active -= 1
+
+    session = OverlapTrackingSession(record_path)
+    executor = DockerAttemptExecutor(
+        session,
+        config=DockerIsolationConfig(
+            docker_bin=str(docker_bin),
+            register_timeout_s=1.0,
+            stats_timeout_s=0.5,
+            cleanup_timeout_s=1.0,
+            edit_timeout_s=5.0,
+            verify_timeout_s=5.0,
+            git_timeout_s=5.0,
+        ),
+    )
+    requests = [
+        _make_parallel_execution_request(tmp_path, repo, base_sha, job_id=job_id)
+        for job_id in (101, 102)
+    ]
+    results: dict[int, AgentExecution] = {}
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def worker(request: ExecutionRequest) -> None:
+        barrier.wait()
+        try:
+            results[request.job.id] = executor.run_agent(request)
+        except BaseException as exc:  # pragma: no cover - diagnostic path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(request,)) for request in requests]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not errors, errors
+    assert set(results) == {101, 102}
+    assert results[101].proxy_token_id == "101:1"
+    assert results[102].proxy_token_id == "102:1"
+    assert session.max_active == 1
+    for request in requests:
+        executor.collect_patch(request)
+    state = read_state(state_path)
+    assert state["containers"] == {}
+    assert state["networks"] == {}
+
+
+def test_executor_pre_exec_container_failure_cleans_container_network_and_temp_dirs(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(
+        tmp_path,
+        repo,
+        base_sha,
+        script="echo should-not-run\n",
+    )
+    executor, session, _, state_path, record_path = make_runner(tmp_path)
+    original_create = executor._create_idle_container  # type: ignore[attr-defined]
+
+    def create_then_fail(*args: Any, **kwargs: Any) -> bool:
+        assert original_create(*args, **kwargs) is True
+        return False
+
+    executor._create_idle_container = create_then_fail  # type: ignore[method-assign]
+    with pytest.raises(RunnerExecutionError, match="failed to create edit container"):
+        executor.run_agent(request)
+    argvs = docker_argvs(record_path)
+    assert not any(argv[:1] == ["exec"] for argv in argvs)
+    state = read_state(state_path)
+    assert state["containers"] == {}
+    assert state["networks"] == {}
+    assert session.registered == []
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+
+
+def test_executor_pre_exec_network_failure_cleans_created_network_and_temp_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer.runners import docker_base as docker_base_module
+
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(
+        tmp_path,
+        repo,
+        base_sha,
+        script="echo should-not-run\n",
+    )
+    executor, session, _, state_path, record_path = make_runner(tmp_path)
+    original_create_network = docker_base_module._create_verified_internal_network
+
+    def create_then_raise(*args: Any, **kwargs: Any) -> Any:
+        original_create_network(*args, **kwargs)
+        raise docker_base_module.RunnerExecutionError("simulated late network failure")
+
+    monkeypatch.setattr(
+        docker_base_module,
+        "_create_verified_internal_network",
+        create_then_raise,
+    )
+    with pytest.raises(RunnerUnavailableError):
+        executor.run_agent(request)
+    argvs = docker_argvs(record_path)
+    assert not any(argv[:1] == ["create"] for argv in argvs)
+    state = read_state(state_path)
+    assert state["containers"] == {}
+    assert state["networks"] == {}
+    assert session.registered == []
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+
+
+def test_executor_retries_stats_finalization_before_recording_null_counters(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, _paths = make_execution_request(tmp_path, repo, base_sha, script="echo ok\n")
+    docker_bin, _state_path, record_path = write_fake_docker(tmp_path)
+
+    class FirstReadUnfinalizedSession(FakeProxySession):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path, loaded=True)
+            self.finalize_calls = 0
+            self.finalize_lock = threading.Lock()
+
+        def finalize_stats(
+            self,
+            token_id: str,
+            expected_generation: int | None,
+            *,
+            timeout: float | None = None,
+        ) -> dict[str, Any] | None:
+            with self.finalize_lock:
+                self.finalize_calls += 1
+                first = self.finalize_calls == 1
+            if first:
+                unfinalized = make_stats(token_id)
+                unfinalized["finalized"] = False
+                unfinalized["finalized_generation"] = None
+                attempt = unfinalized["attempts"][token_id]
+                attempt["finalized"] = False
+                attempt["finalized_generation"] = None
+                attempt["inference_requests"] = None
+                return unfinalized
+            return super().finalize_stats(
+                token_id,
+                expected_generation,
+                timeout=timeout,
+            )
+
+    session = FirstReadUnfinalizedSession(record_path)
+    executor = DockerAttemptExecutor(
+        session,
+        config=DockerIsolationConfig(
+            docker_bin=str(docker_bin),
+            register_timeout_s=1.0,
+            stats_timeout_s=0.5,
+            cleanup_timeout_s=1.0,
+            edit_timeout_s=5.0,
+            verify_timeout_s=5.0,
+            git_timeout_s=5.0,
+        ),
+    )
+    execution = executor.run_agent(request)
+    assert session.finalize_calls >= 2
+    assert execution.inference_requests == 2
+    assert execution.allowed_requests == 3
+    assert execution.rejected_403 == 1
+    assert execution.prompt_tokens == 11
+    assert execution.completion_tokens == 7
+    assert execution.bytes_in == 100
+    assert execution.bytes_out == 200
+    executor.collect_patch(request)
+
+
+def test_executor_pre_exec_failure_cleans_up_even_when_revoke_raises_base_exception(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(
+        tmp_path,
+        repo,
+        base_sha,
+        script="echo should-not-run\n",
+    )
+    executor, session, _, state_path, record_path = make_runner(tmp_path, loaded=False)
+
+    def raise_base_exception(**kwargs: Any) -> int:
+        del kwargs
+        raise KeyboardInterrupt
+
+    session.revoke_token = raise_base_exception  # type: ignore[method-assign]
+    with pytest.raises(RunnerExecutionError, match="generation was not loaded"):
+        executor.run_agent(request)
+    argvs = docker_argvs(record_path)
+    assert not any(argv[:1] == ["exec"] for argv in argvs)
+    state = read_state(state_path)
+    assert state["containers"] == {}
+    assert state["networks"] == {}
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
