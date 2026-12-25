@@ -518,26 +518,36 @@ time.sleep(0.5)
                 except BaseException as exc:  # pragma: no cover - diagnostic path
                     errors.append(exc)
 
-            threads = [threading.Thread(target=run_agent, args=(request,)) for request in jobs]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(timeout=120)
-            assert not errors, errors
-            assert set(results) == {101, 102}
-            for job_id in (101, 102):
-                execution = results[job_id]
-                assert execution.exit_code == 0, execution.last_error
-                assert execution.inference_requests is not None
-                assert execution.inference_requests >= 1
-                assert execution.rejected_403 is not None
-                assert execution.rejected_403 >= 1
-                assert execution.proxy_token_id == f"{job_id}:1"
-            assert results[101].proxy_token_id != results[102].proxy_token_id
-            for request in jobs:
-                patch = executor.collect_patch(request)
-                assert b"parallel attempt" in patch
-                shutil.rmtree(request.workspace, ignore_errors=True)
+            collected: set[int] = set()
+            try:
+                threads = [threading.Thread(target=run_agent, args=(request,)) for request in jobs]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=120)
+                assert not errors, errors
+                assert set(results) == {101, 102}
+                for job_id in (101, 102):
+                    execution = results[job_id]
+                    assert execution.exit_code == 0, execution.last_error
+                    assert execution.inference_requests is not None
+                    assert execution.inference_requests >= 1
+                    assert execution.rejected_403 is not None
+                    assert execution.rejected_403 >= 1
+                    assert execution.proxy_token_id == f"{job_id}:1"
+                assert results[101].proxy_token_id != results[102].proxy_token_id
+                for request in jobs:
+                    patch = executor.collect_patch(request)
+                    collected.add(request.job.id)
+                    assert b"parallel attempt" in patch
+            finally:
+                for request in jobs:
+                    if request.job.id not in collected:
+                        try:
+                            executor.collect_patch(request)
+                        except Exception:
+                            pass
+                    shutil.rmtree(request.workspace, ignore_errors=True)
         finally:
             session.stop()
 
