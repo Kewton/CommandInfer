@@ -831,3 +831,145 @@ def test_claim_image_and_container_modes_require_image_digest(
     assert store.get_job(bad_job).status == "queued"
     assert store.get_job(bad_job).attempt_count == 0
     assert store.list_attempts(bad_job) == []
+
+
+def test_update_attempt_runtime_records_metadata_token_and_ownership(
+    store: SqliteQueueStore,
+) -> None:
+    drain_id = new_drain(store)
+    job_id = create_job(store)
+    attempt = store.claim_next_job(drain_id=drain_id, now=ts(1))
+    assert attempt is not None and attempt.job_id == job_id
+    metadata = {
+        "host": "worker-host",
+        "pid": 4321,
+        "start_time": "Mon Jan  1 00:00:00 2026",
+        "ownership": "owner-abc",
+        "drain_id": drain_id,
+        "edit_container": "ci-edit-1",
+        "verify_container": "ci-verify-1",
+        "network_name": "ci-net-1",
+        "workspaces": ["/state/workspaces/1-a1"],
+    }
+    updated = store.update_attempt_runtime(
+        job_id,
+        1,
+        runner_metadata_json=metadata,
+        proxy_token_id=f"job-{job_id}:1",
+        container_owned=True,
+    )
+    assert json.loads(updated.runner_metadata_json) == metadata
+    assert updated.proxy_token_id == f"job-{job_id}:1"
+    assert updated.container_owned == 1
+    assert updated.status == "running"
+    stored = store.get_attempt(job_id, 1)
+    assert json.loads(stored.runner_metadata_json) == metadata
+    assert stored.proxy_token_id == f"job-{job_id}:1"
+    assert stored.container_owned == 1
+
+    partial = store.update_attempt_runtime(job_id, 1, container_owned=False)
+    assert partial.container_owned == 0
+    assert partial.proxy_token_id == f"job-{job_id}:1"
+    assert json.loads(partial.runner_metadata_json) == metadata
+
+    with pytest.raises(QueueStoreError):
+        store.update_attempt_runtime(job_id, 1, runner_metadata_json="[]")
+    with pytest.raises(QueueStoreError):
+        store.update_attempt_runtime(job_id, 1, proxy_token_id="   ")
+    with pytest.raises(QueueStoreError):
+        store.update_attempt_runtime(job_id, 1, container_owned="yes")
+
+    store.complete_attempt(job_id, 1, target_status="review_ready", result=result_doc(), now=ts(2))
+    with pytest.raises(InvalidTransitionError):
+        store.update_attempt_runtime(job_id, 1, proxy_token_id="late-token")
+
+
+AUDIT_COUNTER_COLUMNS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "allowed_requests",
+    "rejected_403",
+    "rejected_redirect",
+    "upstream_timeout",
+    "upstream_error",
+    "client_disconnect",
+    "kev_requests",
+    "bytes_in",
+    "bytes_out",
+)
+
+
+def test_complete_attempt_stores_finalized_audit_counters_exactly(
+    store: SqliteQueueStore,
+) -> None:
+    drain_id = new_drain(store)
+    job_id = create_job(store)
+    store.claim_next_job(drain_id=drain_id, now=ts(1))
+    expected = {
+        "prompt_tokens": 11,
+        "completion_tokens": 7,
+        "allowed_requests": 3,
+        "rejected_403": 1,
+        "rejected_redirect": 2,
+        "upstream_timeout": 0,
+        "upstream_error": 4,
+        "client_disconnect": 5,
+        "kev_requests": 6,
+        "bytes_in": 100,
+        "bytes_out": 200,
+    }
+    store.complete_attempt(
+        job_id,
+        1,
+        target_status="review_ready",
+        result=result_doc(inference_requests=1),
+        proxy_token_id="job-token-1",
+        container_owned=True,
+        audit_counters={**expected, "inference_requests": 1},
+        now=ts(2),
+    )
+    row = store.get_attempt(job_id, 1)
+    assert row.inference_requests == 1
+    for column, value in expected.items():
+        assert getattr(row, column) == value
+    assert row.proxy_token_id == "job-token-1"
+    assert row.container_owned == 1
+
+
+def test_complete_attempt_stores_null_for_unfinalized_audit_counters(
+    store: SqliteQueueStore,
+) -> None:
+    drain_id = new_drain(store)
+    first_job = create_job(store)
+    store.claim_next_job(drain_id=drain_id, now=ts(1))
+    store.complete_attempt(
+        first_job,
+        1,
+        target_status="review_ready",
+        result=result_doc(inference_requests=None),
+        now=ts(2),
+    )
+    row = store.get_attempt(first_job, 1)
+    assert row.inference_requests is None
+    for column in AUDIT_COUNTER_COLUMNS:
+        assert getattr(row, column) is None
+    assert row.proxy_token_id is None
+
+    second_job = create_job(store)
+    store.claim_next_job(drain_id=drain_id, now=ts(3))
+    store.complete_attempt(
+        second_job,
+        1,
+        target_status="review_ready",
+        result=result_doc(inference_requests=None),
+        allowed_requests=2,
+        prompt_tokens=5,
+        now=ts(4),
+    )
+    partial = store.get_attempt(second_job, 1)
+    assert partial.allowed_requests == 2
+    assert partial.prompt_tokens == 5
+    assert partial.inference_requests is None
+    for column in AUDIT_COUNTER_COLUMNS:
+        if column not in ("allowed_requests", "prompt_tokens"):
+            assert getattr(partial, column) is None

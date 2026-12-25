@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import inspect
 import json
 import os
 import secrets
@@ -33,6 +34,21 @@ STATE_SUBDIRS = ("jobs", "workspaces", "drains")
 RUNNER_METADATA_HOST = "host"
 RUNNER_METADATA_PID = "pid"
 RUNNER_METADATA_START_TIME = "start_time"
+RUNNER_METADATA_OWNERSHIP = "ownership"
+RUNNER_METADATA_DRAIN_ID = "drain_id"
+RUNNER_METADATA_EDIT_CONTAINER = "edit_container"
+RUNNER_METADATA_VERIFY_CONTAINER = "verify_container"
+RUNNER_METADATA_NETWORK_NAME = "network_name"
+RUNNER_METADATA_WORKSPACES = "workspaces"
+RUNNER_METADATA_WORKSPACE = RUNNER_METADATA_WORKSPACES
+RUNNER_METADATA_RECLAIM_KEYS = (
+    RUNNER_METADATA_OWNERSHIP,
+    RUNNER_METADATA_DRAIN_ID,
+    RUNNER_METADATA_EDIT_CONTAINER,
+    RUNNER_METADATA_VERIFY_CONTAINER,
+    RUNNER_METADATA_NETWORK_NAME,
+    RUNNER_METADATA_WORKSPACES,
+)
 SECRET_ENV_KEYS = frozenset({"RUNPOD_API_KEY", "HF_TOKEN"})
 
 
@@ -366,6 +382,8 @@ class QueueLock:
         process_probe: ProcessProbe | None = None,
         reconcile_policy: str = "requeue",
         now: str | None = None,
+        reclaim_hook: Any = None,
+        **hook_aliases: Any,
     ) -> ReconcileResult:
         return reconcile(
             store,
@@ -373,6 +391,8 @@ class QueueLock:
             process_probe=process_probe,
             reconcile_policy=reconcile_policy,
             now=now,
+            reclaim_hook=reclaim_hook,
+            **hook_aliases,
         )
 
 
@@ -476,6 +496,109 @@ def default_process_probe(
     return PROCESS_STOPPED
 
 
+ReclaimHook = Callable[..., Any]
+
+
+def _has_reclaimable_metadata(metadata: Mapping[str, Any]) -> bool:
+    for key in RUNNER_METADATA_RECLAIM_KEYS:
+        if key not in metadata:
+            continue
+        value = metadata[key]
+        if isinstance(value, (str, list, tuple, dict)) and not value:
+            continue
+        if value is not None:
+            return True
+    return False
+
+
+def _attempt_requires_reclaim(attempt: Any, metadata: Mapping[str, Any]) -> bool:
+    owned = getattr(attempt, "container_owned", 0)
+    if owned in (1, True):
+        return True
+    return _has_reclaimable_metadata(metadata)
+
+
+def _invoke_reclaim_hook(
+    hook: ReclaimHook,
+    *,
+    job: Any,
+    attempt: Any,
+    metadata: Mapping[str, Any],
+) -> Any:
+    try:
+        signature = inspect.signature(hook)
+    except (TypeError, ValueError):
+        return hook(metadata)
+    positional = [
+        parameter
+        for parameter in signature.parameters.values()
+        if parameter.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    has_varargs = any(
+        parameter.kind == inspect.Parameter.VAR_POSITIONAL
+        for parameter in signature.parameters.values()
+    )
+    if has_varargs:
+        return hook(metadata)
+    if positional:
+        fallback = {
+            1: [metadata],
+            2: [attempt, metadata],
+        }.get(len(positional), [job, attempt, metadata])
+
+        def value_for(parameter: inspect.Parameter, index: int) -> Any:
+            name = (parameter.name or "").lower()
+            if "job" in name:
+                return job
+            if "attempt" in name or "record" in name:
+                return attempt
+            if "meta" in name or "runner" in name:
+                return metadata
+            return fallback[min(index, len(fallback) - 1)]
+
+        args = [value_for(parameter, index) for index, parameter in enumerate(positional)]
+        return hook(*args)
+    keyword_names = {
+        name: value
+        for name, value in (
+            ("job", job),
+            ("attempt", attempt),
+            ("metadata", metadata),
+            ("runner_metadata", metadata),
+        )
+        if name in signature.parameters
+    }
+    if keyword_names:
+        return hook(**keyword_names)
+    return hook()
+
+
+def _resolve_reclaim_hook(
+    reclaim_hook: Any,
+    aliases: Mapping[str, Any],
+) -> Any:
+    candidates = [reclaim_hook]
+    for name, value in aliases.items():
+        if value is not None and not callable(value):
+            raise QueueLockError(f"unknown reconcile option: {name!r}")
+        candidates.append(value)
+    selected = [candidate for candidate in candidates if candidate is not None]
+    if not selected:
+        return None
+    if len(selected) > 1:
+        first = selected[0]
+        if any(candidate is not first for candidate in selected[1:]):
+            raise QueueLockError("multiple reclaim hooks were supplied")
+    hook = selected[0]
+    if not callable(hook):
+        raise QueueLockError("reclaim_hook must be callable")
+    return hook
+
+
 def reconcile(
     store: SqliteQueueStore,
     lock: QueueLock,
@@ -483,14 +606,32 @@ def reconcile(
     process_probe: ProcessProbe | None = None,
     reconcile_policy: str = "requeue",
     now: str | None = None,
+    reclaim_hook: Any = None,
+    **hook_aliases: Any,
 ) -> ReconcileResult:
     """Reconcile crash leftovers; requires the per-database drain lock."""
     require_queue_lock(store, lock)
     probe: ProcessProbe = process_probe if process_probe is not None else default_process_probe
     if not callable(probe):
         raise QueueLockError("process_probe must be callable")
+    hook = _resolve_reclaim_hook(reclaim_hook, hook_aliases)
+
+    def stopped_orphan_hook(job: Any, attempt: Any, metadata: Mapping[str, Any]) -> bool:
+        if not _attempt_requires_reclaim(attempt, metadata):
+            return True
+        if hook is None:
+            return False
+        try:
+            result = _invoke_reclaim_hook(hook, job=job, attempt=attempt, metadata=metadata)
+        except Exception:
+            return False
+        return result is not False
+
     outcome = store.reconcile_orphans(
-        process_probe=probe, reconcile_policy=reconcile_policy, now=now
+        process_probe=probe,
+        reconcile_policy=reconcile_policy,
+        now=now,
+        reclaim_hook=stopped_orphan_hook,
     )
     resources = tuple(store.list_unreclaimed_resources())
     return ReconcileResult(
@@ -508,11 +649,20 @@ __all__ = [
     "INSTANCES_FILENAME",
     "LOCK_FILENAME",
     "QUEUE_DB_ENV",
+    "RUNNER_METADATA_DRAIN_ID",
+    "RUNNER_METADATA_EDIT_CONTAINER",
     "RUNNER_METADATA_HOST",
+    "RUNNER_METADATA_NETWORK_NAME",
+    "RUNNER_METADATA_OWNERSHIP",
     "RUNNER_METADATA_PID",
+    "RUNNER_METADATA_RECLAIM_KEYS",
     "RUNNER_METADATA_START_TIME",
+    "RUNNER_METADATA_VERIFY_CONTAINER",
+    "RUNNER_METADATA_WORKSPACE",
+    "RUNNER_METADATA_WORKSPACES",
     "STATE_SUBDIRS",
     "ProcessProbe",
+    "ReclaimHook",
     "QueueLock",
     "QueueLockError",
     "QueuePathError",

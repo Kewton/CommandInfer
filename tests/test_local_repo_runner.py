@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -638,5 +639,187 @@ def test_local_repo_runner_removes_read_only_directory_without_search_permission
         assert outcome.result.measured.exit_code == 0
         assert list(paths.workspaces_dir.iterdir()) == []
         assert os.stat(outside).st_mode & 0o777 == outside_mode
+    finally:
+        store.close()
+
+
+class QuarantineProbeExecutor:
+    def __init__(
+        self,
+        *,
+        patch: bytes | None = None,
+        extraction_error: BaseException | None = None,
+        agent: AgentExecution | None = None,
+    ) -> None:
+        self.patch = valid_patch() if patch is None else patch
+        self.extraction_error = extraction_error
+        self.agent = default_agent() if agent is None else agent
+        self.verify_calls: list[tuple[ExecutionRequest, tuple[Any, ...], dict[str, Any]]] = []
+        self.collect_calls = 0
+        self.verify_seen_patch_file: tuple[bool, bytes, int | None] | None = None
+
+    def run_agent(self, request: ExecutionRequest) -> AgentExecution:
+        del request
+        return self.agent
+
+    def collect_patch(self, request: ExecutionRequest) -> bytes:
+        self.collect_calls += 1
+        request_patch = request.workspace / "untrusted.patch"
+        request_patch.write_bytes(self.patch)
+        if self.extraction_error is not None:
+            raise self.extraction_error
+        return self.patch
+
+    def run_verify(self, request: ExecutionRequest, patch: bytes) -> VerifyExecution:
+        self.verify_calls.append((request, (patch,), {}))
+        patch_file = (
+            request.state_root
+            / "jobs"
+            / str(request.job.id)
+            / (f"attempt-{request.attempt.attempt_no}/patch.diff")
+        )
+        exists = patch_file.is_file()
+        content = patch_file.read_bytes() if exists else b""
+        mode = stat.S_IMODE(os.stat(patch_file).st_mode) if exists else None
+        self.verify_seen_patch_file = (exists, content, mode)
+        return default_verify()
+
+
+def test_local_repo_runner_malicious_patch_never_calls_run_verify(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sha = init_repo(repo)
+    paths, store, job, attempt = make_records(tmp_path, repo, base_sha=sha)
+    try:
+        executor = QuarantineProbeExecutor(patch=unsafe_patch())
+        runner = LocalRepoRunner(executor=executor)
+        outcome = runner.run_attempt(AttemptRequest(job=job, attempt=attempt, paths=paths))
+        assert executor.verify_calls == []
+        assert outcome.result.measured.security_passed is False
+        assert outcome.result.measured.verify_executed is False
+        assert outcome.patch_path is None
+        assert outcome.patch_safety_passed is False
+        assert outcome.last_error is not None
+        attempt_dir = paths.jobs_dir / str(job.id) / "attempt-1"
+        assert not (attempt_dir / "patch.diff").exists()
+        assert list(paths.workspaces_dir.iterdir()) == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", ["none", "extraction_error", "agent_flag"])
+def test_local_repo_runner_failed_extraction_records_flag_and_skips_verify(
+    tmp_path: Path, mode: str
+) -> None:
+    repo = tmp_path / "repo"
+    sha = init_repo(repo)
+    paths, store, job, attempt = make_records(tmp_path, repo, base_sha=sha)
+    try:
+        if mode == "none":
+
+            class NonePatchExecutor(QuarantineProbeExecutor):
+                def collect_patch(self, request: ExecutionRequest) -> bytes:
+                    del request
+                    self.collect_calls += 1
+                    return None  # type: ignore[return-value]
+
+            executor: QuarantineProbeExecutor = NonePatchExecutor()
+        elif mode == "extraction_error":
+            executor = QuarantineProbeExecutor(
+                extraction_error=local_repo_module.PatchExtractionError("git diff failed")
+            )
+        else:
+            executor = QuarantineProbeExecutor(
+                agent=AgentExecution(
+                    exit_code=0,
+                    report=AgentReport(
+                        schema_version="1.0", stop_reason="completed", summary="done"
+                    ),
+                    stop_reason="completed",
+                    inference_requests=2,
+                    patch_extracted=False,
+                )
+            )
+        runner = LocalRepoRunner(executor=executor)
+        outcome = runner.run_attempt(AttemptRequest(job=job, attempt=attempt, paths=paths))
+        assert executor.verify_calls == []
+        measured = outcome.result.measured
+        assert measured.patch_extracted is False
+        assert measured.patch_bytes == 0
+        assert measured.patch_sha256 is None
+        assert measured.verify_executed is False
+        assert outcome.patch_extracted is False
+        assert outcome.patch_path is None
+        assert outcome.patch_safety_passed is False
+        assert outcome.last_error is not None
+        attempt_dir = paths.jobs_dir / str(job.id) / "attempt-1"
+        assert not (attempt_dir / "patch.diff").exists()
+        if mode == "agent_flag":
+            assert executor.collect_calls == 0
+    finally:
+        store.close()
+
+
+def test_local_repo_runner_verify_receives_quarantined_patch_bytes(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sha = init_repo(repo)
+    patch = valid_patch()
+    paths, store, job, attempt = make_records(tmp_path, repo, base_sha=sha)
+    try:
+        executor = QuarantineProbeExecutor(patch=patch)
+        runner = LocalRepoRunner(executor=executor)
+        outcome = runner.run_attempt(AttemptRequest(job=job, attempt=attempt, paths=paths))
+        assert len(executor.verify_calls) == 1
+        request, args, kwargs = executor.verify_calls[0]
+        assert kwargs == {}
+        assert args == (patch,)
+        assert request.workspace == paths.workspaces_dir / f"{job.id}-a1"
+        assert executor.verify_seen_patch_file == (True, patch, 0o600)
+        assert outcome.patch_path == f"jobs/{job.id}/attempt-1/patch.diff"
+        assert outcome.patch_safety_passed is True
+        assert outcome.result.measured.verify_executed is True
+    finally:
+        store.close()
+
+
+def test_local_repo_runner_patch_quarantine_refuses_symlink_and_skips_verify(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    sha = init_repo(repo)
+    paths, store, job, attempt = make_records(tmp_path, repo, base_sha=sha)
+    try:
+        attempt_dir = paths.jobs_dir / str(job.id) / "attempt-1"
+        attempt_dir.mkdir(parents=True, mode=0o700)
+        outside = tmp_path / "outside-patch.diff"
+        outside.write_bytes(b"leave me alone\n")
+        (attempt_dir / "patch.diff").symlink_to(outside)
+        executor = QuarantineProbeExecutor(patch=valid_patch())
+        runner = LocalRepoRunner(executor=executor)
+        outcome = runner.run_attempt(AttemptRequest(job=job, attempt=attempt, paths=paths))
+        assert executor.verify_calls == []
+        assert outcome.patch_safety_passed is False
+        assert outcome.patch_path is None
+        assert outcome.result.measured.verify_executed is False
+        assert outside.read_bytes() == b"leave me alone\n"
+    finally:
+        store.close()
+
+
+def test_local_repo_runner_can_pass_container_paths_to_adapter(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sha = init_repo(repo)
+    paths, store, job, attempt = make_records(tmp_path, repo, base_sha=sha)
+    try:
+        executor = QuarantineProbeExecutor(patch=valid_patch())
+        runner = LocalRepoRunner(executor=executor, container_paths=True)
+        outcome = runner.run_attempt(AttemptRequest(job=job, attempt=attempt, paths=paths))
+        assert outcome.patch_safety_passed is True
+        request = executor.verify_calls[0][0]
+        invocation = request.invocation
+        assert invocation.argv[invocation.argv.index("--cwd") + 1] == "/workspace"
+        assert invocation.env["COMMANDAGENT_EVAL_EVENTS"] == "/out/events.jsonl"
+        assert request.adapter_workdir == "/workspace"
+        assert request.adapter_events_path == "/out/events.jsonl"
+        assert request.workspace.parent == paths.workspaces_dir
     finally:
         store.close()
