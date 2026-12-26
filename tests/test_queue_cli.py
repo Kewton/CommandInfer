@@ -1856,6 +1856,68 @@ def test_queue_logs_follow_flushes_incomplete_utf8_before_separating_newline(
     assert capsys.readouterr().out == expected
 
 
+def test_queue_logs_follow_flushes_later_incomplete_utf8_after_verify_started(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    db = tmp_path / "queue.db"
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = store.create_job(
+            target_mode="repo",
+            repo_path=str(repo),
+            base_ref="HEAD",
+            base_sha=base_sha,
+            prompt="follow logs appended incomplete utf8",
+            agent_harness="commandagent",
+        )
+        drain_id = store.record_drain_run(
+            status="running", resource_status="none", started_at=utc_now()
+        )
+        attempt = store.claim_next_job(
+            drain_id=drain_id,
+            policy_checker=lambda job: (True, ("local-inference",)),
+        )
+        assert attempt is not None
+        attempt_no = attempt.attempt_no
+        attempt_dir = paths.state_root / "jobs" / str(job_id) / f"attempt-{attempt_no}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        agent_log_path = attempt_dir / "agent.log"
+        agent_log_path.write_bytes(b"agent\n")
+        (attempt_dir / "verify.log").write_bytes(b"verify line\n")
+    sleep_calls = 0
+
+    def fake_sleep(delay: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 1:
+            with agent_log_path.open("ab") as handle:
+                handle.write(b"more\xe3\x81")
+        elif sleep_calls == 2:
+            with SqliteQueueStore(paths.db_path) as writer:
+                writer.complete_attempt(
+                    job_id,
+                    attempt_no,
+                    target_status="failed",
+                    drain_id=drain_id,
+                    attempt_status="failed",
+                    last_error="finished",
+                )
+        else:
+            raise AssertionError("follow loop did not stop")
+
+    monkeypatch.setattr(jobqueue_cli.time, "sleep", fake_sleep)
+    rc = run_queue(["logs", str(job_id), "--db", str(db), "-f"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert sleep_calls == 2
+    assert out.count("more") == 1
+    assert out.count("\ufffd") == 1
+
+
 @pytest.mark.parametrize(
     ("prompt", "expected_job_status", "expected_attempt_status", "expected_failed"),
     [

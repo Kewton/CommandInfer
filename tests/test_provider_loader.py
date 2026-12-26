@@ -13096,8 +13096,10 @@ return value
         def monotonic(self) -> float:
             if self.frozen is not None:
                 return self.frozen
-            self.last = real_time.monotonic()
-            return self.last
+            value = real_time.monotonic()
+            if threading.current_thread().name == "batch-monitor":
+                self.last = value
+            return value
 
         def __getattr__(self, name: str) -> Any:
             return getattr(real_time, name)
