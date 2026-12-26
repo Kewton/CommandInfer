@@ -6165,3 +6165,127 @@ def test_stream_read_attribute_error_is_quiet_when_cut_and_upstream_error_otherw
     finally:
         release_upstream.set()
         upstream.close()
+
+
+def _stale_reads(
+    monkeypatch: pytest.MonkeyPatch, tokens_file: Path, contents: list[bytes]
+) -> list[int]:
+    """Serve ``contents`` for the next reads of ``tokens_file``; count every read."""
+    real_read_bytes = Path.read_bytes
+    pending = list(contents)
+    reads = [0]
+
+    def _read_bytes(self_path: Path) -> bytes:
+        if self_path != tokens_file:
+            return real_read_bytes(self_path)
+        reads[0] += 1
+        return pending.pop(0) if pending else real_read_bytes(self_path)
+
+    monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+    return reads
+
+
+@pytest.mark.parametrize("stale", ["old_content", "truncated", "regressed"])
+def test_stale_read_after_atomic_replace_recovers_without_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: str
+) -> None:
+    tokens_file = tmp_path / "tokens.json"
+    stats_dir = tmp_path / "stats"
+    entry_a = _entry("tid-a", "job-a", 1, "127.0.0.1")
+    entry_b = _entry("tid-b", "job-b", 1, "127.0.0.2")
+    _write_tokens_atomic(tokens_file, _table_payload(1, {TOKEN_A: entry_a}))
+    generation_1 = tokens_file.read_bytes()
+    controller = vllm_proxy.ProxyAuditController(
+        tokens_file=tokens_file, stats_dir=stats_dir, table_poll_seconds=0.02
+    )
+    _write_tokens_atomic(tokens_file, _table_payload(2, {TOKEN_A: entry_a, TOKEN_B: entry_b}))
+    generation_2 = tokens_file.read_bytes()
+    assert controller.refresh_table() == "ok"
+
+    # The host revokes token A, but the first read of the new file is stale.
+    _write_tokens_atomic(tokens_file, _table_payload(3, {TOKEN_B: entry_b}))
+    replaced = tokens_file.stat()
+    content = {
+        "old_content": generation_2,
+        "truncated": tokens_file.read_bytes()[:20],
+        "regressed": generation_1,
+    }[stale]
+    _stale_reads(monkeypatch, tokens_file, [content])
+    assert controller.refresh_table() == ("ok" if stale == "old_content" else "invalid")
+    if stale != "old_content":
+        assert controller.authenticate_token(TOKEN_A, "127.0.0.1")[0] == "table_error"
+        assert controller.authenticate_token(TOKEN_B, "127.0.0.2")[0] == "table_error"
+
+    controller.start()
+    try:
+        stats = _wait_for_attempt(stats_dir, "tid-a", lambda attempt: attempt["finalized"])
+        assert stats is not None
+        assert stats["loaded_generation"] == 3
+        assert controller.authenticate_token(TOKEN_A, "127.0.0.1")[0] == "invalid_token"
+        assert controller.authenticate_token(TOKEN_B, "127.0.0.2")[0] == "ok"
+        assert tokens_file.stat().st_ino == replaced.st_ino
+        assert tokens_file.stat().st_mtime_ns == replaced.st_mtime_ns
+    finally:
+        controller.stop()
+
+
+def test_unchanged_table_is_revalidated_after_ttl_without_stats_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokens_file = tmp_path / "tokens.json"
+    _write_tokens_atomic(
+        tokens_file, _table_payload(1, {TOKEN_A: _entry("tid-a", "job-a", 1, "127.0.0.1")})
+    )
+    clock = [1000.0]
+    monkeypatch.setattr(vllm_proxy.time, "monotonic", lambda: clock[0])
+    controller = vllm_proxy.ProxyAuditController(
+        tokens_file=tokens_file, stats_dir=tmp_path / "stats", table_poll_seconds=60.0
+    )
+    controller.refresh_table()
+    reads = _stale_reads(monkeypatch, tokens_file, [])
+    writes: list[int] = []
+    monkeypatch.setattr(controller, "_write_stats_locked", lambda: writes.append(1))
+    # Within the TTL an unchanged signature is trusted: no read per request.
+    for _ in range(5):
+        controller.refresh_table()
+    assert reads == [0]
+    clock[0] += 0.3
+    for _ in range(5):
+        assert controller.refresh_table() == "ok"
+    assert reads == [1]
+    assert controller._dirty is False
+    assert writes == []
+
+
+@pytest.mark.parametrize("broken", ["truncated", "regressed"])
+def test_broken_table_on_disk_stays_unavailable_and_never_revives_a_revoked_token(
+    tmp_path: Path, broken: str
+) -> None:
+    tokens_file = tmp_path / "tokens.json"
+    entry_a = _entry("tid-a", "job-a", 1, "127.0.0.1")
+    _write_tokens_atomic(tokens_file, _table_payload(1, {TOKEN_A: entry_a}))
+    controller = vllm_proxy.ProxyAuditController(tokens_file=tokens_file, table_poll_seconds=0.02)
+    assert controller.authenticate_token(TOKEN_A, "127.0.0.1")[0] == "ok"
+    _write_tokens_atomic(tokens_file, _table_payload(2, {}))
+    assert controller.begin_request(TOKEN_A, "127.0.0.1")[0] == "invalid_token"
+
+    if broken == "truncated":
+        _write_text_atomic(tokens_file, "{not-json")
+    else:
+        _write_tokens_atomic(tokens_file, _table_payload(1, {TOKEN_A: entry_a}))
+    for _ in range(5):
+        assert controller.begin_request(TOKEN_A, "127.0.0.1") == ("table_error", None)
+        time.sleep(0.01)
+
+
+def test_disconnect_container_uses_the_given_host_env(tmp_path: Path) -> None:
+    record = tmp_path / "env.txt"
+    fake = tmp_path / "docker"
+    fake.write_text(f'#!/bin/sh\nenv > "{record}"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    assert vllm_proxy.disconnect_container_from_network(
+        "net", "ctr", docker_bin=str(fake), host_env={"KEEP": "yes", "HF_TOKEN": "hf-value"}
+    )
+    text = record.read_text(encoding="utf-8")
+    assert "KEEP=yes" in text
+    assert "hf-value" not in text

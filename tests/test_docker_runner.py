@@ -208,7 +208,7 @@ def main():
     if argv[0] == "info":
         if not state.get("daemon_up", True):
             emit(1, stderr="Cannot connect to the Docker daemon\n")
-        emit(0, stdout="{}\n")
+        emit(0, stdout=json.dumps(state.get("info", {})) + "\n")
 
     if argv[0] == "pull":
         emit(1, stderr="pull is forbidden in tests\n")
@@ -1755,67 +1755,78 @@ def test_drain_proxy_session_uses_proxy_functions_and_handles_generation(
     assert calls["teardown"]["handle"] is handle
 
 
-def test_drain_proxy_session_finalize_stats_refreshes_stale_proxy_table(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ctrl_dir = tmp_path / "ctrl"
-    stats_dir = tmp_path / "stats"
-    ctrl_dir.mkdir()
-    stats_dir.mkdir()
+def _started_session(tmp_path: Path) -> DrainProxySession:
     session = DrainProxySession(
         upstream_url="http://127.0.0.1:8000/v1",
         config=DockerIsolationConfig(docker_bin="docker"),
     )
+    session._control_dir = tmp_path / "ctrl"  # type: ignore[attr-defined]
+    session._stats_dir = tmp_path / "stats"  # type: ignore[attr-defined]
+    session._control_dir.mkdir()
+    session._stats_dir.mkdir()
     session._started = True  # type: ignore[attr-defined]
-    session._control_dir = ctrl_dir  # type: ignore[attr-defined]
-    session._stats_dir = stats_dir  # type: ignore[attr-defined]
+    return session
+
+
+@pytest.mark.parametrize("operation", ["register", "revoke"])
+@pytest.mark.parametrize("stale", ["old_content", "truncated", "regressed"])
+def test_drain_proxy_session_recovers_from_stale_proxy_read_without_rewriting_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, stale: str
+) -> None:
+    session = _started_session(tmp_path)
+    tokens_file = session.tokens_file
     reg_a = session.register_token(
         job_id="1", attempt=1, container_ip="172.20.0.11", token_id="1:1"
     )
+    regressed = tokens_file.read_bytes()
     reg_b = session.register_token(
         job_id="2", attempt=1, container_ip="172.20.0.12", token_id="2:1"
     )
-    stale_table = vllm_proxy.read_proxy_tokens(session.tokens_file)
-    assert stale_table.generation == reg_b.generation
-    generation = session.revoke_token(token=reg_a.token, token_id=reg_a.token_id)
-    assert generation == stale_table.generation + 1
-    real_loader = vllm_proxy._load_tokens_table_from_path
-    stale_used = threading.Event()
-
-    def load_stale_once(path: Path) -> vllm_proxy.ProxyTokenTable:
-        if not stale_used.is_set():
-            stale_used.set()
-            return stale_table
-        return real_loader(path)
-
-    monkeypatch.setattr(vllm_proxy, "_load_tokens_table_from_path", load_stale_once)
+    old_content = tokens_file.read_bytes()
     controller = vllm_proxy.ProxyAuditController(
-        tokens_file=session.tokens_file,
-        stats_dir=stats_dir,
-        table_poll_seconds=0.01,
+        tokens_file=tokens_file,
+        stats_dir=session.stats_dir_actual,
+        table_poll_seconds=0.02,
     )
-    assert stale_used.is_set()
+    if operation == "register":
+        generation = session.register_token(
+            job_id="3", attempt=1, container_ip="172.20.0.13", token_id="3:1"
+        ).generation
+    else:
+        generation = session.revoke_token(token=reg_a.token, token_id=reg_a.token_id)
+    on_disk = tokens_file.read_bytes()
+    replaced = tokens_file.stat()
+    content = {
+        "old_content": old_content,
+        "truncated": on_disk[:20],
+        "regressed": regressed,
+    }[stale]
+    real_read_bytes = Path.read_bytes
+    pending = [content]
+
+    def read_bytes(path: Path) -> bytes:
+        if path == tokens_file and pending:
+            return pending.pop()
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    controller.refresh_table()
+    assert pending == []
     controller.start()
     try:
-        assert (
-            vllm_proxy.read_proxy_stats(
-                session.stats_file,
-                expected_generation=generation,
-                token_id=reg_a.token_id,
+        if operation == "register":
+            assert session.wait_for_generation(
+                generation, token_id="3:1", container_ip="172.20.0.13", timeout=2.0
             )
-            is None
-        )
-        finalized = session.finalize_stats(reg_a.token_id, generation, timeout=1.0)
-        assert finalized is not None
-        attempt = finalized["attempts"][reg_a.token_id]
-        assert attempt["finalized"] is True
-        assert attempt["finalized_generation"] == generation
-        table = vllm_proxy.read_proxy_tokens(session.tokens_file)
-        assert table.generation == generation
-        assert [entry.token_id for entry in table.tokens.values()] == [reg_b.token_id]
-        assert stat.S_IMODE(os.stat(session.tokens_file).st_mode) == 0o600
+        else:
+            finalized = session.finalize_stats(reg_a.token_id, generation, timeout=2.0)
+            assert finalized is not None
+            assert finalized["attempts"][reg_a.token_id]["finalized_generation"] == generation
+            assert finalized["attempts"][reg_b.token_id]["finalized"] is False
     finally:
         controller.stop()
+    assert tokens_file.read_bytes() == on_disk
+    assert tokens_file.stat().st_ino == replaced.st_ino
 
 
 def test_drain_proxy_session_missing_stats_returns_none(tmp_path: Path) -> None:
@@ -2928,3 +2939,222 @@ def test_executor_pre_exec_failure_cleans_up_even_when_revoke_raises_base_except
     assert state["containers"] == {}
     assert state["networks"] == {}
     assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+
+
+def test_executor_revoke_waits_for_a_registration_that_is_being_loaded(tmp_path: Path) -> None:
+    executor, session, _, _, _ = make_runner(tmp_path, stats=None)
+    finalize_timeouts: list[float | None] = []
+    original_finalize = session.finalize_stats
+
+    def finalize(token_id: str, generation: int | None, *, timeout: float | None = None) -> Any:
+        assert not executor._proxy_token_lock.locked()  # the long wait stays outside
+        finalize_timeouts.append(timeout)
+        return original_finalize(token_id, generation, timeout=timeout)
+
+    session.finalize_stats = finalize  # type: ignore[method-assign]
+    reg = SimpleNamespace(token=RAW_TOKEN, token_id="1:1")
+    thread = threading.Thread(target=executor._revoke_and_finalize, args=(reg,))
+    with executor._proxy_token_lock:
+        thread.start()
+        time.sleep(0.1)  # longer than stats_timeout_s
+        assert session.revoked == []
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert session.revoked == ["1:1"]
+    # Waiting for the lock did not use up the stats timeout.
+    assert finalize_timeouts[0] is not None and finalize_timeouts[0] > 0.02
+
+
+def test_executor_extends_stats_wait_once_when_first_finalize_returns_none(
+    tmp_path: Path,
+) -> None:
+    executor, session, _, _, _ = make_runner(tmp_path)
+    session.stats_file = tmp_path / "stats.json"  # type: ignore[attr-defined]
+    timeouts: list[float] = []
+
+    def finalize(token_id: str, generation: int | None, *, timeout: float) -> Any:
+        assert generation == 1
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            time.sleep(timeout)
+            return None
+        return make_stats(token_id)
+
+    session.finalize_stats = finalize  # type: ignore[method-assign,assignment]
+    counters = executor._revoke_and_finalize(SimpleNamespace(token=RAW_TOKEN, token_id="1:1"))
+    assert counters["inference_requests"] == 2
+    assert counters["allowed_requests"] == 3
+    assert len(timeouts) == 2
+    assert timeouts[0] <= 0.05 < timeouts[1] <= 1.0
+    assert session.revoked == ["1:1"]
+
+
+def test_cleanup_attempt_releases_the_edit_environment_under_the_lock(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, paths = make_execution_request(tmp_path, repo, base_sha)
+    executor, _, _, state_path, _ = make_runner(tmp_path)
+    executor.run_agent(request)
+    assert read_state(state_path)["containers"] != {}
+    thread = threading.Thread(target=executor.cleanup_attempt, args=(request,))
+    with executor._lock:
+        thread.start()
+        thread.join(timeout=0.1)
+        assert thread.is_alive()
+        assert set(executor._states) == {(1, 1)}
+    thread.join(timeout=10)
+    assert executor._states == {}
+    assert executor._attempt_info == {}
+    assert read_state(state_path)["containers"] == {}
+    assert read_state(state_path)["networks"] == {}
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+    executor.cleanup_attempt(request)
+
+
+ROOTFUL_LINUX_INFO = {
+    "OperatingSystem": "Ubuntu 24.04.1 LTS",
+    "SecurityOptions": ["name=apparmor", "name=seccomp,profile=builtin", "name=cgroupns"],
+    "DockerRootDir": "/var/lib/docker",
+}
+
+
+def _create_argvs_with_info(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    info: Any,
+    *,
+    platform: str = "linux",
+    euid: int = 1000,
+) -> tuple[list[str], list[str], list[list[str]], Path]:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, _ = make_execution_request(tmp_path, repo, base_sha, verify_cmd="true")
+    executor, _, _, state_path, record_path = make_runner(tmp_path)
+    state = read_state(state_path)
+    state["info"] = info
+    write_state(state_path, state)
+    monkeypatch.setattr(docker_base, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(docker_base.os, "geteuid", lambda: euid)
+    executor.run_agent(request)
+    patch = executor.collect_patch(request)
+    assert executor.run_verify(request, patch).verify_passed is True
+    records = docker_records(record_path)
+    argvs = [entry["argv"] for entry in records]
+    return find_create(records, "edit"), find_create(records, "verify"), argvs, request.workspace
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a workspace owned by a non-root user")
+def test_rootful_linux_docker_containers_run_as_the_workspace_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edit, verify, argvs, workspace = _create_argvs_with_info(
+        tmp_path, monkeypatch, ROOTFUL_LINUX_INFO
+    )
+    owner = os.stat(workspace)
+    for argv in (edit, verify):
+        assert argv[argv.index("--user") + 1] == f"{owner.st_uid}:{owner.st_gid}"
+        env = [argv[index + 1] for index, item in enumerate(argv) if item == "-e"]
+        assert env == ["HOME=/tmp", "USER=commandinfer", "LOGNAME=commandinfer"]
+        assert argv.index("--user") < argv.index(DIGEST_A)
+        assert "--cap-drop=ALL" in argv
+        assert "no-new-privileges:true" in argv
+    # docker info is read once, and only after the image was pinned.
+    info_calls = [index for index, argv in enumerate(argvs) if argv[:1] == ["info"]]
+    assert len(info_calls) == 1
+    assert argvs[0][:2] == ["image", "inspect"]
+
+
+@pytest.mark.parametrize(
+    ("info", "platform", "euid"),
+    [
+        (ROOTFUL_LINUX_INFO, "darwin", 1000),
+        (ROOTFUL_LINUX_INFO, "linux", 0),
+        ({**ROOTFUL_LINUX_INFO, "OperatingSystem": "Docker Desktop"}, "linux", 1000),
+        ({**ROOTFUL_LINUX_INFO, "SecurityOptions": ["name=rootless"]}, "linux", 1000),
+        ({**ROOTFUL_LINUX_INFO, "SecurityOptions": ["name=userns"]}, "linux", 1000),
+        ({**ROOTFUL_LINUX_INFO, "SecurityOptions": None}, "linux", 1000),
+        ({"OperatingSystem": "Ubuntu"}, "linux", 1000),
+        ({"SecurityOptions": []}, "linux", 1000),
+        ({"host": {"security": {"rootless": False}}, "store": {}}, "linux", 1000),
+        (
+            {**ROOTFUL_LINUX_INFO, "DockerRootDir": "/var/lib/containers/storage"},
+            "linux",
+            1000,
+        ),
+        ([], "linux", 1000),
+    ],
+    ids=[
+        "macos",
+        "root-host",
+        "docker-desktop",
+        "rootless",
+        "userns-remap",
+        "null-security-options",
+        "no-security-options",
+        "no-operating-system",
+        "podman-info",
+        "podman-api",
+        "not-an-object",
+    ],
+)
+def test_other_docker_hosts_keep_the_create_arguments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    info: Any,
+    platform: str,
+    euid: int,
+) -> None:
+    edit, verify, argvs, _ = _create_argvs_with_info(
+        tmp_path, monkeypatch, info, platform=platform, euid=euid
+    )
+    for argv in (edit, verify):
+        assert "--user" not in argv
+        assert "-e" not in argv
+    if platform != "linux" or euid == 0:
+        assert not any(argv[:1] == ["info"] for argv in argvs)
+
+
+def test_unavailable_docker_info_keeps_the_default_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor, _, _, state_path, _ = make_runner(tmp_path)
+    state = read_state(state_path)
+    state["info"] = ROOTFUL_LINUX_INFO
+    state["daemon_up"] = False
+    write_state(state_path, state)
+    monkeypatch.setattr(docker_base, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(docker_base.os, "geteuid", lambda: 1000)
+    assert executor._container_user(tmp_path) is None
+
+
+def test_explicit_secret_name_with_reserved_prefix_is_stripped_from_docker_children() -> None:
+    env = docker_base._safe_child_env(
+        ("COMMANDINFER_UPSTREAM_AUTH",),
+        base_env={"COMMANDINFER_UPSTREAM_AUTH": "value", "COMMANDINFER_OTHER": "kept"},
+    )
+    assert env == {"COMMANDINFER_OTHER": "kept"}
+
+
+def test_e2e_home_isolation_keeps_the_docker_cli_configuration(tmp_path: Path) -> None:
+    from conftest import isolate_home
+
+    home = tmp_path / "real-home"
+    isolated = tmp_path / "isolated"
+    for enabled, preset, expected in (
+        ("1", None, str(home / ".docker")),
+        ("1", "/custom/docker", "/custom/docker"),
+        (None, None, None),
+    ):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("HOME", str(home))
+            for name, value in (
+                ("COMMANDINFER_RUN_DOCKER_E2E", enabled),
+                ("DOCKER_CONFIG", preset),
+            ):
+                if value is None:
+                    patch.delenv(name, raising=False)
+                else:
+                    patch.setenv(name, value)
+            isolate_home(patch, isolated)
+            assert os.environ["HOME"] == str(isolated)
+            assert os.environ.get("DOCKER_CONFIG") == expected

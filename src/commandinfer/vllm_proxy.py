@@ -1564,6 +1564,8 @@ class ProxyAuditController:
         self._table_error: str | None = "tokens_file_missing"
         self._table: ProxyTokenTable | None = None
         self._last_signature: tuple[int, int, int] | None = None
+        self._revalidate_seconds = min(0.25, max(0.02, poll))
+        self._revalidate_at = 0.0
         self._last_generation = 0
         self._last_content: tuple[Any, ...] | None = None
         self._attempts: dict[str, _AttemptRecord] = {}
@@ -1700,54 +1702,44 @@ class ProxyAuditController:
         if signature is None:
             self._last_signature = None
             return self._set_table_unavailable_locked("missing", "tokens_file_missing")
-        if self._last_signature == signature:
+        if self._last_signature == signature and time.monotonic() < self._revalidate_at:
             return False
+        # Bind mounts can briefly expose new metadata together with old or partial
+        # content after an atomic replace.  A signature is therefore remembered only
+        # for a table that was accepted, and only until the revalidation TTL expires;
+        # every other outcome leaves it unset so that the next check reads again.
+        self._last_signature = None
         try:
             table = _load_tokens_table_from_path(path)
         except FileNotFoundError:
-            self._last_signature = None
             return self._set_table_unavailable_locked("missing", "tokens_file_missing")
         except TokenTableError as exc:
-            reason = str(exc)
-            if reason in {
-                "tokens_file_unreadable",
-                "tokens_file_changed_during_read",
-                "tokens_file_unstable",
-            }:
-                self._last_signature = None
-            else:
-                self._last_signature = signature
-            return self._set_table_unavailable_locked("invalid", reason)
+            return self._set_table_unavailable_locked("invalid", str(exc))
         content_key = _table_content_key(table)
         if table.generation < self._last_generation:
-            self._last_signature = signature
             return self._set_table_unavailable_locked("invalid", "generation_regression")
         if self._last_content is not None and table.generation == self._last_generation:
             if content_key != self._last_content:
-                self._last_signature = signature
                 return self._set_table_unavailable_locked("invalid", "generation_content_mismatch")
-            self._last_signature = signature
             changed = self._table_state != "ok" or self._table_error is not None
-            self._table = table
-            self._table_state = "ok"
-            self._table_error = None
-            if changed:
-                self._dirty = True
-            return changed
-        try:
-            self._check_table_against_state_locked(table)
-        except TokenTableError as exc:
-            self._last_signature = signature
-            return self._set_table_unavailable_locked("invalid", str(exc))
-        self._apply_table_locked(table)
-        self._last_signature = signature
-        self._last_generation = table.generation
-        self._last_content = content_key
+        else:
+            try:
+                self._check_table_against_state_locked(table)
+            except TokenTableError as exc:
+                return self._set_table_unavailable_locked("invalid", str(exc))
+            self._apply_table_locked(table)
+            self._last_generation = table.generation
+            self._last_content = content_key
+            changed = True
         self._table = table
         self._table_state = "ok"
         self._table_error = None
-        self._dirty = True
-        return True
+        if table.signature == signature:
+            self._last_signature = signature
+            self._revalidate_at = time.monotonic() + self._revalidate_seconds
+        if changed:
+            self._dirty = True
+        return changed
 
     def _check_table_against_state_locked(self, table: ProxyTokenTable) -> None:
         for entry in table.tokens.values():
@@ -4005,6 +3997,7 @@ def disconnect_container_from_network(
     docker_bin: str = "docker",
     force: bool = False,
     timeout: float = 30.0,
+    host_env: Mapping[str, str] | None = None,
 ) -> bool:
     cmd = [docker_bin, "network", "disconnect"]
     if force:
@@ -4017,7 +4010,7 @@ def disconnect_container_from_network(
             text=True,
             timeout=timeout,
             check=False,
-            env=_sanitized_docker_env(),
+            env=_sanitized_docker_env(host_env),
         )
     except (OSError, subprocess.SubprocessError):
         return False

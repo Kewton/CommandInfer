@@ -251,7 +251,18 @@ def _build_queue_parser(
     logs_parser.add_argument("--attempt", type=_positive_int, default=None)
     logs_parser.add_argument("-f", "--follow", action="store_true")
 
-    drain_parser = subparsers.add_parser("drain", help="Claim and execute runnable jobs.")
+    drain_parser = subparsers.add_parser(
+        "drain",
+        help="Claim and execute runnable jobs.",
+        description=(
+            "Claim and execute runnable jobs. With Kev enabled, one drain uses one Kev "
+            "destination: jobs are scanned in priority DESC, id ASC order, and the first "
+            "host-verified Kev destination allowed by the first runnable job that has one "
+            "(destinations in id order) is used for the whole drain. Jobs that need another Kev "
+            "destination stay queued / retry_pending for a later drain, so a lower-priority "
+            "job that matches the chosen destination can run first."
+        ),
+    )
     _add_common_db(drain_parser)
     drain_parser.add_argument(
         "--provider",
@@ -1178,8 +1189,10 @@ def _cmd_drain(
             raise ProviderConfigError(f"provider {provider_key!r} cannot be instantiated")
 
         upstream_api_key = None
+        extra_secret_envs: tuple[str, ...] = ()
         key_env_name = getattr(args, "endpoint_api_key_env", None)
         if isinstance(key_env_name, str) and key_env_name.strip():
+            extra_secret_envs = (key_env_name.strip(),)
             upstream_api_key = os.environ.get(key_env_name.strip()) or None
         outcome = run_drain(
             paths=paths,
@@ -1198,6 +1211,7 @@ def _cmd_drain(
             proxy_image=args.proxy_image,
             task_image=args.task_image,
             upstream_api_key=upstream_api_key,
+            extra_secret_envs=extra_secret_envs,
         )
     if outcome.no_candidates:
         print("No claimable jobs matched the destination policy.")

@@ -1030,42 +1030,22 @@ class LocalRepoRunner:
         return self._assemble_outcome(prepared, edit, quarantine, verify)
 
     def _cleanup_executor_state(self, prepared: PreparedAttempt) -> None:
-        executor = self._executor
-        if executor is None or self._pending_docker:
+        if self._pending_docker:
             return
-        request = getattr(prepared, "execution_request", None)
-        cleanup_attempt = getattr(executor, "cleanup_attempt", None)
-        if callable(cleanup_attempt):
-            try:
-                cleanup_attempt(request)
-            except Exception:
-                pass
+        cleanup_attempt = getattr(self._executor, "cleanup_attempt", None)
+        if not callable(cleanup_attempt):
             return
-        states = getattr(executor, "_states", None)
-        if not isinstance(states, dict):
-            return
-        request_obj = getattr(prepared, "request", None)
-        job = getattr(request_obj, "job", None)
-        attempt = getattr(request_obj, "attempt", None)
-        if job is None or attempt is None:
-            return
-        key = (int(getattr(job, "id", 0)), int(getattr(attempt, "attempt_no", 0)))
-        state = states.pop(key, None)
-        attempt_info = getattr(executor, "_attempt_info", None)
-        if isinstance(attempt_info, dict):
-            attempt_info.pop(key, None)
-        cleanup_state = getattr(executor, "_cleanup_edit_state", None)
-        if state is not None and callable(cleanup_state):
-            try:
-                cleanup_state(state)
-            except Exception:
-                pass
+        try:
+            cleanup_attempt(prepared.execution_request)
+        except Exception:
+            pass
 
     def cleanup(self, prepared: PreparedAttempt) -> None:
+        # Containers bind-mount the workspace, so they go first.
         try:
-            self._remove_workspace(prepared.workspace)
-        finally:
             self._cleanup_executor_state(prepared)
+        finally:
+            self._remove_workspace(prepared.workspace)
 
     def run_attempt(self, request: AttemptRequest) -> AttemptOutcome:
         prepared = self.prepare(request)

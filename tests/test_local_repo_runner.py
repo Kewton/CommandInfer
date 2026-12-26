@@ -823,3 +823,30 @@ def test_local_repo_runner_can_pass_container_paths_to_adapter(tmp_path: Path) -
         assert request.workspace.parent == paths.workspaces_dir
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("cleanup_error", [None, RuntimeError("cleanup failed")])
+def test_local_repo_runner_releases_containers_before_removing_the_workspace(
+    tmp_path: Path, cleanup_error: Exception | None
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    events: list[tuple[int, int, bool]] = []
+
+    class CleanupExecutor(RecordingExecutor):
+        def cleanup_attempt(self, request: Any) -> None:
+            events.append(
+                (request.job.id, request.attempt.attempt_no, Path(request.workspace).is_dir())
+            )
+            if cleanup_error is not None:
+                raise cleanup_error
+
+    paths, store, job, attempt = make_records(tmp_path, repo, base_sha=base_sha)
+    store.close()
+    runner = LocalRepoRunner(
+        CleanupExecutor(patch=b"", verify=default_verify(), agent=default_agent())
+    )
+    prepared = runner.prepare(AttemptRequest(job=job, attempt=attempt, paths=paths))
+    runner.cleanup(prepared)
+    assert events == [(job.id, attempt.attempt_no, True)]
+    assert not prepared.workspace.exists()

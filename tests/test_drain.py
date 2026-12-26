@@ -355,7 +355,7 @@ def test_drain_failed_isolation_preflight_exits_2_before_provider_and_stops_prox
         store.close()
 
 
-def test_drain_fallback_probe_configures_executor_and_pins_image_before_provision(
+def test_drain_fallback_probe_configures_executor_without_pinning_a_stopped_drain(
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -391,7 +391,8 @@ def test_drain_fallback_probe_configures_executor_and_pins_image_before_provisio
         assert provider.provision_calls == [("endpoint", "")]
         assert isinstance(runner.executor, DockerAttemptExecutor)
         assert runner.executor.config.gateway_mode_ipv4_isolated is False
-        assert store.get_job(job_id).image_digest == DIGEST_A
+        # The provider failed, so this drain never proceeded: the job stays unpinned.
+        assert store.get_job(job_id).image_digest is None
         assert RecordingDrainSession.created
         session = RecordingDrainSession.created[-1]
         assert session.config.gateway_mode_ipv4_isolated is False
@@ -1091,3 +1092,231 @@ def test_drain_kev_destination_binding_prevents_cross_policy_claim(
             assert observed == ["local-inference", "z-local-kev"]
     finally:
         store2.close()
+
+
+def _tls_destination(server_name: str = "api.example.com") -> Any:
+    from commandinfer.jobqueue.policy import Destination, TLSIdentity
+
+    return Destination(
+        id="tls-inference",
+        url="https://api.example.com/v1",
+        scheme="https",
+        host="api.example.com",
+        port=443,
+        kind="inference",
+        locality="cloud",
+        owner="admin",
+        route="provider",
+        admin_verified_local=False,
+        tls_identity=TLSIdentity(server_name=server_name, spki_sha256="expected-spki"),
+    )
+
+
+class _FakeTlsContext:
+    """Stands in for ssl.SSLContext; the certificate is the peer address."""
+
+    def __init__(self, protocol: Any) -> None:
+        del protocol
+
+    def wrap_socket(self, raw_sock: Any, *, server_hostname: str) -> Any:
+        assert server_hostname == "api.example.com"
+        return raw_sock
+
+
+class _FakeTlsSocket:
+    def __init__(self, address: str) -> None:
+        self.address = address
+
+    def __enter__(self) -> _FakeTlsSocket:
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        return None
+
+    def getpeercert(self, *, binary_form: bool) -> bytes:
+        assert binary_form is True
+        return self.address.encode("ascii")
+
+
+@pytest.mark.parametrize(
+    ("addresses", "unreachable", "mismatched", "expected"),
+    [
+        (("203.0.113.5", "203.0.113.6"), (), (), True),
+        (("203.0.113.5", "203.0.113.6"), ("203.0.113.6",), (), False),
+        (("203.0.113.5", "203.0.113.6"), ("203.0.113.5",), (), False),
+        (("203.0.113.5", "203.0.113.6"), (), ("203.0.113.6",), False),
+    ],
+)
+def test_tls_identity_requires_every_resolved_address_to_match(
+    monkeypatch: pytest.MonkeyPatch,
+    addresses: tuple[str, ...],
+    unreachable: tuple[str, ...],
+    mismatched: tuple[str, ...],
+    expected: bool,
+) -> None:
+    def connect(target: tuple[str, int], timeout: float) -> _FakeTlsSocket:
+        del timeout
+        if target[0] in unreachable:
+            raise OSError("unreachable")
+        return _FakeTlsSocket(target[0])
+
+    monkeypatch.setattr(drain_module.ssl, "SSLContext", _FakeTlsContext)
+    monkeypatch.setattr(drain_module.socket, "create_connection", connect)
+    monkeypatch.setattr(
+        drain_module,
+        "_spki_sha256_matches",
+        lambda spki, certificate: certificate.decode("ascii") not in mismatched,
+    )
+    allowed, reason, pinned = drain_module._check_destination_target(
+        _tls_destination(),
+        url="https://api.example.com/v1",
+        port=443,
+        kev_enabled=False,
+        resolver=lambda host: addresses,
+    )
+    assert allowed is expected
+    assert pinned == (addresses if expected else ())
+    assert (reason is None) is expected
+
+
+def test_tls_identity_server_name_must_be_the_destination_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probes: list[Any] = []
+    monkeypatch.setattr(
+        drain_module,
+        "_probe_tls_spki_identity",
+        lambda *args: (probes.append(args), (True, None))[1],
+    )
+    result = drain_module._check_destination_target(
+        _tls_destination("other.example.com"),
+        url="https://api.example.com/v1",
+        port=443,
+        kev_enabled=False,
+        resolver=lambda host: ("203.0.113.5",),
+    )
+    assert result == (False, "TLS server_name does not match", ())
+    assert probes == []
+
+
+def test_queue_drain_strips_endpoint_key_env_from_every_docker_child(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from commandinfer import cli
+
+    write_destinations(isolate_commandinfer_config_dir)
+    docker_bin, _, record_path = install_fake_docker(tmp_path)
+    monkeypatch.setenv("PATH", f"{Path(docker_bin).parent}:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("UPSTREAM_AUTH", "upstream-auth-value")
+    monkeypatch.setenv("RUNPOD_API_KEY", "runpod-value")
+    monkeypatch.setenv("HF_TOKEN", "hf-value")
+    images = read_state(tmp_path / "fake-docker" / "fake-docker-state.json")["images"]
+    assert "test-image:tag" in images
+    configure_recording_session(monkeypatch, tmp_path)
+    paths, store, job_id = make_job(tmp_path, docker_image="test-image:tag")
+    provider = RecordingProvider(fail_in_provision=True)
+    try:
+        # A drain that died left an attempt whose containers must be reclaimed.
+        drain_id = store.record_drain_run(
+            status="running", resource_status="none", started_at=utc_now()
+        )
+        store.claim_next_job(
+            drain_id=drain_id, policy_checker=lambda job: (True, ("local-inference",))
+        )
+        store.update_attempt_runtime(
+            job_id,
+            1,
+            runner_metadata_json={
+                "host": socket.gethostname(),
+                "pid": 999999,
+                "start_time": "Mon Jan  1 00:00:00 2026",
+                "ownership": "owner-98",
+                "drain_id": drain_id,
+                "edit_container": "ci-edit-98",
+                "network_name": "ci-net-98",
+                "proxy_container": "ci-proxy-98",
+            },
+            container_owned=True,
+        )
+    finally:
+        store.close()
+    rc = cli.main(
+        [
+            "queue",
+            "drain",
+            "--db",
+            str(paths.db_path),
+            "--provider",
+            "endpoint",
+            "--endpoint-url",
+            DEST_URL,
+            "--served-model-name",
+            "test-model",
+            "--endpoint-api-key-env",
+            "UPSTREAM_AUTH",
+            "--proxy-image",
+            "test-image:tag",
+        ],
+        provider_factory=lambda: provider,
+    )
+    assert rc == 1
+    assert provider.provision_calls
+    records = [
+        json.loads(line) for line in record_path.read_text(encoding="utf-8").splitlines() if line
+    ]
+    argvs = [entry["argv"] for entry in records if entry["kind"] == "docker"]
+    for prefix in (["network", "disconnect"], ["image", "inspect"], ["info"]):
+        assert any(argv[: len(prefix)] == prefix for argv in argvs)
+    recorded = record_path.read_text(encoding="utf-8")
+    for value in ("upstream-auth-value", "runpod-value", "hf-value"):
+        assert value not in recorded
+    # The name is known before preflight, so one proxy session is enough.
+    assert len(RecordingDrainSession.created) == 1
+    assert "UPSTREAM_AUTH" in RecordingDrainSession.created[0].extra_secret_envs
+
+
+def test_drain_pins_image_digest_once_the_provider_is_ready(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_destinations(isolate_commandinfer_config_dir)
+    docker_bin, _, _ = install_fake_docker(tmp_path)
+    monkeypatch.setenv("PATH", f"{Path(docker_bin).parent}:{os.environ.get('PATH', '')}")
+    configure_recording_session(monkeypatch, tmp_path)
+    paths, store, job_id = make_job(tmp_path, docker_image="test-image:tag")
+    seen: list[str | None] = []
+
+    class ObservingProvider(RecordingProvider):
+        def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
+            seen.append(store.get_job(job_id).image_digest)
+            return super().wait_until_ready(instance_id, timeout)
+
+    try:
+        outcome = run_drain(
+            paths=paths,
+            store=store,
+            provider_key="endpoint",
+            provider_name="endpoint",
+            build_provider=ObservingProvider,
+            endpoint_url=DEST_URL,
+            proxy_image="test-image:tag",
+        )
+        assert outcome.claimed == 1
+        assert seen == [None]
+        assert store.get_job(job_id).image_digest == DIGEST_A
+    finally:
+        store.close()
+
+
+def test_kev_destination_choice_is_documented(capsys: pytest.CaptureFixture[str]) -> None:
+    from commandinfer import cli
+
+    assert cli.main(["queue", "drain", "--help"]) == 0
+    for text in (capsys.readouterr().out, run_drain.__doc__ or ""):
+        normalized = " ".join(text.replace("``", "").split())
+        assert "priority DESC, id ASC order" in normalized
+        assert "used for the whole drain" in normalized
+        assert "queued / retry_pending for a later drain" in normalized
