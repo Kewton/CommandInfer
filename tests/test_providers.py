@@ -521,7 +521,7 @@ def test_terminate_falls_back_to_rest_on_graphql_429_or_5xx(
         assert request.headers.get("User-Agent") == DEFAULT_USER_AGENT
         assert request.headers.get("Authorization") == "Bearer test-key"
 
-        if request.url.host == "api.runpod.io":
+        if request.url.path == "/graphql":
             if graphql_status == 429:
                 return httpx.Response(
                     429,
@@ -529,10 +529,18 @@ def test_terminate_falls_back_to_rest_on_graphql_429_or_5xx(
                 )
             return httpx.Response(graphql_status, text="bad gateway")
 
-        if request.url.host == "rest.runpod.io":
-            assert request.method == "DELETE"
-            assert request.url.path == "/v1/pods/pod_fallback_rest"
+        if request.method == "DELETE":
+            assert request.url.path == "/v2/pods/pod_fallback_rest"
+            if rest_status == 404:
+                return httpx.Response(
+                    404, json={"title": "Not Found", "status": 404, "detail": "resource not found"}
+                )
             return httpx.Response(rest_status)
+
+        if request.url.path == "/v2/pods" and rest_status == 404:
+            return httpx.Response(
+                200, json={"pods": [], "pagination": {"nextCursor": None, "hasNextPage": False}}
+            )
 
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
@@ -550,10 +558,13 @@ def test_terminate_falls_back_to_rest_on_graphql_429_or_5xx(
 
     # Must fail over immediately without waiting for GraphQL retryAfter=416s
     assert elapsed < 1.0
-    assert calls == [
+    expected = [
         ("POST", "https://api.runpod.io/graphql"),
-        ("DELETE", "https://rest.runpod.io/v1/pods/pod_fallback_rest"),
+        ("DELETE", "https://api.runpod.io/v2/pods/pod_fallback_rest"),
     ]
+    if rest_status == 404:
+        expected.append(("GET", "https://api.runpod.io/v2/pods"))
+    assert calls == expected
 
 
 def test_terminate_rest_fallback_retries_transient_5xx_then_succeeds() -> None:
@@ -561,9 +572,9 @@ def test_terminate_rest_fallback_retries_transient_5xx_then_succeeds() -> None:
     rest_calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "api.runpod.io":
+        if request.url.path == "/graphql":
             return httpx.Response(429, json={"error": "Too Many Requests", "retryAfter": 416})
-        if request.url.host == "rest.runpod.io":
+        if request.url.path.startswith("/v2/pods/"):
             rest_calls["n"] += 1
             code = next(rest_statuses)
             return httpx.Response(code, json={"error": "retry"} if code == 429 else None)
@@ -587,9 +598,9 @@ def test_terminate_raises_with_actionable_guidance_when_both_graphql_and_rest_fa
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "api.runpod.io":
+        if request.url.path == "/graphql":
             return httpx.Response(429, json={"error": "Too Many Requests", "retryAfter": 416})
-        if request.url.host == "rest.runpod.io":
+        if request.url.path.startswith("/v2/pods/"):
             return httpx.Response(503, text="service unavailable")
         raise AssertionError(f"Unexpected request: {request.url}")
 
