@@ -262,8 +262,10 @@ def _probe_tls_spki_identity(
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    matched = False
-    last_error: str | None = None
+    if not resolved_addresses:
+        return False, "TLS identity probe failed: no resolved address"
+    # The proxy may connect to any pinned address, so every one must prove the
+    # identity; an address that cannot be probed fails the whole destination.
     for address in resolved_addresses:
         try:
             with socket.create_connection((address, destination.port), timeout=timeout) as raw_sock:
@@ -275,13 +277,9 @@ def _probe_tls_spki_identity(
                 raise ValueError("peer did not provide a DER certificate")
             if not _spki_sha256_matches(identity.spki_sha256, certificate):
                 return False, "TLS spki_sha256 does not match"
-            matched = True
         except (OSError, ssl.SSLError, ValueError) as exc:
-            last_error = str(exc)
-            continue
-    if matched:
-        return True, None
-    return False, f"TLS identity probe failed: {last_error or 'no reachable address'}"
+            return False, f"TLS identity probe failed: {exc}"
+    return True, None
 
 
 def _check_destination_target(
@@ -322,20 +320,22 @@ def _check_destination_target(
         )
         if not precheck.allowed:
             return False, precheck.reason, ()
-        ok, reason = _probe_tls_spki_identity(destination, addresses)
-        if not ok:
-            return False, reason, ()
+        # The approved identity must name the destination host itself.  The SPKI of
+        # the real peers is compared by the probe below.
         check = verify_connection_target(
             destination,
             url=url,
             port=port,
             resolved_addresses=addresses,
-            tls_server_name=destination.tls_identity.server_name,
+            tls_server_name=destination.host,
             tls_spki_sha256=destination.tls_identity.spki_sha256,
             kev_enabled=kev_enabled,
         )
         if not check.allowed:
             return False, check.reason, ()
+        ok, reason = _probe_tls_spki_identity(destination, addresses)
+        if not ok:
+            return False, reason, ()
         return True, None, addresses
     check = verify_connection_target(
         destination,
@@ -816,7 +816,15 @@ def run_drain(
     extra_secret_envs: Iterable[str] = (),
     kev_enabled: bool | None = None,
 ) -> DrainOutcome:
-    """Run the drain control flow: preflight, lock, reconcile, policy, claim/run."""
+    """Run the drain control flow: preflight, lock, reconcile, policy, claim/run.
+
+    With Kev enabled, one drain uses exactly one Kev destination.  Jobs are
+    scanned in ``priority DESC, id ASC`` order; the first host-verified Kev
+    destination allowed by the first runnable job that has one (destinations in
+    id order) is used for the whole drain.  Jobs that need another Kev
+    destination stay ``queued`` / ``retry_pending`` for a later drain, so a
+    lower-priority job that matches the chosen destination can run first.
+    """
     if isolate_network is not True:
         raise DrainConfigError("--isolate-network cannot be disabled for queue drain")
     if not isinstance(reconcile_terminate_orphans, bool):
@@ -889,6 +897,7 @@ def run_drain(
                         docker_bin=base_docker_config.docker_bin,
                         force=True,
                         timeout=base_docker_config.cleanup_timeout_s,
+                        host_env=_docker_base._safe_child_env(secrets),
                     )
                 except Exception:
                     pass
@@ -1043,7 +1052,7 @@ def run_drain(
                 for mode, runner in runners.items()
                 if getattr(runner, "requires_docker", False)
             }
-            secret_names: list[str] = []
+            pinned_by_job: dict[int, PinnedImage] = {}
             if docker_runners:
                 effective_config = docker_config
                 if effective_config is None:
@@ -1075,7 +1084,6 @@ def run_drain(
                             effective_config, default_task_image=DEFAULT_TASK_IMAGE
                         )
                 pinned_cache: dict[tuple[Any, ...], PinnedImage] = {}
-                pinned_by_job: dict[int, PinnedImage] = {}
                 for job in docker_jobs:
                     raw_image = getattr(job, "docker_image", None)
                     image_ref = (
@@ -1191,11 +1199,6 @@ def run_drain(
                         proxy_session.config = effective_config
                     except Exception:
                         pass
-                for job in docker_jobs:
-                    pinned = pinned_by_job[int(job.id)]
-                    if job.image_digest is None and job.attempt_count == 0:
-                        store.update_job(int(job.id), image_digest=pinned.digest)
-
                 try:
                     provider = build_provider()
                 except ProviderConfigError as exc:
@@ -1207,10 +1210,7 @@ def run_drain(
                 except Exception as exc:
                     raise DrainExecutionError(f"provider creation failed: {exc}") from exc
                 secret_names = _provider_secret_names(provider)
-                merged_secrets = list(secrets)
-                for name in secret_names:
-                    if name not in merged_secrets:
-                        merged_secrets.append(name)
+                merged_secrets = list(dict.fromkeys([*secrets, *secret_names]))
                 if proxy_session is not None:
                     existing_secrets = tuple(getattr(proxy_session, "extra_secret_envs", ()) or ())
                     if any(name not in existing_secrets for name in merged_secrets):
@@ -1262,16 +1262,16 @@ def run_drain(
 
                 applied_secret_ids: set[int] = set()
                 for runner in runners.values():
-                    if id(runner) in applied_secret_ids or not secret_names:
+                    if id(runner) in applied_secret_ids or not merged_secrets:
                         continue
                     applied_secret_ids.add(id(runner))
                     updater = getattr(runner, "add_extra_secret_envs", None)
                     if callable(updater):
-                        updater(secret_names)
-                if secret_names:
+                        updater(merged_secrets)
+                if merged_secrets:
                     updater = getattr(proxy_session, "add_extra_secret_envs", None)
                     if callable(updater):
-                        updater(secret_names)
+                        updater(merged_secrets)
                 _prepare_provider(provider)
             else:
                 try:
@@ -1285,8 +1285,8 @@ def run_drain(
                 except Exception as exc:
                     raise DrainExecutionError(f"provider creation failed: {exc}") from exc
                 _prepare_provider(provider)
-                secret_names = _provider_secret_names(provider)
-                if secret_names:
+                merged_secrets = list(dict.fromkeys([*secrets, *_provider_secret_names(provider)]))
+                if merged_secrets:
                     applied_secret_ids = set()
                     for runner in runners.values():
                         if id(runner) in applied_secret_ids:
@@ -1294,7 +1294,13 @@ def run_drain(
                         applied_secret_ids.add(id(runner))
                         updater = getattr(runner, "add_extra_secret_envs", None)
                         if callable(updater):
-                            updater(secret_names)
+                            updater(merged_secrets)
+
+            # Pin only now that nothing before the claim can stop this drain.
+            for job in candidate_jobs:
+                pinned_image = pinned_by_job.get(int(job.id))
+                if pinned_image is not None and job.image_digest is None and job.attempt_count == 0:
+                    store.update_job(int(job.id), image_digest=pinned_image.digest)
 
             drain_id = store.record_drain_run(
                 status="running",

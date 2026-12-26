@@ -45,6 +45,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -236,6 +237,9 @@ def _safe_child_env(
     env = sanitized_child_environment(base_env)
     secret_names = set(child_secret_env_names(tuple(extra_secret_envs)))
     secret_names.update({"RUNPOD_API_KEY", "HF_TOKEN"})
+    # child_secret_env_names() keeps COMMANDINFER_* names; an explicitly named
+    # secret is never needed by a docker or git child, whatever its prefix.
+    secret_names.update(_sanitize_extra_secret_names(extra_secret_envs))
     for key in list(env):
         if key in secret_names or key.upper().endswith(_SENSITIVE_ENV_SUFFIXES):
             env.pop(key, None)
@@ -1184,40 +1188,6 @@ class DrainProxySession:
                 token_id=token_id,
             )
 
-    def _refresh_token_table(self) -> bool:
-        """Rewrite the current token table unchanged to force a fresh proxy read.
-
-        Docker Desktop bind mounts can briefly expose new file metadata together
-        with the previous file content after an atomic replace.  The proxy's
-        signature cache then latches that metadata without applying the table.
-        Replacing the file again with the same valid content and generation
-        changes only its inode/mtime so the proxy's monitor re-reads it.
-        """
-        with self._token_lock:
-            try:
-                table = vllm_proxy.read_proxy_tokens(self.tokens_file)
-            except Exception:
-                return False
-            tokens = {
-                raw_token: {
-                    "token_id": entry.token_id,
-                    "job_id": entry.job_id,
-                    "attempt": entry.attempt,
-                    "container_ip": entry.container_ip,
-                }
-                for raw_token, entry in table.tokens.items()
-            }
-            try:
-                vllm_proxy.write_proxy_tokens_file(
-                    self.tokens_file,
-                    generation=table.generation,
-                    tokens=tokens,
-                    updated_at=table.updated_at,
-                )
-            except Exception:
-                return False
-            return True
-
     def finalize_stats(
         self,
         token_id: str,
@@ -1227,32 +1197,12 @@ class DrainProxySession:
     ) -> dict[str, Any] | None:
         if not self._started:
             raise RuntimeError("DrainProxySession is not started")
-        effective_timeout = self.config.stats_timeout_s if timeout is None else float(timeout)
-        deadline = time.monotonic() + max(0.0, effective_timeout)
-        next_refresh = time.monotonic() + 0.25
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return vllm_proxy.wait_for_finalized_proxy_stats(
-                    self.stats_file,
-                    token_id=token_id,
-                    expected_generation=expected_generation,
-                    timeout=0.0,
-                )
-            stats = vllm_proxy.wait_for_finalized_proxy_stats(
-                self.stats_file,
-                token_id=token_id,
-                expected_generation=expected_generation,
-                timeout=min(remaining, 0.25),
-            )
-            if stats is not None:
-                return stats
-            now = time.monotonic()
-            if now >= deadline:
-                return None
-            if now >= next_refresh:
-                self._refresh_token_table()
-                next_refresh = now + 0.5
+        return vllm_proxy.wait_for_finalized_proxy_stats(
+            self.stats_file,
+            token_id=token_id,
+            expected_generation=expected_generation,
+            timeout=self.config.stats_timeout_s if timeout is None else float(timeout),
+        )
 
     def connect_attempt_network(
         self,
@@ -1517,6 +1467,48 @@ def _create_verified_internal_network(
     return data
 
 
+def _docker_info_allows_host_user(info: Any) -> bool:
+    """Return whether ``docker info`` proves a rootful Linux Docker Engine.
+
+    Only then do container uids equal host uids on bind mounts.  Rootless
+    Docker, userns-remap, Docker Desktop, Podman and any missing or
+    unrecognized field return ``False``.
+    """
+    if not isinstance(info, Mapping):
+        return False
+    options = info.get("SecurityOptions")
+    if not isinstance(options, list) or not all(isinstance(item, str) for item in options):
+        return False
+    if any("rootless" in item.lower() or "userns" in item.lower() for item in options):
+        return False
+    operating_system = info.get("OperatingSystem")
+    if not isinstance(operating_system, str) or not operating_system.strip():
+        return False
+    if "docker desktop" in operating_system.lower():
+        return False
+    # Podman's own ``info`` has host/store sections; behind the docker CLI its
+    # API service is recognizable by name or by its containers/storage root.
+    if "host" in info or "store" in info:
+        return False
+    text = json.dumps(info).lower()
+    return "podman" not in text and "containers/storage" not in text
+
+
+def _host_user_create_args(user: tuple[int, int] | None) -> list[str]:
+    if user is None:
+        return []
+    return [
+        "--user",
+        f"{user[0]}:{user[1]}",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "USER=commandinfer",
+        "-e",
+        "LOGNAME=commandinfer",
+    ]
+
+
 def _container_create_command(
     config: DockerIsolationConfig,
     *,
@@ -1529,6 +1521,7 @@ def _container_create_command(
     job_id: int | None = None,
     attempt_no: int | None = None,
     shell_command: str | None = None,
+    user: tuple[int, int] | None = None,
 ) -> list[str]:
     cmd = [
         config.docker_bin,
@@ -1551,6 +1544,7 @@ def _container_create_command(
         "--security-opt",
         "no-new-privileges:true",
     ]
+    cmd.extend(_host_user_create_args(user))
     if config.disable_ipv6:
         cmd.extend(["--sysctl", "net.ipv6.conf.all.disable_ipv6=1"])
     cmd.extend(
@@ -2416,6 +2410,8 @@ class DockerAttemptExecutor:
         self._proxy_token_lock = threading.Lock()
         self._states: dict[tuple[int, int], _EditState] = {}
         self._attempt_info: dict[tuple[int, int], _AttemptInfo] = {}
+        self._host_user_lock = threading.Lock()
+        self._host_user_supported: bool | None = None
         updater = getattr(self._proxy, "add_extra_secret_envs", None)
         if callable(updater):
             updater(self._extra_secret_envs)
@@ -2437,6 +2433,39 @@ class DockerAttemptExecutor:
 
     def _control_env(self) -> dict[str, str]:
         return _safe_child_env(self._extra_secret_envs)
+
+    def _container_user(self, workspace: Path) -> tuple[int, int] | None:
+        """Return the ``uid, gid`` for a container writing to ``workspace``.
+
+        ``--cap-drop=ALL`` removes ``CAP_DAC_OVERRIDE``, so on a rootful Linux
+        Docker Engine a ``USER root`` image cannot write to mounts owned by a
+        non-root host user.  ``None`` keeps the image's default user.
+        """
+        if sys.platform != "linux" or os.geteuid() <= 0:
+            return None
+        with self._host_user_lock:
+            if self._host_user_supported is None:
+                self._host_user_supported = self._probe_host_user_support()
+            if not self._host_user_supported:
+                return None
+        try:
+            info = os.stat(workspace)
+        except OSError:
+            return None
+        return (info.st_uid, info.st_gid) if info.st_uid > 0 else None
+
+    def _probe_host_user_support(self) -> bool:
+        result = _run_docker_text(
+            [self.config.docker_bin, "info", "--format", "{{json .}}"],
+            env=self._control_env(),
+            timeout=self.config.cleanup_timeout_s,
+        )
+        if not result.ok:
+            return False
+        try:
+            return _docker_info_allows_host_user(json.loads(result.stdout))
+        except ValueError:
+            return False
 
     def _emit_runtime(self, request: ExecutionRequest, update: Mapping[str, Any]) -> None:
         if self._on_runtime_update is not None:
@@ -2573,6 +2602,7 @@ class DockerAttemptExecutor:
             ownership=state.ownership,
             job_id=state.key[0],
             attempt_no=state.key[1],
+            user=self._container_user(state.workspace),
         )
         result = _run_docker_text(
             cmd,
@@ -2633,22 +2663,29 @@ class DockerAttemptExecutor:
             )
         return results
 
+    def _revoke_token(self, reg: Any) -> int | None:
+        """Revoke one token without overtaking a registration that is being loaded."""
+        with self._proxy_token_lock:
+            try:
+                return self._proxy.revoke_token(
+                    token=getattr(reg, "token", None),
+                    token_id=str(getattr(reg, "token_id", "")),
+                )
+            except Exception:
+                return None
+
     def _revoke_and_finalize(self, reg: Any) -> dict[str, int | None]:
         token_id = str(getattr(reg, "token_id", ""))
-        raw_token = getattr(reg, "token", None)
+        # Waiting for another attempt's registration must not consume the stats
+        # timeout, so the deadline starts after the first revoke.
+        generation = self._revoke_token(reg)
         timeout = max(0.001, float(self.config.stats_timeout_s))
         deadline = time.monotonic() + timeout
         stats: Mapping[str, Any] | None = None
-        generation: int | None = None
         extended = False
         has_stats_file = hasattr(self._proxy, "stats_file")
         while True:
             remaining = max(0.0, deadline - time.monotonic())
-            if generation is None:
-                try:
-                    generation = self._proxy.revoke_token(token=raw_token, token_id=token_id)
-                except Exception:
-                    generation = None
             try:
                 stats = self._proxy.finalize_stats(
                     token_id,
@@ -2668,6 +2705,8 @@ class DockerAttemptExecutor:
             if remaining <= 0:
                 break
             time.sleep(min(0.02, remaining))
+            if generation is None:
+                generation = self._revoke_token(reg)
         return _extract_audit_counters(stats if isinstance(stats, Mapping) else None, token_id)
 
     def _exec_agent(
@@ -3077,6 +3116,18 @@ class DockerAttemptExecutor:
         self._cleanup_edit_state(state)
         return patch
 
+    def cleanup_attempt(self, request: Any) -> None:
+        """Release what an attempt still holds; safe to call more than once.
+
+        ``request`` needs only ``job.id`` and ``attempt.attempt_no``.
+        """
+        key = (int(getattr(request.job, "id", 0)), int(getattr(request.attempt, "attempt_no", 0)))
+        with self._lock:
+            state = self._states.pop(key, None)
+            self._attempt_info.pop(key, None)
+        if state is not None:
+            self._cleanup_edit_state(state)
+
     def _run_git_host(
         self,
         argv: Sequence[str],
@@ -3291,6 +3342,7 @@ class DockerAttemptExecutor:
                     ownership=ownership,
                     job_id=job_id,
                     attempt_no=attempt_no,
+                    user=self._container_user(repo_dir),
                 ),
                 env=self._control_env(),
                 timeout=self.config.cleanup_timeout_s,

@@ -12,6 +12,8 @@ Only local images are used; the test never pulls from Docker Hub.  Set
 are skipped with guidance).  The same image is also used as the proxy image
 so no additional image is needed.  Unsupported environments record a refusal
 with the ``COMMANDINFER_E2E_REFUSAL`` marker and are skipped, never passed.
+The suite isolates ``HOME``; ``tests/conftest.py`` carries the caller's Docker CLI
+configuration over through ``DOCKER_CONFIG`` so the selected context is kept.
 """
 
 from __future__ import annotations
@@ -379,6 +381,14 @@ def _start_session(
     return session, config
 
 
+def _stats_text(session: DrainProxySession) -> str:
+    """Return ``stats.json`` (ids, IPs and counters, never a token) for diagnosis."""
+    try:
+        return "stats.json: " + session.stats_file.read_text(encoding="utf-8")
+    except (OSError, RuntimeError) as exc:
+        return f"stats.json is not readable: {type(exc).__name__}"
+
+
 def _make_request(
     tmp_path: Path,
     repo: Path,
@@ -530,9 +540,9 @@ time.sleep(0.5)
                 for job_id in (101, 102):
                     execution = results[job_id]
                     assert execution.exit_code == 0, execution.last_error
-                    assert execution.inference_requests is not None
+                    assert execution.inference_requests is not None, _stats_text(session)
                     assert execution.inference_requests >= 1
-                    assert execution.rejected_403 is not None
+                    assert execution.rejected_403 is not None, _stats_text(session)
                     assert execution.rejected_403 >= 1
                     assert execution.proxy_token_id == f"{job_id}:1"
                 assert results[101].proxy_token_id != results[102].proxy_token_id
@@ -853,6 +863,7 @@ def test_queue_isolation_e2e_add_drain_verify_apply_against_dummy_upstream(
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with capsys.disabled():
         _record_environment()
@@ -913,6 +924,15 @@ with urllib.request.urlopen(req, timeout=15) as resp:
                 "e2e-flow-preflight",
             )
             preflight_session.stop()
+        # The drain deletes its stats directory on stop, so keep the last content.
+        drain_stats: list[str] = []
+        original_stop = DrainProxySession.stop
+
+        def stop_keeping_stats(session: DrainProxySession) -> dict[str, Any]:
+            drain_stats.append(_stats_text(session))
+            return original_stop(session)
+
+        monkeypatch.setattr(DrainProxySession, "stop", stop_keeping_stats)
         rc = cli.main(
             [
                 "queue",
@@ -943,7 +963,7 @@ with urllib.request.urlopen(req, timeout=15) as resp:
             assert attempt.verify_executed == 1
             assert attempt.verify_passed == 1
             assert attempt.proxy_token_id == f"{job.id}:1"
-            assert attempt.inference_requests is not None
+            assert attempt.inference_requests is not None, drain_stats
             assert attempt.inference_requests >= 1
         worktree = tmp_path / "e2e-worktree"
         rc = cli.main(
