@@ -26,6 +26,7 @@ from commandinfer.runners.base import (
     RunnerUnavailableError,
     VerifyExecution,
 )
+from commandinfer.runners.image import ImageRunner
 from commandinfer.runners.local_repo import LocalRepoRunner, resolve_base_sha
 
 DEFAULT_TASK_IMAGE = "python:3.12-slim"
@@ -39,7 +40,9 @@ def default_runner_registry(
     task_image: str | None = None,
     on_runtime_update: Callable[[Any, Mapping[str, Any]], None] | None = None,
 ) -> RunnerRegistry:
-    """Build the default registry backed by the Docker-isolated LocalRepoRunner.
+    """Build the default registry of Docker-isolated runners.
+
+    ``repo`` jobs use :class:`LocalRepoRunner`, ``image`` jobs :class:`ImageRunner`.
 
     Without an attached ``proxy_session`` the default runner stays unavailable
     until a drain runs its isolation preflight and calls ``configure_docker``.
@@ -57,6 +60,16 @@ def default_runner_registry(
         ),
         name="local_repo",
     )
+    registry.register(
+        "image",
+        lambda: ImageRunner(
+            extra_secret_envs=secrets,
+            docker_config=docker_config,
+            proxy_session=proxy_session,
+            on_runtime_update=on_runtime_update,
+        ),
+        name="image",
+    )
     return registry
 
 
@@ -72,6 +85,7 @@ __all__ = [
     "AttemptRequest",
     "DEFAULT_TASK_IMAGE",
     "ExecutionRequest",
+    "ImageRunner",
     "JobRunner",
     "LocalRepoRunner",
     "PreparedAttempt",
