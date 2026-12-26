@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -519,6 +520,8 @@ def main():
         translated = [translate(str(part), mounts) for part in command]
         translated_workdir = translate(workdir, mounts)
         cwd = translated_workdir if os.path.isdir(translated_workdir) else os.getcwd()
+        # Containers run in parallel; only the state file needs the lock.
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
         try:
             completed = subprocess.run(
                 translated,
@@ -3158,3 +3161,103 @@ def test_e2e_home_isolation_keeps_the_docker_cli_configuration(tmp_path: Path) -
             isolate_home(patch, isolated)
             assert os.environ["HOME"] == str(isolated)
             assert os.environ.get("DOCKER_CONFIG") == expected
+
+
+def test_request_stop_cuts_a_running_agent_and_cleans_up(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    started = tmp_path / "started"
+    os.mkfifo(started)
+    request, paths = make_execution_request(
+        tmp_path, repo, base_sha, script=f"echo run > {started}\nexec sleep 60\n"
+    )
+    request = replace(request, timeout_seconds=60)  # only request_stop() ends it in time
+    executor, session, _, state_path, record_path = make_runner(tmp_path)
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            executor.run_agent(request)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert started.read_text() == "run\n"  # blocks until the agent runs
+    with executor._proxy_token_lock:
+        executor.request_stop()  # returns although the token lock is taken
+        assert session.revoked == []
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert [type(exc) for exc in errors] == [docker_base.AttemptInterruptedError]
+    assert session.revoked == ["1:1"]  # once, although both sides revoke
+    assert session.finalized == []
+    state = read_state(state_path)
+    assert (state["containers"], state["networks"]) == ({}, {})
+    assert list(paths.workspaces_dir.iterdir()) == [request.workspace]
+
+    creates = len(create_argv(read_records(record_path), "edit"))
+    with pytest.raises(docker_base.AttemptInterruptedError):
+        executor.run_agent(request)
+    assert len(create_argv(read_records(record_path), "edit")) == creates
+
+
+def test_an_interrupted_stage_is_not_reported_as_a_finished_result(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, _ = make_execution_request(tmp_path, repo, base_sha, verify_cmd="true")
+    executor, _, _, state_path, _ = make_runner(tmp_path)
+    executor.run_agent(request)
+    executor.request_stop()
+    with pytest.raises(docker_base.AttemptInterruptedError):
+        executor.collect_patch(request)
+    with pytest.raises(docker_base.AttemptInterruptedError):
+        executor.run_verify(request, b"")
+    state = read_state(state_path)
+    assert (state["containers"], state["networks"]) == ({}, {})
+
+
+def test_model_and_context_reach_the_agent_unless_the_job_sets_them(tmp_path: Path) -> None:
+    session = FakeProxySession(tmp_path / "record.jsonl")
+
+    def agent_env(extra_env: dict[str, str] | None, **config: Any) -> dict[str, str]:
+        executor = DockerAttemptExecutor(session, config=DockerIsolationConfig(**config))
+        request = SimpleNamespace(
+            invocation=SimpleNamespace(env={}), job=SimpleNamespace(extra_env_json=extra_env)
+        )
+        env = executor._build_agent_env(request, "http://proxy/v1")  # type: ignore[arg-type]
+        return {key: value for key, value in env.items() if not key.endswith("BASE_URL")}
+
+    known = {"model_name": "served", "context_budget": 4096}
+    assert agent_env(None, **known) == {
+        "COMMANDINFER_MODEL": "served",
+        "COMMANDINFER_CONTEXT_BUDGET": "4096",
+    }
+    assert agent_env(None, model_name="served") == {"COMMANDINFER_MODEL": "served"}
+    assert agent_env(None) == {}
+    job_env = {"COMMANDINFER_MODEL": "mine", "COMMANDINFER_OTHER": "x", "KEV_URL": "x"}
+    assert agent_env(job_env, **known) == {
+        "COMMANDINFER_MODEL": "mine",
+        "COMMANDINFER_CONTEXT_BUDGET": "4096",
+    }
+
+
+def test_session_serializes_proxy_network_changes_and_owns_the_token_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = DrainProxySession(upstream_url="http://127.0.0.1:1/v1")
+    session._handle = SimpleNamespace(container_name="ci-proxy", proxy_alias="proxy")
+    executors = [DockerAttemptExecutor(session) for _ in range(2)]
+    assert {id(executor._proxy_token_lock) for executor in executors} == {id(session.token_lock)}
+
+    held: list[bool] = []
+
+    def docker(args: Any, **kwargs: Any) -> docker_base._DockerResult:
+        held.append(session.network_lock.locked())
+        return docker_base._DockerResult(0)
+
+    monkeypatch.setattr(docker_base, "_run_docker_text", docker)
+    session.connect_attempt_network("net-1")
+    assert session.disconnect_attempt_network("net-1") is True
+    assert held == [True, True]
+    assert not session.network_lock.locked()

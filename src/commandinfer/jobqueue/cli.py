@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from commandinfer.adapters import adapter_names
+from commandinfer.config import load_model_config
 from commandinfer.contracts.agent_result import parse_result_json
 from commandinfer.jobqueue.apply import (
     ApplyAfterWriteError,
@@ -70,6 +71,7 @@ from commandinfer.runners.local_repo import (
     ARTIFACT_AGENT_LOG_FILENAME,
     ARTIFACT_RESULT_FILENAME,
     ARTIFACT_VERIFY_LOG_FILENAME,
+    JOB_OVERRIDABLE_ENV_NAMES,
     resolve_base_sha,
 )
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
@@ -279,8 +281,21 @@ def _build_queue_parser(
     if not _has_option(drain_parser, "--endpoint-url"):
         drain_parser.add_argument("--endpoint-url", default=None)
     drain_parser.add_argument("--destination-id", default=None)
-    drain_parser.add_argument("--concurrency", type=_positive_int, default=None)
-    drain_parser.add_argument("--docker-concurrency", type=_positive_int, default=None)
+    drain_parser.add_argument(
+        "--concurrency",
+        type=_positive_int,
+        default=None,
+        help="Attempts to run at the same time (default: 1).",
+    )
+    drain_parser.add_argument(
+        "--docker-concurrency",
+        type=_positive_int,
+        default=None,
+        help=(
+            "Separate cap on attempt containers running at the same time; the smaller of "
+            "this and --concurrency applies."
+        ),
+    )
     drain_parser.add_argument(
         "--isolate-network",
         action="store_true",
@@ -333,7 +348,9 @@ def _parse_env_items(items: Sequence[str]) -> dict[str, str]:
     return result
 
 
-def _validate_extra_env(extra_env: Mapping[str, Any] | None) -> dict[str, str]:
+def _validate_extra_env(
+    extra_env: Mapping[str, Any] | None, *, allowed: frozenset[str] = frozenset()
+) -> dict[str, str]:
     if extra_env is None:
         return {}
     if not isinstance(extra_env, Mapping):
@@ -345,7 +362,8 @@ def _validate_extra_env(extra_env: Mapping[str, Any] | None) -> dict[str, str]:
             raise QueueCliError(f"invalid environment variable name {key!r}")
         if not isinstance(value, str):
             raise QueueCliError(f"environment variable {key!r} must have a string value")
-        if key.startswith(_FORBIDDEN_ENV_PREFIXES) or key in forbidden_exact:
+        reserved = key.startswith(_FORBIDDEN_ENV_PREFIXES) and key not in allowed
+        if reserved or key in forbidden_exact:
             raise QueueCliError(f"environment variable {key!r} is reserved or a provider secret")
         result[key] = value
     return result
@@ -540,7 +558,7 @@ def _build_job_fields(
         raise QueueCliError("--image is required for target_mode=image")
 
     approved_json, policy_version = _destination_fields(data_policy, approved_destinations)
-    normalized_env = _validate_extra_env(extra_env)
+    normalized_env = _validate_extra_env(extra_env, allowed=JOB_OVERRIDABLE_ENV_NAMES)
     normalized_options = _validate_harness_options(harness_options)
     normalized_tags: list[str] | None = None
     if tags:
@@ -1156,6 +1174,34 @@ def _cmd_logs(args: argparse.Namespace, db: str | None) -> int:
     return 0
 
 
+def _known_context_length(args: argparse.Namespace) -> int | None:
+    """Return the context length the user or the model config states, never a default."""
+    explicit = getattr(args, "context_length", None)
+    if explicit is not None:
+        return int(explicit)
+    config_name = getattr(args, "config", None)
+    if not isinstance(config_name, str) or not config_name.strip():
+        return None
+    try:
+        vllm = load_model_config(config_name).get("vllm")
+    except (FileNotFoundError, ValueError):
+        return None  # the provider reports a config that it needs and cannot load
+    value = vllm.get("max_model_len") if isinstance(vllm, Mapping) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _known_context_budget(args: argparse.Namespace) -> int | None:
+    """Return the known context length minus the reserve, as ``exec`` and ``batch`` do."""
+    from commandinfer.cli import DEFAULT_CONTEXT_RESERVE  # that module imports this one
+
+    length = _known_context_length(args)
+    if length is None or length <= DEFAULT_CONTEXT_RESERVE:
+        return None
+    return length - DEFAULT_CONTEXT_RESERVE
+
+
 def _cmd_drain(
     args: argparse.Namespace,
     db: str | None,
@@ -1212,6 +1258,7 @@ def _cmd_drain(
             task_image=args.task_image,
             upstream_api_key=upstream_api_key,
             extra_secret_envs=extra_secret_envs,
+            context_budget=_known_context_budget(args),
         )
     if outcome.no_candidates:
         print("No claimable jobs matched the destination policy.")

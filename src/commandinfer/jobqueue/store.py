@@ -9,6 +9,7 @@ import math
 import os
 import sqlite3
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -581,6 +582,7 @@ class QueueStore(Protocol):
         now: str | None = None,
         policy_checker: _POLICY_CHECKER | None = None,
         kev_enabled: bool | None = None,
+        model_name: str | None = None,
     ) -> AttemptRecord | None: ...
 
     def complete_attempt(self, job_id: int, attempt_no: int, **kwargs: Any) -> JobRecord: ...
@@ -649,11 +651,31 @@ class QueueStore(Protocol):
     ) -> ReconcileOutcome: ...
 
 
+_WRITE_LOCKS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
+_WRITE_LOCKS_GUARD = threading.Lock()
+
+
+def _write_lock_for(db_path: Path) -> Any:
+    """Return the one lock that serializes this process's writers of ``db_path``."""
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(str(db_path))
+        if lock is None:
+            lock = threading.RLock()
+            _WRITE_LOCKS[str(db_path)] = lock
+        return lock
+
+
 class SqliteQueueStore:
-    """SQLite implementation of :class:`QueueStore`."""
+    """SQLite implementation of :class:`QueueStore`.
+
+    Every thread uses its own connection.  Writers of one process are serialized
+    by a lock, so they never wait on SQLite's busy timeout; other processes are
+    still excluded by ``BEGIN IMMEDIATE``.
+    """
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(os.path.realpath(Path(db_path).expanduser()))
+        self._write_lock = _write_lock_for(self.db_path)
         self._local = threading.local()
         self._owner_lock = threading.Lock()
         self._connections: list[sqlite3.Connection] = []
@@ -678,6 +700,19 @@ class SqliteQueueStore:
                 pass
         self._local = threading.local()
 
+    def close_thread_connection(self) -> None:
+        """Close the calling thread's connection; a later call opens a new one."""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            return
+        self._local.conn = None
+        with self._owner_lock:
+            self._connections = [item for item in self._connections if item is not conn]
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
     def _connection(self) -> sqlite3.Connection:
         if self._closed:
             raise QueueStoreError("QueueStore is closed")
@@ -695,7 +730,8 @@ class SqliteQueueStore:
         )
         conn.row_factory = sqlite3.Row
         try:
-            initialize_schema(conn)
+            with self._write_lock:
+                initialize_schema(conn)
         except BaseException:
             conn.close()
             raise
@@ -710,6 +746,11 @@ class SqliteQueueStore:
     @contextmanager
     def write_transaction(self) -> Iterator[sqlite3.Connection]:
         """Run in one ``BEGIN IMMEDIATE`` transaction; nested calls use savepoints."""
+        with self._write_lock, self._write_transaction_locked() as conn:
+            yield conn
+
+    @contextmanager
+    def _write_transaction_locked(self) -> Iterator[sqlite3.Connection]:
         conn = self._connection()
         if conn.in_transaction:
             name = f"cmdq_sp_{threading.get_ident()}_{next(self._savepoints)}"
@@ -726,17 +767,18 @@ class SqliteQueueStore:
             else:
                 conn.execute(f"RELEASE SAVEPOINT {name}")
             return
-        conn.execute("BEGIN IMMEDIATE")
+        # BEGIN and COMMIT are inside the try: a Ctrl-C next to them must not leave the
+        # transaction open.
         try:
+            conn.execute("BEGIN IMMEDIATE")
             yield conn
+            conn.execute("COMMIT")
         except BaseException:
             try:
                 conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
             raise
-        else:
-            conn.execute("COMMIT")
 
     def _fetch_job(self, conn: sqlite3.Connection, job_id: int) -> JobRecord:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -925,7 +967,10 @@ class SqliteQueueStore:
         now: str | None = None,
         policy_checker: _POLICY_CHECKER | None = None,
         kev_enabled: bool | None = None,
+        model_name: str | None = None,
     ) -> AttemptRecord | None:
+        if model_name is not None:
+            _non_blank(model_name, "model_name")
         timestamp = now if now is not None else utc_now()
         _parse_timestamp(timestamp, "updated_at")
         if kev_enabled is None:
@@ -987,14 +1032,15 @@ class SqliteQueueStore:
                 try:
                     conn.execute(
                         "INSERT INTO job_attempts (job_id, attempt_no, drain_id, status,"
-                        " agent_harness, data_policy, destination_ids_json, base_sha,"
-                        " image_digest, isolation_level, started_at)"
-                        " VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)",
+                        " agent_harness, model_name, data_policy, destination_ids_json,"
+                        " base_sha, image_digest, isolation_level, started_at)"
+                        " VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             job.id,
                             new_attempt_no,
                             drain_id,
                             job.agent_harness,
+                            model_name,
                             job.data_policy,
                             destination_json,
                             job.base_sha,

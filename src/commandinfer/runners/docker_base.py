@@ -76,7 +76,12 @@ from commandinfer.runners.base import (
     RunnerUnavailableError,
     VerifyExecution,
 )
-from commandinfer.runners.local_repo import _remove_path
+from commandinfer.runners.local_repo import (
+    CONTEXT_BUDGET_ENV_NAME,
+    JOB_OVERRIDABLE_ENV_NAMES,
+    MODEL_ENV_NAME,
+    _remove_path,
+)
 
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -277,8 +282,20 @@ class DockerIsolationConfig:
     gateway_mode_ipv4_isolated: bool = True
     max_patch_bytes: int = MAX_PATCH_BYTES
     max_log_bytes: int = 1024 * 1024
+    model_name: str | None = None
+    context_budget: int | None = None
 
     def __post_init__(self) -> None:
+        if self.model_name is not None and (
+            not isinstance(self.model_name, str) or not self.model_name.strip()
+        ):
+            raise ValueError("model_name must be a non-empty string or None")
+        if self.context_budget is not None and (
+            isinstance(self.context_budget, bool)
+            or not isinstance(self.context_budget, int)
+            or self.context_budget <= 0
+        ):
+            raise ValueError("context_budget must be a positive integer or None")
         if not isinstance(self.docker_bin, str) or not self.docker_bin.strip():
             raise ValueError("docker_bin must be a non-empty string")
         if not isinstance(self.memory, str) or not self.memory.strip():
@@ -429,6 +446,54 @@ class _StreamResult:
     error: str | None = None
 
 
+class AttemptInterruptedError(RuntimeError):
+    """The drain is stopping, so this attempt was cut before it finished.
+
+    Deliberately not a ``RunnerExecutionError``: a runner turns those into the
+    result of a finished attempt, and an interrupted one has no result.
+    """
+
+
+class _ExecCanceller:
+    """Kills the running ``docker exec`` clients and refuses new ones."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._processes: set[subprocess.Popen[bytes]] = set()
+        self._cancelled = False
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    def raise_if_cancelled(self) -> None:
+        if self._cancelled:
+            raise AttemptInterruptedError("attempt interrupted by the drain")
+
+    @staticmethod
+    def _kill(process: subprocess.Popen[bytes]) -> None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+    def add(self, process: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            self._processes.add(process)
+            if self._cancelled:
+                self._kill(process)
+
+    def discard(self, process: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            self._processes.discard(process)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            for process in self._processes:
+                self._kill(process)
+
+
 def _run_docker_text(
     args: Sequence[str],
     *,
@@ -444,6 +509,8 @@ def _run_docker_text(
             check=False,
             env=dict(env),
             shell=False,
+            # A terminal's Ctrl-C must not cut a cleanup command half way.
+            start_new_session=True,
         )
     except subprocess.TimeoutExpired:
         return _DockerResult(None, timed_out=True)
@@ -498,6 +565,7 @@ def _run_streaming(
     max_stdout: int,
     max_stderr: int = 65536,
     merge_stderr: bool = False,
+    canceller: _ExecCanceller | None = None,
 ) -> _StreamResult:
     try:
         proc = subprocess.Popen(
@@ -507,9 +575,14 @@ def _run_streaming(
             stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
             env=dict(env),
             shell=False,
+            # A terminal's Ctrl-C must not look like the command's own failure; the
+            # canceller, or the finally below, stops it instead.
+            start_new_session=True,
         )
     except OSError as exc:
         return _StreamResult(None, b"", b"", error=str(exc))
+    if canceller is not None:
+        canceller.add(proc)
     out_chunks: list[bytes] = []
     out_truncated: list[bool] = []
     err_chunks: list[bytes] = []
@@ -549,6 +622,11 @@ def _run_streaming(
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
             pass
+    finally:
+        if canceller is not None:
+            canceller.discard(proc)
+        if proc.poll() is None:
+            _ExecCanceller._kill(proc)
     for thread in threads:
         thread.join(timeout=5.0)
     return _StreamResult(
@@ -955,7 +1033,12 @@ def _extract_audit_counters(
 
 @dataclass
 class DrainProxySession:
-    """One drain's isolated proxy sidecar plus its control/stats directories."""
+    """One drain's isolated proxy sidecar plus its control/stats directories.
+
+    All attempts of a drain share one session.  ``token_lock`` is the only lock for
+    registering and revoking tokens; ``network_lock`` serializes connecting and
+    disconnecting the proxy container, which Docker does not do reliably in parallel.
+    """
 
     upstream_url: str
     api_key: str = field(default="", repr=False)
@@ -990,6 +1073,20 @@ class DrainProxySession:
         repr=False,
         compare=False,
     )
+    _network_lock: Any = field(
+        default_factory=threading.Lock,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    @property
+    def token_lock(self) -> Any:
+        return self._token_lock
+
+    @property
+    def network_lock(self) -> Any:
+        return self._network_lock
 
     def __post_init__(self) -> None:
         self.extra_secret_envs = _sanitize_extra_secret_names(self.extra_secret_envs)
@@ -1213,19 +1310,20 @@ class DrainProxySession:
         if self._handle is None:
             raise RuntimeError("DrainProxySession is not started")
         effective_timeout = self.config.cleanup_timeout_s if timeout is None else float(timeout)
-        result = _run_docker_text(
-            [
-                self.config.docker_bin,
-                "network",
-                "connect",
-                "--alias",
-                self.proxy_alias_name,
-                network_name,
-                self.proxy_container_name,
-            ],
-            env=_safe_child_env(self.extra_secret_envs),
-            timeout=effective_timeout,
-        )
+        with self._network_lock:
+            result = _run_docker_text(
+                [
+                    self.config.docker_bin,
+                    "network",
+                    "connect",
+                    "--alias",
+                    self.proxy_alias_name,
+                    network_name,
+                    self.proxy_container_name,
+                ],
+                env=_safe_child_env(self.extra_secret_envs),
+                timeout=effective_timeout,
+            )
         if not result.ok:
             raise RunnerExecutionError(
                 f"failed to connect proxy to attempt network: {result.detail()}"
@@ -1245,11 +1343,12 @@ class DrainProxySession:
         if force:
             cmd.append("-f")
         cmd.extend([network_name, self.proxy_container_name])
-        result = _run_docker_text(
-            cmd,
-            env=_safe_child_env(self.extra_secret_envs),
-            timeout=effective_timeout,
-        )
+        with self._network_lock:
+            result = _run_docker_text(
+                cmd,
+                env=_safe_child_env(self.extra_secret_envs),
+                timeout=effective_timeout,
+            )
         return result.ok or result.missing("is not connected", "no such network")
 
     def remove_attempt_network(
@@ -2407,7 +2506,12 @@ class DockerAttemptExecutor:
         self._extra_secret_envs = _sanitize_extra_secret_names(extra_secret_envs)
         self._on_runtime_update = on_runtime_update
         self._lock = threading.Lock()
-        self._proxy_token_lock = threading.Lock()
+        # The session owns the one token lock, so that every executor of a drain
+        # shares it; an injected session without one gets a private lock.
+        self._proxy_token_lock = getattr(proxy_session, "token_lock", None) or threading.Lock()
+        self._canceller = _ExecCanceller()
+        self._active_tokens: dict[str, Any] = {}
+        self._revoked_generations: dict[str, int] = {}
         self._states: dict[tuple[int, int], _EditState] = {}
         self._attempt_info: dict[tuple[int, int], _AttemptInfo] = {}
         self._host_user_lock = threading.Lock()
@@ -2430,6 +2534,32 @@ class DockerAttemptExecutor:
         updater = getattr(self._proxy, "add_extra_secret_envs", None)
         if callable(updater):
             updater(self._extra_secret_envs)
+
+    def request_stop(self) -> None:
+        """Interrupt every running attempt without waiting for any of them.
+
+        Running ``docker exec`` clients are killed, no new one starts, and the
+        active tokens are revoked in the background (a registration may hold the
+        token lock for seconds).  The attempts' own threads clean up.
+        """
+        self._canceller.cancel()
+        with self._lock:
+            active = list(self._active_tokens.values())
+        if not active:
+            return
+
+        def revoke_all() -> None:
+            for reg in active:
+                self._revoke_token(reg)
+
+        threading.Thread(target=revoke_all, name="commandinfer-revoke", daemon=True).start()
+
+    def _exec_streaming(self, cmd: Sequence[str], **kwargs: Any) -> _StreamResult:
+        """Run one ``docker exec`` that :meth:`request_stop` can cut."""
+        self._canceller.raise_if_cancelled()
+        result = _run_streaming(cmd, canceller=self._canceller, **kwargs)
+        self._canceller.raise_if_cancelled()
+        return result
 
     def _control_env(self) -> dict[str, str]:
         return _safe_child_env(self._extra_secret_envs)
@@ -2492,7 +2622,9 @@ class DockerAttemptExecutor:
         secret_names.update({"RUNPOD_API_KEY", "HF_TOKEN"})
         forbidden_prefixes = ("COMMANDINFER_", "GIT_", "KEV_")
 
-        def clean_env(raw: Any, label: str) -> dict[str, str]:
+        def clean_env(
+            raw: Any, label: str, *, allowed: frozenset[str] = frozenset()
+        ) -> dict[str, str]:
             if raw is None:
                 return {}
             if not isinstance(raw, Mapping):
@@ -2505,7 +2637,7 @@ class DockerAttemptExecutor:
                     raise RunnerExecutionError(f"{label} value for {key!r} must be a string")
                 if key in secret_names or key.upper().endswith(_SENSITIVE_ENV_SUFFIXES):
                     continue
-                if key.startswith(forbidden_prefixes):
+                if key.startswith(forbidden_prefixes) and key not in allowed:
                     continue
                 if key in TOKEN_ENV_NAMES:
                     continue
@@ -2524,8 +2656,12 @@ class DockerAttemptExecutor:
                 raise RunnerExecutionError("extra_env_json is not valid JSON") from None
         else:
             parsed_extra = raw_extra
-        extra_env = clean_env(parsed_extra, "extra_env")
+        extra_env = clean_env(parsed_extra, "extra_env", allowed=JOB_OVERRIDABLE_ENV_NAMES)
         env = dict(invocation_env)
+        if self.config.model_name is not None:
+            env[MODEL_ENV_NAME] = self.config.model_name
+        if self.config.context_budget is not None:
+            env[CONTEXT_BUDGET_ENV_NAME] = str(self.config.context_budget)
         env.update(extra_env)
         env["COMMANDINFER_BASE_URL"] = proxy_url
         env["OPENAI_BASE_URL"] = proxy_url
@@ -2665,14 +2801,21 @@ class DockerAttemptExecutor:
 
     def _revoke_token(self, reg: Any) -> int | None:
         """Revoke one token without overtaking a registration that is being loaded."""
+        token_id = str(getattr(reg, "token_id", ""))
         with self._proxy_token_lock:
+            # request_stop() and the attempt's own cleanup may both revoke it.
+            if token_id in self._revoked_generations:
+                return self._revoked_generations[token_id]
             try:
-                return self._proxy.revoke_token(
+                generation = self._proxy.revoke_token(
                     token=getattr(reg, "token", None),
-                    token_id=str(getattr(reg, "token_id", "")),
+                    token_id=token_id,
                 )
             except Exception:
                 return None
+            if generation is not None:
+                self._revoked_generations[token_id] = generation
+            return generation
 
     def _revoke_and_finalize(self, reg: Any) -> dict[str, int | None]:
         token_id = str(getattr(reg, "token_id", ""))
@@ -2746,7 +2889,7 @@ class DockerAttemptExecutor:
         if timeout is None:
             timeout = self.config.edit_timeout_s
         timeout_seconds = float(timeout)
-        result = _run_streaming(
+        result = self._exec_streaming(
             cmd,
             env=exec_env,
             timeout=timeout_seconds,
@@ -2797,6 +2940,7 @@ class DockerAttemptExecutor:
     def run_agent(self, request: ExecutionRequest) -> AgentExecution:
         job = request.job
         attempt = request.attempt
+        self._canceller.raise_if_cancelled()
         workspace = Path(request.workspace)
         if not workspace.is_dir():
             raise RunnerExecutionError("attempt workspace is missing")
@@ -2904,6 +3048,8 @@ class DockerAttemptExecutor:
                     token_id=f"{job_id}:{attempt_no}",
                 )
                 state.token_id = str(getattr(reg, "token_id", f"{job_id}:{attempt_no}"))
+                with self._lock:
+                    self._active_tokens[state.token_id] = reg
                 self._emit_runtime(request, {"proxy_token_id": state.token_id})
                 generation = int(getattr(reg, "generation", 0))
                 loaded = self._proxy.wait_for_generation(
@@ -2923,7 +3069,12 @@ class DockerAttemptExecutor:
             try:
                 if reg is not None and not counters_finalized:
                     try:
-                        self._revoke_and_finalize(reg)
+                        if self._canceller.cancelled:
+                            # An interrupted attempt records no counters, so it does
+                            # not wait for the proxy to finalize them.
+                            self._revoke_token(reg)
+                        else:
+                            self._revoke_and_finalize(reg)
                     except BaseException:
                         pass
             finally:
@@ -2933,6 +3084,10 @@ class DockerAttemptExecutor:
                     for path in temp_dirs:
                         _remove_path_with_timeout(path, self.config.cleanup_timeout_s)
             raise
+        finally:
+            if state is not None and state.token_id is not None:
+                with self._lock:
+                    self._active_tokens.pop(state.token_id, None)
         assert state is not None and out_dir is not None
         oom = self._inspect_oom(edit_container)
         report = _read_agent_report(out_dir)
@@ -2989,7 +3144,7 @@ class DockerAttemptExecutor:
             state.edit_container,
             *argv,
         ]
-        return _run_streaming(
+        return self._exec_streaming(
             cmd,
             env=self._control_env(),
             timeout=timeout,
@@ -3362,7 +3517,7 @@ class DockerAttemptExecutor:
             timeout = request.timeout_seconds
             if timeout is None:
                 timeout = self.config.verify_timeout_s
-            result = _run_streaming(
+            result = self._exec_streaming(
                 [
                     self.config.docker_bin,
                     "exec",
@@ -3401,7 +3556,10 @@ class DockerAttemptExecutor:
                 verify_exit_code=exit_code,
                 logs=logs,
             )
+        except AttemptInterruptedError:
+            raise
         except Exception as exc:
+            self._canceller.raise_if_cancelled()
             return VerifyExecution(
                 verify_start_failed=True,
                 logs=f"verify failed to start: {_truncate(str(exc))}\n",
@@ -3570,6 +3728,7 @@ __all__ = [
     "PREFLIGHT_LISTENER_PORT",
     "TOKEN_ENV_NAMES",
     "AgentAssets",
+    "AttemptInterruptedError",
     "ContainerMount",
     "DockerAttemptExecutor",
     "DockerIsolationConfig",

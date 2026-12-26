@@ -6380,3 +6380,157 @@ def test_really_missing_tokens_file_stays_503(tmp_path: Path) -> None:
             _stop_proxy(server)
     finally:
         upstream.close()
+
+
+def test_valid_token_is_never_503_while_tokens_json_is_replaced(tmp_path: Path) -> None:
+    upstream = MockUpstream()
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    registered = vllm_proxy.register_proxy_token(
+        tokens_file, job_id="steady", attempt=1, container_ip="127.0.0.1"
+    )
+    server, proxy_port = _start_proxy(
+        vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1", api_key=REAL_API_KEY, allow_local_http=True
+        ),
+        audit=vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=tmp_path / "stats",
+            table_poll_seconds=0.02,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        ),
+    )
+    stop = threading.Event()
+    replaced: list[int] = []
+
+    def churn() -> None:
+        while not stop.is_set():
+            other = vllm_proxy.register_proxy_token(
+                tokens_file, job_id=f"churn-{len(replaced)}", attempt=1, container_ip="127.0.0.2"
+            )
+            replaced.append(vllm_proxy.revoke_proxy_token(tokens_file, token=other.token))
+
+    writer = threading.Thread(target=churn)
+    writer.start()
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            statuses = list(
+                pool.map(lambda _: _send(proxy_port, token=registered.token)[0], range(200))
+            )
+    finally:
+        stop.set()
+        writer.join(timeout=10)
+        _stop_proxy(server)
+        upstream.close()
+    assert set(statuses) == {200}
+    assert len(replaced) > 1
+
+
+@pytest.mark.parametrize("stale", ["stat-missing", "stat-old", "open-missing"])
+def test_stale_bind_mount_entry_is_retried_without_a_first_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: str
+) -> None:
+    """The entry goes stale after the request's own listing; a retry lists again."""
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    tokens_file.parent.mkdir()
+    entry_a = _entry("tid-a", "job-a", 1, "127.0.0.1")
+    entry_b = _entry("tid-b", "job-b", 1, "127.0.0.2")
+    _write_tokens_atomic(tokens_file, _table_payload(1, {TOKEN_A: entry_a, TOKEN_B: entry_b}))
+    controller = vllm_proxy.ProxyAuditController(tokens_file=tokens_file)
+    old_stat = tokens_file.stat()
+    _write_tokens_atomic(tokens_file, _table_payload(2, {TOKEN_A: entry_a}))
+    controller._revalidate_at = 0.0  # the cached table is due for a re-read
+    is_stale = [True]
+    listings: list[int] = []
+    real_listdir, real_stat, real_read = os.listdir, Path.stat, Path.read_bytes
+
+    def listdir(path: Any = ".") -> list[str]:
+        if Path(path) == tokens_file.parent:
+            listings.append(1)
+            is_stale[0] = False
+        return real_listdir(path)
+
+    def fake_stat(self: Path, **kwargs: Any) -> os.stat_result:
+        if self == tokens_file and is_stale[0]:
+            if stale == "stat-missing":
+                raise FileNotFoundError(self)
+            if stale == "stat-old":
+                return old_stat
+        return real_stat(self, **kwargs)
+
+    def read_bytes(self: Path) -> bytes:
+        if self == tokens_file and is_stale[0]:
+            raise FileNotFoundError(self)
+        return real_read(self)
+
+    monkeypatch.setattr(vllm_proxy.os, "listdir", listdir)
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert controller.begin_request(TOKEN_A, "127.0.0.1")[0] == "ok"
+    assert listings == [1]
+    # The refreshed table is the new one: the revoked token stays refused.
+    assert controller.begin_request(TOKEN_B, "127.0.0.2")[0] == "invalid_token"
+
+
+def test_a_file_that_changes_during_several_reads_is_read_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokens_file = tmp_path / "tokens.json"
+    entry_a = _entry("tid-a", "job-a", 1, "127.0.0.1")
+    _write_tokens_atomic(tokens_file, _table_payload(1, {TOKEN_A: entry_a}))
+    real_read = Path.read_bytes
+    changes = [vllm_proxy.TOKENS_CHANGED_ATTEMPTS - 1]
+    generation = [1]
+
+    def read_bytes(self: Path) -> bytes:
+        data = real_read(self)
+        if self == tokens_file and changes[0]:
+            changes[0] -= 1
+            generation[0] += 1
+            _write_tokens_atomic(tokens_file, _table_payload(generation[0], {TOKEN_A: entry_a}))
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert vllm_proxy.read_proxy_tokens(tokens_file).generation == generation[0]
+    changes[0] = 1000  # it never settles: still an error, after a bounded number of reads
+    with pytest.raises(vllm_proxy.TokenTableError, match="changed_during_read"):
+        vllm_proxy.read_proxy_tokens(tokens_file)
+    assert changes[0] == 1000 - vllm_proxy.TOKENS_CHANGED_ATTEMPTS
+
+
+def test_one_request_lists_the_control_directory_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokens_file = tmp_path / "tokens.json"
+    _write_tokens_atomic(
+        tokens_file, _table_payload(1, {TOKEN_A: _entry("tid-a", "job-a", 1, "127.0.0.1")})
+    )
+    controller = vllm_proxy.ProxyAuditController(tokens_file=tokens_file)
+    listings: list[Any] = []
+    monkeypatch.setattr(vllm_proxy.os, "listdir", lambda path=".": listings.append(path) or [])
+    # The two table checks of _handle_audited_proxy_request().
+    assert controller.refresh_table() == "ok"
+    assert controller.begin_request(TOKEN_A, "127.0.0.1")[0] == "ok"
+    assert listings == [tmp_path]
+
+
+def test_listen_backlog_is_128() -> None:
+    assert vllm_proxy._VLLMProxyServer.request_queue_size == 128
+    assert vllm_proxy._VLLMProxyServerV6.request_queue_size == 128
+
+
+def test_upstream_connects_to_ipv4_addresses_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = vllm_proxy.parse_upstream_url("https://api.example.com/v1", api_key="k")
+    approved = ["[2001:db8::1]:443", "192.0.2.2:443", "[2001:db8::2]:443", "192.0.2.1:443"]
+    ordered = vllm_proxy._resolve_pinned_addrs(cfg, approved, field_name="upstream")
+    assert [ip for ip, _ in ordered] == ["192.0.2.2", "192.0.2.1", "2001:db8::1", "2001:db8::2"]
+
+    infos = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fdc4::1", 80, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.65.254", 80)),
+    ]
+    monkeypatch.setattr(vllm_proxy.socket, "getaddrinfo", lambda *args, **kwargs: infos)
+    local = vllm_proxy.parse_upstream_url(
+        "http://host.docker.internal:80/v1", api_key="", allow_local_http=True
+    )
+    resolved = vllm_proxy._resolve_pinned_addrs(local, None, field_name="upstream")
+    assert [ip for ip, _ in resolved] == ["192.168.65.254", "fdc4::1"]

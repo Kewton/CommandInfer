@@ -36,7 +36,7 @@ import pytest
 from commandinfer import cli
 from commandinfer.adapters.base import Invocation
 from commandinfer.jobqueue.lock import resolve_queue_paths
-from commandinfer.jobqueue.store import SqliteQueueStore
+from commandinfer.jobqueue.store import SqliteQueueStore, utc_now
 from commandinfer.runners.base import ExecutionRequest, RunnerUnavailableError
 from commandinfer.runners.docker_base import (
     DockerAttemptExecutor,
@@ -981,3 +981,97 @@ with urllib.request.urlopen(req, timeout=15) as resp:
         assert "queue e2e" in (worktree / "README.md").read_text(encoding="utf-8")
         assert (repo / "README.md").read_text(encoding="utf-8") == "hello e2e\n"
         assert _run_git(repo, "rev-parse", "HEAD") == base_sha
+
+
+PARALLEL_ATTEMPTS = 8
+
+
+def test_queue_isolation_e2e_parallel_drain_against_fake_upstream(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``queue drain --concurrency 8``: all succeed and no counter is mixed (#104)."""
+    with capsys.disabled():
+        _record_environment()
+    task_image = _pick_local_image()
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    # Attempt n sends n + 1 requests, so a mixed counter cannot stay unnoticed.
+    agent_script = r"""
+import json, os, urllib.request
+number = int(os.environ["JOB_NUMBER"])
+for _ in range(number + 1):
+    request = urllib.request.Request(
+        os.environ["OPENAI_BASE_URL"] + "/chat/completions",
+        data=json.dumps({"model": os.environ["COMMANDINFER_MODEL"], "messages": []}).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + os.environ["OPENAI_API_KEY"],
+        },
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        assert response.status == 200
+        response.read()
+with open("/workspace/README.md", "a", encoding="utf-8") as handle:
+    handle.write(f"parallel job {number}\n")
+"""
+    drain_stats: list[str] = []
+    original_stop = DrainProxySession.stop
+
+    def stop_keeping_stats(session: DrainProxySession) -> dict[str, Any]:
+        drain_stats.append(_stats_text(session))
+        return original_stop(session)
+
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with _DummyUpstream() as upstream, SqliteQueueStore(paths.db_path) as store:
+        endpoint_url = f"http://127.0.0.1:{upstream.port}"
+        _write_destinations(isolate_commandinfer_config_dir, endpoint_url)
+        with capsys.disabled():
+            preflight_session, _ = _start_session(
+                task_image, f"http://host.docker.internal:{upstream.port}/v1", "e2e-parallel"
+            )
+            preflight_session.stop()
+        monkeypatch.setattr(DrainProxySession, "stop", stop_keeping_stats)
+        job_ids = [
+            store.create_job(
+                target_mode="repo",
+                repo_path=str(repo),
+                base_ref="HEAD",
+                base_sha=base_sha,
+                data_policy="local_only",
+                prompt=f"parallel docker e2e {number}",
+                agent_harness="generic",
+                harness_options_json={"command": ["python3", "-c", agent_script]},
+                extra_env_json={"JOB_NUMBER": str(number)},
+                verify_cmd=f"grep -q 'parallel job {number}' README.md",
+                created_at=utc_now(),
+                updated_at=utc_now(),
+            )
+            for number in range(PARALLEL_ATTEMPTS)
+        ]
+        rc = cli.main(
+            ["queue", "drain", "--db", str(paths.db_path), "--provider", "endpoint"]
+            + ["--endpoint-url", endpoint_url, "--served-model-name", "mock-model"]
+            + ["--task-image", task_image, "--proxy-image", task_image]
+            + ["--concurrency", str(PARALLEL_ATTEMPTS)]
+        )
+        captured = capsys.readouterr()
+        errors = {job_id: store.get_job(job_id).last_error for job_id in job_ids}
+        assert rc == 0, (captured.err, errors, drain_stats)
+        for number, job_id in enumerate(job_ids):
+            attempt = store.get_attempt(job_id, 1)
+            assert store.get_job(job_id).status == "verified_ready"
+            assert attempt.model_name == "mock-model"
+            assert attempt.inference_requests == number + 1, drain_stats
+            assert attempt.rejected_403 == 0, drain_stats
+            patch = (paths.state_root / attempt.patch_path).read_text(encoding="utf-8")
+            assert [line for line in patch.splitlines() if line.startswith("+parallel")] == [
+                f"+parallel job {number}"
+            ]
+        assert len(upstream.hits) == sum(range(1, PARALLEL_ATTEMPTS + 1))
+        (record,) = store.list_drain_runs()
+        assert json.loads(record.summary_json)["concurrency"] == PARALLEL_ATTEMPTS
+    # The autouse guard asserts that no container and no network is left.
+    assert list(paths.workspaces_dir.iterdir()) == []

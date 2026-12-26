@@ -393,11 +393,15 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
 
     ``PRAGMA journal_mode=WAL`` needs an exclusive lock and can return
     ``database is locked`` without waiting on the busy handler, so a concurrent
-    first initialization is retried a few times.
+    first initialization is retried a few times.  WAL is persistent, so a database
+    that already uses it is only read: parallel workers that open their own
+    connection never compete for that exclusive lock.
     """
     last_error: sqlite3.OperationalError | None = None
     for _ in range(_WAL_ATTEMPTS):
         try:
+            if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal":
+                return
             conn.execute("PRAGMA journal_mode=WAL")
             return
         except sqlite3.OperationalError as exc:
