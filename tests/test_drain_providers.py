@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
+import socket
+import socketserver
+import ssl
+import subprocess
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +26,7 @@ from typing import Any
 import httpx
 import pytest
 
+from commandinfer import DEFAULT_USER_AGENT, vllm_proxy
 from commandinfer.jobqueue import drain as drain_module
 from commandinfer.jobqueue import provider_session
 from commandinfer.jobqueue.cli import cmd_queue
@@ -32,19 +38,22 @@ from commandinfer.jobqueue.drain import (
 )
 from commandinfer.jobqueue.lock import resolve_queue_paths
 from commandinfer.jobqueue.provider_session import DrainClock, LaunchOptions, WakeSignal
-from commandinfer.jobqueue.store import SqliteQueueStore
+from commandinfer.jobqueue.store import SqliteQueueStore, utc_now
 from commandinfer.providers.base import (
     AuthenticationError,
     InstanceInfo,
     InstanceStatus,
     OwnershipLookup,
     OwnershipLookupRoute,
+    ProviderCapabilities,
     ProviderError,
     ProvisionError,
     ProvisionOutcomeUnknownError,
     TerminationConfirmation,
     TerminationError,
 )
+from commandinfer.providers.registry import register_provider, unregister_provider
+from commandinfer.runners import local_repo
 from commandinfer.runners.base import AttemptOutcome, AttemptRequest
 from commandinfer.runners.docker_base import AttemptInterruptedError
 from test_docker_runner import PASS_PROBE
@@ -52,6 +61,7 @@ from test_drain import (
     RecordingDrainSession,
     RecordingProvider,
     configure_recording_session,
+    init_repo,
     install_fake_docker,
     write_destinations,
 )
@@ -66,6 +76,7 @@ from test_runpod_recovery import (
 )
 
 GUARD = 30.0
+REAL_REQUEST_STATUS = provider_session.request_status
 GPU = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
 CHEAP_GPU = "NVIDIA L40S"
 ADDRESS = "104.16.1.1"
@@ -89,13 +100,14 @@ runtime: {port: 8000, startup_timeout_seconds: 300}
 
 
 class FakeClock(DrainClock):
-    """Virtual time. ``tick`` first waits until the expected threads are really waiting."""
+    """Virtual time. A waiting thread sleeps until its signal is set or time is moved."""
 
     def __init__(self) -> None:
         self.now = 0.0
         self.utc_offset = 0.0
         self.changed = threading.Condition()
-        self.waiting: dict[int, float] = {}
+        # One [end, signal] for each waiting thread.
+        self.waiting: list[tuple[float, WakeSignal]] = []
 
     def monotonic(self) -> float:
         return self.now
@@ -109,41 +121,54 @@ class FakeClock(DrainClock):
 
     def sleep(self, seconds: float) -> None:
         with self.changed:
-            self.now += seconds
-            self.changed.notify_all()
+            self._advance(seconds)
+
+    def _advance(self, seconds: float) -> None:
+        self.now += seconds
+        for entry in [item for item in self.waiting if item[0] <= self.now]:
+            self.waiting.remove(entry)
+            entry[1].set()
 
     def wait(self, wake: WakeSignal, timeout: float | None) -> bool:
         assert timeout is not None
-        me = threading.get_ident()
-        with self.changed:
-            end = self.now + timeout
-            self.waiting[me] = end
-            self.changed.notify_all()
-            try:
-                while not wake.wait(0):
-                    if self.now >= end:
-                        return False
-                    self.changed.wait(0.001)
-                return True
-            finally:
-                del self.waiting[me]
-
-    def tick(self, seconds: float, *, waiters: int) -> bool:
-        with self.changed:
-            ready = self.changed.wait_for(
-                lambda: sum(end > self.now for end in self.waiting.values()) >= waiters, 0.5
-            )
-            if ready:
-                self.now += seconds
+        entry = (self.now + timeout, wake)
+        try:
+            with self.changed:
+                self.waiting.append(entry)
                 self.changed.notify_all()
-            return ready
+            assert wake.wait(GUARD), "nothing moved the time or set the signal"
+        finally:
+            with self.changed:
+                if entry in self.waiting:
+                    self.waiting.remove(entry)
+        return True
+
+    def flag(self) -> threading.Event:
+        """An event that also ends :meth:`run_until`."""
+        clock = self
+
+        class Flag(threading.Event):
+            def set(self) -> None:
+                super().set()
+                with clock.changed:
+                    clock.changed.notify_all()
+
+        return Flag()
 
     def run_until(self, done: threading.Event, *, waiters: int, step: float = 1.0) -> None:
-        """Let time pass until ``done``; ``waiters`` drain threads see every step."""
-        limit = time.monotonic() + GUARD
-        while not done.is_set():
-            assert time.monotonic() < limit, "the drain did not stop"
-            self.tick(step, waiters=waiters)
+        """Move the time until ``done``, whenever ``waiters`` threads of the drain wait."""
+        while True:
+            with self.changed:
+                assert self.changed.wait_for(
+                    lambda: done.is_set() or len(self.waiting) >= waiters, GUARD
+                ), "the drain did not stop"
+                if done.is_set():
+                    return
+                self._advance(step)
+
+    def wait_for_waiters(self, waiters: int) -> None:
+        with self.changed:
+            assert self.changed.wait_for(lambda: len(self.waiting) >= waiters, GUARD)
 
 
 class FakePods:
@@ -157,7 +182,9 @@ class FakePods:
         self.actual_rate: float | None = None
         self.url: str | None = None
         self.on_provision: Callable[[], None] = lambda: None
-        self.on_ready: Callable[[int], None] = lambda timeout: None
+        # The HTTP status of the readiness check and of the later health checks.
+        self.on_ready: Callable[[], int] = lambda: 200
+        self.on_health: Callable[[], int] = lambda: 200
         self.on_terminate: Callable[[], None] = lambda: None
         self.lookups: list[Any] = []
         self.account_id: str | None = "account-1"
@@ -167,7 +194,7 @@ class FakePods:
         self.calls: list[str] = []
         self.provisions: list[dict[str, Any]] = []
         self.alive: set[str] = set()
-        self.confirmed = threading.Event()
+        self.confirmed = clock.flag()
         self.confirmed_after: float | None = None
         self.common: dict[str, Any] = {}
 
@@ -210,10 +237,14 @@ class FakePods:
             metadata={"port": 8000, "actual_hourly_rate_usd": self.actual_rate},
         )
 
-    def wait_until_ready(self, instance_id: str, timeout: int = 180) -> str:
-        self.calls.append("health" if timeout == 0 else "ready")
-        self.on_ready(timeout)
-        return "https://pod1-8000.proxy.runpod.net"
+    def answer(self, target: Any, path: str, headers: Any, *, timeout: float) -> int:
+        """Stands in for ``request_status``."""
+        assert 0 < timeout <= 10
+        assert (target.host, target.port) == ("pod1-8000.proxy.runpod.net", 443)
+        assert target.allowed_ips == (ADDRESS,)
+        ready = threading.current_thread() is not threading.main_thread()
+        self.calls.append("ready" if ready else "health")
+        return self.on_ready() if ready else self.on_health()
 
     def terminate(self, instance_id: str) -> None:
         self.calls.append("terminate")
@@ -253,13 +284,14 @@ def env(
     config = tmp_path / "test-model.yaml"
     config.write_text(CONFIG, encoding="utf-8")
     monkeypatch.setattr(drain_module, "_resolve_host_addresses", lambda host, port: (ADDRESS,))
-    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", GUARD)
     monkeypatch.delenv("VLLM_API_KEY", raising=False)
     monkeypatch.delenv("RUNPOD_VOLUME_ID", raising=False)
     paths = resolve_queue_paths(tmp_path / "queue.db")
     clock = FakeClock()
+    monkeypatch.setattr(provider_session, "DrainClock", lambda: clock)
     with SqliteQueueStore(paths.db_path) as store:
-        yield SimpleNamespace(
+        env = SimpleNamespace(
             paths=paths,
             store=store,
             clock=clock,
@@ -268,6 +300,14 @@ def env(
             config_dir=isolate_commandinfer_config_dir,
             warnings=[],
         )
+        monkeypatch.setattr(
+            provider_session, "request_status", lambda *args, **kw: env.pods.answer(*args, **kw)
+        )
+        yield env
+        for thread in threading.enumerate():
+            if thread.name.startswith("commandinfer-"):
+                thread.join(GUARD)
+                assert not thread.is_alive(), thread.name
 
 
 def add(env: Any, count: int = 1, **fields: Any) -> list[int]:
@@ -294,6 +334,12 @@ def drain(env: Any, runner: Any = None, *, options: Any = None, **kwargs: Any) -
     )
 
 
+def callback(env: Any, body: Callable[[AttemptRequest], AttemptOutcome]) -> CallbackRunner:
+    runner = CallbackRunner(body)
+    runner.stop_requested = env.clock.flag()
+    return runner
+
+
 def blocked(env: Any, *, before: Callable[[], None] = lambda: None) -> CallbackRunner:
     """A runner whose attempt lasts, in virtual time, until the drain tells it to stop."""
 
@@ -302,7 +348,7 @@ def blocked(env: Any, *, before: Callable[[], None] = lambda: None) -> CallbackR
         env.clock.run_until(runner.stop_requested, waiters=2)
         raise AttemptInterruptedError("cut")
 
-    runner = CallbackRunner(body)
+    runner = callback(env, body)
     return runner
 
 
@@ -373,8 +419,8 @@ def test_a_drain_launches_once_and_records_everything(env: Any) -> None:
     assert env.store.get_attempt(1, 1).model_name == "served-test"
 
 
-def test_the_real_provider_class_works_with_the_drain(env: Any) -> None:
-    add(env)
+def real_provider(env: Any) -> FakeRunPod:
+    """Let the drain build a RunPodProvider; its API is mocked, the pod is ``podreal``."""
     pod = {"id": "podreal", "name": "n", "costPerHr": 3.5}
     api = FakeRunPod(
         rest_list=rest_page([]),
@@ -391,9 +437,27 @@ def test_the_real_provider_class_works_with_the_drain(env: Any) -> None:
         return api(request)
 
     env.pods.build = lambda **common: make_provider(handler, **common)
+    return api
+
+
+def test_the_real_provider_class_works_with_the_drain(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add(env)
+    api = real_provider(env)
+    asked: list[Any] = []
+
+    def request_status(target: Any, path: str, headers: Any, *, timeout: float) -> int:
+        asked.append((target.host, target.port, target.allowed_ips, path, headers["User-Agent"]))
+        return 200
+
+    monkeypatch.setattr(provider_session, "request_status", request_status)
     outcome = drain(env)
     assert (outcome.exit_code, outcome.processed) == (0, 1)
-    assert api.calls == ["rest_list", "gql_list", "create", "models", "terminate", "gql_pod"]
+    # No "models": the provider's own client, which asks the DNS again, never sees the key.
+    assert api.calls == ["rest_list", "gql_list", "create", "terminate", "gql_pod"]
+    host = "podreal-8000.proxy.runpod.net"
+    assert asked == [(host, 443, (ADDRESS,), "/v1/models", DEFAULT_USER_AGENT)]
     summary = read_summary(env.paths, outcome.drain_id)["provider"]
     # RunPod charges more than the built-in table says: the higher rate counts.
     assert (summary["hourly_rate_usd"], summary["hourly_rate_source"]) == (3.5, "provider")
@@ -409,6 +473,10 @@ def test_the_real_provider_class_works_with_the_drain(env: Any) -> None:
         ({"max_runtime_seconds": 120}, "termination grace"),
         ({"max_runtime_seconds": float("inf")}, "finite"),
         ({"max_runtime_seconds": 0}, "positive"),
+        ({"max_runtime_seconds": 10**12}, "--max-runtime must be at most"),
+        ({"max_runtime_seconds": 10**400}, "finite"),
+        ({"idle_timeout_seconds": 10**20}, "--idle-timeout must be at most"),
+        ({"max_consecutive_errors": 10**20}, "--max-consecutive-errors must be at most"),
         ({"max_budget_usd": 0.05}, "termination grace"),
         ({"max_budget_usd": 2.0, "fixed_cost_usd": 2.0}, "higher than --fixed-cost-usd"),
         ({"termination_grace_seconds": 5}, "at least"),
@@ -579,6 +647,7 @@ def test_ctrl_c_during_the_create_request_does_not_lose_the_instance(env: Any) -
         ("https://other-8000.proxy.runpod.net", (ADDRESS,)),
         ("https://pod1-8001.proxy.runpod.net", (ADDRESS,)),
         ("http://pod1-8000.proxy.runpod.net", (ADDRESS,)),
+        ("https://pod1-8000.proxy.runpod.net.example.com", (ADDRESS,)),
         (None, ()),
         (None, (ADDRESS, "10.0.0.1")),
     ],
@@ -588,9 +657,17 @@ def test_a_wrong_destination_claims_nothing(
 ) -> None:
     (job_id,) = add(env)
     env.pods.url = url
-    monkeypatch.setattr(drain_module, "_resolve_host_addresses", lambda host, port: addresses)
+    resolved: list[str] = []
+
+    def resolve(host: str, port: int) -> tuple[str, ...]:
+        resolved.append(host)
+        return addresses
+
+    monkeypatch.setattr(drain_module, "_resolve_host_addresses", resolve)
     with pytest.raises(DrainExecutionError, match="does not match destination"):
         drain(env)
+    # A host that is not the one of this pod is not even looked up.
+    assert resolved == ([] if url else ["pod1-8000.proxy.runpod.net"])
     # Not even the readiness check, which sends the key, is made.
     assert env.pods.calls == ["lookup", "provision", "terminate", "confirm"]
     assert_gone(env, 3600)
@@ -599,30 +676,182 @@ def test_a_wrong_destination_claims_nothing(
 
 def test_a_slow_start_ends_before_the_deadline(env: Any) -> None:
     add(env)
-    timeouts: list[int] = []
 
-    def never(timeout: int) -> None:
-        timeouts.append(timeout)
-        env.clock.run_until(env.pods.confirmed, waiters=1)
+    def never() -> int:
+        env.clock.run_until(env.pods.confirmed, waiters=2)
+        raise OSError("closed")
 
     env.pods.on_ready = never
     outcome = drain(env, options={"max_runtime_seconds": 400, "startup_timeout_seconds": 5000})
     assert (outcome.exit_code, outcome.stop_reason, outcome.claimed) == (1, "max_runtime", 0)
-    assert timeouts == [280]  # the limit minus the grace
+    assert 280 <= env.pods.confirmed_after <= 285  # the limit minus the grace
     assert_gone(env, 400)
     assert last_row(env).status == "stopped"
 
 
-def test_a_failed_start_terminates_the_instance(env: Any) -> None:
+def move_time(env: Any, *, waiters: int, until: threading.Event | None = None) -> None:
+    """Let the time pass in the background, by default until the pod is gone."""
+    threading.Thread(
+        target=env.clock.run_until,
+        args=(until or env.pods.confirmed,),
+        kwargs={"waiters": waiters},
+        name="commandinfer-test-time",
+        daemon=True,
+    ).start()
+
+
+def test_the_model_may_need_several_checks_to_become_ready(env: Any) -> None:
+    add(env)
+    answers = iter([503, 302, 401, 401, 200])
+    asked: list[float] = []
+
+    def on_ready() -> int:
+        asked.append(env.clock.now)
+        return next(answers)
+
+    env.pods.on_ready = on_ready
+    move_time(env, waiters=3)
+    assert drain(env).exit_code == 0
+    assert [int(b - a) for a, b in zip(asked, asked[1:])] == [5, 5, 5, 5]
+    assert_gone(env, 3600)
+
+
+def test_a_start_that_takes_too_long_terminates_the_instance(env: Any) -> None:
     add(env)
 
-    def fail(timeout: int) -> None:
-        raise AuthenticationError(f"refused {POD_KEY}")
+    def on_ready() -> int:
+        raise OSError(f"refused {POD_KEY}")
 
-    env.pods.on_ready = fail
-    with pytest.raises(DrainExecutionError, match=r"refused \[REDACTED\]"):
+    env.pods.on_ready = on_ready
+    move_time(env, waiters=3)
+    with pytest.raises(DrainExecutionError, match=r"within 60s .*refused \[REDACTED\]"):
+        drain(env, options={"startup_timeout_seconds": 60})
+    assert_gone(env, 70)
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refused_key_ends_the_start_early(env: Any, status: int) -> None:
+    add(env)
+    env.pods.on_ready = lambda: status
+    move_time(env, waiters=3)
+    with pytest.raises(DrainExecutionError, match=f"3 times in a row: HTTP {status}"):
         drain(env)
-    assert_gone(env, 3600)
+    assert env.pods.calls.count("ready") == 3
+    assert_gone(env, 30)
+
+
+@pytest.fixture
+def pod_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A TLS server on this machine that stands in for the pod behind the pinned address."""
+    requests: list[dict[str, str]] = []
+    statuses: list[int] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append({"path": self.path, **self.headers})
+            self.send_response(statuses.pop(0))
+            self.send_header("Location", "https://elsewhere.example.com/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    class Server(socketserver.TCPServer):
+        def handle_error(self, *args: Any) -> None:
+            pass  # a client that refuses the certificate
+
+    def serve(host: str) -> None:
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"]
+            + ["-subj", "/CN=test", "-addext", f"subjectAltName=DNS:{host}"]
+            + ["-keyout", str(tmp_path / "key.pem"), "-out", str(tmp_path / "cert.pem")],
+            check=True,
+            capture_output=True,
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(tmp_path / "cert.pem", tmp_path / "key.pem")
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "cert.pem"))
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        started.append(True)
+
+    connected: list[Any] = []
+
+    def connect(addrs: Any, timeout: float, *, lease: Any = None) -> socket.socket:
+        connected.append(addrs)
+        return socket.create_connection(server.server_address, timeout)
+
+    def no_dns(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the DNS was asked again")
+
+    started: list[bool] = []
+    server = Server(("127.0.0.1", 0), Handler)
+    monkeypatch.setattr(vllm_proxy, "_connect_pinned_socket", connect)
+    monkeypatch.setattr(
+        socket, "create_connection", _loopback_only(socket.create_connection, server)
+    )
+    monkeypatch.setattr(socket, "getaddrinfo", no_dns)
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    yield SimpleNamespace(serve=serve, requests=requests, statuses=statuses, connected=connected)
+    if started:
+        server.shutdown()
+    server.server_close()
+
+
+def _loopback_only(real: Any, server: Any) -> Any:
+    def connect(address: Any, timeout: Any = None) -> socket.socket:
+        assert address == server.server_address
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(address)
+        return sock
+
+    return connect
+
+
+def test_health_checks_use_only_the_verified_address(
+    env: Any, pod_server: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole way: RunPodProvider, the drain and the real pinned TLS connection."""
+    monkeypatch.setattr(provider_session, "request_status", REAL_REQUEST_STATUS)
+    add(env)
+    api = real_provider(env)
+    pod_server.serve("podreal-8000.proxy.runpod.net")
+    pod_server.statuses += [302, 200, 200]
+
+    def body(request: AttemptRequest) -> AttemptOutcome:
+        while len(pod_server.requests) < 3:  # until the first check on a ready pod
+            env.clock.wait_for_waiters(2)
+            env.clock.sleep(1.0)
+        ready.set()
+        return success(request)
+
+    ready = env.clock.flag()
+    move_time(env, waiters=3, until=ready)
+    try:
+        assert drain(env, callback(env, body)).exit_code == 0
+    finally:
+        ready.set()
+    assert "models" not in api.calls
+    assert len(pod_server.requests) == 3  # the redirect was not followed
+    assert set(pod_server.connected) == {((ADDRESS, 443),)}
+    for request in pod_server.requests:
+        assert request["path"] == "/v1/models"
+        assert request["Host"] == "podreal-8000.proxy.runpod.net"
+        assert request["User-Agent"] == DEFAULT_USER_AGENT
+        assert request["Authorization"].startswith("Bearer ")
+
+
+def test_no_key_is_sent_to_a_server_with_another_name(pod_server: Any) -> None:
+    pod_server.serve("other-8000.proxy.runpod.net")
+    target = SimpleNamespace(
+        host="pod1-8000.proxy.runpod.net", port=443, allowed_ips=(ADDRESS, "104.16.1.2")
+    )
+    with pytest.raises(OSError):
+        REAL_REQUEST_STATUS(target, "/v1/models", {"Authorization": "Bearer k"}, timeout=10)
+    assert len(pod_server.connected) == 1 and pod_server.requests == []
 
 
 # --- every reason to stop ----------------------------------------------------------------
@@ -666,7 +895,7 @@ def test_utc_ends_the_drain_after_the_machine_slept(env: Any) -> None:
     add(env)
 
     def sleep() -> None:
-        assert env.clock.tick(0, waiters=2)
+        env.clock.wait_for_waiters(2)
         env.clock.utc_offset = 3450.0  # the monotonic clock stood still
 
     outcome = drain(env, blocked(env, before=sleep))
@@ -680,7 +909,7 @@ def test_after_a_sleep_past_the_deadline_termination_is_still_repeated(env: Any)
     env.pods.unconfirmed = 1
 
     def sleep() -> None:
-        assert env.clock.tick(0, waiters=2)
+        env.clock.wait_for_waiters(2)
         env.clock.utc_offset = 9000.0
 
     assert drain(env, blocked(env, before=sleep)).exit_code == 1
@@ -742,13 +971,11 @@ def test_three_failed_health_checks_stop_the_drain(env: Any, broken: int) -> Non
     add(env)
     checks: list[int] = []
 
-    def health(timeout: int) -> None:
-        if timeout == 0:
-            checks.append(1)
-            if len(checks) % (broken + 1):
-                raise ProviderError("HTTP 502")
+    def health() -> int:
+        checks.append(1)
+        return 502 if len(checks) % (broken + 1) else 200
 
-    env.pods.on_ready = health
+    env.pods.on_health = health
     outcome = drain(env, blocked(env), options={"max_runtime_seconds": 600})
     if broken == 3:
         assert (outcome.stop_reason, len(checks)) == ("health_check", 3)
@@ -764,21 +991,20 @@ def test_three_failed_health_checks_stop_the_drain(env: Any, broken: int) -> Non
 )
 def test_signals_end_the_drain_with_their_exit_code(
     env: Any,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     number: int,
     code: int,
     place: str,
 ) -> None:
     (job_id,) = add(env)
-    monkeypatch.setattr(provider_session, "DrainClock", lambda: env.clock)
 
     def press() -> None:
         signal.pthread_kill(threading.main_thread().ident, number)
 
-    def on_ready(timeout: int) -> None:
+    def on_ready() -> int:
         press()
         assert env.pods.confirmed.wait(GUARD)
+        return 503
 
     if place == "ready":
         env.pods.on_ready = on_ready
@@ -865,26 +1091,32 @@ def test_the_watchdog_ends_billing_while_docker_hangs(
     assert_gone(env, 600)
 
 
-def test_a_docker_cleanup_that_never_ends_does_not_delay_termination(env: Any) -> None:
+def test_a_docker_cleanup_that_never_ends_does_not_delay_termination(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (job_id,) = add(env)
     release = threading.Event()
-    noted = threading.Event()
     gone_first: list[bool] = []
+    real = drain_module._AttemptScheduler.finish_stop
+
+    def finish_stop(self: Any, timeout: float) -> None:
+        # The only step that waits for workers and their cleanup.
+        gone_first.append(env.pods.confirmed.is_set())
+        real(self, timeout)
+
+    monkeypatch.setattr(drain_module._AttemptScheduler, "finish_stop", finish_stop)
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 0.0)
 
     def body(request: AttemptRequest) -> AttemptOutcome:
         try:
             env.clock.run_until(runner.stop_requested, waiters=2)
         finally:
-            # The cleanup of the container hangs; time stands still, so the watchdog rests.
-            gone_first.append(env.pods.confirmed.wait(5))
-            noted.set()
-            release.wait(GUARD)
+            release.wait(GUARD)  # the cleanup of the container hangs
         raise AttemptInterruptedError("cut")
 
-    runner = CallbackRunner(body)
+    runner = callback(env, body)
     try:
         outcome = drain(env, runner, options={"max_runtime_seconds": 600})
-        assert noted.wait(GUARD)
         assert runner.active == 1  # still hanging, although the drain has ended
     finally:
         release.set()
@@ -927,7 +1159,7 @@ def test_an_unconfirmed_termination_is_reported_and_blocks_the_next_launch(
         env.clock.run_until(runner.stop_requested, waiters=2)
         raise AttemptInterruptedError("cut")
 
-    runner = CallbackRunner(body)
+    runner = callback(env, body)
     with pytest.raises(DrainExecutionError, match="TERMINATION NOT CONFIRMED: pod pod1") as caught:
         drain(env, runner)
     assert caught.value.exit_code == 1
@@ -1035,6 +1267,112 @@ def test_a_database_error_after_the_termination_is_an_error(
     assert env.pods.alive == set()
 
 
+def test_a_warning_that_cannot_be_shown_does_not_lose_the_record(env: Any) -> None:
+    add(env)
+
+    def broken(message: str) -> None:
+        raise BrokenPipeError("stderr is closed")
+
+    def fail() -> None:
+        raise TerminationError("HTTP 503")
+
+    env.warnings = SimpleNamespace(append=broken)
+    env.pods.on_terminate = fail
+    with pytest.raises(DrainExecutionError, match="NOT CONFIRMED"):
+        drain(env)
+    row = last_row(env)
+    assert (row.resource_status, row.provider_instance_id) == ("cleanup_failed", "pod1")
+
+
+def test_the_signal_handlers_come_back_when_the_last_close_fails(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add(env)
+    real = provider_session.ManagedSession.close
+    before = signal.getsignal(signal.SIGTERM)
+
+    def close(self: Any) -> None:
+        real(self)
+        if last_row(env).status != "running":  # the one after everything is recorded
+            raise RuntimeError("bug")
+
+    monkeypatch.setattr(provider_session.ManagedSession, "close", close)
+    with pytest.raises(RuntimeError, match="bug"):
+        drain(env)
+    assert signal.getsignal(signal.SIGTERM) is before
+    assert_gone(env, 3600)
+
+
+def test_the_watchdog_survives_a_failing_wait(env: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    add(env)
+    monkeypatch.setattr(provider_session, "POLL_SECONDS", 0.01)
+    real_wait, real_claim = env.clock.wait, SqliteQueueStore.claim_next_job
+    failed: list[int] = []
+
+    def wait(wake: WakeSignal, timeout: float | None) -> bool:
+        if threading.current_thread().name.endswith("watchdog") and not failed:
+            failed.append(1)
+            raise RuntimeError("bug")
+        return real_wait(wake, timeout)
+
+    def claim(self: Any, **kwargs: Any) -> Any:
+        env.clock.run_until(env.pods.confirmed, waiters=1, step=2.0)
+        return real_claim(self, **kwargs)
+
+    monkeypatch.setattr(env.clock, "wait", wait)
+    monkeypatch.setattr(SqliteQueueStore, "claim_next_job", claim)
+    drain(env, options={"max_runtime_seconds": 600})
+    assert failed
+    assert_gone(env, 600)
+    assert read_summary(env.paths, 1)["provider"]["terminated_by"] == "watchdog"
+
+
+def test_the_stop_time_is_set_before_the_reason(env: Any) -> None:
+    session = provider_session.ManagedSession(
+        plan=provider_session.plan_launch(LaunchOptions(env.config)),
+        provider=env.pods,
+        provider_key="runpod",
+        store=env.store,
+        paths=env.paths,
+    )
+    seen: list[Any] = []
+
+    def elapsed() -> float:
+        seen.append(session.stop_reason)
+        return 7.0
+
+    session.deadline = SimpleNamespace(elapsed=elapsed)
+    session.request_stop("idle_timeout")
+    # The watchdog must never see a reason together with the time 0.
+    assert (seen, session.stop_reason, session._stop_elapsed) == ([None], "idle_timeout", 7.0)
+
+
+def test_an_entry_of_another_drain_stays_in_instances_json(env: Any) -> None:
+    add(env)
+
+    def body(request: AttemptRequest) -> AttemptOutcome:
+        records = json.loads(env.paths.instances_path.read_text())
+        records["pod1"]["drain_id"] = 99
+        env.paths.instances_path.write_text(json.dumps(records), encoding="utf-8")
+        return success(request)
+
+    assert drain(env, CallbackRunner(body)).exit_code == 0
+    assert set(json.loads(env.paths.instances_path.read_text())) == {"pod1"}
+
+
+def test_the_lookup_error_names_the_last_result(env: Any) -> None:
+    add(env)
+
+    def lose() -> None:
+        raise ProvisionOutcomeUnknownError("lost")
+
+    env.pods.on_provision = lose
+    env.pods.lookups = [ProviderError("busy"), (), ()]
+    with pytest.raises(DrainExecutionError, match="no instance with this ownership_ref") as caught:
+        drain(env)
+    assert "busy" not in str(caught.value)
+
+
 # --- wiring, keys and options ------------------------------------------------------------
 
 
@@ -1092,6 +1430,89 @@ def test_the_proxy_gets_only_the_verified_target_and_no_key_leaks(
         assert not any(value in text for text in texts)
 
 
+def _record_children(bin_dir: Path, record: Path) -> None:
+    """Put a ``git`` and a ``ps`` into ``bin_dir`` that record their use and a leaked key."""
+    for name in ("git", "ps"):
+        real = shutil.which(name)
+        assert real is not None
+        script = bin_dir / name
+        script.write_text(
+            f'#!/bin/sh\necho "RUN {name} $*${{VLLM_API_KEY+ VLLM_API_KEY}}" >> "{record}"\n'
+            f'exec "{real}" "$@"\n',
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+
+
+@pytest.mark.parametrize("launch", [True, False])
+def test_no_child_process_gets_the_inference_key(
+    env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launch: bool,
+) -> None:
+    repo = tmp_path / "repo"
+    sha = init_repo(repo)
+    policy = "cloud_allowed" if launch else "local_only"
+    # An attempt that an earlier drain left behind: ``ps`` is asked before anything else.
+    old_job = make_orphan(env, repo, sha, policy)
+    docker_bin, _, docker_record = install_fake_docker(
+        tmp_path, probe={"rc": 0, "stdout": json.dumps(PASS_PROBE) + "\n", "stderr": ""}
+    )
+    record = tmp_path / "children.txt"
+    _record_children(Path(docker_bin).parent, record)
+    monkeypatch.setenv("PATH", f"{Path(docker_bin).parent}:{os.environ.get('PATH', '')}")
+    configure_recording_session(monkeypatch, tmp_path)
+    monkeypatch.setenv("VLLM_API_KEY", "inference-secret-key")
+    job_envs: list[Any] = []
+    real_request = local_repo.ExecutionRequest
+
+    def request(**kwargs: Any) -> Any:
+        job_envs.append(kwargs["env"])
+        return real_request(**kwargs)
+
+    monkeypatch.setattr(local_repo, "ExecutionRequest", request)
+    drain(env, "docker", proxy_image="test-image:tag")
+    assert env.pods.calls.count("provision") == int(launch)
+    children = record.read_text(encoding="utf-8")
+    assert "RUN ps" in children
+    if launch:
+        assert env.store.get_job(old_job).attempt_count >= 2  # it ran again
+        assert " clone " in children and "RUN git" in children
+        leaked = ["VLLM_API_KEY" in item for item in job_envs]
+        assert leaked and not any(leaked)
+        assert docker_record.exists()
+    else:
+        assert "RUN git" not in children
+    docker_calls = docker_record.read_text(encoding="utf-8") if docker_record.exists() else ""
+    leaked = [
+        name in text
+        for text in (children, docker_calls)
+        for name in ("VLLM_API_KEY", "inference-secret-key")
+    ]
+    assert not any(leaked)  # the texts hold a whole environment: do not print them
+
+
+def make_orphan(env: Any, repo: Path, sha: str, policy: str) -> int:
+    (job_id,) = add(
+        env,
+        repo_path=str(repo),
+        base_sha=sha,
+        data_policy=policy,
+        docker_image="test-image:tag",
+        max_attempts=3,
+    )
+    old = env.store.record_drain_run(
+        status="running", resource_status="none", started_at=utc_now(), provider_name="endpoint"
+    )
+    attempt = env.store.claim_next_job(
+        drain_id=old, policy_checker=lambda job: (True, ("runpod-cloud",))
+    )
+    metadata = {"host": socket.gethostname(), "pid": os.getpid(), "start_time": "long ago"}
+    env.store.update_attempt_runtime(job_id, attempt.attempt_no, runner_metadata_json=metadata)
+    return job_id
+
+
 def test_cli_refuses_options_that_do_not_fit(
     env: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1112,6 +1533,12 @@ def test_cli_refuses_options_that_do_not_fit(
     assert rc("--max-budget-usd", "nan") == 2
     assert rc("--fixed-cost-usd", "-1") == 2
     assert rc("--max-runtime", "60") == 2
+    assert rc("--max-runtime", "9" * 30) == 2
+    for option in ("--config", "--gpu", "--volume-id"):
+        for blank in ("", "  "):
+            assert rc(option, blank) == 2
+            assert f"{option} must not be empty" in capsys.readouterr().err
+    assert rc("--no-volume", "--volume-id", "") == 2
     assert rc("--cloud-type", "COMMUNITY", "--volume-id", "v1") == 2
     assert rc("--destination-id", "local-inference") == 2
     monkeypatch.setenv("RUNPOD_API_KEY", "same-key")
@@ -1121,20 +1548,49 @@ def test_cli_refuses_options_that_do_not_fit(
     assert built == []
 
 
-def test_limits_only_warn_for_the_endpoint_provider(
-    env: Any, capsys: pytest.CaptureFixture[str]
-) -> None:
+@pytest.fixture(params=["endpoint", "unbilled-mock"])
+def unbilled(env: Any, request: pytest.FixtureRequest) -> Any:
+    """Run ``queue drain`` through the CLI with a provider that costs nothing."""
     add_jobs(env.store, 1)
-    rc = cmd_queue(
-        ["drain", "--db", str(env.paths.db_path), "--provider", "endpoint"]
-        + ["--endpoint-url", "http://127.0.0.1:8000", "--served-model-name", "m"]
-        + ["--max-budget-usd", "0.01"],
-        runner_factory=lambda mode: CallbackRunner(success),
-        provider_factory=RecordingProvider,
+    mock = type(
+        "UnbilledMock",
+        (RecordingProvider,),
+        {"capabilities": ProviderCapabilities(billing=False, managed_lifecycle=False)},
     )
-    assert rc == 0
-    assert "--max-budget-usd is ignored" in capsys.readouterr().err
+    register_provider("unbilled-mock", mock)
+
+    def rc(*options: str) -> int:
+        base = ["drain", "--db", str(env.paths.db_path), "--provider", request.param]
+        return cmd_queue(
+            [*base, "--endpoint-url", "http://127.0.0.1:8000", "--config", env.config, *options],
+            runner_factory=lambda mode: CallbackRunner(success),
+            provider_factory=RecordingProvider,
+        )
+
+    yield rc
+    unregister_provider("unbilled-mock")
+
+
+def test_a_budget_only_warns_without_billing(
+    env: Any, unbilled: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert unbilled("--max-budget-usd", "0.01", "--fixed-cost-usd", "1") == 0
+    err = capsys.readouterr().err
+    assert "--max-budget-usd is ignored" in err and "--fixed-cost-usd is ignored" in err
     assert (last_row(env).resource_status, last_row(env).deadline_at) == ("none", None)
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["--max-runtime", "--max-consecutive-errors", "--termination-grace-seconds", "--timeout"]
+    + ["--idle-timeout", "--gpu", "--max-model-len", "--max-num-seqs"],
+)
+def test_a_limit_that_does_not_work_is_refused_without_billing(
+    env: Any, unbilled: Any, capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    assert unbilled(option, "100") == 2
+    assert f"{option} has no effect with" in capsys.readouterr().err
+    assert env.store.list_drain_runs() == []
 
 
 def test_the_concurrency_warning_names_the_value_really_used(env: Any) -> None:

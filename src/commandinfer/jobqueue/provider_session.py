@@ -6,6 +6,7 @@ so a Docker or SQLite call that never returns cannot keep a pod running (Issue #
 
 from __future__ import annotations
 
+import http.client
 import logging
 import math
 import os
@@ -20,27 +21,37 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import httpx
+
+from commandinfer import DEFAULT_USER_AGENT
 from commandinfer.config import apply_vllm_overrides, load_model_config
 from commandinfer.jobqueue.lock import QueuePaths
+from commandinfer.jobqueue.policy import ConnectionTarget
 from commandinfer.jobqueue.store import DrainRecord, SqliteQueueStore
 from commandinfer.providers.base import (
     MANAGEMENT_SECRET_ENV_NAMES,
     AuthenticationError,
+    HealthCheckTimeoutError,
     InstanceInfo,
     ProviderConfigError,
     ProvisionError,
     ProvisionOutcomeUnknownError,
 )
 from commandinfer.providers.runpod import (
+    DEFAULT_MAX_HEALTH_AUTH_ERRORS,
     RUNPOD_CONSOLE_PODS_URL,
     get_effective_hourly_rate,
     load_runpod_rate_overrides,
     resolve_gpu_type_id,
 )
+from commandinfer.vllm_proxy import _PinnedHTTPSConnection
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_RUNTIME_SECONDS = 3600
+# Above this a limit is a typing error; much larger values do not fit a date or SQLite.
+MAX_LIMIT_SECONDS = 365 * 24 * 3600
+MAX_CONSECUTIVE_ERRORS_LIMIT = 1_000_000
 DEFAULT_TERMINATION_GRACE_SECONDS = 120
 # One termination and one check can take about this long.
 MIN_TERMINATION_GRACE_SECONDS = 60
@@ -48,6 +59,8 @@ DEFAULT_MAX_CONSECUTIVE_ERRORS = 5
 DEFAULT_STARTUP_TIMEOUT_SECONDS = 240
 MAX_HEALTH_FAILURES = 3
 HEALTH_CHECK_INTERVAL_SECONDS = 15.0
+READY_POLL_SECONDS = 5.0
+HEALTH_REQUEST_TIMEOUT_SECONDS = 10.0
 # UTC is compared this often: the monotonic clock stops while a Mac sleeps.
 POLL_SECONDS = 2.0
 CONFIRM_TIMEOUT_SECONDS = 30.0
@@ -132,6 +145,32 @@ class DrainClock:
         return wake.wait(timeout)
 
 
+def request_status(
+    target: ConnectionTarget, path: str, headers: Mapping[str, str], *, timeout: float
+) -> int:
+    """GET ``path`` of the verified target and return the HTTP status.
+
+    It connects only to the verified addresses, checks the certificate with the usual CAs
+    against the host name, and follows neither a proxy from the environment nor a redirect.
+    The headers, which hold the key, are sent only after that check.
+    """
+    connection = _PinnedHTTPSConnection(
+        target.host,
+        target.port,
+        pinned_addrs=tuple((address, target.port) for address in target.allowed_ips),
+        # Every address may be tried, so they share the time.
+        timeout=timeout / max(1, len(target.allowed_ips)),
+        context=httpx.create_ssl_context(),
+    )
+    try:
+        connection.connect()
+        connection.sock.settimeout(timeout)
+        connection.request("GET", path, headers=dict(headers))
+        return connection.getresponse().status
+    finally:
+        connection.close()
+
+
 @dataclass(frozen=True)
 class LaunchOptions:
     """What the user asked for; :func:`plan_launch` checks it before anything is started."""
@@ -148,6 +187,15 @@ class LaunchOptions:
     termination_grace_seconds: float = DEFAULT_TERMINATION_GRACE_SECONDS
     idle_timeout_seconds: float | None = None
     max_consecutive_errors: int = DEFAULT_MAX_CONSECUTIVE_ERRORS
+
+    def __post_init__(self) -> None:
+        for option, value in (
+            ("--config", self.model_config),
+            ("--gpu", self.gpu_type),
+            ("--volume-id", self.volume_id),
+        ):
+            if value is not None and not value.strip():
+                raise DrainConfigError(f"{option} must not be empty")
 
 
 @dataclass(frozen=True)
@@ -173,8 +221,13 @@ class LaunchPlan:
 
 
 def _is_number(value: Any, *, minimum: float, exclusive: bool = False) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
+    try:
+        if not math.isfinite(value):
+            return False
+    except OverflowError:
+        return False  # an integer that no float can hold
     return value > minimum if exclusive else value >= minimum
 
 
@@ -183,6 +236,8 @@ def plan_launch(options: LaunchOptions) -> LaunchPlan:
     grace = options.termination_grace_seconds
     if not _is_number(options.max_runtime_seconds, minimum=0, exclusive=True):
         raise DrainConfigError("--max-runtime must be a finite, positive number of seconds")
+    if options.max_runtime_seconds > MAX_LIMIT_SECONDS:
+        raise DrainConfigError(f"--max-runtime must be at most {MAX_LIMIT_SECONDS} seconds")
     if not _is_number(grace, minimum=MIN_TERMINATION_GRACE_SECONDS):
         raise DrainConfigError(
             f"--termination-grace-seconds must be at least {MIN_TERMINATION_GRACE_SECONDS}: "
@@ -199,9 +254,15 @@ def plan_launch(options: LaunchOptions) -> LaunchPlan:
     idle = options.idle_timeout_seconds
     if idle is not None and not _is_number(idle, minimum=0, exclusive=True):
         raise DrainConfigError("--idle-timeout must be a finite, positive number of seconds")
+    if idle is not None and idle > MAX_LIMIT_SECONDS:
+        raise DrainConfigError(f"--idle-timeout must be at most {MAX_LIMIT_SECONDS} seconds")
     errors = options.max_consecutive_errors
     if isinstance(errors, bool) or not isinstance(errors, int) or errors < 0:
         raise DrainConfigError("--max-consecutive-errors must be an integer of 0 or more")
+    if errors > MAX_CONSECUTIVE_ERRORS_LIMIT:
+        raise DrainConfigError(
+            f"--max-consecutive-errors must be at most {MAX_CONSECUTIVE_ERRORS_LIMIT}"
+        )
 
     try:
         config = apply_vllm_overrides(
@@ -313,9 +374,9 @@ class SignalGuard:
             signal.signal(number, handler)
 
     def restore(self) -> None:
-        while self._previous:
-            number, previous = self._previous.popitem()
+        for number, previous in list(self._previous.items()):
             signal.signal(number, signal.SIG_DFL if previous is None else previous)
+            del self._previous[number]
 
     def _on_sigterm(self, signum: int, frame: Any) -> None:
         self.sigterm = True
@@ -418,6 +479,8 @@ class ManagedSession:
         self._stop_reason: str | None = None
         self._stop_elapsed = 0.0
         self._idle_since: float | None = None
+        self._target: ConnectionTarget | None = None
+        self._ready_wake = WakeSignal()
         self._next_health: float | None = None
         self._health_failures = 0
         self._consecutive_errors = 0
@@ -439,8 +502,9 @@ class ManagedSession:
         """Set the reason unless an earlier one is already set."""
         with self._state_lock:
             if self._stop_reason is None:
-                self._stop_reason = reason
+                # First the time: the watchdog reads both without this lock.
                 self._stop_elapsed = 0.0 if self.deadline is None else self.deadline.elapsed()
+                self._stop_reason = reason
 
     def _due_reason(self) -> str | None:
         if self.signals.sigterm:
@@ -480,15 +544,31 @@ class ManagedSession:
             raise DrainStop(reason)
 
     def _check_health(self) -> None:
-        try:
-            # Timeout 0 is one request: the provider returns on HTTP 200, else raises.
-            self.provider.wait_until_ready(self.instance_id, timeout=0)
+        status, _ = self._request_health(HEALTH_REQUEST_TIMEOUT_SECONDS)
+        if status == 200:
             self._health_failures = 0
-        except Exception:
+        else:
             self._health_failures += 1
             if self._health_failures >= MAX_HEALTH_FAILURES:
                 self.request_stop(STOP_HEALTH)
         self._next_health = self._elapsed() + HEALTH_CHECK_INTERVAL_SECONDS
+
+    def _request_health(self, timeout: float) -> tuple[int | None, str]:
+        """Ask the verified target once; return the HTTP status, if any, and a description."""
+        assert self._target is not None and self.instance is not None
+        path = str(self.instance.metadata.get("health_check_path", "/v1/models"))
+        # Without a User-Agent the RunPod/Cloudflare proxy answers 403.
+        headers = {"User-Agent": DEFAULT_USER_AGENT}
+        if self.instance.api_key:
+            headers["Authorization"] = f"Bearer {self.instance.api_key}"
+        try:
+            status = request_status(self._target, "/" + path.lstrip("/"), headers, timeout=timeout)
+        except (OSError, http.client.HTTPException) as exc:
+            return None, self.redact(exc)
+        except Exception as exc:
+            # E.g. a header that cannot be sent; such a message may show the key escaped.
+            return None, type(exc).__name__
+        return status, f"HTTP {status}"
 
     def note_running(self, count: int) -> None:
         """Idle means: the instance is ready, but no attempt is running."""
@@ -616,7 +696,7 @@ class ManagedSession:
     def _resolve_lost_response(self, cause: BaseException) -> None:
         """Look for the instance by its reference; never send the create request again."""
         found: tuple[str, ...] = ()
-        detail = "no instance with this ownership_ref was found"
+        detail = "no lookup was made"
         for number in range(LOOKUP_ATTEMPTS):
             if number:
                 if self.deadline is None or self.deadline.remaining() <= LOOKUP_INTERVAL_SECONDS:
@@ -625,14 +705,16 @@ class ManagedSession:
             try:
                 lookup = self.provider.find_instances_by_ownership_ref(self.ownership_ref)
             except Exception as exc:
-                detail = f"the lookup failed: {exc}"
+                detail = f"the last lookup failed: {exc}"
                 continue
             found = lookup.instance_ids
             if found:
                 break
             errors = [route.error for route in lookup.routes if route.error]
             if errors:
-                detail = f"the lookup was incomplete: {'; '.join(errors)}"
+                detail = f"the last lookup was incomplete: {'; '.join(errors)}"
+            else:
+                detail = "no instance with this ownership_ref was found"
         message = f"the result of the create request is unknown ({self.redact(cause)})"
         if len(found) == 1:
             self._adopt(found[0])
@@ -661,9 +743,13 @@ class ManagedSession:
         if affordable is not None and self.deadline.shorten(affordable):
             self.limit_source = LIMIT_BUDGET
 
-    def wait_ready(self) -> None:
-        """Wait for the model on a helper thread, so that every limit still ends the wait."""
+    def wait_ready(self, target: ConnectionTarget) -> None:
+        """Wait for the model on a helper thread, so that every limit still ends the wait.
+
+        ``target`` is the verified URL and addresses; health checks connect to nothing else.
+        """
         assert self.deadline is not None
+        self._target = target
         self.check()
         spare = self.deadline.remaining() - self.plan.options.termination_grace_seconds
         timeout = max(1, int(min(self.plan.startup_timeout_seconds, spare)))
@@ -672,7 +758,7 @@ class ManagedSession:
         def work() -> None:
             error: BaseException | None = None
             try:
-                self.provider.wait_until_ready(self.instance_id, timeout=timeout)
+                self._poll_ready(timeout)
             except BaseException as exc:
                 error = exc
             results.append(error)
@@ -687,6 +773,46 @@ class ManagedSession:
             raise DrainExecutionError(f"provider readiness check failed: {self.redact(results[0])}")
         self._next_health = self._elapsed() + HEALTH_CHECK_INTERVAL_SECONDS
         self.note_running(0)
+
+    def _poll_ready(self, timeout: float) -> None:
+        """Ask until HTTP 200; give up early when the key is refused again and again."""
+        end = self._elapsed() + timeout
+        refused = 0
+        left = timeout
+        while self._stop_reason is None and not self._closing.is_set():
+            status, detail = self._request_health(
+                min(HEALTH_REQUEST_TIMEOUT_SECONDS, max(1.0, left))
+            )
+            if status == 200:
+                return
+            if status in (401, 403):
+                refused += 1
+                hint = (
+                    "vLLM Bearer authentication failed (check VLLM_API_KEY)"
+                    if status == 401
+                    else "RunPod/Cloudflare proxy blocked or forbade the request"
+                )
+                detail = f"{detail}: {hint}"
+                logger.warning(
+                    "Health check of instance %s returned %s (%d/%d)",
+                    self.instance_id,
+                    detail,
+                    refused,
+                    DEFAULT_MAX_HEALTH_AUTH_ERRORS,
+                )
+                if refused >= DEFAULT_MAX_HEALTH_AUTH_ERRORS:
+                    raise AuthenticationError(
+                        f"instance {self.instance_id} answered {refused} times in a row: {detail}"
+                    )
+            else:
+                refused = 0
+            left = end - self._elapsed()
+            if left <= 0:
+                raise HealthCheckTimeoutError(
+                    f"instance {self.instance_id} did not become ready within {timeout}s "
+                    f"(last error: {detail})"
+                )
+            self.clock.wait(self._ready_wake, min(READY_POLL_SECONDS, left))
 
     # --- instances.json ----------------------------------------------------------------
 
@@ -712,13 +838,17 @@ class ManagedSession:
 
         def remove(state: dict[str, dict[str, Any]]) -> None:
             record = state.get(self.instance_id or "")
-            if record is not None and record.get("ownership_ref") == self.ownership_ref:
+            if (
+                record is not None
+                and record.get("ownership_ref") == self.ownership_ref
+                and record.get("drain_id") == self.drain_id
+            ):
                 del state[self.instance_id]
 
         try:
             update_state(self._paths.instances_path, remove)
         except Exception as exc:
-            self._warn(f"{self._paths.instances_path.name} was not updated: {self.redact(exc)}")
+            self._notify(f"{self._paths.instances_path.name} was not updated: {self.redact(exc)}")
 
     # --- termination -------------------------------------------------------------------
 
@@ -732,9 +862,11 @@ class ManagedSession:
                     late = self._elapsed() - self._stop_elapsed >= delay
                     if late and not self.confirmed:
                         self._terminate("watchdog")
-            except Exception:  # pragma: no cover - the watchdog must outlive any surprise
-                logger.exception("the instance watchdog failed once; it goes on")
-            self.clock.wait(self._watch_wake, POLL_SECONDS)
+                self.clock.wait(self._watch_wake, POLL_SECONDS)
+            except Exception as exc:
+                # The watchdog must outlive any surprise; this wait needs no other part.
+                logger.error("the instance watchdog failed once: %s", self.redact(exc))
+                self._finished.wait(POLL_SECONDS)
 
     def _terminate(self, caller: str) -> None:
         """Repeat terminate and confirm until the instance is gone or the time is up."""
@@ -782,11 +914,15 @@ class ManagedSession:
             return
         with self.signals.shield():
             self._closing.set()
+            self._ready_wake.set()
             if self.instance_id is not None and not self._terminate_tried:
-                self._terminate("main")
+                try:
+                    self._terminate("main")
+                except Exception as exc:
+                    self._cleanup_error = self.redact(exc)
                 self._terminate_tried = True
                 if not self.confirmed:
-                    self._warn(self._failure_message())
+                    self._notify(self._failure_message())
             self._finished.set()
             self._watch_wake.set()
             if self.drain_id is None:
@@ -804,6 +940,15 @@ class ManagedSession:
                     break
             if self.confirmed:
                 self._remove_instance_record()
+
+    def _notify(self, message: str) -> None:
+        """Warn; a closed stderr must not keep the result out of the database."""
+        try:
+            self._warn(message)
+        except KeyboardInterrupt:
+            self.signals.defer_interrupt()
+        except Exception as exc:
+            logger.error("a warning could not be shown: %s", type(exc).__name__)
 
     def _record_resource(self) -> None:
         status = self._store.get_drain_run(self.drain_id).resource_status

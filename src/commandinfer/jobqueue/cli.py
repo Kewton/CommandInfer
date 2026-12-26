@@ -209,15 +209,22 @@ def _scan_provider_option(argv: Sequence[str]) -> tuple[str | None, str | None]:
     return (values[0] if values else None), None
 
 
-# Options without an effect on an unbilled provider: (attribute, option). The endpoint
-# provider itself refuses --idle-timeout, --gpu, --max-model-len and --max-num-seqs.
-_BILLED_ONLY_OPTIONS = (
+# Options of a billed instance: (attribute, option). Without billing there is nothing to
+# spend, so a budget is only ignored with a warning. The others are refused: a limit that
+# does not work must not look as if it did.
+_BUDGET_OPTIONS = (
     ("max_budget_usd", "--max-budget-usd"),
+    ("fixed_cost_usd", "--fixed-cost-usd"),
+)
+_BILLED_ONLY_OPTIONS = (
     ("max_runtime", "--max-runtime"),
+    ("idle_timeout", "--idle-timeout"),
     ("max_consecutive_errors", "--max-consecutive-errors"),
     ("termination_grace_seconds", "--termination-grace-seconds"),
-    ("fixed_cost_usd", "--fixed-cost-usd"),
     ("timeout", "--timeout"),
+    ("gpu", "--gpu"),
+    ("max_model_len", "--max-model-len"),
+    ("max_num_seqs", "--max-num-seqs"),
 )
 
 
@@ -1321,13 +1328,18 @@ def _launch_options(args: argparse.Namespace) -> LaunchOptions:
         value = getattr(args, name, None)
         return default if value is None else value
 
+    volume_id = getattr(args, "volume_id", None)
+    if volume_id == os.environ.get("RUNPOD_VOLUME_ID") and not (volume_id or "").strip():
+        volume_id = None  # the default from an empty variable, not an option
+    if volume_id is not None and not volume_id.strip():
+        raise QueueCliError("--volume-id must not be empty")  # also with --no-volume
     # This key goes to the proxy container and the pod.
     validate_inference_key_value(os.environ.get("VLLM_API_KEY"))
     return LaunchOptions(
         model_config=args.config,
         gpu_type=args.gpu,
         cloud_type=given("cloud_type", "SECURE"),
-        volume_id=None if getattr(args, "no_volume", False) else given("volume_id", None) or None,
+        volume_id=None if getattr(args, "no_volume", False) else volume_id,
         vllm_overrides={
             name: value
             for name in ("max_model_len", "max_num_seqs")
@@ -1371,10 +1383,16 @@ def _cmd_drain(
                 f"--endpoint-url cannot be used with --provider {provider_key}: the drain starts "
                 "the pod and uses only its URL"
             )
-        args.config = args.config or entry.default_model_config
+        if args.config is None:
+            args.config = entry.default_model_config
         launch = _launch_options(args)
     else:
         for name, option in _BILLED_ONLY_OPTIONS:
+            if getattr(args, name, None) is not None:
+                raise QueueCliError(
+                    f"{option} has no effect with provider {provider_key!r}, which is not billed"
+                )
+        for name, option in _BUDGET_OPTIONS:
             if getattr(args, name, None) is not None:
                 _warning("drain", f"{option} is ignored: provider {provider_key!r} is not billed")
     paths = resolve_queue_paths(db)

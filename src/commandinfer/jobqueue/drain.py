@@ -6,6 +6,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import re
 import socket
 import ssl
 import threading
@@ -14,7 +15,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
-from urllib.parse import urlsplit
 
 from commandinfer.contracts.agent_result import AgentResult, AttemptDecision, decide_attempt
 from commandinfer.jobqueue.concurrency import (
@@ -26,10 +26,11 @@ from commandinfer.jobqueue.concurrency import (
     lookup_concurrency,
     memory_warning,
 )
-from commandinfer.jobqueue.lock import QueueLock, QueuePaths
+from commandinfer.jobqueue.lock import QueueLock, QueuePaths, default_process_probe
 from commandinfer.jobqueue.policy import (
     DYNAMIC_DESTINATION_PORT,
     ConnectionCheckResult,
+    ConnectionTarget,
     Destination,
     DestinationPolicyDecision,
     DestinationRegistry,
@@ -75,6 +76,7 @@ from commandinfer.providers.registry import (
     provider_reference_is_python,
     resolve_provider,
 )
+from commandinfer.providers.runpod import build_proxy_url
 from commandinfer.runners import (
     DEFAULT_TASK_IMAGE,
     AttemptOutcome,
@@ -113,6 +115,9 @@ BILLED_PROVIDERS = frozenset({"runpod"})
 # leads nowhere: a reserved name and a documentation address (RFC 2606, RFC 5737).
 PREFLIGHT_UPSTREAM_URL = "https://preflight.invalid/v1"
 PREFLIGHT_UPSTREAM_ADDRS = ("192.0.2.1:443",)
+_LAUNCHED_URL_RE = re.compile(r"https://[a-z0-9]{1,57}-[0-9]{1,5}\.proxy\.runpod\.net")
+# The key of the instance. On a billed drain no child process or job needs it.
+INFERENCE_KEY_ENV_NAME = "VLLM_API_KEY"
 _DOCKER_ORIGINALS = {
     "DrainProxySession": _docker_base.DrainProxySession,
     "inspect_and_pin_image": _docker_base.inspect_and_pin_image,
@@ -810,11 +815,19 @@ def verify_launched_target(
 
 
 def _launched_addresses(instance: InstanceInfo) -> tuple[str, ...]:
-    try:
-        host = urlsplit(instance.endpoint_url).hostname
-    except ValueError:
+    """Resolve the host of the instance, but only a host that belongs to this instance.
+
+    No address is returned for any other URL, and ``verify_launched_target`` refuses it.
+    """
+    url = instance.endpoint_url
+    port = instance.metadata.get("port")
+    if (
+        not isinstance(url, str)
+        or _LAUNCHED_URL_RE.fullmatch(url) is None
+        or url != build_proxy_url(instance.instance_id, port=port)
+    ):
         return ()
-    return _resolve_host_addresses(host, DYNAMIC_DESTINATION_PORT) if host else ()
+    return _resolve_host_addresses(url.removeprefix("https://"), DYNAMIC_DESTINATION_PORT)
 
 
 def _validate_job_agent_binary(job: JobRecord, pinned: PinnedImage) -> None:
@@ -1341,6 +1354,16 @@ def run_drain(
         endpoint_port = parsed_endpoint.port
     effective_kev = kev_enabled_from_env() if kev_enabled is None else bool(kev_enabled)
     secrets = tuple(str(name) for name in extra_secret_envs)
+    process_probe: Callable[..., str] | None = None
+    if dynamic_provider is not None:
+        # From here on, before the first child process, whether or not a pod is started.
+        secrets = tuple(dict.fromkeys([*secrets, INFERENCE_KEY_ENV_NAME]))
+
+        def process_probe(metadata: Mapping[str, Any] | None) -> str:
+            return default_process_probe(
+                metadata,
+                start_time_reader=lambda pid: _docker_base._process_start_time(pid, secrets),
+            )
 
     runners = preflight_runners(
         store,
@@ -1505,6 +1528,7 @@ def run_drain(
             provider_open = True
             instance = managed.launch()
             launched_addresses = _launched_addresses(instance)
+            target: ConnectionTarget | None = None
             for destination in {item.id: item for item in selected_destinations}.values():
                 check = verify_launched_target(destination, instance, launched_addresses)
                 if not check.allowed or check.target is None:
@@ -1512,9 +1536,12 @@ def run_drain(
                         f"the started instance does not match destination {destination.id!r}: "
                         f"{check.reason}"
                     )
-                normalized_endpoint_url = check.target.url
-                launched_addresses = check.target.allowed_ips
-            managed.wait_ready()
+                target = check.target
+            if target is None:
+                raise DrainExecutionError("no destination was checked for the started instance")
+            normalized_endpoint_url = target.url
+            launched_addresses = target.allowed_ips
+            managed.wait_ready(target)
             upstream_api_key = instance.api_key
             return instance
 
@@ -1557,6 +1584,7 @@ def run_drain(
         try:
             reconciled = lock.reconcile(
                 store,
+                process_probe=process_probe,
                 reconcile_policy=reconcile_policy,
                 reclaim_hook=reclaim_hook,
             )
@@ -2138,8 +2166,10 @@ def run_drain(
         try:
             if managed is not None:
                 # Does nothing when shut_down() came to its end.
-                _retry_on_interrupt(managed.close)
-                managed.signals.restore()
+                try:
+                    _retry_on_interrupt(managed.close)
+                finally:
+                    _retry_on_interrupt(managed.signals.restore)
         finally:
             lock.release()
 

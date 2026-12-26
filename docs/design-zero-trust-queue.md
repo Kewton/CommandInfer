@@ -314,16 +314,17 @@ The code is [provider_session.py](../src/commandinfer/jobqueue/provider_session.
   pod must be gone, and includes `--termination-grace-seconds` (default 120, at least 60).
   `--max-budget-usd` becomes time, `(budget - --fixed-cost-usd) / rate`; the shorter time applies.
   The rate of every candidate GPU must be known and the highest one is used. A higher real rate
-  shortens the deadline; nothing extends it. For `endpoint` these limits only cause a warning.
+  shortens the deadline; nothing extends it. For a provider that is not billed, such as `endpoint`,
+  budget and fixed cost only cause a warning; the other options of this group exit with 2.
 - **Intent, then ID.** The `provisioning` row with `ownership_ref`, limits, deadline and account ID
   is committed before the create request. The returned ID starts the watchdog and is committed with
   `active`, then added to `instances.json` beside the database, which is the authority. An error in
   between terminates the pod by the ID in memory.
-- **Lost response.** The create request is never sent again. After up to three lookups the pod is
-  terminated only when exactly one matches `ownership_ref`; otherwise nothing is terminated and the
-  row is `cleanup_failed`. A proven non-creation is closed as `terminated`.
-- **Destination.** The pod's URL, ID, port and addresses must match every chosen destination before
-  a key is sent. Otherwise the pod is terminated and no job is claimed.
+- **Lost response.** The create request is never sent again. After up to three lookups a pod is
+  terminated only when it alone matches `ownership_ref`; otherwise the row is `cleanup_failed`.
+- **Destination.** The pod's URL, ID, port and addresses must match every chosen destination, or the
+  pod is terminated and no job is claimed. The key goes only to these addresses, also in
+  health checks, which follow no proxy of the environment and no redirect.
 - **Reasons to stop.** The earliest stops new claims: the deadline minus the grace, `--idle-timeout`
   (ready, but no attempt runs), `--max-consecutive-errors` (default 5, counting attempts to be tried
   again), three failed health checks in a row, SIGINT, SIGTERM or an exception. Elapsed time is the
@@ -336,9 +337,8 @@ The code is [provider_session.py](../src/commandinfer/jobqueue/provider_session.
   billed drain is refused. Confirmed: exit 1 for a limit or an error, 130 for SIGINT, 143 for
   SIGTERM. `provider` in `summary.json` has the state, times, rate and its source, and the cost.
 - **Not covered.** While the process is killed, the machine sleeps or is off, or RunPod cannot be
-  reached, nothing here can stop the billing. The next drain on the same database detects the row
-  and refuses to launch, but the pod bills until a person terminates it. Another `--db` does not
-  know about it.
+  reached, nothing here can stop the billing. The next drain on the same database, and only on that
+  one, detects the row and refuses to launch, but the pod bills until a person terminates it.
 
 ## 6. result.json v1.0
 
