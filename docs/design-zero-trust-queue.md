@@ -1,12 +1,8 @@
 # Zero-trust batch queue: design (Phase 0)
 
 This document fixes the data and policy contracts that every later phase of the zero-trust batch
-inference and job-control platform builds on. It is written to be read on its own: a reader does
-not need any uncommitted note or an external repository to understand the schema, the destination
-policy, the billing safety rules, the isolation layers, the harness abstraction, or the extension
-plan.
-
-Phase 0 delivers design and contracts only. Every section marks what is implemented and planned.
+inference and job-control platform builds on. It needs no uncommitted note or external
+repository. Phase 0 delivers design and contracts only. Every section marks what is implemented.
 
 ## 1. Scope and phase map
 
@@ -17,7 +13,7 @@ Phase 0 delivers design and contracts only. Every section marks what is implemen
 | 2 | JobRunner for local execution and attempt bookkeeping | Planned |
 | 3 | `jobqueue/retry_policy.py` wiring Selective Retry into queue transitions and a circuit breaker | Planned |
 | 4 | Docker multi-layer isolation and the independent Verify runner | Planned |
-| 5 | SWE-bench zero-leakage integration | Planned |
+| 5 | SWE-bench zero-leakage integration | Import and export implemented (10.1) |
 | 6-7 | k8s/k3s runners and resource recovery | Planned |
 | 8 | PostgreSQL distributed QueueStore | Planned |
 
@@ -500,8 +496,13 @@ two methods.
 The evaluation pipeline stays zero-leakage. The queue and the runner may carry a task identifier,
 the base revision and the problem statement, but never a gold patch, a gold test or an upstream
 fix. The selection stages read candidate patches and repository files only. Nobody working on an
-Issue looks up the upstream fix, the gold data or the history of an evaluated repository to make a
-result better.
+Issue looks up upstream fixes, gold data or the history of an evaluated repository.
+
+### 10.1 `queue import-swebench` and `queue export-swebench` (Implemented)
+
+The import reads five dataset fields and drops the rest while parsing. The export writes patches
+that match their record and pass a new inspection. The rules are in section 6 of the
+[evaluation guide](swebench-evaluation.md), the [tests](../tests/test_queue_swebench.py) check them.
 
 ## 11. AttachedContainerRunner: strict and proxy_only (Planned)
 
@@ -542,8 +543,7 @@ SQLite stays the default for a single machine; the distributed store is opt-in, 
 ## 13. What is implemented now and what is planned
 
 Phase 0 implemented the DDL in [schema.py](../src/commandinfer/jobqueue/schema.py) and the
-contracts of sections 6, 7 and 9. A section heading says (Implemented) for later additions; the
-phase map in section 1 lists what is planned.
+contracts of sections 6, 7 and 9. Headings mark later additions; section 1 lists what is planned.
 
 The design follows the team roles and authority in the [team harness](dev/team-harness.md). In
 particular, cost-safety and evaluation-integrity code are sensitive scope, and no worker starts a

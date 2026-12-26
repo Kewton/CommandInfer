@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from commandinfer.adapters import adapter_names
+from commandinfer.adapters.commandagent import COMMANDAGENT_EXECUTION_MODES
 from commandinfer.config import load_model_config
 from commandinfer.contracts.agent_result import parse_result_json
 from commandinfer.jobqueue.apply import (
@@ -34,6 +35,19 @@ from commandinfer.jobqueue.drain import (
     DrainExecutionError,
     resolve_drain_provider,
     run_drain,
+)
+from commandinfer.jobqueue.export_swebench import export_run
+from commandinfer.jobqueue.import_swebench import (
+    DEFAULT_PLATFORM,
+    PROMPT_STYLES,
+    AgentSettings,
+    build_job_fields,
+    check_agent_binary,
+    inspect_images,
+    load_tasks,
+    read_instance_ids,
+    register_jobs,
+    valid_name,
 )
 from commandinfer.jobqueue.lock import (
     QueueLock,
@@ -82,6 +96,7 @@ from commandinfer.runners.local_repo import (
     ARTIFACT_AGENT_LOG_FILENAME,
     ARTIFACT_RESULT_FILENAME,
     ARTIFACT_VERIFY_LOG_FILENAME,
+    FULL_SHA_RE,
     JOB_OVERRIDABLE_ENV_NAMES,
     resolve_base_sha,
 )
@@ -92,6 +107,8 @@ _FORBIDDEN_ENV_PREFIXES = ("COMMANDINFER_", "GIT_", "KEV_")
 _QUEUE_SUBCOMMANDS = (
     "add",
     "import",
+    "import-swebench",
+    "export-swebench",
     "status",
     "list",
     "show",
@@ -282,6 +299,104 @@ def _add_billing_arguments(parser: argparse.ArgumentParser) -> None:
             group.add_argument(option, type=option_type, default=None, help=text)
 
 
+def _add_image_job_arguments(parser: argparse.ArgumentParser, note: str = "") -> None:
+    parser.add_argument(
+        "--agent-bin-host-path",
+        default=None,
+        help=f"Agent binary on this host, mounted read-only (image jobs only).{note}",
+    )
+    parser.add_argument(
+        "--agent-bin-path",
+        default=None,
+        help=f"Agent binary inside the image (image jobs only).{note}",
+    )
+    parser.add_argument(
+        "--base-sha",
+        default=None,
+        help=(
+            "Full SHA of the commit that the image has checked out; the patch is the "
+            f"difference to it (image jobs only).{note}"
+        ),
+    )
+
+
+def _add_swebench_parsers(subparsers: Any) -> None:
+    defaults = AgentSettings()
+    parser = subparsers.add_parser(
+        "import-swebench",
+        help="Import SWE-bench tasks as image jobs.",
+        description=(
+            "Import SWE-bench tasks as image jobs. Only instance_id, repo, base_commit, "
+            "problem_statement and image are read from the dataset. Every image must be local "
+            "(nothing is pulled) and have base_commit, or one commit on top of it, checked out; "
+            "otherwise nothing is imported."
+        ),
+    )
+    _add_common_db(parser)
+    parser.add_argument("--dataset", required=True, type=Path, help="SWE-bench JSONL file.")
+    parser.add_argument("--run-name", required=True, help="Name that export-swebench selects by.")
+    parser.add_argument(
+        "--commandagent-bin",
+        required=True,
+        type=Path,
+        help="CommandAgent ELF binary for --docker-platform (static musl build recommended).",
+    )
+    ids = parser.add_mutually_exclusive_group()
+    ids.add_argument("--instance-ids", default=None, help="Comma-separated instance ids.")
+    ids.add_argument(
+        "--instance-ids-file",
+        type=Path,
+        default=None,
+        help="File with one instance id per line (# starts a comment).",
+    )
+    parser.add_argument(
+        "--limit", type=_positive_int, default=None, help="Only the first N selected tasks."
+    )
+    parser.add_argument("--docker-platform", default=DEFAULT_PLATFORM)
+    parser.add_argument("--reasoning-effort", default=defaults.reasoning_effort)
+    for option, value, text in (
+        ("--context-budget", defaults.context_budget, "context_budget in config.toml"),
+        ("--num-predict", defaults.num_predict, "num_predict in config.toml"),
+        ("--max-iterations", defaults.max_iterations, "Iteration limit of the agent"),
+        ("--chat-timeout-secs", defaults.chat_timeout_secs, "Limit of one model response"),
+        (
+            "--task-timeout",
+            defaults.task_timeout,
+            "Limit of one task in seconds; as in batch, the agent is stopped 15 s earlier",
+        ),
+    ):
+        parser.add_argument(
+            option, type=_positive_int, default=value, help=f"{text} (default: {value})."
+        )
+    parser.add_argument(
+        "--execution-mode", choices=COMMANDAGENT_EXECUTION_MODES, default=defaults.execution_mode
+    )
+    parser.add_argument("--prompt-style", choices=PROMPT_STYLES, default=defaults.prompt_style)
+    parser.add_argument(
+        "--network-notice",
+        action="store_true",
+        help="Add one prompt line that says there is no network access.",
+    )
+    parser.add_argument("--data-policy", choices=DATA_POLICIES, default="local_only")
+    parser.add_argument("--approved-destination", action="append", default=[], metavar="ID")
+    parser.add_argument("--priority", type=int, default=0)
+    parser.add_argument(
+        "--max-attempts", type=_positive_int, default=1, help="Default: 1, no retry."
+    )
+
+    parser = subparsers.add_parser(
+        "export-swebench",
+        help="Export the patches and results of a SWE-bench run for scoring.",
+        description=(
+            "Write patches/, batch/ and runs/ in the layout that scripts/swebench_eval.py "
+            "score, compare and analyze read."
+        ),
+    )
+    _add_common_db(parser)
+    parser.add_argument("--run-name", required=True, help="Run name given to import-swebench.")
+    parser.add_argument("--out", required=True, type=Path, help="New or empty output folder.")
+
+
 def _build_queue_parser(
     *, provider_context: tuple[str, Any] | None = None
 ) -> argparse.ArgumentParser:
@@ -327,6 +442,7 @@ def _build_queue_parser(
     add_parser.add_argument("--max-attempts", type=_positive_int, default=2)
     add_parser.add_argument("--max-iterations", type=_positive_int, default=None)
     add_parser.add_argument("--timeout", type=_positive_int, default=None)
+    _add_image_job_arguments(add_parser)
 
     import_parser = subparsers.add_parser("import", help="Import jobs from a JSONL file or stdin.")
     _add_common_db(import_parser)
@@ -336,6 +452,10 @@ def _build_queue_parser(
     import_parser.add_argument(
         "--data-policy", choices=DATA_POLICIES, default=None, help="Explicit CLI data policy."
     )
+    _add_image_job_arguments(
+        import_parser, " Used for every line that does not set the field of the same name."
+    )
+    _add_swebench_parsers(subparsers)
 
     status_parser = subparsers.add_parser("status", help="Show queue status.")
     _add_common_db(status_parser)
@@ -601,6 +721,9 @@ def _build_job_fields(
     max_attempts: Any,
     max_iterations: Any,
     timeout_seconds: Any,
+    agent_bin_host_path: Any = None,
+    agent_bin_path: Any = None,
+    image_base_sha: Any = None,
 ) -> dict[str, Any]:
     if not isinstance(prompt, str) or not prompt.strip():
         raise QueueCliError("prompt must be a non-blank string")
@@ -679,6 +802,24 @@ def _build_job_fields(
     else:
         raise QueueCliError("one of --repo, --image or --container is required")
 
+    for option, value in (
+        ("agent_bin_host_path", agent_bin_host_path),
+        ("agent_bin_path", agent_bin_path),
+        ("base_sha", image_base_sha),
+    ):
+        if value is None:
+            continue
+        if target_mode != "image":
+            raise QueueCliError(f"{option} is supported only for image jobs")
+        if not isinstance(value, str) or not value.strip():
+            raise QueueCliError(f"{option} must be a non-blank string or omitted")
+    if image_base_sha is not None:
+        if not FULL_SHA_RE.fullmatch(image_base_sha):
+            raise QueueCliError("base_sha must be a full 40-character lowercase SHA")
+        base_sha = image_base_sha
+    if agent_bin_host_path is not None:
+        agent_bin_host_path = os.path.abspath(os.path.expanduser(agent_bin_host_path))
+
     docker_image = image_value
     if target_mode == "image" and docker_image is None:
         raise QueueCliError("--image is required for target_mode=image")
@@ -710,6 +851,8 @@ def _build_job_fields(
         "allow_empty_patch": allow_empty_patch,
         "agent_harness": harness,
         "agent_bin_mode": agent_bin_mode,
+        "agent_bin_host_path": agent_bin_host_path,
+        "agent_bin_path": agent_bin_path,
         "agent_config_mode": agent_config_mode,
         "harness_options_json": normalized_options,
         "docker_platform": docker_platform,
@@ -748,6 +891,9 @@ def _cmd_add(args: argparse.Namespace, db: str | None) -> int:
         max_attempts=args.max_attempts,
         max_iterations=args.max_iterations,
         timeout_seconds=args.timeout,
+        agent_bin_host_path=args.agent_bin_host_path,
+        agent_bin_path=args.agent_bin_path,
+        image_base_sha=args.base_sha,
     )
     paths = resolve_queue_paths(db)
     with SqliteQueueStore(paths.db_path) as store:
@@ -788,6 +934,9 @@ _IMPORT_ALLOWED_KEYS = frozenset(
         "harness_options",
         "harness_options_json",
         "agent_bin_mode",
+        "agent_bin_host_path",
+        "agent_bin_path",
+        "base_sha",
         "agent_config_mode",
         "docker_platform",
         "env",
@@ -856,6 +1005,9 @@ def _import_line_fields(data: Mapping[str, Any], *, cli_policy: str | None) -> d
         max_attempts=data.get("max_attempts", 2),
         max_iterations=data.get("max_iterations"),
         timeout_seconds=_pick_alias(data, "timeout", "timeout_seconds"),
+        agent_bin_host_path=data.get("agent_bin_host_path"),
+        agent_bin_path=data.get("agent_bin_path"),
+        image_base_sha=data.get("base_sha"),
     )
 
 
@@ -867,6 +1019,11 @@ def _cmd_import(args: argparse.Namespace, db: str | None) -> int:
             text = Path(args.jsonl).expanduser().read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise QueueCliError(f"cannot read JSONL file: {exc}") from None
+    defaults = {
+        name: value
+        for name in ("agent_bin_host_path", "agent_bin_path", "base_sha")
+        if (value := getattr(args, name)) is not None
+    }
     prepared: list[dict[str, Any]] = []
     for line_no, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
@@ -878,7 +1035,7 @@ def _cmd_import(args: argparse.Namespace, db: str | None) -> int:
         if not isinstance(data, dict):
             raise QueueCliError(f"line {line_no}: each line must be a JSON object")
         try:
-            prepared.append(_import_line_fields(data, cli_policy=args.data_policy))
+            prepared.append(_import_line_fields({**defaults, **data}, cli_policy=args.data_policy))
         except QueueCliError as exc:
             raise QueueCliError(f"line {line_no}: {exc}") from None
     if not prepared:
@@ -888,6 +1045,96 @@ def _cmd_import(args: argparse.Namespace, db: str | None) -> int:
         with store.write_transaction():
             ids = [store.create_job(**fields) for fields in prepared]
     print("Imported jobs " + ", ".join(str(job_id) for job_id in ids))
+    return 0
+
+
+def _swebench_run_name(raw: str) -> str:
+    if not valid_name(raw):
+        raise QueueCliError(
+            "--run-name must start with a letter or digit and hold only letters, digits, "
+            "'.', '_' and '-'"
+        )
+    return raw
+
+
+def _cmd_import_swebench(args: argparse.Namespace, db: str | None) -> int:
+    run_name = _swebench_run_name(args.run_name)
+    approved, policy_version = _destination_fields(args.data_policy, args.approved_destination)
+    settings = AgentSettings(
+        context_budget=args.context_budget,
+        num_predict=args.num_predict,
+        max_iterations=args.max_iterations,
+        chat_timeout_secs=args.chat_timeout_secs,
+        task_timeout=args.task_timeout,
+        execution_mode=args.execution_mode,
+        prompt_style=args.prompt_style,
+        network_notice=args.network_notice,
+        reasoning_effort=args.reasoning_effort,
+    )
+    agent_bin = check_agent_binary(args.commandagent_bin, platform=args.docker_platform)
+    instance_ids: list[str] | None = None
+    if args.instance_ids is not None:
+        instance_ids = [item.strip() for item in args.instance_ids.split(",") if item.strip()]
+    elif args.instance_ids_file is not None:
+        instance_ids = read_instance_ids(args.instance_ids_file)
+    tasks = load_tasks(args.dataset, instance_ids=instance_ids, limit=args.limit)
+
+    def progress(done: int, total: int) -> None:
+        if done % 10 == 0 or done == total:
+            print(f"[queue import-swebench] checked {done}/{total} images", file=sys.stderr)
+
+    heads = inspect_images(tasks, platform=args.docker_platform, on_progress=progress)
+    jobs = [
+        {
+            **build_job_fields(
+                task,
+                head,
+                settings,
+                run_name=run_name,
+                dataset_name=args.dataset.name,
+                agent_bin=agent_bin,
+                platform=args.docker_platform,
+            ),
+            "data_policy": args.data_policy,
+            "approved_destination_ids_json": approved,
+            "destination_policy_version": policy_version,
+            "priority": args.priority,
+            "max_attempts": args.max_attempts,
+        }
+        for task, head in zip(tasks, heads, strict=True)
+    ]
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        ids = register_jobs(store, jobs, run_name=run_name)
+    print(f"Imported {len(ids)} SWE-bench jobs of run {run_name}: {ids[0]}-{ids[-1]}")
+    return 0
+
+
+def _cmd_export_swebench(args: argparse.Namespace, db: str | None) -> int:
+    run_name = _swebench_run_name(args.run_name)
+    out = args.out.expanduser()
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        summary = export_run(
+            store,
+            paths,
+            run_name=run_name,
+            out=out,
+            warn=lambda message: _warning("export-swebench", message),
+        )
+    counts = " ".join(
+        f"{name}={summary[key]}"
+        for name, key in (
+            ("ok", "succeeded"),
+            ("failed", "failed"),
+            ("timeout", "timed_out"),
+            ("aborted", "aborted"),
+            ("unstarted", "unstarted"),
+        )
+    )
+    print(
+        f"Exported run {run_name} to {args.out}: patches={summary['patches']['exported']} {counts}"
+    )
     return 0
 
 
@@ -1445,6 +1692,7 @@ def _cmd_drain(
             upstream_api_key=upstream_api_key,
             extra_secret_envs=extra_secret_envs,
             context_budget=_known_context_budget(args),
+            context_length=_known_context_length(args),
             model_config_name=model_config_name(getattr(args, "config", None)),
             on_warning=lambda message: _warning("drain", message),
             launch=launch,
@@ -1555,6 +1803,10 @@ def cmd_queue(
             return _cmd_add(args, db)
         if command == "import":
             return _cmd_import(args, db)
+        if command == "import-swebench":
+            return _cmd_import_swebench(args, db)
+        if command == "export-swebench":
+            return _cmd_export_swebench(args, db)
         if command == "status":
             return _cmd_status(args, db)
         if command == "list":
