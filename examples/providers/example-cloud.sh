@@ -90,6 +90,7 @@ def start_server(port, model):
 
 
 def serve(port, model):
+    import socketserver
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Handler(BaseHTTPRequestHandler):
@@ -118,7 +119,14 @@ def serve(port, model):
             self.send_response(404)
             self.end_headers()
 
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    class Server(ThreadingHTTPServer):
+        def server_bind(self):
+            # HTTPServer.server_bind() does a reverse lookup, which can block for a
+            # long time (about 35 s on macOS).
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    Server(("127.0.0.1", port), Handler).serve_forever()
 
 
 def parse_option(argv, name, default=None):

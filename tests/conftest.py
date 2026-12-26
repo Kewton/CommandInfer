@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,17 @@ def isolate_home(monkeypatch: pytest.MonkeyPatch, home_dir: Path) -> None:
     ):
         monkeypatch.setenv("DOCKER_CONFIG", str(Path(original_home) / ".docker"))
     monkeypatch.setenv("HOME", str(home_dir))
+
+
+@pytest.fixture(autouse=True)
+def skip_reverse_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the tests' own HTTP servers off the system resolver.
+
+    ``HTTPServer.server_bind`` looks up its address, which can take about 35 seconds
+    on macOS. ``server_bind`` itself is not replaced, so the product servers are
+    still tested as they are.
+    """
+    monkeypatch.setattr(socket, "getfqdn", lambda name="": name)
 
 
 @pytest.fixture(autouse=True)

@@ -111,6 +111,7 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
 
 
     def serve(port, model):
+        import socketserver
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         class Handler(BaseHTTPRequestHandler):
@@ -145,7 +146,14 @@ FAKE_CLOUD_SCRIPT = textwrap.dedent(
                     return
                 self._send(404, b"not found", "text/plain")
 
-        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        class Server(ThreadingHTTPServer):
+            def server_bind(self):
+                # HTTPServer.server_bind() does a reverse lookup, which can block for a
+                # long time (about 35 s on macOS).
+                socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = self.server_address[:2]
+
+        server = Server(("127.0.0.1", port), Handler)
         server.serve_forever()
 
 
@@ -1812,6 +1820,48 @@ def test_instance_id_collision_does_not_overwrite_or_terminate(
     assert harness.calls("terminate") == []
     assert harness.state() == original
     _stop_fake_servers(harness.state_dir)
+
+
+def test_example_cloud_server_starts_without_a_reverse_lookup(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parent.parent / "examples" / "providers" / "example-cloud.sh"
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    # Python imports sitecustomize at startup, so this reaches the server process.
+    (site_dir / "sitecustomize.py").write_text(
+        textwrap.dedent(
+            """
+            import socket
+
+
+            def fail(*args):
+                raise RuntimeError("reverse lookup while binding")
+
+
+            socket.getfqdn = socket.gethostbyaddr = fail
+            """
+        ),
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(site_dir),
+        "EXAMPLE_CLOUD_STATE_DIR": str(tmp_path / "state"),
+    }
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(script), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    provision = run("provision", "--model-id", "m")
+    assert provision.returncode == 0, provision.stderr
+    instance_id = json.loads(provision.stdout.strip().splitlines()[-1])["instance_id"]
+    assert run("terminate", instance_id).returncode == 0
 
 
 def test_example_cloud_provider_definition_and_script(

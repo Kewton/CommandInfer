@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import stat
 import struct
 import subprocess
@@ -3261,3 +3262,24 @@ def test_session_serializes_proxy_network_changes_and_owns_the_token_lock(
     assert session.disconnect_attempt_network("net-1") is True
     assert held == [True, True]
     assert not session.network_lock.locked()
+
+
+def test_host_probe_listener_starts_without_a_reverse_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*args: object) -> None:
+        raise AssertionError("reverse lookup while binding")
+
+    monkeypatch.setattr(socket, "getfqdn", fail)
+    monkeypatch.setattr(socket, "gethostbyaddr", fail)
+    server, port = docker_base._start_host_probe_listener()
+    try:
+        assert server.server_address == ("0.0.0.0", port)
+        assert (server.server_name, server.server_port) == ("0.0.0.0", port)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            with conn.makefile("rb") as reply:
+                assert reply.read().endswith(b"\r\n\r\nok")
+    finally:
+        server.shutdown()
+        server.server_close()

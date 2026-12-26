@@ -42,6 +42,7 @@ import os
 import re
 import secrets
 import socket
+import socketserver
 import stat
 import struct
 import subprocess
@@ -1899,6 +1900,14 @@ def _create_fallback_internal_network(
         raise
 
 
+class _HostProbeServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind() does a reverse lookup, which can block for a long
+        # time (about 35 s on macOS) for a name that nothing here uses.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def _start_host_probe_listener() -> tuple[ThreadingHTTPServer, int]:
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -1910,7 +1919,7 @@ def _start_host_probe_listener() -> tuple[ThreadingHTTPServer, int]:
         def log_message(self, format: str, *args: Any) -> None:
             del format, args
 
-    server = ThreadingHTTPServer(("0.0.0.0", 0), _Handler)
+    server = _HostProbeServer(("0.0.0.0", 0), _Handler)
     port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

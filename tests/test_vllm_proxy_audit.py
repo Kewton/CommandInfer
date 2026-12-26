@@ -6518,6 +6518,30 @@ def test_listen_backlog_is_128() -> None:
     assert vllm_proxy._VLLMProxyServerV6.request_queue_size == 128
 
 
+@pytest.mark.parametrize(
+    ("listen_host", "server_cls"),
+    [("127.0.0.1", "_VLLMProxyServer"), ("::1", "_VLLMProxyServerV6")],
+)
+def test_proxy_starts_without_a_reverse_lookup(
+    monkeypatch: pytest.MonkeyPatch, listen_host: str, server_cls: str
+) -> None:
+    def fail(*args: object) -> None:
+        raise AssertionError("reverse lookup while binding")
+
+    monkeypatch.setattr(socket, "getfqdn", fail)
+    monkeypatch.setattr(socket, "gethostbyaddr", fail)
+    cfg = vllm_proxy.parse_upstream_url("https://api.example.com/v1", api_key="k")
+    server, port = _start_proxy(cfg, listen_host=listen_host)
+    try:
+        assert type(server) is getattr(vllm_proxy, server_cls)
+        assert (server.server_name, server.server_port) == (listen_host, port)
+        with socket.create_connection((listen_host, port), timeout=5):
+            pass
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_upstream_connects_to_ipv4_addresses_first(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = vllm_proxy.parse_upstream_url("https://api.example.com/v1", api_key="k")
     approved = ["[2001:db8::1]:443", "192.0.2.2:443", "[2001:db8::2]:443", "192.0.2.1:443"]

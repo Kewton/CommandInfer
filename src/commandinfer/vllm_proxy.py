@@ -46,6 +46,7 @@ import secrets
 import selectors
 import signal
 import socket
+import socketserver
 import ssl
 import stat
 import subprocess
@@ -2170,6 +2171,12 @@ class _VLLMProxyServer(ThreadingHTTPServer):
         super().__init__(server_address, handler_cls)
         if self.audit is not None:
             self.audit.start()
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind() does a reverse lookup, which can block for a long
+        # time (about 35 s on macOS) for a name that nothing here uses.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def acquire_kev_conn(self) -> http.client.HTTPConnection | None:
         try:
