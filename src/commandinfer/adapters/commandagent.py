@@ -22,6 +22,9 @@ DEFAULT_BIN = "commandagent"
 EVENTS_ENV = "COMMANDAGENT_EVAL_EVENTS"
 DEFAULT_EVENTS_PATH = "events.jsonl"
 CONFIG_FILE_PATH = ".commandagent/config.toml"
+CONFIG_TOML_OPTION = "config_toml"
+# Set by a runner that places the config files below the working folder.
+CONFIG_PLACED_OPTION = "config_files_placed"
 
 
 def _non_blank(value: Any, label: str) -> str:
@@ -58,7 +61,9 @@ class CommandAgentAdapter:
     The optional ``config_toml`` option is the text of a CommandAgent
     configuration.  It is returned as the config file ``.commandagent/config.toml``,
     which the runner of ``image`` jobs places below the working folder; without the
-    option no config file is returned.
+    option no config file is returned.  Other runners do not place the file where
+    CommandAgent looks for it, so the option is refused unless the runner says, with the
+    option ``config_files_placed``, that it does.
     """
 
     harness_name = "commandagent"
@@ -86,7 +91,9 @@ class CommandAgentAdapter:
         chat_timeout = options.get("chat_timeout_secs")
         if chat_timeout is not None:
             chat_timeout = _positive_int(chat_timeout, "chat_timeout_secs")
-        config_toml = options.get("config_toml")
+        config_toml = options.get(CONFIG_TOML_OPTION)
+        if config_toml is not None and options.get(CONFIG_PLACED_OPTION) is not True:
+            raise ValueError("config_toml is supported only for image jobs")
         config_files = (
             {}
             if config_toml is None
@@ -120,6 +127,8 @@ class CommandAgentAdapter:
 __all__ = [
     "COMMANDAGENT_EXECUTION_MODES",
     "CONFIG_FILE_PATH",
+    "CONFIG_PLACED_OPTION",
+    "CONFIG_TOML_OPTION",
     "DEFAULT_BIN",
     "DEFAULT_EVENTS_PATH",
     "DEFAULT_EXECUTION_MODE",

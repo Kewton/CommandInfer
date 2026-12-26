@@ -11,8 +11,11 @@
 - Git is used only when the job has a ``base_sha``.  Before the agent starts, ``HEAD``
   must equal ``base_sha`` and every object that ``base_sha`` does not lead to is removed
   from ``.git``; when that cannot be proven, the agent is not started;
-- the patch is the difference to ``base_sha``, built with a private index, so that the
-  agent's own ``git add`` or ``git commit`` does not change what is collected.
+- the patch is the difference to ``base_sha``, built with a private Git directory that
+  only shares the object store, so that nothing the agent does to Git (commits, index,
+  configuration, attributes, exclude rules) changes how it is collected.  Those settings
+  are kept on the host while the agent runs: attributes come from ``base_sha``, ignore
+  rules from ``base_sha`` and the untracked rule files that existed before the agent.
 
 The working folder comes from ``workdir_in_container`` and nothing about it (Git,
 ``/testbed``, conda) is assumed.  Harness option ``include_untracked`` (default true)
@@ -20,23 +23,28 @@ selects whether files that are not in ``base_sha`` belong to the patch; when the
 new text files count: files that existed before the agent started and build products are
 left out.
 
-Object stores of submodules (``.git/modules``) are not inspected.
+Object stores of submodules (``.git/modules``) are not inspected.  The programs of the
+image (Git itself, a filter that the image configures) and the stored objects are used as
+the agent left them; the patch is the agent's output, and it is always inspected as such.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import posixpath
+import re
 import secrets
 import shutil
 import stat
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from commandinfer.adapters import get_adapter
 from commandinfer.adapters.base import InvocationRequest
+from commandinfer.adapters.commandagent import CONFIG_PLACED_OPTION, CONFIG_TOML_OPTION
 from commandinfer.jobqueue.store import JobRecord
 from commandinfer.providers.registry import child_secret_env_names
 from commandinfer.runners.base import (
@@ -117,9 +125,123 @@ _GIT_HISTORY_ENTRIES = (
     "AUTO_MERGE",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
-    "BISECT_LOG",
-    "BISECT_EXPECTED_REV",
 )
+_GIT_HISTORY_GLOBS = "BISECT_* NOTES_MERGE_*"
+_KEPT_REF_PREFIXES = ("refs/heads/", "refs/tags/")
+_CONFIG_HEADER_RE = re.compile(
+    r'^[ \t]*\[[ \t]*([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?[ \t]*\]', re.MULTILINE
+)
+
+ATTRIBUTES_NAME = ".gitattributes"
+_RULE_FILE_NAMES = (ATTRIBUTES_NAME, ".gitignore")
+_RULE_PATHSPECS = tuple(f":(glob)**/{name}" for name in _RULE_FILE_NAMES)
+# Settings that decide how a file is converted and how a difference is shown.  Everything
+# else, above all settings that name a path, a hook or a remote, is not carried over.
+_KEPT_CORE_SETTINGS = frozenset(
+    "abbrev autocrlf bigfilethreshold checkroundtripencoding eol filemode ignorecase "
+    "precomposeunicode quotepath symlinks".split()
+)
+_KEPT_DIFF_SETTINGS = frozenset(
+    "algorithm context indentheuristic interhunkcontext renamelimit renames "
+    "suppressblankempty".split()
+)
+_KEPT_DIFF_DRIVER_SETTINGS = frozenset({"algorithm", "binary", "funcname", "xfuncname"})
+
+# Print the size and the content of the attribute and exclude files outside the work tree:
+# system, user and repository attributes, then user and repository exclude rules.
+_SETTINGS_SCRIPT = """
+emit() {
+  if [ -f "$1" ] && [ -r "$1" ]; then wc -c < "$1" && cat < "$1"; else echo 0; fi
+}
+info=$1
+cd "$2" || exit 1
+shift 2
+user=${XDG_CONFIG_HOME:-${HOME:-}/.config}/git
+if ! system=$("$@" var GIT_ATTR_SYSTEM 2>/dev/null); then
+  prefix=$("$@" --exec-path)
+  prefix=${prefix%/lib*}
+  [ "$prefix" != /usr ] || prefix=
+  system=$prefix/etc/gitattributes
+fi
+attributes=$("$@" config --type=path --get core.attributesFile) || attributes=$user/attributes
+excludes=$("$@" config --type=path --get core.excludesFile) || excludes=$user/ignore
+emit "$system" && emit "$attributes" && emit "$info/attributes" &&
+emit "$excludes" && emit "$info/exclude"
+"""
+# Git does not follow a rule file that is a symbolic link.
+_RULE_FILES_SCRIPT = """
+cd "$1" || exit 1
+shift
+for p; do
+  if [ -f "$p" ] && [ ! -L "$p" ]; then wc -c < "$p" && cat < "$p" || exit 1; else echo 0; fi
+done
+"""
+_NESTED_GIT_SCRIPT = """
+cd "$1" && find . -path ./.git -prune -o -name .git -print
+"""
+_NO_LINKS_SCRIPT = """
+for p; do
+  [ ! -L "$p" ] || { echo "$p is a symbolic link" >&2; exit 1; }
+done
+"""
+_PRIVATE_GIT_SCRIPT = """
+umask 077
+mkdir "$1" && cd "$1" && mkdir -p repo/objects repo/refs repo/info xdg/git rules saved &&
+echo 'ref: refs/heads/main' > repo/HEAD
+"""
+# find returns 1 for folders it may not read; Git cannot read those either.
+_FIND_ATTRIBUTES_SCRIPT = f"""
+cd "$1" && command -v find > /dev/null || exit 2
+find . -name .git -prune -o ! -type f ! -type d ! -type l -exec rm -f {{}} + 2> /dev/null
+find . -name .git -prune -o -name {ATTRIBUTES_NAME} -prune -print0 2> /dev/null
+[ $? -le 1 ]
+"""
+_FIND_NESTED_GIT_SCRIPT = """
+cd "$1" || exit 2
+find . -path ./.git -prune -o -name .git -print0 2> /dev/null
+[ $? -le 1 ]
+"""
+_MOVE_SCRIPT = """
+cd "$1" || exit 1
+target=$2
+n=$3
+shift 3
+for p; do
+  mv -f "$p" "$target/$n" 2> /dev/null || {
+    chmod u+rwx "$(dirname "$p")" && mv -f "$p" "$target/$n" || exit 1
+  }
+  n=$((n + 1))
+done
+"""
+_READ_SAVED_SCRIPT = """
+cd "$1" || exit 1
+shift
+for p; do
+  if [ -L "$p" ]; then echo "l $(readlink "$p" | wc -c)" && readlink "$p"
+  elif [ -f "$p" ]; then
+    kind=f
+    [ ! -x "$p" ] || kind=x
+    [ -r "$p" ] || chmod u+r "$p" || exit 1
+    echo "$kind $(wc -c < "$p")" && cat < "$p" || exit 1
+  else echo "d 0"
+  fi
+done
+"""
+# Print the paths that are not regular files or that hold a NUL byte anywhere.
+_NOT_TEXT_SCRIPT = """
+cd "$1" || exit 1
+shift
+export LC_ALL=C
+for p; do
+  shift
+  if [ -f "./$p" ] && [ ! -L "./$p" ]; then set -- "$@" "./$p"; else printf '%s\\000' "$p"; fi
+done
+[ $# -gt 0 ] || exit 0
+[ "$(cat "$@" | tr -cd '\\000' | wc -c)" -ne 0 ] || exit 0
+for p; do
+  [ "$(tr -cd '\\000' < "$p" | wc -c)" -eq 0 ] || printf '%s\\000' "${p#./}"
+done
+"""
 _BUILD_DIR_NAMES = frozenset({".eggs", "build", "dist"})
 _BUILD_SUFFIXES = (".a", ".class", ".egg", ".o", ".so")
 _RESERVED_CONTAINER_DIRS = (OUT_CONTAINER_DIR, "/run/commandinfer", "/opt/commandinfer")
@@ -166,6 +288,94 @@ def _chunks(paths: Sequence[str]) -> Iterable[Sequence[str]]:
         yield paths[start : start + PATHS_PER_COMMAND]
 
 
+def _script(script: str, *args: str) -> list[str]:
+    return ["sh", "-c", script, "sh", *args]
+
+
+def _split_blocks(data: bytes, count: int) -> list[tuple[str, bytes]]:
+    """Split ``count`` blocks of a header line, which ends with a size, and content."""
+    blocks: list[tuple[str, bytes]] = []
+    position = 0
+    for _ in range(count):
+        end = data.find(b"\n", position)
+        words = data[position : max(end, position)].decode("ascii", errors="replace").split()
+        if not words or not words[-1].isdigit():
+            raise ValueError("unexpected output while files were read")
+        position = end + 1 + int(words[-1])
+        blocks.append((words[0], data[end + 1 : position]))
+    if position != len(data):
+        raise ValueError("unexpected output while files were read")
+    return blocks
+
+
+def _config_quote(value: str) -> str:
+    for raw, escaped in (("\\", "\\\\"), ('"', '\\"'), ("\n", "\\n"), ("\b", "\\b")):
+        value = value.replace(raw, escaped)
+    return f'"{value}"'
+
+
+def _render_config(listing: bytes) -> tuple[bytes, bool]:
+    """Turn ``git config --list -z`` into a file with the settings that shape a patch.
+
+    Also return whether the file mode counts (``core.fileMode``).
+    """
+    lines: list[str] = []
+    file_mode = True
+    for entry in _split_nul(listing):
+        key, has_value, value = entry.partition("\n")
+        section, _, rest = key.partition(".")
+        subsection, has_subsection, name = rest.rpartition(".")
+        if section == "core":
+            keep = not has_subsection and name in _KEPT_CORE_SETTINGS
+        elif section == "diff":
+            keep = name in (_KEPT_DIFF_DRIVER_SETTINGS if has_subsection else _KEPT_DIFF_SETTINGS)
+        else:
+            keep = section == "filter" and bool(has_subsection)
+        if not keep:
+            continue
+        if key == "core.filemode":
+            file_mode = not has_value or value.lower() not in ("false", "no", "off", "0", "")
+        lines.append(
+            f"[{section} {_config_quote(subsection)}]" if has_subsection else f"[{section}]"
+        )
+        lines.append(f"\t{name} = {_config_quote(value)}" if has_value else f"\t{name}")
+    text = "".join(line + "\n" for line in lines)
+    return text.encode("utf-8", errors="surrogateescape"), file_mode
+
+
+def _config_sections(raw: bytes) -> set[tuple[str, str]]:
+    """Return the (section, subsection) pairs of a Git configuration file."""
+    found: set[tuple[str, str]] = set()
+    for match in _CONFIG_HEADER_RE.finditer(raw.decode("utf-8", errors="surrogateescape")):
+        section, quoted = match.group(1), match.group(2)
+        if quoted is None:
+            section, _, subsection = section.partition(".")
+        else:
+            subsection = re.sub(r"\\(.)", r"\1", quoted)
+        found.add((section.lower(), subsection))
+    return found
+
+
+def _import_stream(base_sha: str, files: Mapping[str, bytes]) -> bytes:
+    """Build ``git fast-import`` input: ``base_sha`` plus rule files, as two branches."""
+    parts: list[bytes] = []
+    parent = base_sha
+    for branch, wanted in (("attributes", True), ("rules", False)):
+        parts.append(
+            f"commit refs/heads/{branch}\ncommitter commandinfer <> 0 +0000\n"
+            f"data 0\nfrom {parent}\n".encode("ascii")
+        )
+        parent = f"refs/heads/{branch}"
+        for relative, content in files.items():
+            if (posixpath.basename(relative) == ATTRIBUTES_NAME) is wanted:
+                name = "".join(
+                    f"\\{byte:03o}" for byte in relative.encode("utf-8", errors="surrogateescape")
+                )
+                parts.append(f'M 100644 inline "{name}"\ndata {len(content)}\n'.encode("ascii"))
+                parts.append(content + b"\n")
+    return b"".join(parts)
+
+
 def _read_events(path: Path, limit: int) -> tuple[bytes, bool] | None:
     """Read a regular, singly linked file; cut it after a whole line at ``limit``."""
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
@@ -188,12 +398,47 @@ def _read_events(path: Path, limit: int) -> tuple[bytes, bool] | None:
     return data[: data.rfind(b"\n", 0, limit) + 1], True
 
 
+@dataclass(frozen=True)
+class _GitSettings:
+    """The Git settings of the image before the agent, kept where it cannot reach them."""
+
+    config: bytes
+    file_mode: bool
+    attributes: bytes
+    info_attributes: bytes
+    excludes: bytes
+    info_exclude: bytes
+    # Untracked .gitattributes and .gitignore files.
+    rule_files: Mapping[str, bytes] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _PrivateGit:
+    """A Git directory made after the agent; it shares only the object store."""
+
+    root: str
+    env: Mapping[str, str]
+
+    def select(self, index: str, work_tree: str | None = None) -> dict[str, str]:
+        env = {**self.env, "GIT_INDEX_FILE": f"{self.root}/{index}"}
+        if work_tree is not None:
+            env["GIT_WORK_TREE"] = work_tree
+        return env
+
+    @property
+    def rules(self) -> str:
+        """A work tree with only the rule files that count."""
+        return f"{self.root}/rules"
+
+
 @dataclass
 class _ImageAttempt:
     """What the executor remembers about one running container."""
 
     workdir: str
     config_files: tuple[str, ...]
+    git_dir: str = ""
+    settings: _GitSettings | None = None
     initial_untracked: frozenset[str] = frozenset()
     settled: bool = False
     settle_error: str | None = None
@@ -336,21 +581,133 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         self._checked(state, ["test", "-d", attempt.workdir], "working folder check")
         if request.base_sha:
             git_dir = self._check_base(state, attempt.workdir, request.base_sha)
+            self._refuse_other_repositories(state, attempt.workdir, git_dir)
             self._remove_future_history(state, attempt.workdir, git_dir, request.base_sha)
-            if _job_options(request.job)[1]:
-                attempt.initial_untracked = self._initial_untracked(
-                    state, attempt.workdir, git_dir, request.base_sha
-                )
-        for relative in attempt.config_files:
-            target = posixpath.join(attempt.workdir, relative)
-            self._checked(
-                state, ["mkdir", "-p", posixpath.dirname(target)], "config folder creation"
+            self._clean_config(state, attempt.workdir, git_dir)
+            attempt.git_dir = git_dir
+            untracked = self._initial_untracked(
+                state,
+                attempt.workdir,
+                git_dir,
+                request.base_sha,
+                () if _job_options(request.job)[1] else ("--", *_RULE_PATHSPECS),
             )
+            attempt.initial_untracked = frozenset(untracked)
+            attempt.settings = self._read_settings(state, attempt.workdir, git_dir, untracked)
+        for relative in attempt.config_files:
+            self._place_config_file(state, attempt.workdir, relative)
+
+    def _place_config_file(self, state: _EditState, workdir: str, relative: str) -> None:
+        target = posixpath.join(workdir, relative)
+        parts = PurePosixPath(relative).parts
+        below = [posixpath.join(workdir, *parts[: n + 1]) for n in range(len(parts))]
+        self._checked(state, _script(_NO_LINKS_SCRIPT, *below), "config file placement")
+        self._checked(state, ["mkdir", "-p", posixpath.dirname(target)], "config folder creation")
+        self._checked(
+            state,
+            ["cp", posixpath.join(CONFIG_CONTAINER_DIR, relative), target],
+            "config file copy",
+        )
+
+    def _refuse_other_repositories(self, state: _EditState, workdir: str, git_dir: str) -> None:
+        """Their history is not cleaned, so the agent must not find any."""
+        outer = self._checked(
+            state,
+            [*self._git(workdir), "rev-parse", "--show-superproject-working-tree"],
+            "outer repository lookup",
+        )
+        if outer.strip() or "/.git/modules/" in git_dir:
+            raise RunnerExecutionError(
+                "the working folder is a submodule of another repository; the agent was not started"
+            )
+        nested = self._checked(
+            state,
+            _script(_NESTED_GIT_SCRIPT, workdir),
+            "nested repository search",
+            timeout=HISTORY_TIMEOUT_SECONDS,
+            max_stdout=MAX_PATH_LIST_BYTES,
+        )
+        if nested.strip():
+            first = nested.decode("utf-8", errors="replace").splitlines()[0]
+            raise RunnerExecutionError(
+                f"the working folder contains another repository ({_truncate(first)}); "
+                "the agent was not started"
+            )
+
+    def _clean_config(self, state: _EditState, workdir: str, git_dir: str) -> None:
+        """Remove settings that name deleted branches or where the repository came from."""
+        path = f"{git_dir}/config"
+        git = [*self._git(workdir), "config", "--file", path]
+
+        def leftovers() -> tuple[list[str], list[str]]:
+            raw = self._checked(state, ["cat", path], "configuration read", max_stdout=1 << 24)
+            sections = [
+                f"{section}.{subsection}"
+                for section, subsection in sorted(_config_sections(raw))
+                if (section == "branch" and f"refs/heads/{subsection}" not in refs)
+                or section == "url"
+                or (section == "lfs" and ("/" in subsection or ":" in subsection))
+            ]
+            names = self._checked(
+                state,
+                [*git, "--name-only", "-z", "--list"],
+                "configuration listing",
+                max_stdout=1 << 24,
+            )
+            urls = sorted({"lfs.url", "lfs.pushurl"} & set(_split_nul(names)))
+            return sections, urls
+
+        refs = self._refs(state, workdir, "refs/heads/")
+        sections, urls = leftovers()
+        for name in sections:
+            self._checked(state, [*git, "--remove-section", name], "configuration cleaning")
+        for name in urls:
+            self._checked(state, [*git, "--unset-all", name], "configuration cleaning")
+        if (sections or urls) and leftovers() != ([], []):
+            raise RunnerExecutionError(
+                "settings of removed branches or URLs could not be removed; "
+                "the agent was not started"
+            )
+
+    def _read_settings(
+        self, state: _EditState, workdir: str, git_dir: str, untracked: Sequence[str]
+    ) -> _GitSettings:
+        git = self._git(workdir)
+
+        def blocks(argv: Sequence[str], count: int) -> list[bytes]:
+            data = self._checked(state, argv, "Git settings read", max_stdout=MAX_PATH_LIST_BYTES)
+            try:
+                return [content for _header, content in _split_blocks(data, count)]
+            except ValueError as exc:
+                raise RunnerExecutionError(f"Git settings read failed: {exc}") from None
+
+        config, file_mode = _render_config(
             self._checked(
                 state,
-                ["cp", posixpath.join(CONFIG_CONTAINER_DIR, relative), target],
-                "config file copy",
+                [*git, "config", "--list", "-z"],
+                "configuration listing",
+                max_stdout=MAX_PATH_LIST_BYTES,
             )
+        )
+        system, user, info_attributes, excludes, info_exclude = blocks(
+            _script(_SETTINGS_SCRIPT, f"{git_dir}/info", workdir, *git), 5
+        )
+        rule_paths = [p for p in untracked if posixpath.basename(p) in _RULE_FILE_NAMES]
+        rule_files: dict[str, bytes] = {}
+        for chunk in _chunks(rule_paths):
+            contents = blocks(
+                _script(_RULE_FILES_SCRIPT, workdir, *(f"./{p}" for p in chunk)), len(chunk)
+            )
+            rule_files.update(zip(chunk, contents, strict=True))
+        return _GitSettings(
+            config=config,
+            file_mode=file_mode,
+            attributes=system + b"\n" + user,
+            info_attributes=info_attributes,
+            excludes=excludes,
+            info_exclude=info_exclude,
+            rule_files=rule_files,
+        )
 
     def _git_dir(self, state: _EditState, workdir: str) -> str:
         argv = [*self._git(workdir), "rev-parse", "--absolute-git-dir", "--git-dir"]
@@ -392,12 +749,12 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         return set(output.decode("utf-8", errors="surrogateescape").splitlines())
 
     def _foreign_refs(self, state: _EditState, workdir: str, base_sha: str) -> list[str]:
-        """Return the refs that must go: not an ancestor of the base, or not local."""
+        """Return the refs that must go: not an ancestor of the base, or no branch or tag."""
         ancestors = self._refs(state, workdir, f"--merged={base_sha}")
         return sorted(
             ref
             for ref in self._refs(state, workdir)
-            if ref not in ancestors or ref.startswith(("refs/remotes/", "refs/replace/"))
+            if ref not in ancestors or not ref.startswith(_KEPT_REF_PREFIXES)
         )
 
     def _has_foreign_objects(self, state: _EditState, workdir: str, base_sha: str) -> bool:
@@ -442,7 +799,14 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
     ) -> None:
         """Remove what ``base_sha`` does not lead to and prove that it is gone."""
         git = self._git(workdir)
-        entries = [f"{git_dir}/{name}" for name in _GIT_HISTORY_ENTRIES]
+        matched = self._checked(
+            state,
+            _script(f'cd "$1" && for p in {_GIT_HISTORY_GLOBS}; do echo "$p"; done', git_dir),
+            "history file search",
+        )
+        # A pattern without a match stays as it is and names no file.
+        names = [*_GIT_HISTORY_ENTRIES, *os.fsdecode(matched).splitlines()]
+        entries = [f"{git_dir}/{name}" for name in names]
         # Neither holds objects, and a repack writes info/refs again (from the kept refs),
         # so they are no reason to repack.
         self._checked(
@@ -510,39 +874,27 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
                 "refs, remotes or reflogs could not be removed; the agent was not started"
             )
 
-    def _base_index(
+    def _initial_untracked(
         self,
         state: _EditState,
         workdir: str,
         git_dir: str,
         base_sha: str,
-        error: type[RunnerExecutionError],
-    ) -> dict[str, str]:
-        """Create a private index of ``base_sha``; return the variables that select it."""
+        pathspecs: Sequence[str],
+    ) -> list[str]:
+        git = self._git(workdir)
         env = {"GIT_INDEX_FILE": f"{git_dir}/commandinfer-index-{secrets.token_hex(8)}"}
-        self._checked(
-            state,
-            [*self._git(workdir), "read-tree", base_sha],
-            "base index creation",
-            error=error,
-            env=env,
-        )
-        return env
-
-    def _initial_untracked(
-        self, state: _EditState, workdir: str, git_dir: str, base_sha: str
-    ) -> frozenset[str]:
-        env = self._base_index(state, workdir, git_dir, base_sha, RunnerExecutionError)
-        # Ignored files count too: the agent may edit .gitignore.
+        self._checked(state, [*git, "read-tree", base_sha], "base index creation", env=env)
+        # Ignored files count too: the ignore rules may change what they cover.
         output = self._checked(
             state,
-            [*self._git(workdir), "ls-files", "--others", "-z"],
+            [*git, "ls-files", "--others", "-z", *pathspecs],
             "untracked file listing",
             env=env,
             max_stdout=MAX_PATH_LIST_BYTES,
         )
         self._checked(state, ["rm", "-f", "--", env["GIT_INDEX_FILE"]], "index removal")
-        return frozenset(_split_nul(output))
+        return _split_nul(output)
 
     # After the agent
 
@@ -557,6 +909,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
 
     def _settle_edit_container(self, state: _EditState) -> None:
         """Restart the container: a timed-out agent or its children may still write."""
+        self._canceller.raise_if_cancelled()
         attempt = self._image_attempts[state.key]
         stopped = _run_docker_text(
             [self.config.docker_bin, "stop", "-t", str(STOP_GRACE_SECONDS), state.edit_container],
@@ -576,39 +929,74 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         return super()._cleanup_edit_state(state)
 
     def _extract_patch_from_container(self, state: _EditState, request: ExecutionRequest) -> bytes:
+        self._canceller.raise_if_cancelled()
         if not request.base_sha:
             return b""
         attempt = self._image_attempts[state.key]
         if attempt.settle_error is not None:
             raise PatchExtractionError(attempt.settle_error)
-        try:
-            git_dir = self._git_dir(state, attempt.workdir)
-        except RunnerExecutionError as exc:
-            raise PatchExtractionError(str(exc)) from None
-        env = self._base_index(
-            state, attempt.workdir, git_dir, request.base_sha, PatchExtractionError
+        private = self._create_private_git(state, attempt, request.base_sha)
+        saved = self._move_attributes_away(state, attempt, private)
+        env = private.select("index")
+        self._forget_replaced_files(state, attempt, env)
+        include_untracked = _job_options(request.job)[1]
+        if include_untracked:
+            self._add_new_text_files(state, attempt, private, env)
+        patch = self._diff(
+            state,
+            attempt,
+            attempt.workdir,
+            env,
+            [request.base_sha],
+            [f":(exclude,glob)**/{ATTRIBUTES_NAME}"],
         )
-        if _job_options(request.job)[1]:
-            self._add_new_text_files(state, attempt, env)
+        return patch + self._attributes_patch(
+            state, attempt, private, saved, request.base_sha, include_untracked
+        )
+
+    def _collect(
+        self,
+        state: _EditState,
+        argv: Sequence[str],
+        label: str,
+        env: Mapping[str, str] | None = None,
+        input_bytes: bytes | None = None,
+    ) -> bytes:
+        return self._checked(
+            state,
+            argv,
+            label,
+            error=PatchExtractionError,
+            env=env,
+            input_bytes=input_bytes,
+            max_stdout=MAX_PATH_LIST_BYTES,
+        )
+
+    def _diff(
+        self,
+        state: _EditState,
+        attempt: _ImageAttempt,
+        folder: str,
+        env: Mapping[str, str],
+        revision: Sequence[str],
+        pathspecs: Sequence[str] = (),
+    ) -> bytes:
         return self._checked(
             state,
             [
-                *self._git(attempt.workdir),
-                "-c",
-                "diff.noprefix=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
+                *self._git(folder),
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--ignore-submodules=dirty",
                 "--binary",
-                request.base_sha,
+                *revision,
                 "--",
                 ".",
                 *_diff_exclude_pathspecs(),
                 *(f":(exclude,literal){relative}" for relative in attempt.config_files),
+                *pathspecs,
             ],
             "patch extraction",
             error=PatchExtractionError,
@@ -616,52 +1004,309 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             max_stdout=self.config.max_patch_bytes + 65536,
         )
 
-    def _add_new_text_files(
+    def _create_private_git(
+        self, state: _EditState, attempt: _ImageAttempt, base_sha: str
+    ) -> _PrivateGit:
+        """Set up Git with the settings from before the agent."""
+        settings = attempt.settings
+        assert settings is not None
+        root = f"{attempt.git_dir}/commandinfer-{secrets.token_hex(8)}"
+        objects = f"{attempt.git_dir}/objects"
+        if ":" in objects or '"' in objects:
+            objects = _config_quote(objects)
+        private = _PrivateGit(
+            root,
+            {
+                "GIT_DIR": f"{root}/repo",
+                "GIT_WORK_TREE": attempt.workdir,
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_ATTR_NOSYSTEM": "1",
+                # Git before 2.32 does not know GIT_CONFIG_GLOBAL.
+                "HOME": f"{root}/xdg",
+                "XDG_CONFIG_HOME": f"{root}/xdg",
+            },
+        )
+        self._collect(state, _script(_PRIVATE_GIT_SCRIPT, root), "private Git folder creation")
+        for name, content in (
+            ("repo/config", settings.config),
+            ("repo/info/attributes", settings.info_attributes),
+            ("repo/info/exclude", settings.info_exclude),
+            ("xdg/git/attributes", settings.attributes),
+            ("xdg/git/ignore", settings.excludes),
+        ):
+            self._collect(
+                state,
+                _script('cat > "$1"', f"{root}/{name}"),
+                "private Git settings",
+                input_bytes=content,
+            )
+        git = self._git(attempt.workdir)
+        attributes = rules = base_sha
+        if settings.rule_files:
+            self._collect(
+                state,
+                [*git, "fast-import", "--quiet"],
+                "rule file import",
+                private.env,
+                _import_stream(base_sha, settings.rule_files),
+            )
+            attributes, rules = "refs/heads/attributes", "refs/heads/rules"
+        # Git looks for a .gitattributes file that the work tree lacks in the index.
+        self._collect(
+            state, [*git, "read-tree", attributes], "base index creation", private.select("index")
+        )
+        env = private.select("rules-index", private.rules)
+        git = self._git(private.rules)
+        self._collect(state, [*git, "read-tree", rules], "rule index creation", env)
+        names = self._collect(
+            state, [*git, "ls-files", "-z", "--", *_RULE_PATHSPECS], "rule file listing", env
+        )
+        if names:
+            self._collect(
+                state,
+                [*git, "checkout-index", "--quiet", "--force", "-z", "--stdin"],
+                "rule file creation",
+                env,
+                names,
+            )
+        return private
+
+    def _move_attributes_away(
+        self, state: _EditState, attempt: _ImageAttempt, private: _PrivateGit
+    ) -> dict[str, str]:
+        """Take the agent's ``.gitattributes`` out of the work tree, where Git obeys them.
+
+        Return where each one is now.  Devices, sockets and FIFOs are deleted: Git ignores
+        new ones, and reading a FIFO in the place of a tracked file never ends.
+        """
+        found = _split_nul(
+            self._collect(
+                state,
+                _script(_FIND_ATTRIBUTES_SCRIPT, attempt.workdir),
+                "attribute file search",
+            )
+        )
+        target = f"{private.root}/saved"
+        saved: dict[str, str] = {}
+        for chunk in _chunks(found):
+            start = len(saved)
+            self._collect(
+                state,
+                _script(_MOVE_SCRIPT, attempt.workdir, target, str(start), *chunk),
+                "attribute file move",
+            )
+            saved.update((path.removeprefix("./"), str(start + n)) for n, path in enumerate(chunk))
+        return saved
+
+    def _forget_replaced_files(
         self, state: _EditState, attempt: _ImageAttempt, env: Mapping[str, str]
     ) -> None:
-        """Register the agent's new text files in the private index."""
+        """Count a file that became a repository as deleted, not as a new submodule."""
+        found = self._collect(
+            state,
+            _script(_FIND_NESTED_GIT_SCRIPT, attempt.workdir),
+            "nested repository search",
+        )
+        folders = [posixpath.dirname(path).removeprefix("./") for path in _split_nul(found)]
         git = self._git(attempt.workdir, literal=True)
-
-        def run(argv: Sequence[str], label: str) -> list[str]:
-            output = self._checked(
-                state,
-                [*git, *argv],
-                label,
-                error=PatchExtractionError,
-                env=env,
-                max_stdout=MAX_PATH_LIST_BYTES,
+        for chunk in _chunks(folders):
+            entries = _split_nul(
+                self._collect(
+                    state, [*git, "ls-files", "-s", "-z", "--", *chunk], "file listing", env
+                )
             )
-            return _split_nul(output)
+            replaced = {
+                entry.split("\t", 1)[1] for entry in entries if not entry.startswith("160000 ")
+            }.intersection(chunk)
+            if replaced:
+                self._collect(
+                    state,
+                    [*git, "update-index", "--force-remove", "--", *sorted(replaced)],
+                    "file removal",
+                    env,
+                )
 
+    def _new_files(
+        self,
+        state: _EditState,
+        attempt: _ImageAttempt,
+        private: _PrivateGit,
+        paths: Iterable[str],
+    ) -> list[str]:
+        """Drop what existed before the agent, build products and ignored files."""
         candidates = [
             relative
-            for relative in run(
-                ["ls-files", "--others", "--exclude-standard", "-z"], "untracked file listing"
-            )
+            for relative in paths
             # A trailing slash is a nested repository.
             if not relative.endswith("/")
             and relative not in attempt.initial_untracked
             and relative not in attempt.config_files
             and not _is_build_product(relative)
         ]
-        for chunk in _chunks(candidates):
-            run(["add", "-N", "--", *chunk], "untracked file registration")
-            rejected = {
-                entry.split("\t", 1)[1]
-                for entry in run(["ls-files", "-s", "-z", "--", *chunk], "file mode listing")
-                if not entry.startswith(("100644 ", "100755 "))
-            }
-            rejected.update(
+        if not candidates:
+            return []
+        # The rules folder decides, because the agent may edit .gitignore.  The exit
+        # status 1 says that no path is ignored.
+        output = self._collect(
+            state,
+            _script(
+                '"$@" || [ $? -eq 1 ]',
+                *self._git(private.rules),
+                *("check-ignore", "--no-index", "-z", "--stdin"),
+            ),
+            "ignored file detection",
+            private.select("rules-index", private.rules),
+            # "./" keeps a leading ":" from being read as pathspec magic.
+            b"".join(os.fsencode(f"./{relative}") + b"\0" for relative in candidates),
+        )
+        ignored = {relative.removeprefix("./") for relative in _split_nul(output)}
+        return [relative for relative in candidates if relative not in ignored]
+
+    def _add_new_text_files(
+        self,
+        state: _EditState,
+        attempt: _ImageAttempt,
+        private: _PrivateGit,
+        env: Mapping[str, str],
+    ) -> None:
+        """Register the agent's new text files in the private index."""
+        git = self._git(attempt.workdir, literal=True)
+
+        def run(argv: Sequence[str], label: str) -> list[str]:
+            return _split_nul(self._collect(state, argv, label, env))
+
+        listed = run([*git, "ls-files", "--others", "-z"], "untracked file listing")
+        for chunk in _chunks(self._new_files(state, attempt, private, listed)):
+            not_text = set(
+                run(_script(_NOT_TEXT_SCRIPT, attempt.workdir, *chunk), "file type detection")
+            )
+            text = [relative for relative in chunk if relative not in not_text]
+            if not text:
+                continue
+            run([*git, "add", "--force", "-N", "--", *text], "untracked file registration")
+            # Attributes can declare a file binary as well.
+            binary = [
                 entry.split("\t", 2)[2]
                 for entry in run(
-                    ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "--no-renames", "-z"]
-                    + ["--", *chunk],
+                    [*git, "diff", "--no-ext-diff", "--no-textconv", "--numstat"]
+                    + ["--no-renames", "-z", "--", *text],
                     "binary file detection",
                 )
                 if entry.startswith("-\t-\t")
+            ]
+            if binary:
+                run([*git, "update-index", "--force-remove", "--", *binary], "file removal")
+
+    def _attributes_patch(
+        self,
+        state: _EditState,
+        attempt: _ImageAttempt,
+        private: _PrivateGit,
+        saved: Mapping[str, str],
+        base_sha: str,
+        include_untracked: bool,
+    ) -> bytes:
+        """Return the changes of the ``.gitattributes`` files themselves.
+
+        A folder of that name counts as a deleted file; its content is not collected.
+        """
+        settings = attempt.settings
+        assert settings is not None
+        env = private.select("attributes-index", private.rules)
+        git = self._git(private.rules)
+        self._collect(state, [*git, "read-tree", base_sha], "base index creation", env)
+        listing = self._collect(
+            state, [*git, "ls-files", "-s", "-z", "--", _RULE_PATHSPECS[0]], "file listing", env
+        )
+        tracked: dict[str, tuple[str, str]] = {}
+        for entry in _split_nul(listing):
+            info, path = entry.split("\t", 1)
+            mode, name, _stage = info.split(" ")
+            tracked[path] = (mode, name)
+        wanted = [path for path in tracked if path in saved]
+        if include_untracked:
+            wanted += self._new_files(
+                state, attempt, private, [path for path in saved if path not in tracked]
             )
-            if rejected:
-                run(["update-index", "--force-remove", "--", *sorted(rejected)], "file removal")
+        updates = [f"0 {'0' * 40}\t{path}" for path in tracked if path not in saved]
+        for chunk in _chunks(wanted):
+            data = self._collect(
+                state,
+                _script(_READ_SAVED_SCRIPT, f"{private.root}/saved", *(saved[p] for p in chunk)),
+                "attribute file read",
+            )
+            try:
+                blocks = _split_blocks(data, len(chunk))
+            except ValueError as exc:
+                raise PatchExtractionError(f"attribute file read failed: {exc}") from None
+            for path, (kind, content) in zip(chunk, blocks, strict=True):
+                old_mode, old_name = tracked.get(path, ("", ""))
+                if kind == "d":
+                    if old_name:
+                        updates.append(f"0 {'0' * 40}\t{path}")
+                    continue
+                if not old_name and (kind == "l" or b"\0" in content):
+                    continue
+                if kind == "l":
+                    mode, content = "120000", content.removesuffix(b"\n")
+                elif settings.file_mode or old_mode not in ("100644", "100755"):
+                    mode = "100755" if kind == "x" else "100644"
+                else:
+                    mode = old_mode
+                name = hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
+                if name != old_name:
+                    name = self._store_attributes(
+                        state, private, env, path, kind, content, old_name
+                    )
+                if (mode, name) != (old_mode, old_name):
+                    updates.append(f"{mode} {name}\t{path}")
+        if not updates:
+            return b""
+        self._collect(
+            state,
+            [*git, "update-index", "-z", "--index-info"],
+            "attribute file registration",
+            env,
+            b"".join(os.fsencode(line) + b"\0" for line in updates),
+        )
+        tree = self._collect(state, [*git, "write-tree"], "attribute tree creation", env)
+        # Not from the index: Git would obey the attribute files that it holds.
+        return self._diff(
+            state,
+            attempt,
+            private.rules,
+            private.select("rules-index", private.rules),
+            [base_sha, tree.decode("ascii", errors="replace").strip()],
+        )
+
+    def _store_attributes(
+        self,
+        state: _EditState,
+        private: _PrivateGit,
+        env: Mapping[str, str],
+        path: str,
+        kind: str,
+        content: bytes,
+        old_name: str,
+    ) -> str:
+        """Store one file as Git would on ``git add``; return its object name."""
+        git = self._git(private.rules)
+        convert = kind != "l"
+        if convert and old_name:
+            # Like Git, leave line endings alone when the committed file has CRLF.
+            old = self._collect(state, [*git, "cat-file", "blob", old_name], "file read", env)
+            convert = b"\r\n" not in old
+        name = self._collect(
+            state,
+            [*git, "hash-object", "-w", "--stdin"]
+            + ([f"--path={path}"] if convert else ["--no-filters"]),
+            "attribute file storage",
+            env,
+            content,
+        )
+        return name.decode("ascii", errors="replace").strip()
 
 
 class ImageRunner(LocalRepoRunner):
@@ -716,6 +1361,9 @@ class ImageRunner(LocalRepoRunner):
         max_iterations = getattr(job, "max_iterations", None)
         if max_iterations is not None:
             options["max_iterations"] = max_iterations
+        if CONFIG_TOML_OPTION in options:
+            # This runner puts the file where the agent looks for it.
+            options[CONFIG_PLACED_OPTION] = True
         options.setdefault("events_path", CONTAINER_EVENTS_PATH)
 
         prompt = job.prompt

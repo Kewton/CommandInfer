@@ -86,6 +86,11 @@ with urllib.request.urlopen(request, timeout=60) as response:
     assert response.status == 200
 open("README.md", "a").write("image e2e\\n")
 open("new.py", "w").write("new = 1\\n")
+# Git settings of the agent must not change how the patch is taken.
+git("config", "diff.noprefix", "true")
+os.makedirs(".git/info", exist_ok=True)
+for name in (".git/info/attributes", ".gitattributes"):
+    open(name, "w").write("* binary\\n")
 open("/out/events.jsonl", "w").write('{{"event":"stop","stop_reason":"completed"}}\\n')
 os.chmod("/out/events.jsonl", 0o600)
 if os.environ.get("HANG"):
@@ -193,6 +198,7 @@ def test_image_jobs_against_a_fake_upstream(
             assert "+image e2e" in read(job_id, "patch.diff")
             assert "leftover.txt" not in read(job_id, "patch.diff")
         assert "+++ b/new.py" in read(finished, "patch.diff")
+        assert "+++ b/.gitattributes" in read(finished, "patch.diff")
         assert "new.py" not in read(timed_out, "patch.diff")
         assert store.get_attempt(timed_out, 1).status == "timed_out"
         assert "is not base_sha" in str(store.get_job(mismatch).last_error)
