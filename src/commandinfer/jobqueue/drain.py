@@ -12,7 +12,7 @@ import ssl
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -780,7 +780,10 @@ def _job_context_budget(job: JobRecord) -> int | None:
     options = json_object(job.harness_options_json)
     try:
         presets = tomllib.loads(options[CONFIG_TOML_OPTION])["preset"]
-        stated.append(presets[options.get("preset", DEFAULT_PRESET)]["context_budget"])
+        name = options.get("preset", DEFAULT_PRESET)
+        # A number would choose from an array of tables, which CommandAgent does not.
+        if isinstance(presets, dict) and isinstance(name, str):
+            stated.append(presets[name]["context_budget"])
     except (KeyError, TypeError, ValueError):
         pass  # not stated, or not a file that CommandAgent can read
     return max((value for value in stated if type(value) is int), default=None)
@@ -803,9 +806,21 @@ def _image_job_refusal(job: JobRecord, context_length: int | None) -> str | None
     return None
 
 
+def _late_image_job_refusal(job: JobRecord, runner_modes: Collection[str]) -> str | None:
+    """Say what the start of this drain did not prepare for the ``image`` job, or None."""
+    if job.target_mode != "image":
+        return None
+    if job.target_mode not in runner_modes:
+        return "this drain started without a runner for image jobs; it waits for the next drain"
+    if job.image_digest is None:
+        return "its image_digest is not recorded; it waits for the next drain"
+    return None
+
+
 def _skip_refused_image_jobs(
     policy_checker: Callable[[JobRecord], tuple[bool, tuple[str, ...]]],
     context_length: int | None,
+    runner_modes: Collection[str],
     warn: Callable[[str], None],
 ) -> Callable[[JobRecord], tuple[bool, tuple[str, ...]]]:
     """Check jobs that were added after the drain started, before they are claimed.
@@ -816,7 +831,11 @@ def _skip_refused_image_jobs(
 
     def checker(job: JobRecord) -> tuple[bool, tuple[str, ...]]:
         allowed, destination_ids = policy_checker(job)
-        reason = _image_job_refusal(job, context_length) if allowed else None
+        if not allowed:
+            return allowed, destination_ids
+        reason = _image_job_refusal(job, context_length) or _late_image_job_refusal(
+            job, runner_modes
+        )
         if reason is None:
             return allowed, destination_ids
         if int(job.id) not in warned:
@@ -1369,7 +1388,9 @@ def run_drain(
     output, or None when the length is unknown.  ``context_length`` is the length
     before that.  An ``image`` job whose own context budget is larger, or that
     ``ImageRunner`` never executes, ends the drain before anything is started or
-    claimed; when it is added later, it is only not claimed.
+    claimed; when it is added later, it is only not claimed.  The same holds for an
+    ``image`` job that is added later without an ``image_digest``, or while the drain
+    has no runner for ``image`` jobs: the next drain can run it.
 
     With Kev enabled, one drain uses exactly one Kev destination.  Jobs are
     scanned in ``priority DESC, id ASC`` order; the first host-verified Kev
@@ -1833,7 +1854,9 @@ def run_drain(
             ]
             if refusals:
                 raise DrainConfigError("no job was claimed; " + "; ".join(refusals))
-            policy_checker = _skip_refused_image_jobs(policy_checker, context_length, warn)
+            policy_checker = _skip_refused_image_jobs(
+                policy_checker, context_length, frozenset(runners), warn
+            )
 
             docker_runners = {
                 mode: runner

@@ -6,15 +6,19 @@ The output folder has the layout that ``scripts/swebench_eval.py`` reads::
     batch/results.jsonl, summary.json   compare, analyze (batch=)
     runs/<instance_id>/events.jsonl     analyze (runs=)
 
-Nothing is written before every task of the run has been checked, and ``summary.json`` is
-written last, so a folder without it is incomplete.  No link is followed, neither when an
-artifact is read nor below the output folder.
+Everything is written to a new private folder beside the output folder, which takes its place
+in one step at the end.  Until then the output folder stays absent or empty.  No link is
+followed, neither when an artifact is read nor for the output folder and below it.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import secrets
+import shutil
+import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from commandinfer.jobqueue.apply import (
+    ArtifactBytes,
     PatchInspectionError,
     inspect_patch_bytes,
     read_artifact_bytes,
@@ -34,6 +39,7 @@ from commandinfer.jobqueue.import_swebench import (
     valid_name,
 )
 from commandinfer.jobqueue.lock import QueuePaths
+from commandinfer.jobqueue.provider_session import SignalGuard, WakeSignal
 from commandinfer.jobqueue.store import (
     RECONCILED_AFTER_CRASH,
     RECONCILED_ORPHAN_RUNNING,
@@ -80,10 +86,10 @@ class _Run:
 
 
 def _interrupted(attempt: AttemptRecord) -> bool:
-    # After a crash the next drain closes the attempt as "failed" with this reason.
-    return (
-        attempt.status in ("interrupted", "aborted")
-        or attempt.stop_reason == RECONCILED_ORPHAN_RUNNING
+    # After a crash the next drain closes the attempt as "failed" with this reason and
+    # without a result.  With a result, the reason is only what the agent reported.
+    return attempt.status in ("interrupted", "aborted") or (
+        attempt.stop_reason == RECONCILED_ORPHAN_RUNNING and attempt.result_path is None
     )
 
 
@@ -159,11 +165,36 @@ def _read_patch(paths: QueuePaths, attempt: AttemptRecord) -> tuple[str, bytes]:
     return PATCH_EXPORTED, inspect_patch_bytes(artifact.data).data
 
 
-def _read_events(paths: QueuePaths, attempt: AttemptRecord) -> bytes | None:
-    ref = f"jobs/{attempt.job_id}/attempt-{attempt.attempt_no}/{ARTIFACT_EVENTS_FILENAME}"
-    if not os.path.lexists(paths.state_root / ref):
-        return None
-    return read_artifact_bytes(paths.state_root, ref, max_bytes=MAX_EVENTS_BYTES).data
+def _read_events(paths: QueuePaths, attempt: AttemptRecord) -> ArtifactBytes | None:
+    """Read the events; None when the attempt has none, an error when that is not certain."""
+    folder = f"jobs/{attempt.job_id}/attempt-{attempt.attempt_no}"
+    # An attempt that ended before its preparation has no folder either.
+    may_lack_folder = attempt.result_path is None and attempt.exit_code is None
+    try:
+        fd = os.open(paths.state_root, _DIR_FLAGS)
+        try:
+            for part in folder.split("/"):
+                try:
+                    child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+                except FileNotFoundError:
+                    if may_lack_folder:
+                        return None
+                    raise
+                os.close(fd)
+                fd = child
+            try:
+                os.stat(ARTIFACT_EVENTS_FILENAME, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise PatchInspectionError(
+            f"cannot open the folder of the events safely: {exc.strerror}"
+        ) from None
+    return read_artifact_bytes(
+        paths.state_root, f"{folder}/{ARTIFACT_EVENTS_FILENAME}", max_bytes=MAX_EVENTS_BYTES
+    )
 
 
 def _status(attempt: AttemptRecord, patch: str) -> str:
@@ -318,6 +349,71 @@ class _Folder:
             handle.write(data)
 
 
+def _stop_if_asked(guard: SignalGuard) -> None:
+    if guard.sigint:
+        raise KeyboardInterrupt
+    if guard.sigterm:
+        raise SystemExit(143)
+
+
+def _put_in_place(parent_fd: int, temporary: str, name: str) -> None:
+    """Move the finished folder to ``name``, which must be absent or an empty folder."""
+    try:
+        mode = os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+        # The folder that is replaced keeps its permissions.
+        fd = os.open(temporary, _DIR_FLAGS, dir_fd=parent_fd)
+        try:
+            os.fchmod(fd, stat.S_IMODE(mode) | 0o700)
+        finally:
+            os.close(fd)
+    # Fails when the target is a link, a file or a folder that is no longer empty.
+    os.replace(temporary, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+
+
+def _write_out(out: Path, fill: Callable[[_Folder, SignalGuard], None]) -> None:
+    """Let ``fill`` write a new folder and put it at ``out``, or leave ``out`` as it was."""
+    if out.name in ("", ".."):
+        out = out.resolve()  # such as ".": the folder needs its name
+    guard = SignalGuard(WakeSignal())
+    guard.install()
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # The folder above may be reached through a link, such as /tmp on macOS.
+        parent_fd = os.open(out.parent.resolve(), _DIR_FLAGS)
+        try:
+            # Signals are looked at between two files: none can cut the removal.
+            with guard.shield():
+                temporary = f".export-swebench-{secrets.token_hex(16)}"
+                os.mkdir(temporary, 0o700, dir_fd=parent_fd)
+                try:
+                    with _Folder(os.open(temporary, _DIR_FLAGS, dir_fd=parent_fd)) as root:
+                        fill(root, guard)
+                    _stop_if_asked(guard)
+                    _put_in_place(parent_fd, temporary, out.name)
+                except BaseException as exc:
+                    try:
+                        shutil.rmtree(temporary, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        raise SwebenchExportError(
+                            f"{temporary} beside --out was not removed ({error.strerror}); "
+                            f"the export failed: {str(exc) or type(exc).__name__}"
+                        ) from exc
+                    raise
+        finally:
+            os.close(parent_fd)
+    except OSError as exc:
+        raise SwebenchExportError(f"--out was not written: {exc.strerror or exc}") from exc
+    finally:
+        guard.restore()
+
+
 def export_run(
     store: SqliteQueueStore,
     paths: QueuePaths,
@@ -331,7 +427,7 @@ def export_run(
     run = _load_run(store, run_name)
     rows: list[dict[str, Any]] = []
     patches: dict[str, bytes] = {}
-    events: dict[str, AttemptRecord] = {}
+    events: dict[str, tuple[AttemptRecord, str]] = {}
     problems: list[str] = []
     for task in run.tasks:
         attempt = task.adopted
@@ -339,8 +435,9 @@ def export_run(
             continue
         try:
             patch, data = _read_patch(paths, attempt)
-            if _read_events(paths, attempt) is not None:
-                events[task.instance_id] = attempt
+            found = _read_events(paths, attempt)
+            if found is not None:
+                events[task.instance_id] = (attempt, found.sha256)
         except PatchInspectionError as exc:
             problems.append(f"{task.instance_id} (job {task.job.id}): {exc}")
             continue
@@ -368,23 +465,33 @@ def export_run(
             + ", ".join(str(item) for item in run.shared_drain_ids)
         )
 
-    out.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _refuse_used_folder(out)
-    with _Folder(os.open(out, _DIR_FLAGS)) as root:
+    def fill(root: _Folder, guard: SignalGuard) -> None:
         with root.folder("patches") as folder:
             for instance_id, data in patches.items():
+                _stop_if_asked(guard)
                 folder.write(f"{instance_id}.patch", data)
         with root.folder("runs") as runs:
-            for instance_id, attempt in events.items():
+            for instance_id, (attempt, sha256) in events.items():
+                _stop_if_asked(guard)
                 # Read again: all of them together may not fit in memory.
-                content = _read_events(paths, attempt)
+                try:
+                    again = _read_events(paths, attempt)
+                except PatchInspectionError as exc:
+                    raise SwebenchExportError(f"nothing was written: {instance_id}: {exc}") from exc
+                if again is None or again.sha256 != sha256:
+                    raise SwebenchExportError(
+                        f"nothing was written: the events of {instance_id} changed during the export"
+                    )
                 with runs.folder(instance_id) as folder:
-                    folder.write(ARTIFACT_EVENTS_FILENAME, content or b"")
+                    folder.write(ARTIFACT_EVENTS_FILENAME, again.data)
         with root.folder("batch") as batch:
             lines = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
             batch.write("results.jsonl", lines.encode("utf-8"))
             text = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
             batch.write("summary.json", text.encode("utf-8"))
+
+    _refuse_used_folder(out)
+    _write_out(out, fill)
     return summary
 
 
