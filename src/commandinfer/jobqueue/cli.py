@@ -26,6 +26,7 @@ from commandinfer.jobqueue.apply import (
     inspect_patch_bytes,
     read_artifact_bytes,
 )
+from commandinfer.jobqueue.concurrency import model_config_name
 from commandinfer.jobqueue.drain import (
     DrainConfigError,
     DrainExecutionError,
@@ -111,6 +112,10 @@ def _positive_int(value: str) -> int:
 def _error(command: str | None, message: str) -> None:
     prefix = f"[queue {command}]" if command else "[queue]"
     print(f"{prefix} ERROR: {message}", file=sys.stderr)
+
+
+def _warning(command: str, message: str) -> None:
+    print(f"[queue {command}] WARNING: {message}", file=sys.stderr)
 
 
 def _reset_caches() -> None:
@@ -285,7 +290,10 @@ def _build_queue_parser(
         "--concurrency",
         type=_positive_int,
         default=None,
-        help="Attempts to run at the same time (default: 1).",
+        help=(
+            "Attempts to run at the same time (default: the value for the destination and "
+            "model in concurrency.yaml, else 1)."
+        ),
     )
     drain_parser.add_argument(
         "--docker-concurrency",
@@ -293,7 +301,8 @@ def _build_queue_parser(
         default=None,
         help=(
             "Separate cap on attempt containers running at the same time; the smaller of "
-            "this and --concurrency applies."
+            "this and --concurrency applies (default: docker_concurrency in "
+            "concurrency.yaml, else no cap)."
         ),
     )
     drain_parser.add_argument(
@@ -1259,6 +1268,8 @@ def _cmd_drain(
             upstream_api_key=upstream_api_key,
             extra_secret_envs=extra_secret_envs,
             context_budget=_known_context_budget(args),
+            model_config_name=model_config_name(getattr(args, "config", None)),
+            on_warning=lambda message: _warning("drain", message),
         )
     if outcome.no_candidates:
         print("No claimable jobs matched the destination policy.")
