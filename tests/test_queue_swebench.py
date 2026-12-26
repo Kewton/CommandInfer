@@ -9,10 +9,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import signal
+import stat
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,18 +24,19 @@ from typing import Any
 import pytest
 
 from commandinfer.jobqueue import drain as drain_module
-from commandinfer.jobqueue import import_swebench
+from commandinfer.jobqueue import export_swebench, import_swebench
 from commandinfer.jobqueue.cli import cmd_queue
 from commandinfer.jobqueue.drain import DrainConfigError, run_drain
 from commandinfer.jobqueue.lock import QueuePaths, resolve_queue_paths
 from commandinfer.jobqueue.provider_session import LaunchOptions
 from commandinfer.jobqueue.store import (
     PROCESS_STOPPED,
+    RECONCILED_ORPHAN_RUNNING,
     QueueStoreError,
     SqliteQueueStore,
     utc_now,
 )
-from commandinfer.runners import ImageRunner, RunnerUnavailableError
+from commandinfer.runners import ImageRunner, RunnerUnavailableError, docker_base
 from scripts import swebench_analyze, swebench_eval, swebench_task_runner
 from test_docker_runner import (
     docker_argvs,
@@ -471,6 +476,62 @@ def test_no_container_is_left_after_a_signal(
     assert bench.jobs() == []
 
 
+@pytest.mark.parametrize("step", ["create", "start", "exec"])
+def test_no_container_is_left_after_a_timeout(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], step: str
+) -> None:
+    """Docker did the work, but its answer came too late."""
+    bench.add_task(ONE)
+    cut: list[str] = []
+    for name, late in (
+        ("_run_docker_text", docker_base._DockerResult(None, timed_out=True)),
+        ("_run_streaming", docker_base._StreamResult(None, b"", b"", timed_out=True)),
+    ):
+
+        def run(
+            argv: Any,
+            *,
+            original: Any = getattr(import_swebench, name),
+            late: Any = late,
+            **kwargs: Any,
+        ) -> Any:
+            result = original(argv, **kwargs)
+            if argv[1] != step:
+                return result
+            cut.append(step)
+            return late
+
+        monkeypatch.setattr(import_swebench, name, run)
+    assert bench.run_import() == 2
+    assert cut == [step] and f"{ONE}: " in capsys.readouterr().err
+    assert [argv[0] for argv in docker_argvs(bench.record_path)][-1] == "rm"
+    assert bench.jobs() == [] and bench.containers() == {}
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_a_container_that_stays_is_named_despite_a_signal(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], number: int
+) -> None:
+    bench.add_task(ONE)
+    write_state(bench.state_path, {**read_state(bench.state_path), "fail": {"rm": "swebench-head"}})
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    original = import_swebench._run_docker_text
+
+    def cut(argv: Any, **kwargs: Any) -> Any:
+        if argv[1] == "rm":
+            os.kill(os.getpid(), number)
+        return original(argv, **kwargs)
+
+    monkeypatch.setattr(import_swebench, "_run_docker_text", cut)
+    try:
+        assert bench.run_import() == 2
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    (left,) = bench.containers()
+    assert f"container {left} was not removed" in capsys.readouterr().err
+    assert bench.jobs() == []
+
+
 def test_other_columns_do_not_outlive_the_parser(bench: Bench) -> None:
     bench.add_task(ONE)
     records = import_swebench._read_records(bench.dataset)
@@ -577,6 +638,69 @@ def test_a_task_is_imported_once_for_each_run(
     assert len(bench.jobs()) == 1
     assert bench.run_import("--instance-ids", TWO) == 0
     assert bench.run_import(run="run-2") == 0
+
+
+def test_names_that_differ_only_in_case_are_one_task(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The export writes one file for each name, and file names may ignore the case."""
+    bench.add_task(TWO)
+    lower = TWO.lower()
+    assert bench.run_import("--instance-ids", f"{TWO},{lower}") == 2
+    assert f"more than once: {TWO}, {lower}" in capsys.readouterr().err
+    bench.records.append({**bench.records[0], "instance_id": lower})
+    bench.write_dataset()
+    assert bench.run_import("--instance-ids", TWO) == 2
+    assert f"the dataset repeats: {TWO}, {lower}" in capsys.readouterr().err
+    assert docker_argvs(bench.record_path) == [] and bench.jobs() == []
+
+    del bench.records[1]
+    bench.write_dataset()
+    assert bench.run_import() == 0
+    (job,) = bench.jobs()
+    assert f"swebench:instance={TWO}" in json.loads(job.tags_json)  # as it was written
+    bench.records[0]["instance_id"] = lower
+    bench.write_dataset()
+    assert bench.run_import() == 2
+    assert f"already has: {lower}" in capsys.readouterr().err
+    assert len(bench.jobs()) == 1
+
+
+def test_two_imports_at_once_register_a_task_once(bench: Bench) -> None:
+    bench.add_task(TWO)
+    (task,) = import_swebench.load_tasks(bench.dataset)
+    head = import_swebench.ImageHead(digest="sha256:" + "a" * 64, commit=SHA)
+    barrier = threading.Barrier(2)
+    results: list[Any] = []
+
+    def register(name: str) -> None:
+        fields = import_swebench.build_job_fields(
+            replace(task, instance_id=name),
+            head,
+            import_swebench.AgentSettings(),
+            run_name=RUN,
+            dataset_name="d",
+            agent_bin=bench.binary,
+            platform="linux/amd64",
+        )
+        with SqliteQueueStore(bench.paths.db_path) as store:
+            store.list_jobs()  # both are connected before one of them writes
+            barrier.wait(30)
+            try:
+                results.append(import_swebench.register_jobs(store, [fields], run_name=RUN))
+            except import_swebench.SwebenchImportError as exc:
+                results.append(str(exc))
+
+    with SqliteQueueStore(bench.paths.db_path):
+        pass  # the schema exists
+    threads = [threading.Thread(target=register, args=(name,)) for name in (TWO, TWO.lower())]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert len(bench.jobs()) == 1
+    assert len(results) == 2 and [1] in results
+    assert any("already has" in item for item in results if isinstance(item, str))
 
 
 def test_only_strict_isolation_is_possible(bench: Bench) -> None:
@@ -745,6 +869,29 @@ def test_an_image_job_that_fits_or_is_unknown_runs(
     assert (outcome.exit_code, outcome.processed) == (0, 1)
 
 
+@pytest.mark.parametrize(
+    ("text", "preset"),
+    [
+        ("[[preset]]\ncontext_budget = 5000\n", 0),
+        ("[[preset]]\ncontext_budget = 5000\n", 7),
+        ("preset = [1]\n", 7),
+        ('preset = "text"\n', 7),
+        ("preset = 1\n", "p"),
+        ("[preset]\np = 1\n", "p"),
+        ("[preset.p]\ncontext_budget = 5000\n", ["p"]),
+        ("[preset.p]\ncontext_budget = 5000\n", {"p": 1}),
+    ],
+)
+def test_an_unusable_preset_states_no_context_budget(
+    bench: Bench, text: str, preset: object
+) -> None:
+    options = {"config_toml": text, "preset": preset}
+    with SqliteQueueStore(bench.paths.db_path) as store:
+        add_image_job(store, harness_options_json=options)
+    outcome = drain_queue(bench, ImageCallbackRunner(success), context_length=1000)
+    assert (outcome.exit_code, outcome.processed) == (0, 1)
+
+
 def test_repo_jobs_are_not_checked(bench: Bench) -> None:
     fields = {"verify_cmd": "true", "extra_env_json": {"COMMANDINFER_CONTEXT_BUDGET": "9999"}}
     with SqliteQueueStore(bench.paths.db_path) as store:
@@ -777,6 +924,76 @@ def test_a_job_added_during_the_drain_is_checked_before_its_claim(bench: Bench) 
             job = store.get_job(job_id)
             assert (job.status, job.attempt_count) == ("queued", 0)
     assert [message.split(" is not claimed")[0] for message in warnings] == ["job 2", "job 3"]
+
+
+def test_an_image_job_added_to_a_drain_of_repo_jobs_waits(bench: Bench) -> None:
+    repo_job = {"target_mode": "repo", "repo_path": "/nonexistent"}
+
+    def body(request: Any) -> Any:
+        if request.job.id == 1:
+            with SqliteQueueStore(bench.paths.db_path) as other:
+                add_image_job(other, priority=9)
+                add_image_job(other, **repo_job)
+                add_image_job(other, **repo_job)
+        return success(request)
+
+    with SqliteQueueStore(bench.paths.db_path) as store:
+        add_image_job(store, **repo_job)
+    runner, warnings = ImageCallbackRunner(body), []
+    outcome = drain_queue(bench, runner, on_warning=warnings.append)
+    assert (outcome.exit_code, outcome.processed) == (0, 3)
+    assert sorted(runner.keys) == [(1, 1), (3, 1), (4, 1)]
+    (warning,) = warnings
+    assert warning.startswith("job 2 is not claimed: ") and "without a runner" in warning
+    (waiting,) = [job for job in bench.jobs() if job.id == 2]
+    assert (waiting.status, waiting.attempt_count) == ("queued", 0)
+
+    outcome = drain_queue(bench, runner, on_warning=warnings.append)
+    assert (outcome.exit_code, outcome.processed, len(warnings)) == (0, 1, 1)
+    assert runner.keys[-1] == (2, 1)
+
+
+class DockerCallbackRunner(ImageCallbackRunner):
+    """Makes the drain pin the images, as it does for the real runners."""
+
+    requires_docker = True
+
+    def configure_docker(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+
+def test_an_image_job_added_without_a_digest_waits(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure_recording_session(monkeypatch, bench.tmp_path)
+    monkeypatch.setattr(drain_module, "_resolve_host_addresses", lambda _h, _p: ("127.0.0.1",))
+    bench.add_task(ONE, image="i:t")
+    digest = read_state(bench.state_path)["images"]["i:t"]["Id"]
+    fields = {"agent_bin_mode": "image", "agent_bin_path": "/bin/agent"}
+
+    def body(request: Any) -> Any:
+        assert request.job.image_digest == digest
+        if request.job.id == 1:
+            with SqliteQueueStore(bench.paths.db_path) as other:
+                add_image_job(other, image_digest=None, priority=9, **fields)
+                add_image_job(other, image_digest=digest, **fields)
+                add_image_job(other, image_digest=digest, **fields)
+        return success(request)
+
+    with SqliteQueueStore(bench.paths.db_path) as store:
+        add_image_job(store, image_digest=None, **fields)  # waits from the start: pinned
+    runner, warnings = DockerCallbackRunner(body), []
+    options = {"on_warning": warnings.append, "proxy_image": "test-image:tag"}
+    outcome = drain_queue(bench, runner, **options)
+    assert (outcome.exit_code, outcome.processed) == (0, 3)
+    late = [message for message in warnings if "is not claimed" in message]
+    assert len(late) == 1 and late[0].startswith("job 2 ") and "image_digest" in late[0]
+    (waiting,) = [job for job in bench.jobs() if job.id == 2]
+    assert (waiting.status, waiting.attempt_count, waiting.image_digest) == ("queued", 0, None)
+
+    outcome = drain_queue(bench, runner, **options)
+    assert (outcome.exit_code, outcome.processed) == (0, 1)
+    assert runner.keys[-1] == (2, 1)
 
 
 @pytest.mark.parametrize(
@@ -924,6 +1141,7 @@ class Run:
         exit_code: int | None = 0,
         safe: bool = True,
         retry: bool = False,
+        **recorded: Any,
     ) -> Any:
         attempt = self.claim(drain_id, job_id)
         folder = self.paths.jobs_dir / str(job_id) / f"attempt-{attempt.attempt_no}"
@@ -947,6 +1165,7 @@ class Run:
             attempt_status=status,
             exit_code=exit_code,
             **fields,
+            **recorded,
         )
         return folder
 
@@ -1040,6 +1259,18 @@ def test_the_latest_finished_attempt_is_adopted(bench: Bench, run: Run) -> None:
         (None, None),
     ]
     assert summary["wall_s"] is None and summary["estimated_cost_usd"] is None
+
+
+def test_the_agent_cannot_call_its_attempt_interrupted(bench: Bench, run: Run) -> None:
+    drain_id = run.drain()
+    reason = {"stop_reason": RECONCILED_ORPHAN_RUNNING}
+    run.attempt(drain_id, 1, "succeeded", result_path="jobs/1/attempt-1/result.json", **reason)
+    run.finish(drain_id)
+    out = bench.tmp_path / "export"
+    assert bench.run_export(out) == 0
+    rows, summary = read_export(out)
+    assert (rows[ONE]["status"], rows[ONE]["patch"]) == ("ok", "exported")
+    assert (summary["succeeded"], summary["aborted"]) == (1, 0)
 
 
 def test_each_drain_is_counted_once(
@@ -1141,6 +1372,212 @@ def test_the_output_folder_must_be_empty_and_real(
     rows, summary = read_export(real)
     assert rows == {} and summary["unstarted"] == 6
     assert summary["estimated_cost_usd"] is None and summary["wall_s"] is None
+
+
+@pytest.fixture
+def two_done(bench: Bench, run: Run) -> list[Path]:
+    """Two finished tasks; returns the folders of their attempts."""
+    drain_id = run.drain()
+    folders = [run.attempt(drain_id, number, "succeeded") for number in (1, 2)]
+    run.finish(drain_id)
+    return folders
+
+
+def tree(folder: Path) -> dict[str, tuple[int, bytes | None]]:
+    return {
+        str(path.relative_to(folder)): (
+            stat.S_IMODE(path.lstat().st_mode),
+            path.read_bytes() if path.is_file() else None,
+        )
+        for path in (folder, *folder.rglob("*"))
+    }
+
+
+def test_the_export_is_the_same_in_a_new_and_in_an_empty_folder(
+    bench: Bench, two_done: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new, empty, here = (bench.tmp_path / "out" / name for name in ("new", "empty", "here"))
+    assert bench.run_export(new) == 0
+    names = ["", "batch", "patches", "runs", f"runs/{ONE}", "runs/org__task-2"]
+    files = ["batch/results.jsonl", "batch/summary.json", f"patches/{ONE}.patch"]
+    files += ["patches/org__task-2.patch", f"runs/{ONE}/events.jsonl"]
+    files += ["runs/org__task-2/events.jsonl"]
+    expected = {name or ".": 0o700 for name in names} | dict.fromkeys(files, 0o600)
+    assert {name: mode for name, (mode, _data) in tree(new).items()} == expected
+    for folder in (empty, here):
+        folder.mkdir()
+        folder.chmod(0o750)
+    assert bench.run_export(empty) == 0
+    monkeypatch.chdir(here)
+    assert bench.run_export(Path(".")) == 0
+    # The folder that existed keeps its permissions.
+    wanted = tree(new) | {".": (0o750, None)}
+    assert tree(empty) == wanted and tree(here) == wanted
+    assert sorted(path.name for path in new.parent.iterdir()) == ["empty", "here", "new"]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("cut", ["error", "interrupt", "SIGINT", "SIGTERM"])
+def test_a_cut_export_leaves_nothing(
+    bench: Bench,
+    two_done: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cut: str,
+    existing: bool,
+) -> None:
+    parent = bench.tmp_path / "out"
+    out = parent / "export"
+    parent.mkdir()
+    (parent / ".export-swebench-other").mkdir()  # not made by this export
+    if existing:
+        out.mkdir(mode=0o750)
+    before = tree(parent)
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    original = export_swebench._Folder.write
+    seen: list[str] = []
+
+    def write(self: Any, name: str, data: bytes) -> None:
+        original(self, name, data)
+        if name != "events.jsonl" or seen:
+            return
+        seen.extend(path.name for path in parent.iterdir())
+        assert not out.exists() or list(out.iterdir()) == []
+        (temporary,) = set(seen) - {"export", ".export-swebench-other"}
+        assert stat.S_IMODE((parent / temporary).stat().st_mode) == 0o700
+        if cut == "error":
+            raise OSError(28, "No space left on device")
+        if cut == "interrupt":
+            raise KeyboardInterrupt
+        os.kill(os.getpid(), getattr(signal, cut))
+
+    monkeypatch.setattr(export_swebench._Folder, "write", write)
+    try:
+        if cut == "SIGTERM":
+            with pytest.raises(SystemExit) as stopped:
+                bench.run_export(out)
+            assert stopped.value.code == 143
+        else:
+            assert bench.run_export(out) == (2 if cut == "error" else 130)
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert seen and tree(parent) == before
+    if cut == "error":
+        assert "No space left" in capsys.readouterr().err
+    monkeypatch.undo()
+    assert bench.run_export(out) == 0
+
+
+@pytest.mark.parametrize("kind", ["used", "link", "file"])
+def test_an_output_folder_that_changes_meanwhile_is_not_touched(
+    bench: Bench,
+    two_done: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    parent, other = bench.tmp_path / "out", bench.tmp_path / "other"
+    out = parent / "export"
+    parent.mkdir()
+    other.mkdir()
+    original = export_swebench._put_in_place
+
+    def put(*args: Any) -> None:
+        if kind == "used":
+            out.mkdir()
+            (out / "mine").write_text("mine", encoding="utf-8")
+        elif kind == "link":
+            out.symlink_to(other)
+        else:
+            out.write_text("mine", encoding="utf-8")
+        original(*args)
+
+    monkeypatch.setattr(export_swebench, "_put_in_place", put)
+    assert bench.run_export(out) == 2
+    assert "was not written" in capsys.readouterr().err
+    assert [path.name for path in parent.iterdir()] == ["export"] and list(other.iterdir()) == []
+    if kind == "used":
+        assert [path.name for path in out.iterdir()] == ["mine"]
+    else:
+        assert out.is_symlink() if kind == "link" else out.read_text("utf-8") == "mine"
+
+
+def _link_folder(folder: Path) -> None:
+    folder.rename(folder.with_name("elsewhere"))
+    folder.symlink_to("elsewhere")
+
+
+def _link_to_nothing(folder: Path) -> None:
+    shutil.rmtree(folder)
+    folder.symlink_to("nowhere")
+
+
+def _file_for_folder(folder: Path) -> None:
+    shutil.rmtree(folder)
+    folder.touch()
+
+
+@pytest.mark.parametrize(
+    "damage", [_link_folder, _link_to_nothing, _file_for_folder, shutil.rmtree]
+)
+@pytest.mark.parametrize("above", [False, True])
+def test_events_below_an_unsafe_folder_are_refused(
+    bench: Bench,
+    run: Run,
+    capsys: pytest.CaptureFixture[str],
+    damage: Callable[[Path], None],
+    above: bool,
+) -> None:
+    drain_id = run.drain()
+    # An empty patch: only the events are read from the folder.
+    folder = run.attempt(drain_id, 1, "failed", patch=b"")
+    run.finish(drain_id)
+    (folder / "events.jsonl").unlink()
+    if above:
+        folder = folder.parent
+    damage(folder)
+    assert f"{ONE} (job 1)" in refused(bench, capsys)
+
+
+def test_an_attempt_without_events_or_without_a_folder_is_exported(bench: Bench, run: Run) -> None:
+    drain_id = run.drain()
+    (run.attempt(drain_id, 1, "succeeded") / "events.jsonl").unlink()
+    # The runner failed before it made the folder.
+    shutil.rmtree(run.attempt(drain_id, 2, "failed", patch=None, exit_code=None))
+    run.finish(drain_id)
+    out = bench.tmp_path / "export"
+    assert bench.run_export(out) == 0
+    rows, _summary = read_export(out)
+    assert [rows[name]["patch"] for name in (ONE, "org__task-2")] == ["exported", "none"]
+    assert list((out / "runs").iterdir()) == []
+
+
+@pytest.mark.parametrize("change", ["removed", "changed", "linked"])
+def test_events_that_change_during_the_export_are_refused(
+    bench: Bench,
+    two_done: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: str,
+) -> None:
+    original = export_swebench._summary
+    events = two_done[1] / "events.jsonl"
+
+    def summary(*args: Any) -> Any:
+        # Between the first and the second read.
+        if change == "changed":
+            events.write_text(EVENTS.replace("completed", "other"), encoding="utf-8")
+        else:
+            events.unlink()
+        if change == "linked":
+            events.symlink_to("/etc/hosts")
+        return original(*args)
+
+    monkeypatch.setattr(export_swebench, "_summary", summary)
+    assert "org__task-2" in refused(bench, capsys)
+    assert not (bench.tmp_path / "export").exists()
+    assert list(bench.tmp_path.glob(".export-swebench-*")) == []
 
 
 def test_an_unsafe_name_in_a_tag_is_refused(

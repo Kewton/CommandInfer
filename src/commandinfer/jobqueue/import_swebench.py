@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -153,13 +153,21 @@ def read_instance_ids(path: Path) -> list[str]:
     return [item for line in lines if (item := line.split("#", 1)[0].strip())]
 
 
+def _repeated(names: Iterable[str]) -> list[str]:
+    """Return the names that stand for one task; ids become file names, which may ignore case."""
+    spellings: dict[str, list[str]] = {}
+    for name in names:
+        spellings.setdefault(name.casefold(), []).append(name)
+    return [name for same in spellings.values() if len(same) > 1 for name in dict.fromkeys(same)]
+
+
 def _allowed_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return {key: value for key, value in pairs if key in DATASET_FIELDS}
 
 
 def _read_records(path: Path) -> dict[str, dict[str, Any]]:
     records: dict[str, dict[str, Any]] = {}
-    duplicates: list[str] = []
+    names: list[str] = []
     try:
         with path.expanduser().open(encoding="utf-8") as handle:
             for line_no, line in enumerate(handle, start=1):
@@ -172,14 +180,13 @@ def _read_records(path: Path) -> dict[str, dict[str, Any]]:
                 instance_id = record.get("instance_id") if isinstance(record, dict) else None
                 if not isinstance(instance_id, str) or not valid_name(instance_id):
                     raise SwebenchImportError(f"dataset line {line_no}: no usable instance_id")
-                if instance_id in records:
-                    duplicates.append(instance_id)
+                names.append(instance_id)
                 records[instance_id] = record
     except UnicodeDecodeError:
         raise SwebenchImportError("the dataset is not UTF-8 text") from None
     except OSError as exc:
         raise SwebenchImportError(f"cannot read the dataset: {exc.strerror}") from None
-    if duplicates:
+    if duplicates := _repeated(names):
         raise SwebenchImportError(f"the dataset repeats: {', '.join(duplicates)}")
     return records
 
@@ -210,8 +217,7 @@ def load_tasks(
     """Choose the tasks: ``instance_ids`` in the order given, then the first ``limit``."""
     records = _read_records(path)
     wanted = list(records) if instance_ids is None else list(instance_ids)
-    repeated = sorted({item for item in wanted if wanted.count(item) > 1})
-    if repeated:
+    if repeated := sorted(_repeated(wanted)):
         raise SwebenchImportError(f"instance ids given more than once: {', '.join(repeated)}")
     missing = [item for item in wanted if item not in records]
     if missing:
@@ -361,8 +367,9 @@ def read_image_head(
             removed = _run_docker_text(
                 [config.docker_bin, "rm", "-f", name], env=env, timeout=_HEAD_TIMEOUT_SECONDS
             )
-        if not removed.ok and not removed.missing("no such container"):
-            raise SwebenchImportError(f"container {name} was not removed: {removed.detail()}")
+            # Inside the shield, so that an interrupt cannot take the place of the name.
+            if not removed.ok and not removed.missing("no such container"):
+                raise SwebenchImportError(f"container {name} was not removed: {removed.detail()}")
     if head != task.base_commit and parents != [task.base_commit]:
         raise RunnerExecutionError(
             f"HEAD of the image ({head}) is neither base_commit nor a commit whose only parent "
@@ -462,17 +469,23 @@ def register_jobs(
     A task that the run already has is refused: the run could not be exported any more.
     """
     with store.write_transaction():
+        # Compared without case, as the export does.
         known = {
-            tag_value(job, INSTANCE_TAG)
+            (tag_value(job, INSTANCE_TAG) or "").casefold()
             for job in store.list_jobs()
             if tag_value(job, RUN_TAG) == run_name
         }
-        repeated = [
+        names = [
             tag.removeprefix(INSTANCE_TAG)
             for job in jobs
             for tag in job["tags_json"]
-            if tag.startswith(INSTANCE_TAG) and tag.removeprefix(INSTANCE_TAG) in known
+            if tag.startswith(INSTANCE_TAG)
         ]
+        if repeated := _repeated(names):
+            raise SwebenchImportError(
+                f"nothing was imported; given more than once: {', '.join(repeated)}"
+            )
+        repeated = [name for name in names if name.casefold() in known]
         if repeated:
             raise SwebenchImportError(
                 f"nothing was imported; run {run_name!r} already has: {', '.join(repeated)}"
