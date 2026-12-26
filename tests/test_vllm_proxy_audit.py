@@ -6289,3 +6289,94 @@ def test_disconnect_container_uses_the_given_host_env(tmp_path: Path) -> None:
     text = record.read_text(encoding="utf-8")
     assert "KEEP=yes" in text
     assert "hf-value" not in text
+
+
+@pytest.mark.parametrize("listing_fails", [False, True])
+def test_stale_directory_entry_is_refreshed_by_listing_the_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing_fails: bool
+) -> None:
+    """A replaced file whose open() fails until its directory is listed stays available."""
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    tokens_file.parent.mkdir()
+    entry_a = _entry("tid-a", "job-a", 1, "127.0.0.1")
+    entry_b = _entry("tid-b", "job-b", 1, "127.0.0.2")
+    _write_tokens_atomic(tokens_file, _table_payload(1, {TOKEN_A: entry_a}))
+    controller = vllm_proxy.ProxyAuditController(tokens_file=tokens_file, table_poll_seconds=0.02)
+    real_listdir = os.listdir
+    real_loader = vllm_proxy._load_tokens_table_from_path
+    stale_entry = [False]
+
+    def listdir(path: Any = ".") -> list[str]:
+        if Path(path) == tokens_file.parent:
+            if listing_fails:
+                raise PermissionError("simulated listing failure")
+            stale_entry[0] = False
+        return real_listdir(path)
+
+    def load(path: Path) -> vllm_proxy.ProxyTokenTable:
+        if stale_entry[0]:
+            raise FileNotFoundError(path)
+        return real_loader(path)
+
+    monkeypatch.setattr(vllm_proxy.os, "listdir", listdir)
+    monkeypatch.setattr(vllm_proxy, "_load_tokens_table_from_path", load)
+    for generation in (2, 3):
+        entries = {TOKEN_A: entry_a, TOKEN_B: entry_b} if generation == 2 else {TOKEN_B: entry_b}
+        _write_tokens_atomic(tokens_file, _table_payload(generation, entries))
+        stale_entry[0] = True
+        status = controller.begin_request(TOKEN_B, "127.0.0.2")[0]
+        # A failed listing is ignored; the failing open() still decides, fail closed.
+        assert status == ("table_error" if listing_fails else "ok")
+        assert controller._table_state == ("missing" if listing_fails else "ok")
+    if not listing_fails:
+        assert controller.begin_request(TOKEN_A, "127.0.0.1")[0] == "invalid_token"
+
+
+def test_listing_failure_alone_does_not_make_a_readable_table_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokens_file = tmp_path / "tokens.json"
+    _write_tokens_atomic(
+        tokens_file, _table_payload(1, {TOKEN_A: _entry("tid-a", "job-a", 1, "127.0.0.1")})
+    )
+
+    def listdir(path: Any = ".") -> list[str]:
+        raise PermissionError("simulated listing failure")
+
+    monkeypatch.setattr(vllm_proxy.os, "listdir", listdir)
+    controller = vllm_proxy.ProxyAuditController(tokens_file=tokens_file)
+    assert controller.begin_request(TOKEN_A, "127.0.0.1")[0] == "ok"
+
+
+def test_really_missing_tokens_file_stays_503(tmp_path: Path) -> None:
+    upstream = MockUpstream()
+    tokens_file = tmp_path / "ctrl" / "tokens.json"
+    tokens_file.parent.mkdir()
+    try:
+        _write_tokens_atomic(
+            tokens_file, _table_payload(1, {TOKEN_A: _entry("tid-a", "job-a", 1, "127.0.0.1")})
+        )
+        server, proxy_port = _start_proxy(
+            vllm_proxy.parse_upstream_url(
+                f"http://127.0.0.1:{upstream.port}/v1", api_key=REAL_API_KEY, allow_local_http=True
+            ),
+            audit=vllm_proxy.ProxyAuditConfig(
+                tokens_file=tokens_file,
+                stats_dir=tmp_path / "stats",
+                table_poll_seconds=0.02,
+                approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+            ),
+        )
+        try:
+            assert _send(proxy_port, token=TOKEN_A)[0] == 200
+            tokens_file.unlink()
+            for _ in range(3):
+                assert _send(proxy_port, token=TOKEN_A)[0] == 503
+                time.sleep(0.03)
+            tokens_file.parent.rmdir()
+            assert _send(proxy_port, token=TOKEN_A)[0] == 503
+            assert len(upstream.hits) == 1
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()

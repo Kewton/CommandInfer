@@ -1694,6 +1694,14 @@ class ProxyAuditController:
 
     def _reload_table_locked(self) -> bool:
         path = self.tokens_file
+        # After the host replaces the file, a Docker Desktop bind mount can keep a
+        # stale directory entry for seconds: stat() returns the old attributes and
+        # open() raises FileNotFoundError.  Listing the parent refreshes the entry.
+        # Only stat() and open() below decide whether the table is available.
+        try:
+            os.listdir(path.parent)
+        except OSError:
+            pass
         try:
             signature = _file_signature(path)
         except TokenTableError as exc:
