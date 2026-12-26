@@ -559,6 +559,8 @@ class RunPodProvider(ComputeProvider):
         redacted = str(text)
         forms: set[str] = set()
         for secret in self._secret_values:
+            if not secret.strip():
+                continue  # replacing every space would hide the message, not a key
             # An error can also show a value escaped, e.g. h11 prints an illegal header's bytes.
             escaped_bytes = repr(secret.encode("utf-8", "backslashreplace"))[2:-1]
             forms |= {secret, secret.strip(), repr(secret)[1:-1], escaped_bytes}
@@ -919,6 +921,8 @@ class RunPodProvider(ComputeProvider):
                 "hourly_rate_source": rate_source,
                 "hourly_rate_known": rate_source != "unknown",
                 "hourly_rate_usd": cost_per_hr,
+                # What RunPod itself reports, even when rates.yaml decides the rate above.
+                "actual_hourly_rate_usd": actual_cost,
                 "hourly_rate_warning_emitted": warning_emitted,
                 "cloud_type": tier,
                 **(
@@ -1373,13 +1377,28 @@ class RunPodProvider(ComputeProvider):
         gone; from then on the request is sent again.
         """
         with self._lock:
-            self._cancel_timers(instance_id)
             instance = self._instances.get(instance_id)
-            if instance is not None:
-                if instance.status == InstanceStatus.TERMINATED:
-                    return
-                instance.status = InstanceStatus.TERMINATING
+        try:
+            with self._lock:
+                self._cancel_timers(instance_id)
+                if instance is not None:
+                    if instance.status == InstanceStatus.TERMINATED:
+                        return
+                    instance.status = InstanceStatus.TERMINATING
+            self._send_terminate(instance_id)
+            with self._lock:
+                self._cost_cache.pop(instance_id, None)
+                if instance is not None:
+                    instance.status = InstanceStatus.TERMINATED
+        finally:
+            # Also on an interrupt: terminate_all() skips TERMINATING, so a pod left in
+            # that state would never be terminated by the cleanup at exit.
+            with self._lock:
+                if instance is not None and instance.status == InstanceStatus.TERMINATING:
+                    instance.status = InstanceStatus.ERROR
 
+    def _send_terminate(self, instance_id: str) -> None:
+        """Send ``podTerminate``, then the REST fallback; raise unless one was accepted."""
         graphql_error: ProviderError | None = None
         try:
             self._graphql(
@@ -1388,9 +1407,6 @@ class RunPodProvider(ComputeProvider):
                 retry_on_429=False,
             )
         except AuthenticationError:
-            with self._lock:
-                if instance is not None:
-                    instance.status = InstanceStatus.ERROR
             raise
         except ProviderError as exc:
             graphql_error = exc
@@ -1405,9 +1421,6 @@ class RunPodProvider(ComputeProvider):
             try:
                 self._terminate_via_rest(instance_id)
             except ProviderError as rest_exc:
-                with self._lock:
-                    if instance is not None:
-                        instance.status = InstanceStatus.ERROR
                 guidance = (
                     f"Manual cleanup required for pod {instance_id}: run "
                     f"`commandinfer down {instance_id}` or "
@@ -1423,11 +1436,6 @@ class RunPodProvider(ComputeProvider):
                     f"Failed to terminate RunPod instance {instance_id} "
                     f"(GraphQL: {graphql_error}; REST: {rest_exc}). {guidance}"
                 ) from rest_exc
-
-        with self._lock:
-            self._cost_cache.pop(instance_id, None)
-            if instance is not None:
-                instance.status = InstanceStatus.TERMINATED
 
     def _query_instance(self, instance_id: str, deadline: float) -> InstanceStatusResult:
         """Ask GraphQL, then REST if GraphQL gave no answer, whether the pod exists.

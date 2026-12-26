@@ -6,6 +6,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import re
 import socket
 import ssl
 import threading
@@ -17,6 +18,7 @@ from typing import Any
 
 from commandinfer.contracts.agent_result import AgentResult, AttemptDecision, decide_attempt
 from commandinfer.jobqueue.concurrency import (
+    SOURCE_CLI,
     SOURCE_DEFAULT,
     ConcurrencyDecision,
     decide_concurrency,
@@ -24,17 +26,36 @@ from commandinfer.jobqueue.concurrency import (
     lookup_concurrency,
     memory_warning,
 )
-from commandinfer.jobqueue.lock import QueueLock, QueuePaths
+from commandinfer.jobqueue.lock import QueueLock, QueuePaths, default_process_probe
 from commandinfer.jobqueue.policy import (
+    DYNAMIC_DESTINATION_PORT,
+    ConnectionCheckResult,
+    ConnectionTarget,
     Destination,
     DestinationPolicyDecision,
     DestinationRegistry,
     authorize_destination,
+    authorize_dynamic_destination,
     evaluate_job_policy,
     filter_allowed_destinations,
     kev_enabled_from_env,
     load_destination_registry,
     verify_connection_target,
+    verify_dynamic_connection_target,
+)
+from commandinfer.jobqueue.provider_session import (
+    STOP_SIGTERM,
+    DrainClock,
+    DrainConfigError,
+    DrainError,
+    DrainExecutionError,
+    DrainStop,
+    LaunchOptions,
+    LaunchPlan,
+    ManagedSession,
+    WakeSignal,
+    plan_launch,
+    uncollected_message,
 )
 from commandinfer.jobqueue.store import (
     AttemptRecord,
@@ -44,6 +65,7 @@ from commandinfer.jobqueue.store import (
     utc_now,
 )
 from commandinfer.providers.base import (
+    InstanceInfo,
     ProviderCapabilities,
     ProviderConfigError,
     ProviderError,
@@ -54,6 +76,7 @@ from commandinfer.providers.registry import (
     provider_reference_is_python,
     resolve_provider,
 )
+from commandinfer.providers.runpod import build_proxy_url
 from commandinfer.runners import (
     DEFAULT_TASK_IMAGE,
     AttemptOutcome,
@@ -86,6 +109,15 @@ MAX_INTERRUPTED_STEP_RUNS = 100
 # The proxy uses one thread per connection; one attempt may hold several.
 PROXY_PIDS_BASE = 64
 PROXY_PIDS_PER_ATTEMPT = 32
+# Built-in providers whose instance the drain itself starts, pays for and terminates.
+BILLED_PROVIDERS = frozenset({"runpod"})
+# The isolation preflight may need a proxy before a billed instance has a URL. This one
+# leads nowhere: a reserved name and a documentation address (RFC 2606, RFC 5737).
+PREFLIGHT_UPSTREAM_URL = "https://preflight.invalid/v1"
+PREFLIGHT_UPSTREAM_ADDRS = ("192.0.2.1:443",)
+_LAUNCHED_URL_RE = re.compile(r"https://[a-z0-9]{1,57}-[0-9]{1,5}\.proxy\.runpod\.net")
+# The key of the instance. On a billed drain no child process or job needs it.
+INFERENCE_KEY_ENV_NAME = "VLLM_API_KEY"
 _DOCKER_ORIGINALS = {
     "DrainProxySession": _docker_base.DrainProxySession,
     "inspect_and_pin_image": _docker_base.inspect_and_pin_image,
@@ -107,24 +139,6 @@ _LOCAL_UPSTREAM_HOSTS = frozenset({"host.docker.internal", "127.0.0.1", "localho
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-class DrainError(RuntimeError):
-    """Base error for the drain control loop."""
-
-    exit_code = 1
-
-
-class DrainConfigError(DrainError):
-    """Invalid provider, runner, destination or configuration (exit 2)."""
-
-    exit_code = 2
-
-
-class DrainExecutionError(DrainError):
-    """A drain step failed while executing (exit 1)."""
-
-    exit_code = 1
-
-
 @dataclass(frozen=True)
 class DrainOutcome:
     """Result of one ``queue drain`` invocation."""
@@ -137,6 +151,8 @@ class DrainOutcome:
     no_candidates: bool = False
     # Attempts that could run at once; None when the drain ended before deciding it.
     concurrency: int | None = None
+    # Why a billed drain ended before the queue was empty.
+    stop_reason: str | None = None
 
 
 def effective_concurrency(concurrency: int | None, docker_concurrency: int | None) -> int:
@@ -156,13 +172,13 @@ def proxy_pids_limit_for(concurrency: int) -> int:
 def resolve_drain_provider(provider_name: str | None) -> tuple[str, Any]:
     """Resolve a provider for ``queue drain`` without loading Python provider code.
 
-    Phase 1 accepts the built-in ``endpoint`` provider and injected mock providers
-    that declare ``billing=False`` and ``managed_lifecycle=False``.  Python,
-    command, runpod, omitted and other providers are rejected with exit 2.
+    Accepted are the built-in ``endpoint`` and ``runpod`` providers and injected mock
+    providers that declare ``billing=False`` and ``managed_lifecycle=False``.  Python,
+    command, omitted and other providers are rejected with exit 2.
     """
     if not isinstance(provider_name, str) or not provider_name.strip():
         raise DrainConfigError(
-            "--provider is required for queue drain; Phase 1 accepts endpoint or an "
+            "--provider is required for queue drain; it accepts endpoint, runpod or an "
             "injected mock with billing=false and managed_lifecycle=false"
         )
     raw = provider_name.strip()
@@ -172,15 +188,15 @@ def resolve_drain_provider(provider_name: str | None) -> tuple[str, Any]:
         raise DrainConfigError(str(exc)) from None
     if provider_reference_is_python(entry):
         raise DrainConfigError(
-            f"provider {raw!r} is a Python provider; Phase 1 queue drain does not "
+            f"provider {raw!r} is a Python provider; queue drain does not "
             "load user Python provider code"
         )
     if is_command_provider_class(entry):
         raise DrainConfigError(
-            f"provider {raw!r} is a command provider; Phase 1 queue drain accepts only "
-            "endpoint or an injected mock"
+            f"provider {raw!r} is a command provider; queue drain accepts only "
+            "endpoint, runpod or an injected mock"
         )
-    if provider_key == "endpoint":
+    if provider_key == "endpoint" or provider_key in BILLED_PROVIDERS:
         return provider_key, entry
     capabilities = getattr(entry, "capabilities", None)
     if (
@@ -189,7 +205,7 @@ def resolve_drain_provider(provider_name: str | None) -> tuple[str, Any]:
         or capabilities.managed_lifecycle is not False
     ):
         raise DrainConfigError(
-            f"provider {raw!r} is not supported by Phase 1 queue drain; only endpoint "
+            f"provider {raw!r} is not supported by queue drain; only endpoint, runpod "
             "or an injected mock with billing=false and managed_lifecycle=false is allowed"
         )
     return provider_key, entry
@@ -633,6 +649,7 @@ def _explicit_destination_error(
     kev_enabled: bool,
     check_cache: dict[tuple[str, str, int, bool], tuple[bool, str | None, tuple[str, ...]]]
     | None = None,
+    dynamic_provider: str | None = None,
 ) -> str | None:
     if destination_id is None:
         return None
@@ -641,6 +658,10 @@ def _explicit_destination_error(
         return f"destination {destination_id!r} is not registered in destinations.yaml"
     if destination.kind != "inference":
         return f"destination {destination_id!r} is not an inference destination"
+    if dynamic_provider is not None:
+        if destination.provider == dynamic_provider:
+            return None
+        return f"destination {destination_id!r} is not a {dynamic_provider!r} destination"
     if not _destination_matches(
         destination,
         endpoint_url=endpoint_url,
@@ -663,8 +684,35 @@ def build_policy_checker(
     check_cache: dict[tuple[str, str, int, bool], tuple[bool, str | None, tuple[str, ...]]]
     | None = None,
     selected_destinations: list[Destination] | None = None,
+    dynamic_provider: str | None = None,
+    dynamic_check: Callable[[Destination], bool] | None = None,
 ) -> Callable[[JobRecord], tuple[bool, tuple[str, ...]]]:
-    """Bind policy evaluation, destination authorization and URL verification."""
+    """Bind policy evaluation, destination authorization and URL verification.
+
+    With ``dynamic_provider`` only destinations of that provider are chosen, and
+    ``dynamic_check`` takes the place of the URL verification.
+    """
+
+    def usable(decision: DestinationPolicyDecision, candidate_id: str) -> Destination | None:
+        try:
+            if dynamic_provider is not None:
+                candidate = authorize_dynamic_destination(
+                    decision, candidate_id, provider=dynamic_provider
+                )
+                return candidate if dynamic_check is None or dynamic_check(candidate) else None
+            candidate = authorize_destination(
+                decision, candidate_id, kind="inference", kev_enabled=kev_enabled
+            )
+        except PolicyViolationError:
+            return None
+        matches = _destination_matches(
+            candidate,
+            endpoint_url=endpoint_url,
+            port=port,
+            kev_enabled=kev_enabled,
+            check_cache=check_cache,
+        )
+        return candidate if matches else None
 
     def policy_checker(job: JobRecord) -> tuple[bool, tuple[str, ...]]:
         decision: DestinationPolicyDecision = evaluate_job_policy(
@@ -678,45 +726,13 @@ def build_policy_checker(
             return _deny()
         chosen: Destination | None = None
         if destination_id is not None:
-            try:
-                candidate = authorize_destination(
-                    decision,
-                    destination_id,
-                    kind="inference",
-                    kev_enabled=kev_enabled,
-                )
-            except PolicyViolationError:
-                return _deny()
-            if not _destination_matches(
-                candidate,
-                endpoint_url=endpoint_url,
-                port=port,
-                kev_enabled=kev_enabled,
-                check_cache=check_cache,
-            ):
-                return _deny()
-            chosen = candidate
+            chosen = usable(decision, destination_id)
         else:
             for candidate in decision.destinations:
                 if candidate.id not in decision.destination_ids or candidate.kind != "inference":
                     continue
-                try:
-                    authorized = authorize_destination(
-                        decision,
-                        candidate.id,
-                        kind="inference",
-                        kev_enabled=kev_enabled,
-                    )
-                except PolicyViolationError:
-                    continue
-                if _destination_matches(
-                    authorized,
-                    endpoint_url=endpoint_url,
-                    port=port,
-                    kev_enabled=kev_enabled,
-                    check_cache=check_cache,
-                ):
-                    chosen = authorized
+                chosen = usable(decision, candidate.id)
+                if chosen is not None:
                     break
         if chosen is None:
             return _deny()
@@ -783,6 +799,37 @@ def _prepare_provider(provider: Any) -> Any:
     return instance
 
 
+def verify_launched_target(
+    destination: Destination, instance: InstanceInfo, addresses: Sequence[str]
+) -> ConnectionCheckResult:
+    """Compare the URL of the instance this drain started with an approved destination."""
+    port = instance.metadata.get("port")
+    return verify_dynamic_connection_target(
+        destination,
+        instance_id=instance.instance_id,
+        internal_port=port,
+        url=instance.endpoint_url,
+        port=DYNAMIC_DESTINATION_PORT,
+        resolved_addresses=addresses,
+    )
+
+
+def _launched_addresses(instance: InstanceInfo) -> tuple[str, ...]:
+    """Resolve the host of the instance, but only a host that belongs to this instance.
+
+    No address is returned for any other URL, and ``verify_launched_target`` refuses it.
+    """
+    url = instance.endpoint_url
+    port = instance.metadata.get("port")
+    if (
+        not isinstance(url, str)
+        or _LAUNCHED_URL_RE.fullmatch(url) is None
+        or url != build_proxy_url(instance.instance_id, port=port)
+    ):
+        return ()
+    return _resolve_host_addresses(url.removeprefix("https://"), DYNAMIC_DESTINATION_PORT)
+
+
 def _validate_job_agent_binary(job: JobRecord, pinned: PinnedImage) -> None:
     bin_mode = getattr(job, "agent_bin_mode", None) or "auto"
     raw_bin_path = getattr(job, "agent_bin_path", None)
@@ -832,15 +879,23 @@ def _attempt_completion_fields(outcome: AttemptOutcome) -> dict[str, Any]:
 
 
 def _concurrency_destination_ids(
-    registry: DestinationRegistry, destination_id: str | None, endpoint_url: str
+    registry: DestinationRegistry,
+    destination_id: str | None,
+    endpoint_url: str,
+    dynamic_provider: str | None = None,
 ) -> tuple[str, ...]:
     """Return the destinations whose limits apply to this drain.
 
-    Without ``--destination-id`` these are all the ids registered for the URL, not
-    only those of the jobs seen so far: a job added later may use another one.
+    Without ``--destination-id`` these are all the ids registered for the URL (or for
+    the provider that starts the instance), not only those of the jobs seen so far: a
+    job added later may use another one.
     """
     if destination_id is not None:
         return (destination_id,)
+    if dynamic_provider is not None:
+        return tuple(
+            item.id for item in registry.destinations.values() if item.provider == dynamic_provider
+        )
     return tuple(
         item.id
         for item in registry.destinations.values()
@@ -923,6 +978,7 @@ class _AttemptScheduler:
         policy_checker: Callable[[JobRecord], tuple[bool, tuple[str, ...]]],
         reclaim: Callable[[Mapping[str, Any]], bool],
         model_name: str | None = None,
+        managed: ManagedSession | None = None,
     ) -> None:
         self._store = store
         self._paths = paths
@@ -932,7 +988,9 @@ class _AttemptScheduler:
         self._policy_checker = policy_checker
         self._reclaim = reclaim
         self._model_name = model_name
-        self._wake = threading.Event()
+        # A billed instance has limits, so the waits end and the claims are checked.
+        self._managed = managed
+        self._wake = WakeSignal() if managed is None else managed.wake
         self._stopping = threading.Event()
         self._finished_before_stop: frozenset[tuple[int, int]] | None = None
         self._stop_deadline: float | None = None
@@ -949,6 +1007,8 @@ class _AttemptScheduler:
         """Run until no job can be claimed and every worker has finished."""
         while True:
             while len(self._running) < self._limit:
+                if self._managed is not None:
+                    self._managed.check()
                 attempt = self._store.claim_next_job(
                     drain_id=self._drain_id,
                     policy_checker=self._policy_checker,
@@ -959,8 +1019,11 @@ class _AttemptScheduler:
                 self._start(attempt)
             if not self._running:
                 return
-            self._wake.wait()
-            self._wake.clear()
+            if self._managed is None:
+                self._wake.wait()
+            else:
+                self._managed.wait()
+                self._managed.check()
             for entry in list(self._running.values()):
                 if entry.done.is_set():
                     self._record(entry)
@@ -969,6 +1032,8 @@ class _AttemptScheduler:
         entry = _RunningAttempt(job=self._store.get_job(attempt.job_id), attempt=attempt)
         self._claimed.add(entry.key)
         self._running[entry.key] = entry
+        if self._managed is not None:
+            self._managed.note_running(len(self._running))
         runner = self._runners.get(entry.job.target_mode)
         if runner is None:
             raise RunnerUnavailableError(
@@ -1001,6 +1066,12 @@ class _AttemptScheduler:
     def _settle(self, entry: _RunningAttempt, *, failed: bool) -> None:
         self._finished[entry.key] = failed
         self._running.pop(entry.key, None)
+        if self._managed is not None:
+            self._managed.note_running(len(self._running))
+
+    def _note_result(self, *, succeeded: bool) -> None:
+        if self._managed is not None:
+            self._managed.note_result(succeeded=succeeded)
 
     def _record(self, entry: _RunningAttempt) -> None:
         """Record an attempt whose worker returned."""
@@ -1017,6 +1088,7 @@ class _AttemptScheduler:
                 last_error=str(error) or type(error).__name__,
             )
             self._settle(entry, failed=True)
+            self._note_result(succeeded=False)
             return
         outcome = entry.outcome
         assert outcome is not None
@@ -1042,6 +1114,7 @@ class _AttemptScheduler:
             **_attempt_completion_fields(outcome),
         )
         self._settle(entry, failed=decision.status == "failed")
+        self._note_result(succeeded=decision.status not in ("failed", "retry_pending"))
 
     def signal_stop(self) -> None:
         """Stop claiming and interrupt the running attempts, without waiting."""
@@ -1126,10 +1199,12 @@ class _AttemptScheduler:
             self._record(entry)
             return
         last_error = "interrupted"
+        if self._managed is not None and self._managed.stop_reason is not None:
+            last_error = f"interrupted: {self._managed.stop_reason}"
         metadata = self._runner_metadata(entry.key)
         if metadata is not None and not self._reclaim_quietly(metadata):
             last_error = (
-                "interrupted; Docker cleanup was not confirmed "
+                f"{last_error}; Docker cleanup was not confirmed "
                 f"(container {metadata.get('edit_container')}, "
                 f"network {metadata.get('network_name')})"
             )
@@ -1173,7 +1248,7 @@ def run_drain(
     store: SqliteQueueStore,
     provider_key: str,
     provider_name: str,
-    build_provider: Callable[[], Any],
+    build_provider: Callable[..., Any],
     runner_factory: Callable[[str], Any] | None = None,
     destination_id: str | None = None,
     endpoint_url: str | None = None,
@@ -1192,6 +1267,8 @@ def run_drain(
     model_config_name: str | None = None,
     on_warning: Callable[[str], None] | None = None,
     on_provider_stop: Callable[[Any], None] | None = None,
+    launch: LaunchOptions | None = None,
+    clock: DrainClock | None = None,
 ) -> DrainOutcome:
     """Run the drain control flow: preflight, lock, reconcile, policy, claim/run.
 
@@ -1205,6 +1282,11 @@ def run_drain(
     preparation began; once, or again if a Ctrl-C cut the first call.  When the
     drain is interrupted it runs right after the running attempts were told to stop,
     and before anything waits for a worker or for Docker cleanup.
+
+    ``launch`` is required for a billed provider and starts one instance for this drain:
+    ``build_provider`` is then called with ``max_runtime_seconds``, ``endpoint_url`` is
+    not allowed, and the instance is terminated and confirmed gone on every way out
+    (:class:`ManagedSession`) in place of ``on_provider_stop``.
 
     ``context_budget`` is the model's context length minus the reserve for the
     output, or None when the length is unknown.
@@ -1248,18 +1330,40 @@ def run_drain(
         concurrency_config = load_concurrency_config()
     except ValueError as exc:
         raise DrainConfigError(str(exc)) from None
-    if not isinstance(endpoint_url, str) or not endpoint_url.strip():
+    if (provider_key in BILLED_PROVIDERS) != (launch is not None):
+        raise DrainConfigError("launch options are required for a billed provider, and only for it")
+    dynamic_provider = provider_key if launch is not None else None
+    if dynamic_provider is not None:
+        if endpoint_url is not None:
+            raise DrainConfigError(
+                f"--endpoint-url cannot be used with --provider {provider_key}: the drain "
+                "starts the instance and uses only its URL"
+            )
+        normalized_endpoint_url = PREFLIGHT_UPSTREAM_URL
+        endpoint_port = DYNAMIC_DESTINATION_PORT
+    elif not isinstance(endpoint_url, str) or not endpoint_url.strip():
         raise DrainConfigError(
             "--endpoint-url is required for queue drain so the destination policy can be checked"
         )
-    try:
-        parsed_endpoint = validate_endpoint_url(endpoint_url)
-    except (ProviderConfigError, ValueError) as exc:
-        raise DrainConfigError(str(exc)) from None
-    normalized_endpoint_url = parsed_endpoint.base_url
-    endpoint_port = parsed_endpoint.port
+    else:
+        try:
+            parsed_endpoint = validate_endpoint_url(endpoint_url)
+        except (ProviderConfigError, ValueError) as exc:
+            raise DrainConfigError(str(exc)) from None
+        normalized_endpoint_url = parsed_endpoint.base_url
+        endpoint_port = parsed_endpoint.port
     effective_kev = kev_enabled_from_env() if kev_enabled is None else bool(kev_enabled)
     secrets = tuple(str(name) for name in extra_secret_envs)
+    process_probe: Callable[..., str] | None = None
+    if dynamic_provider is not None:
+        # From here on, before the first child process, whether or not a pod is started.
+        secrets = tuple(dict.fromkeys([*secrets, INFERENCE_KEY_ENV_NAME]))
+
+        def process_probe(metadata: Mapping[str, Any] | None) -> str:
+            return default_process_probe(
+                metadata,
+                start_time_reader=lambda pid: _docker_base._process_start_time(pid, secrets),
+            )
 
     runners = preflight_runners(
         store,
@@ -1279,8 +1383,13 @@ def run_drain(
 
     lock = QueueLock(paths)
     lock.acquire()
+    managed: ManagedSession | None = None
+    counts = (0, 0, 0)
     try:
         proxy_session: Any = None
+        plan: LaunchPlan | None = None
+        launched_addresses: tuple[str, ...] = ()
+        release_error: DrainExecutionError | None = None
         # Extended with the provider's own names once the provider exists.
         child_secrets: tuple[str, ...] = secrets
 
@@ -1319,15 +1428,18 @@ def run_drain(
         provider_open = False
 
         def release_provider() -> None:
-            nonlocal provider_open
+            nonlocal provider_open, release_error
             if not provider_open:
                 return
             try:
-                if on_provider_stop is not None:
+                if managed is not None:
+                    managed.close()
+                elif on_provider_stop is not None:
                     on_provider_stop(provider)
             except Exception as exc:
                 provider_open = False
-                raise DrainExecutionError(f"provider shutdown failed: {exc}") from exc
+                release_error = DrainExecutionError(f"provider shutdown failed: {exc}")
+                raise release_error from exc
             # A KeyboardInterrupt leaves it open: the outer finally tries again.
             provider_open = False
 
@@ -1341,14 +1453,114 @@ def run_drain(
             if cut is not None:
                 raise cut
 
-        def decide_limit(model_name: str | None) -> ConcurrencyDecision:
+        def shut_down() -> None:
+            """Release the provider, then the proxy; a failure to release is never lost."""
+            cut: KeyboardInterrupt | None = None
+            try:
+                cut = _retry_on_interrupt(release_provider)
+            except DrainExecutionError:
+                pass  # kept in release_error
+            try:
+                if managed is not None:
+                    interrupted_finish = _retry_on_interrupt(finish_managed)
+                    cut = cut or interrupted_finish
+            finally:
+                try:
+                    stop_proxy_quietly(proxy_session)
+                except KeyboardInterrupt as exc:
+                    cut = exc
+                failure = None if managed is None else managed.failure
+                if failure is not None:
+                    raise DrainExecutionError(failure)
+                if release_error is not None:
+                    raise release_error
+            if cut is not None:
+                raise cut
+
+        def finish_managed() -> None:
+            """Close the row of a billed drain that ended before its first claim."""
+            if managed is None or managed.drain_id is None:
+                return
+            if store.get_drain_run(managed.drain_id).status == "running":
+                status = "failed" if managed.exit_status == "completed" else managed.exit_status
+                details = {"processed": 0, "failed": 0, "claimed": 0}
+                details["provider"] = managed.summary()
+                store.finish_drain_run(
+                    managed.drain_id,
+                    status=status,
+                    stop_reason=managed.stop_reason,
+                    summary_json=details,
+                    total_cost_usd=managed.estimated_cost_usd(),
+                )
+                _write_drain_summary(
+                    paths,
+                    managed.drain_id,
+                    {
+                        **details,
+                        "drain_id": managed.drain_id,
+                        "status": status,
+                        "stop_reason": managed.stop_reason,
+                    },
+                )
+
+        def create_provider() -> Any:
+            if plan is None:
+                return build_provider()
+            # The provider's own timer is a last resort behind the drain's limits. It gets
+            # neither the budget (it would add time) nor the idle limit (it cannot see use).
+            return build_provider(max_runtime_seconds=plan.limit_seconds)
+
+        def start_instance() -> InstanceInfo:
+            """Launch, compare the real URL with the approved one, then wait for the model."""
+            nonlocal managed, provider_open, launched_addresses
+            nonlocal normalized_endpoint_url, upstream_api_key
+            assert plan is not None
+            managed = ManagedSession(
+                plan=plan,
+                provider=provider,
+                provider_key=provider_key,
+                store=store,
+                paths=paths,
+                clock=clock,
+                warn=warn,
+            )
+            managed.signals.install()
+            provider_open = True
+            instance = managed.launch()
+            launched_addresses = _launched_addresses(instance)
+            target: ConnectionTarget | None = None
+            for destination in {item.id: item for item in selected_destinations}.values():
+                check = verify_launched_target(destination, instance, launched_addresses)
+                if not check.allowed or check.target is None:
+                    raise DrainExecutionError(
+                        f"the started instance does not match destination {destination.id!r}: "
+                        f"{check.reason}"
+                    )
+                target = check.target
+            if target is None:
+                raise DrainExecutionError("no destination was checked for the started instance")
+            normalized_endpoint_url = target.url
+            launched_addresses = target.allowed_ips
+            managed.wait_ready(target)
+            upstream_api_key = instance.api_key
+            return instance
+
+        def dynamic_check(destination: Destination) -> bool:
+            if managed is None or managed.instance is None:
+                return True  # before launch only the registry entry can be checked
+            return verify_launched_target(destination, managed.instance, launched_addresses).allowed
+
+        def decide_limit(
+            model_name: str | None, gpu_type: str | None = None
+        ) -> ConcurrencyDecision:
             result = decide_concurrency(
                 lookup_concurrency(
                     concurrency_config,
                     destination_ids=_concurrency_destination_ids(
-                        registry, destination_id, normalized_endpoint_url
+                        registry, destination_id, normalized_endpoint_url, dynamic_provider
                     ),
                     provider=provider_key,
+                    gpu_type=gpu_type,
                     config_name=model_config_name,
                     served_model_name=model_name,
                 ),
@@ -1357,6 +1569,11 @@ def run_drain(
                 configured_docker_concurrency=concurrency_config.docker_concurrency,
             )
             for message in result.warnings:
+                if result.source != SOURCE_CLI:
+                    # The Docker cap is lower than the option.
+                    message = message.replace(
+                        "the option is used", f"{result.limit} is used ({result.source})"
+                    )
                 warn(message)
             return result
 
@@ -1367,9 +1584,14 @@ def run_drain(
         try:
             reconciled = lock.reconcile(
                 store,
+                process_probe=process_probe,
                 reconcile_policy=reconcile_policy,
                 reclaim_hook=reclaim_hook,
             )
+            if launch is not None and reconciled.unreclaimed_resources:
+                raise DrainExecutionError(
+                    uncollected_message(paths, list(reconciled.unreclaimed_resources))
+                )
             if reconciled.unreclaimed_resources or reconciled.unconfirmed_job_ids:
                 resources = ", ".join(str(item.id) for item in reconciled.unreclaimed_resources)
                 orphan_jobs = ", ".join(str(item) for item in reconciled.unconfirmed_job_ids)
@@ -1377,6 +1599,8 @@ def run_drain(
                     "reconcile left unconfirmed work; refusing to claim new jobs "
                     f"(unreclaimed drains: [{resources}], unconfirmed jobs: [{orphan_jobs}])"
                 )
+            if launch is not None:
+                plan = plan_launch(launch)
             try:
                 registry = load_destination_registry()
             except ValueError as exc:
@@ -1391,6 +1615,7 @@ def run_drain(
                 port=endpoint_port,
                 kev_enabled=effective_kev,
                 check_cache=check_cache,
+                dynamic_provider=dynamic_provider,
             )
             if explicit_error is not None:
                 raise DrainConfigError(explicit_error)
@@ -1402,6 +1627,7 @@ def run_drain(
                 port=endpoint_port,
                 kev_enabled=effective_kev,
                 check_cache=check_cache,
+                dynamic_provider=dynamic_provider,
             )
             preliminary_jobs: list[JobRecord] = []
             for job in store.list_jobs():
@@ -1469,6 +1695,8 @@ def run_drain(
                     kev_destination_id=chosen_kev.id,
                     check_cache=check_cache,
                     selected_destinations=selected_destinations,
+                    dynamic_provider=dynamic_provider,
+                    dynamic_check=dynamic_check,
                 )
             else:
                 policy_checker = build_policy_checker(
@@ -1479,6 +1707,8 @@ def run_drain(
                     kev_enabled=False,
                     check_cache=check_cache,
                     selected_destinations=selected_destinations,
+                    dynamic_provider=dynamic_provider,
+                    dynamic_check=dynamic_check,
                 )
             candidate_jobs: list[JobRecord] = []
             for job in store.list_jobs():
@@ -1566,13 +1796,16 @@ def run_drain(
 
                 kev_destinations: list[Destination] = [chosen_kev] if chosen_kev is not None else []
                 targets = _build_proxy_targets(
-                    selected_destinations,
+                    # The addresses of a billed instance are known after its launch.
+                    selected_destinations if dynamic_provider is None else (),
                     kev_destinations,
                     endpoint_url=normalized_endpoint_url,
                     endpoint_port=endpoint_port,
                     effective_kev=effective_kev,
                     check_cache=check_cache,
                 )
+                if dynamic_provider is not None:
+                    targets = replace(targets, approved_upstream_addrs=PREFLIGHT_UPSTREAM_ADDRS)
 
                 def make_session(extra_secrets: Iterable[str]) -> Any:
                     try:
@@ -1646,10 +1879,14 @@ def run_drain(
                         proxy_session.config = effective_config
                     except Exception:
                         pass
+                if dynamic_provider is not None and proxy_session is not None:
+                    stop_proxy_quietly(proxy_session)
+                    proxy_session = None
+                    proxy_started = False
                 # Read before the provider starts, so that it never waits for this.
                 docker_memory = _docker_total_memory(effective_config, secrets)
                 try:
-                    provider = build_provider()
+                    provider = create_provider()
                 except ProviderConfigError as exc:
                     raise DrainConfigError(str(exc)) from None
                 except (KeyboardInterrupt, SystemExit):
@@ -1671,6 +1908,15 @@ def run_drain(
                         updater = getattr(proxy_session, "add_extra_secret_envs", None)
                         if callable(updater):
                             updater(secret_names)
+                if dynamic_provider is not None:
+                    instance = start_instance()
+                    targets = replace(
+                        targets,
+                        approved_upstream_addrs=tuple(
+                            _format_pinned_address(address, DYNAMIC_DESTINATION_PORT)
+                            for address in launched_addresses
+                        ),
+                    )
                 if proxy_session is None:
                     # Started below, once the provider is ready and the limits are known.
                     proxy_session = make_session(merged_secrets)
@@ -1724,8 +1970,12 @@ def run_drain(
                     if callable(updater):
                         updater(merged_secrets)
                 provider_open = True
-                model_name = _served_model_name(_prepare_provider(provider))
-                limit_decision = decide_limit(model_name)
+                if plan is not None:
+                    model_name = plan.served_model_name
+                    limit_decision = decide_limit(model_name, instance.gpu_type)
+                else:
+                    model_name = _served_model_name(_prepare_provider(provider))
+                    limit_decision = decide_limit(model_name)
                 limit = limit_decision.limit
                 memory_message = memory_warning(limit, effective_config.memory, docker_memory)
                 if memory_message is not None:
@@ -1751,7 +2001,7 @@ def run_drain(
                     start_session(proxy_session)
             else:
                 try:
-                    provider = build_provider()
+                    provider = create_provider()
                 except ProviderConfigError as exc:
                     raise DrainConfigError(str(exc)) from None
                 except (KeyboardInterrupt, SystemExit):
@@ -1761,8 +2011,13 @@ def run_drain(
                 except Exception as exc:
                     raise DrainExecutionError(f"provider creation failed: {exc}") from exc
                 provider_open = True
-                model_name = _served_model_name(_prepare_provider(provider))
-                limit_decision = decide_limit(model_name)
+                if plan is not None:
+                    instance = start_instance()
+                    model_name = plan.served_model_name
+                    limit_decision = decide_limit(model_name, instance.gpu_type)
+                else:
+                    model_name = _served_model_name(_prepare_provider(provider))
+                    limit_decision = decide_limit(model_name)
                 limit = limit_decision.limit
                 merged_secrets = list(dict.fromkeys([*secrets, *_provider_secret_names(provider)]))
                 child_secrets = tuple(merged_secrets)
@@ -1782,12 +2037,16 @@ def run_drain(
                 if pinned_image is not None and job.image_digest is None and job.attempt_count == 0:
                     store.update_job(int(job.id), image_digest=pinned_image.digest)
 
-            drain_id = store.record_drain_run(
-                status="running",
-                resource_status="none",
-                started_at=utc_now(),
-                provider_name=provider_key,
-            )
+            if managed is not None:
+                assert managed.drain_id is not None
+                drain_id = managed.drain_id
+            else:
+                drain_id = store.record_drain_run(
+                    status="running",
+                    resource_status="none",
+                    started_at=utc_now(),
+                    provider_name=provider_key,
+                )
             scheduler = _AttemptScheduler(
                 store=store,
                 paths=paths,
@@ -1797,6 +2056,7 @@ def run_drain(
                 policy_checker=policy_checker,
                 reclaim=reclaim_hook,
                 model_name=model_name,
+                managed=managed,
             )
             processed = failed = claimed = 0
             interrupted = False
@@ -1804,9 +2064,15 @@ def run_drain(
             try:
                 scheduler.run()
                 processed, failed, claimed = scheduler.counts()
+                if managed is not None:
+                    release_provider()
+                    if managed.signals.sigterm:
+                        raise DrainStop(STOP_SIGTERM)
             except BaseException as exc:
                 interrupted = isinstance(exc, KeyboardInterrupt)
                 drain_error = not interrupted
+                if managed is not None:
+                    managed.note_exit(exc)
                 # (1) Notify only.  (2) Release the provider: nothing before this
                 # point waits for a worker or for Docker.  (3) Wait with a deadline
                 # and record; the proxy stops in the outer finally.
@@ -1816,7 +2082,7 @@ def run_drain(
                 except (DrainExecutionError, KeyboardInterrupt) as release_exc:
                     exc.add_note(str(release_exc) or "provider shutdown was interrupted")
                 _retry_on_interrupt(lambda: scheduler.finish_stop(WORKER_STOP_TIMEOUT_SECONDS))
-                processed, failed, claimed = scheduler.counts()
+                processed, failed, claimed = counts = scheduler.counts()
                 raise
             finally:
                 status = (
@@ -1844,11 +2110,29 @@ def run_drain(
                     or limit_decision.source != SOURCE_DEFAULT
                 ):
                     summary["concurrency"] = limit
+                extra: dict[str, Any] = {}
+                if managed is not None:
+                    if managed.exit_status != "completed":
+                        status = managed.exit_status
+                    elif managed.failure is not None:
+                        status = "failed"
+                    summary["provider"] = managed.summary()
+                    details |= {
+                        "status": status,
+                        "stop_reason": managed.stop_reason,
+                        "provider": summary["provider"],
+                    }
+                    extra = {
+                        "stop_reason": managed.stop_reason,
+                        "total_cost_usd": managed.estimated_cost_usd(),
+                    }
 
                 def record_drain() -> None:
                     # A run that was cut may already have committed the row.
                     if store.get_drain_run(drain_id).status == "running":
-                        store.finish_drain_run(drain_id, status=status, summary_json=summary)
+                        store.finish_drain_run(
+                            drain_id, status=status, summary_json=summary, **extra
+                        )
                     _write_drain_summary(paths, drain_id, details)
 
                 cut = _retry_on_interrupt(record_drain)
@@ -1862,13 +2146,32 @@ def run_drain(
                 drain_id=drain_id,
                 concurrency=limit,
             )
+        except BaseException as exc:
+            if managed is not None:
+                managed.note_exit(exc)
+            raise
         finally:
-            try:
-                release_provider()
-            finally:
-                stop_proxy_quietly(proxy_session)
+            shut_down()
+    except DrainStop as stop:
+        processed, failed, claimed = counts
+        return DrainOutcome(
+            exit_code=stop.exit_code,
+            processed=processed,
+            failed=failed,
+            claimed=claimed,
+            drain_id=None if managed is None else managed.drain_id,
+            stop_reason=stop.reason,
+        )
     finally:
-        lock.release()
+        try:
+            if managed is not None:
+                # Does nothing when shut_down() came to its end.
+                try:
+                    _retry_on_interrupt(managed.close)
+                finally:
+                    _retry_on_interrupt(managed.signals.restore)
+        finally:
+            lock.release()
 
 
 __all__ = [

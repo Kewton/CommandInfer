@@ -298,31 +298,47 @@ providers:                    # destinations whose URL changes at every launch
 
 ## 5. Billing safety (Planned)
 
-Billing safety is a set of guarantees, not a best effort. A change that touches these guarantees
-must name the tests that prove they still hold.
+Billing safety is a set of guarantees, not a best effort. A change that touches them must name the
+tests that prove they still hold. Section 5.1 is implemented. Still planned: collecting an instance
+of an earlier drain (Issue #117); Selective Retry, the command provider and `/metrics` (Issue #110).
 
-- **Startup intent commit.** Before a provider resource is created, the controller commits a
-  `drain_runs` row with `resource_status = 'provisioning'`, the intended `ownership_ref`, budget
-  and deadline. `ownership_ref` is written with `provisioning`, because the DDL requires a
-  non-`none` resource to stay trackable. `provider_instance_id` is filled once the provider returns
-  it. A crash after the commit leaves a row that later recovery can find.
-- **Ownership confirmation.** `provider_instance_id` is recorded as soon as the provider returns
-  it, before any work starts. An unconfirmed resource is never dropped from the table.
-- **Conservative budget and deadline.** The budget and deadline are derived conservatively from
-  `hourly_rate_usd`, `max_runtime_seconds`, `termination_grace_seconds` and the current time:
-  spending rounds up and the remaining time down, so the deadline comes before the budget is
-  exceeded.
-- **Independent terminate.** Termination is a separate operation from the batch result. It is
-  attempted on every exit path: success, error, timeout and interrupt. A failed termination is
-  retried and, if it still fails, recorded as `cleanup_failed` with `cleanup_error`.
-- **Termination confirmation.** A resource is `terminated` only after the provider confirms it, and
-  only then is `termination_confirmed_at` written. The row CHECK enforces the equivalence.
-- **Cleanup gate.** While any resource for the ownership scope is `cleanup_failed`, the QueueStore
-  refuses a new launch that would depend on that scope. This stops a leak from becoming a second
-  leak.
-- **Existing safety stays.** The managed pod is always terminated on exit, `max_runtime_seconds`
-  and idle timeouts are enforced, batch budget caps and consecutive-failure stops are unchanged.
-  Phase 0 adds no code path that can weaken them.
+### 5.1 `queue drain --provider runpod` (Implemented)
+
+The code is [provider_session.py](../src/commandinfer/jobqueue/provider_session.py), the tests are
+[test_drain_providers.py](../tests/test_drain_providers.py).
+
+- **Before the launch.** Nothing is started when an earlier drain left an instance that is not
+  confirmed terminated (exit 1), a limit or a rate is unusable (exit 2), no job may go to a `runpod`
+  destination (exit 0), or the provider account cannot be identified (exit 1).
+- **Limits.** `--max-runtime` (default 3600 s) counts from just before the create request until the
+  pod must be gone, and includes `--termination-grace-seconds` (default 120, at least 60).
+  `--max-budget-usd` becomes time, `(budget - --fixed-cost-usd) / rate`; the shorter time applies.
+  The rate of every candidate GPU must be known and the highest one is used. A higher real rate
+  shortens the deadline; nothing extends it. For a provider that is not billed, such as `endpoint`,
+  budget and fixed cost only cause a warning; the other options of this group exit with 2.
+- **Intent, then ID.** The `provisioning` row with `ownership_ref`, limits, deadline and account ID
+  is committed before the create request. The returned ID starts the watchdog and is committed with
+  `active`, then added to `instances.json` beside the database, which is the authority. An error in
+  between terminates the pod by the ID in memory.
+- **Lost response.** The create request is never sent again. After up to three lookups a pod is
+  terminated only when it alone matches `ownership_ref`; otherwise the row is `cleanup_failed`.
+- **Destination.** The pod's URL, ID, port and addresses must match every chosen destination, or the
+  pod is terminated and no job is claimed. The key goes only to these addresses, also in
+  health checks, which follow no proxy of the environment and no redirect.
+- **Reasons to stop.** The earliest stops new claims: the deadline minus the grace, `--idle-timeout`
+  (ready, but no attempt runs), `--max-consecutive-errors` (default 5, counting attempts to be tried
+  again), three failed health checks in a row, SIGINT, SIGTERM or an exception. Elapsed time is the
+  larger of the monotonic and the UTC difference, because the machine may sleep.
+- **Termination.** Attempts are told to stop, then the pod is terminated and confirmed gone, and only
+  then does the drain wait for Docker, workers and the proxy. Both calls are repeated in the time
+  that is left, and Ctrl-C does not cut them. A watchdog thread that touches neither Docker, SQLite
+  nor files does it when the main thread has not begun after a quarter of the grace.
+- **Result.** Unconfirmed: `cleanup_failed`, the pod is named, exit 1 even after Ctrl-C, and the next
+  billed drain is refused. Confirmed: exit 1 for a limit or an error, 130 for SIGINT, 143 for
+  SIGTERM. `provider` in `summary.json` has the state, times, rate and its source, and the cost.
+- **Not covered.** While the process is killed, the machine sleeps or is off, or RunPod cannot be
+  reached, nothing here can stop the billing. The next drain on the same database, and only on that
+  one, detects the row and refuses to launch, but the pod bills until a person terminates it.
 
 ## 6. result.json v1.0
 

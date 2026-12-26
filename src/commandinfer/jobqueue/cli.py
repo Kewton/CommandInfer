@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import json
+import math
 import os
 import re
 import sys
@@ -28,6 +29,7 @@ from commandinfer.jobqueue.apply import (
 )
 from commandinfer.jobqueue.concurrency import model_config_name
 from commandinfer.jobqueue.drain import (
+    BILLED_PROVIDERS,
     DrainConfigError,
     DrainExecutionError,
     resolve_drain_provider,
@@ -45,6 +47,13 @@ from commandinfer.jobqueue.policy import (
     load_destination_registry,
     resolve_import_policy,
 )
+from commandinfer.jobqueue.provider_session import (
+    DEFAULT_MAX_CONSECUTIVE_ERRORS,
+    DEFAULT_MAX_RUNTIME_SECONDS,
+    DEFAULT_TERMINATION_GRACE_SECONDS,
+    MIN_TERMINATION_GRACE_SECONDS,
+    LaunchOptions,
+)
 from commandinfer.jobqueue.store import (
     AGENT_BIN_MODES,
     AGENT_CONFIG_MODES,
@@ -61,6 +70,7 @@ from commandinfer.jobqueue.store import (
 from commandinfer.providers.base import (
     MANAGEMENT_SECRET_ENV_NAMES,
     ProviderConfigError,
+    validate_inference_key_value,
 )
 from commandinfer.providers.loader import reset_loaded_python_providers
 from commandinfer.providers.registry import (
@@ -106,6 +116,27 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
     if parsed <= 0:
         raise argparse.ArgumentTypeError(f"value must be a positive integer, got {parsed}")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    return 0 if value.strip() == "0" else _positive_int(value)
+
+
+def _non_negative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid number: {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError(f"value must be a finite number of 0 or more: {value!r}")
+    return parsed
+
+
+def _positive_float(value: str) -> float:
+    parsed = _non_negative_float(value)
+    if parsed == 0:
+        raise argparse.ArgumentTypeError("value must be higher than 0")
     return parsed
 
 
@@ -176,6 +207,79 @@ def _scan_provider_option(argv: Sequence[str]) -> tuple[str | None, str | None]:
     if len(values) > 1:
         return None, "--provider must be specified at most once"
     return (values[0] if values else None), None
+
+
+# Options of a billed instance: (attribute, option). Without billing there is nothing to
+# spend, so a budget is only ignored with a warning. The others are refused: a limit that
+# does not work must not look as if it did.
+_BUDGET_OPTIONS = (
+    ("max_budget_usd", "--max-budget-usd"),
+    ("fixed_cost_usd", "--fixed-cost-usd"),
+)
+_BILLED_ONLY_OPTIONS = (
+    ("max_runtime", "--max-runtime"),
+    ("idle_timeout", "--idle-timeout"),
+    ("max_consecutive_errors", "--max-consecutive-errors"),
+    ("termination_grace_seconds", "--termination-grace-seconds"),
+    ("timeout", "--timeout"),
+    ("gpu", "--gpu"),
+    ("max_model_len", "--max-model-len"),
+    ("max_num_seqs", "--max-num-seqs"),
+)
+
+
+def _add_billing_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the options of a billed provider. Without a value they stay None."""
+    group = parser.add_argument_group("billed provider (runpod)")
+    options: tuple[tuple[str, Any, str], ...] = (
+        (
+            "--max-runtime",
+            _positive_int,
+            "Seconds from the create request until the pod must be gone, including the "
+            f"termination grace (default: {DEFAULT_MAX_RUNTIME_SECONDS}).",
+        ),
+        (
+            "--max-budget-usd",
+            _positive_float,
+            "Budget in USD, turned into time at the highest rate of the candidate GPUs; the "
+            "shorter of this and --max-runtime applies.",
+        ),
+        (
+            "--fixed-cost-usd",
+            _non_negative_float,
+            "Costs that do not depend on time, taken from the budget first (default: 0).",
+        ),
+        (
+            "--termination-grace-seconds",
+            _positive_int,
+            "Time kept inside the limit to terminate the pod and confirm that it is gone "
+            f"(default: {DEFAULT_TERMINATION_GRACE_SECONDS}; at least "
+            f"{MIN_TERMINATION_GRACE_SECONDS}).",
+        ),
+        (
+            "--idle-timeout",
+            _positive_int,
+            "Stop when the pod is ready but no attempt has run for this many seconds "
+            "(default: off).",
+        ),
+        (
+            "--max-consecutive-errors",
+            _non_negative_int,
+            "Stop after this many attempts in a row that failed or must be tried again "
+            f"(0 disables; default: {DEFAULT_MAX_CONSECUTIVE_ERRORS}).",
+        ),
+        ("--gpu", str, "GPU type (default: hardware.recommended_gpu of the model config)."),
+        (
+            "--timeout",
+            _positive_int,
+            "Seconds to wait for the model (default: runtime.startup_timeout_seconds).",
+        ),
+        ("--max-model-len", _positive_int, "Override vllm.max_model_len of the model config."),
+        ("--max-num-seqs", _positive_int, "Override vllm.max_num_seqs of the model config."),
+    )
+    for option, option_type, text in options:
+        if not _has_option(parser, option):
+            group.add_argument(option, type=option_type, default=None, help=text)
 
 
 def _build_queue_parser(
@@ -274,7 +378,10 @@ def _build_queue_parser(
     drain_parser.add_argument(
         "--provider",
         default=None,
-        help="Provider name (Phase 1: endpoint or an injected billing-free mock).",
+        help=(
+            "endpoint (an already running server) or runpod (starts one pod, and terminates "
+            "it when the drain ends)."
+        ),
     )
     if provider_context is not None:
         _key, entry = provider_context
@@ -320,6 +427,7 @@ def _build_queue_parser(
             "(default: python:3.12-slim; never pulled)."
         ),
     )
+    _add_billing_arguments(drain_parser)
     drain_parser.add_argument("--reconcile-policy", choices=RECONCILE_POLICIES, default="requeue")
     drain_parser.add_argument("--reconcile-terminate-orphans", action="store_true", default=False)
 
@@ -1186,6 +1294,8 @@ def _cmd_logs(args: argparse.Namespace, db: str | None) -> int:
 def _known_context_length(args: argparse.Namespace) -> int | None:
     """Return the context length the user or the model config states, never a default."""
     explicit = getattr(args, "context_length", None)
+    if explicit is None:
+        explicit = getattr(args, "max_model_len", None)
     if explicit is not None:
         return int(explicit)
     config_name = getattr(args, "config", None)
@@ -1211,6 +1321,42 @@ def _known_context_budget(args: argparse.Namespace) -> int | None:
     return length - DEFAULT_CONTEXT_RESERVE
 
 
+def _launch_options(args: argparse.Namespace) -> LaunchOptions:
+    """Collect the options of a billed drain; ``plan_launch`` checks them together."""
+
+    def given(name: str, default: Any) -> Any:
+        value = getattr(args, name, None)
+        return default if value is None else value
+
+    volume_id = getattr(args, "volume_id", None)
+    if volume_id == os.environ.get("RUNPOD_VOLUME_ID") and not (volume_id or "").strip():
+        volume_id = None  # the default from an empty variable, not an option
+    if volume_id is not None and not volume_id.strip():
+        raise QueueCliError("--volume-id must not be empty")  # also with --no-volume
+    # This key goes to the proxy container and the pod.
+    validate_inference_key_value(os.environ.get("VLLM_API_KEY"))
+    return LaunchOptions(
+        model_config=args.config,
+        gpu_type=args.gpu,
+        cloud_type=given("cloud_type", "SECURE"),
+        volume_id=None if getattr(args, "no_volume", False) else volume_id,
+        vllm_overrides={
+            name: value
+            for name in ("max_model_len", "max_num_seqs")
+            if (value := getattr(args, name)) is not None
+        },
+        startup_timeout_seconds=args.timeout,
+        max_runtime_seconds=given("max_runtime", DEFAULT_MAX_RUNTIME_SECONDS),
+        max_budget_usd=args.max_budget_usd,
+        fixed_cost_usd=given("fixed_cost_usd", 0.0),
+        termination_grace_seconds=given(
+            "termination_grace_seconds", DEFAULT_TERMINATION_GRACE_SECONDS
+        ),
+        idle_timeout_seconds=args.idle_timeout,
+        max_consecutive_errors=given("max_consecutive_errors", DEFAULT_MAX_CONSECUTIVE_ERRORS),
+    )
+
+
 def _cmd_drain(
     args: argparse.Namespace,
     db: str | None,
@@ -1230,15 +1376,34 @@ def _cmd_drain(
             raise QueueCliError(str(exc)) from None
     args.provider = provider_key
     args.provider_explicit = provider_key
+    launch: LaunchOptions | None = None
+    if provider_key in BILLED_PROVIDERS:
+        if args.endpoint_url is not None:
+            raise QueueCliError(
+                f"--endpoint-url cannot be used with --provider {provider_key}: the drain starts "
+                "the pod and uses only its URL"
+            )
+        if args.config is None:
+            args.config = entry.default_model_config
+        launch = _launch_options(args)
+    else:
+        for name, option in _BILLED_ONLY_OPTIONS:
+            if getattr(args, name, None) is not None:
+                raise QueueCliError(
+                    f"{option} has no effect with provider {provider_key!r}, which is not billed"
+                )
+        for name, option in _BUDGET_OPTIONS:
+            if getattr(args, name, None) is not None:
+                _warning("drain", f"{option} is ignored: provider {provider_key!r} is not billed")
     paths = resolve_queue_paths(db)
     with SqliteQueueStore(paths.db_path) as store:
 
-        def build_provider() -> Any:
+        def build_provider(**common: Any) -> Any:
             if provider_factory is not None:
                 return provider_factory()
             from_cli_args = getattr(entry, "from_cli_args", None)
             if callable(from_cli_args):
-                return from_cli_args(args)
+                return from_cli_args(args, **common)
             if callable(entry):
                 return entry()
             raise ProviderConfigError(f"provider {provider_key!r} cannot be instantiated")
@@ -1270,8 +1435,14 @@ def _cmd_drain(
             context_budget=_known_context_budget(args),
             model_config_name=model_config_name(getattr(args, "config", None)),
             on_warning=lambda message: _warning("drain", message),
+            launch=launch,
         )
-    if outcome.no_candidates:
+    if outcome.stop_reason is not None:
+        print(
+            f"Drain {outcome.drain_id} stopped ({outcome.stop_reason}): "
+            f"processed={outcome.processed} failed={outcome.failed}"
+        )
+    elif outcome.no_candidates:
         print("No claimable jobs matched the destination policy.")
     else:
         print(
