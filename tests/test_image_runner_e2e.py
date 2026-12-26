@@ -143,7 +143,8 @@ def test_image_jobs_against_a_fake_upstream(
         "agent_harness": "generic",
         "max_attempts": 1,
     }
-    command = ["python3", "-c", AGENT_SCRIPT]
+    # Unbuffered: the timed-out agent is killed before Python would flush its output.
+    command = ["python3", "-u", "-c", AGENT_SCRIPT]
     with _DummyUpstream() as upstream, SqliteQueueStore(paths.db_path) as store:
         endpoint_url = f"http://127.0.0.1:{upstream.port}"
         _write_destinations(isolate_commandinfer_config_dir, endpoint_url)
