@@ -43,6 +43,7 @@ from commandinfer.jobqueue.import_swebench import (
     AgentSettings,
     build_job_fields,
     check_agent_binary,
+    check_extra_args,
     inspect_images,
     load_tasks,
     read_instance_ids,
@@ -376,6 +377,16 @@ def _add_swebench_parsers(subparsers: Any) -> None:
         "--network-notice",
         action="store_true",
         help="Add one prompt line that says there is no network access.",
+    )
+    parser.add_argument(
+        "--extra-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help=(
+            "Additional argument for CommandAgent (repeatable, order is kept; write "
+            "--extra-arg=--flag for values starting with '-'). Does not imply --network-notice."
+        ),
     )
     parser.add_argument("--data-policy", choices=DATA_POLICIES, default="local_only")
     parser.add_argument("--approved-destination", action="append", default=[], metavar="ID")
@@ -1070,6 +1081,7 @@ def _cmd_import_swebench(args: argparse.Namespace, db: str | None) -> int:
         prompt_style=args.prompt_style,
         network_notice=args.network_notice,
         reasoning_effort=args.reasoning_effort,
+        extra_args=check_extra_args(args.extra_arg),
     )
     agent_bin = check_agent_binary(args.commandagent_bin, platform=args.docker_platform)
     instance_ids: list[str] | None = None

@@ -114,6 +114,7 @@ class AgentSettings:
     prompt_style: str = PROMPT_STYLES[0]
     network_notice: bool = False
     reasoning_effort: str | None = None
+    extra_args: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -276,6 +277,18 @@ def check_agent_binary(path: Path, *, platform: str) -> Path:
     return resolved
 
 
+def check_extra_args(values: Sequence[str]) -> tuple[str, ...]:
+    """Return the extra CommandAgent arguments in the order given, or refuse them all."""
+    for number, value in enumerate(values, start=1):
+        if not value.strip():
+            raise SwebenchImportError(f"--extra-arg number {number} is blank")
+        if any(char in value for char in "\n\r\0"):
+            raise SwebenchImportError(
+                f"--extra-arg number {number} must not contain a line break or NUL"
+            )
+    return tuple(values)
+
+
 def _parents(commit: bytes) -> list[str]:
     """Return the parents in a raw commit object.
 
@@ -426,6 +439,7 @@ def build_job_fields(
             "chat_timeout_secs": settings.chat_timeout_secs,
             CONFIG_TOML_OPTION: build_config_toml(settings),
             INCLUDE_UNTRACKED_OPTION: False,
+            **({"extra_args": list(settings.extra_args)} if settings.extra_args else {}),
         },
         "extra_env_json": env,
         "tags_json": [
@@ -480,6 +494,7 @@ __all__ = [
     "build_job_fields",
     "build_prompt",
     "check_agent_binary",
+    "check_extra_args",
     "inspect_images",
     "load_tasks",
     "read_image_head",

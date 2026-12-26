@@ -381,7 +381,9 @@ commandinfer queue import-swebench --db "$QUEUE_DB" \
 - `--data-policy` の既定は `local_only` です。RunPod に送るときは `cloud_allowed`、送り先を限定するときは `approved_endpoints` と `--approved-destination` を指定します。
 - 既定は 1 問 1 回で、再試行しません（`--max-attempts`）。同じ計測名に同じ問題は 2 回登録できません。やり直すときは計測名を変えます。
 - `--task-timeout`（既定 1800 秒）は `batch` と同じ数え方で、エージェントはその 15 秒前に止まります。
-- `prepare` の `--extra-arg` に当たるオプションはありません。
+- `--extra-arg` は `prepare` の `--extra-arg` と同じく、CommandAgent へ追加の引数をそのまま渡します。`=` 形式で 1 要素ずつ書き、複数回指定できます（指定した順に渡ります）。例: `--offline --profile generic` を渡すときは `--extra-arg=--offline --extra-arg=--profile --extra-arg=generic`。過去の計測と比べるときは、そのときと同じ引数を指定します。
+  - 全問に同じ引数が付きます。空文字、空白だけの値、改行か NUL を含む値は、イメージを調べる前に終了コード 2 で断り、1 問も登録しません。
+  - `--extra-arg=--offline` を指定しても `--network-notice` は付きません。プロンプトに 1 行を加えるときは、`--network-notice` も指定します。隔離の設定も変わりません（指定の有無によらず、常に隔離されます）。
 
 ### 6.4 送り先と並列度の設定
 
