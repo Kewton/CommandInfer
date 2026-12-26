@@ -767,17 +767,18 @@ class SqliteQueueStore:
             else:
                 conn.execute(f"RELEASE SAVEPOINT {name}")
             return
-        conn.execute("BEGIN IMMEDIATE")
+        # BEGIN and COMMIT are inside the try: a Ctrl-C next to them must not leave the
+        # transaction open.
         try:
+            conn.execute("BEGIN IMMEDIATE")
             yield conn
+            conn.execute("COMMIT")
         except BaseException:
             try:
                 conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
             raise
-        else:
-            conn.execute("COMMIT")
 
     def _fetch_job(self, conn: sqlite3.Connection, job_id: int) -> JobRecord:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

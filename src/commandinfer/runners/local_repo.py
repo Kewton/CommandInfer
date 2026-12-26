@@ -54,6 +54,10 @@ ARTIFACT_AGENT_LOG_FILENAME = "agent.log"
 ARTIFACT_VERIFY_LOG_FILENAME = "verify.log"
 ARTIFACT_EVENTS_FILENAME = "events.jsonl"
 _FORBIDDEN_ENV_PREFIXES = ("COMMANDINFER_", "GIT_", "KEV_")
+MODEL_ENV_NAME = "COMMANDINFER_MODEL"
+CONTEXT_BUDGET_ENV_NAME = "COMMANDINFER_CONTEXT_BUDGET"
+# The only reserved names a job's extra_env may set itself.
+JOB_OVERRIDABLE_ENV_NAMES = frozenset({MODEL_ENV_NAME, CONTEXT_BUDGET_ENV_NAME})
 
 
 def _safe_env(
@@ -248,6 +252,7 @@ def _validate_env_mapping(
     *,
     forbidden_secrets: frozenset[str],
     label: str,
+    allowed: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
     if env is None:
         return {}
@@ -259,7 +264,8 @@ def _validate_env_mapping(
             raise RunnerExecutionError(f"{label} contains invalid variable name {key!r}")
         if not isinstance(value, str):
             raise RunnerExecutionError(f"{label} value for {key!r} must be a string")
-        if key.startswith(_FORBIDDEN_ENV_PREFIXES) or key in forbidden_secrets:
+        reserved = key.startswith(_FORBIDDEN_ENV_PREFIXES) and key not in allowed
+        if reserved or key in forbidden_secrets:
             raise RunnerExecutionError(f"{label} variable {key!r} is reserved or a provider secret")
         result[key] = value
     return result
@@ -556,6 +562,7 @@ class LocalRepoRunner:
             extra_env,
             forbidden_secrets=frozenset(child_secret_env_names(self._extra_secret_envs)),
             label="extra env",
+            allowed=JOB_OVERRIDABLE_ENV_NAMES,
         )
         env.update(extra)
         return env

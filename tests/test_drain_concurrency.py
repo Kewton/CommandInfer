@@ -9,6 +9,7 @@ import json
 import os
 import signal
 import sqlite3
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -20,6 +21,7 @@ from typing import Any
 import pytest
 
 from commandinfer import vllm_proxy
+from commandinfer.cli import build_exec_env
 from commandinfer.config import load_model_config
 from commandinfer.contracts.agent_result import (
     RESULT_SCHEMA_VERSION,
@@ -39,7 +41,8 @@ from commandinfer.jobqueue.drain import (
 from commandinfer.jobqueue.lock import QueuePaths, resolve_queue_paths
 from commandinfer.jobqueue.store import SqliteQueueStore, utc_now
 from commandinfer.runners.base import AttemptOutcome, AttemptRequest
-from commandinfer.runners.docker_base import AttemptInterruptedError
+from commandinfer.runners.docker_base import AttemptInterruptedError, DockerAttemptExecutor
+from commandinfer.runners.local_repo import JOB_OVERRIDABLE_ENV_NAMES
 from test_docker_runner import PASS_PROBE, read_state
 from test_drain import (
     DEST_URL,
@@ -106,6 +109,13 @@ def queue(tmp_path: Path, isolate_commandinfer_config_dir: Path) -> Any:
     paths = resolve_queue_paths(tmp_path / "queue.db")
     with SqliteQueueStore(paths.db_path) as store:
         yield paths, store
+
+
+class ServedModelProvider(RecordingProvider):
+    def provision(self, *args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(
+            instance_id="endpoint", metadata={"served_model_name": "served-model"}
+        )
 
 
 def add_jobs(store: SqliteQueueStore, count: int, **fields: Any) -> list[int]:
@@ -214,7 +224,9 @@ def test_default_is_sequential_and_keeps_the_stored_summary_shape(queue: Any) ->
     ("options", "expected"),
     [
         ([], None),
-        (["--context-length", "4096"], 4096),
+        (["--context-length", "8192"], 4096),
+        (["--context-length", "4097"], 1),
+        (["--context-length", "4096"], None),
         (["--config", "qwen3.8-27b"], "config"),
         (["--config", "no-context"], None),
     ],
@@ -228,7 +240,7 @@ def test_only_a_known_context_length_is_passed_on(
         path.write_text("model:\n  id: some-model\n", encoding="utf-8")
         options = ["--config", str(path)]
     if expected == "config":
-        expected = load_model_config("qwen3.8-27b")["vllm"]["max_model_len"]
+        expected = load_model_config("qwen3.8-27b")["vllm"]["max_model_len"] - 4096
     add_jobs(store, 1)
     rc = cmd_queue(
         ["drain", "--db", str(paths.db_path), "--provider", "endpoint"]
@@ -595,12 +607,6 @@ def test_parallel_attempts_share_nothing(
     monkeypatch.setattr(vllm_proxy, "start_isolated_proxy", start_in_process)
     monkeypatch.setattr(vllm_proxy, "teardown_isolated_proxy", stop_in_process)
 
-    class Provider(RecordingProvider):
-        def provision(self, *args: Any, **kwargs: Any) -> Any:
-            return SimpleNamespace(
-                instance_id="endpoint", metadata={"served_model_name": "served-model"}
-            )
-
     repo = tmp_path / "repo"
     base_sha = init_repo(repo)
     paths = resolve_queue_paths(tmp_path / "queue.db")
@@ -624,7 +630,7 @@ def test_parallel_attempts_share_nothing(
                 store=store,
                 provider_key="endpoint",
                 provider_name="endpoint",
-                build_provider=Provider,
+                build_provider=ServedModelProvider,
                 endpoint_url=url,
                 proxy_image="test-image:tag",
                 concurrency=ATTEMPTS,
@@ -652,3 +658,286 @@ def test_parallel_attempts_share_nothing(
     state = read_state(state_path)
     assert (state["containers"], state["networks"]) == ({}, {})
     assert list(paths.workspaces_dir.iterdir()) == []
+
+
+@pytest.fixture
+def docker_queue(
+    tmp_path: Path, isolate_commandinfer_config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> Any:
+    """A repository and a queue whose drain uses the fake ``docker``."""
+    write_destinations(isolate_commandinfer_config_dir)
+    docker_bin, state_path, _ = install_fake_docker(tmp_path)
+    monkeypatch.setenv("PATH", f"{Path(docker_bin).parent}:{os.environ.get('PATH', '')}")
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    return SimpleNamespace(
+        repo=repo, paths=resolve_queue_paths(tmp_path / "queue.db"), state_path=state_path
+    )
+
+
+def queue_add(docker_queue: Any, *options: str) -> int:
+    script = 'echo "env $COMMANDINFER_MODEL $COMMANDINFER_CONTEXT_BUDGET" >> README.md'
+    return cmd_queue(
+        ["add", "--db", str(docker_queue.paths.db_path), "--repo", str(docker_queue.repo)]
+        + ["--prompt", "p", "--image", "test-image:tag", "--harness", "generic"]
+        + ["--harness-option", "command=" + json.dumps(["sh", "-c", script]), *options]
+    )
+
+
+def queue_drain(docker_queue: Any, *options: str) -> int:
+    return cmd_queue(
+        ["drain", "--db", str(docker_queue.paths.db_path), "--provider", "endpoint"]
+        + ["--endpoint-url", DEST_URL, "--served-model-name", "served-model"]
+        + ["--proxy-image", "test-image:tag", *options],
+        provider_factory=ServedModelProvider,
+    )
+
+
+def agent_env_line(docker_queue: Any, job_id: int = 1) -> str:
+    """The model and context budget that the agent found in its environment."""
+    with SqliteQueueStore(docker_queue.paths.db_path) as store:
+        attempt = store.get_attempt(job_id, 1)
+        assert attempt.model_name == "served-model"  # always the model really served
+        patch = (docker_queue.paths.state_root / attempt.patch_path).read_text(encoding="utf-8")
+    (line,) = [line for line in patch.splitlines() if line.startswith("+env")]
+    return line.removeprefix("+env").strip()
+
+
+@pytest.mark.parametrize(
+    ("options", "model_config"),
+    [
+        (["--context-length", "65536"], {"vllm": {"max_model_len": 65536}}),
+        (["--config", "qwen3.8-27b"], None),
+    ],
+)
+def test_container_gets_the_same_context_budget_as_batch(
+    docker_queue: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    options: list[str],
+    model_config: dict[str, Any] | None,
+) -> None:
+    configure_recording_session(monkeypatch, tmp_path)
+    batch_env = build_exec_env(
+        model_config or load_model_config("qwen3.8-27b"),
+        openai_base_url=DEST_URL,
+        api_key=None,
+        base_env={},
+    )
+    assert queue_add(docker_queue) == 0
+    assert queue_drain(docker_queue, *options) == 0
+    budget = batch_env["COMMANDINFER_CONTEXT_BUDGET"]
+    assert agent_env_line(docker_queue) == f"served-model {budget}"
+
+
+@pytest.mark.parametrize("command", ["add", "import"])
+def test_job_sets_model_and_context_from_queue_to_container(
+    docker_queue: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    configure_recording_session(monkeypatch, tmp_path)
+    env = {"COMMANDINFER_MODEL": "job-model", "COMMANDINFER_CONTEXT_BUDGET": "1234"}
+    assert set(env) == JOB_OVERRIDABLE_ENV_NAMES
+    if command == "add":
+        assert queue_add(docker_queue, *(f"--env={key}={env[key]}" for key in env)) == 0
+    else:
+        script = 'echo "env $COMMANDINFER_MODEL $COMMANDINFER_CONTEXT_BUDGET" >> README.md'
+        jobs = tmp_path / "jobs.jsonl"
+        job = {
+            "repo": str(docker_queue.repo),
+            "prompt": "p",
+            "image": "test-image:tag",
+            "harness": "generic",
+            "harness_options": {"command": ["sh", "-c", script]},
+            "env": env,
+        }
+        jobs.write_text(json.dumps(job) + "\n", encoding="utf-8")
+        assert cmd_queue(["import", "--db", str(docker_queue.paths.db_path), str(jobs)]) == 0
+    assert queue_drain(docker_queue, "--context-length", "65536") == 0
+    assert agent_env_line(docker_queue) == "job-model 1234"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["COMMANDINFER_API_KEY", "COMMANDINFER_BASE_URL", "COMMANDINFER_MODEL_X"]
+    + ["GIT_DIR", "KEV_ENABLED", "RUNPOD_API_KEY", "HF_TOKEN"],
+)
+def test_other_reserved_names_stay_refused(docker_queue: Any, name: str) -> None:
+    assert queue_add(docker_queue, f"--env={name}=x") == 2
+
+
+@pytest.mark.parametrize("name", sorted(JOB_OVERRIDABLE_ENV_NAMES))
+def test_harness_option_env_may_not_set_the_job_names(
+    docker_queue: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    assert queue_add(docker_queue, "--harness-option", "env=" + json.dumps({name: "x"})) == 2
+    # A row that did not come through `queue add` is refused by the runner.
+    configure_recording_session(monkeypatch, tmp_path)
+    assert queue_add(docker_queue) == 0
+    with SqliteQueueStore(docker_queue.paths.db_path) as store:
+        options = json.loads(store.get_job(1).harness_options_json)
+        store.update_job(1, harness_options_json=options | {"env": {name: "x"}})
+        assert queue_drain(docker_queue) == 1
+        assert name in store.get_job(1).last_error
+
+
+def cut_once(
+    monkeypatch: pytest.MonkeyPatch, owner: Any, name: str, *, after: bool, times: int = 1
+) -> list[int]:
+    """Make ``owner.name`` raise KeyboardInterrupt ``times`` times, before or after its work."""
+    real = getattr(owner, name)
+    cuts: list[int] = []
+
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        if len(cuts) >= times:
+            return real(*args, **kwargs)
+        cuts.append(1)
+        if after:
+            real(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(owner, name, wrapper)
+    return cuts
+
+
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("first_ctrl_c", [False, True])
+def test_second_ctrl_c_does_not_leave_the_drain_running(
+    queue: Any, monkeypatch: pytest.MonkeyPatch, first_ctrl_c: bool, after: bool
+) -> None:
+    paths, store = queue
+    (job_id,) = add_jobs(store, 1)
+    # More often than anybody presses by accident.
+    cuts = cut_once(
+        monkeypatch, SqliteQueueStore, "finish_drain_run", after=after, times=1 if after else 5
+    )
+
+    def body(request: AttemptRequest) -> AttemptOutcome:
+        if first_ctrl_c:
+            press_ctrl_c()
+            assert runner.stop_requested.wait(GUARD)
+            raise AttemptInterruptedError("cut")
+        return success(request)
+
+    runner = CallbackRunner(body)
+    rc = cmd_queue(
+        ["drain", "--db", str(paths.db_path), "--provider", "endpoint"]
+        + ["--endpoint-url", DEST_URL, "--served-model-name", "m"],
+        runner_factory=lambda mode: runner,
+        provider_factory=RecordingProvider,
+    )
+    assert rc == 130
+    assert cuts
+    (record,) = store.list_drain_runs()
+    status = "interrupted" if first_ctrl_c else "completed"
+    assert record.status == status
+    assert read_summary(paths, record.id)["status"] == status
+    assert store.get_attempt(job_id, 1).status == ("interrupted" if first_ctrl_c else "succeeded")
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_second_ctrl_c_while_recording_an_attempt_counts_it_right(
+    queue: Any, monkeypatch: pytest.MonkeyPatch, after: bool
+) -> None:
+    _, store = queue
+    job_ids = add_jobs(store, 2)
+    meeting = threading.Barrier(2, action=press_ctrl_c)
+    cut_once(monkeypatch, SqliteQueueStore, "complete_attempt", after=after)
+
+    def body(request: AttemptRequest) -> AttemptOutcome:
+        meeting.wait(GUARD)
+        assert runner.stop_requested.wait(GUARD)
+        raise AttemptInterruptedError("cut")
+
+    runner = CallbackRunner(body)
+    with pytest.raises(KeyboardInterrupt):
+        drain(queue, runner, concurrency=2)
+    assert {store.get_attempt(job_id, 1).status for job_id in job_ids} == {"interrupted"}
+    (record,) = store.list_drain_runs()
+    assert json.loads(record.summary_json) == {
+        "processed": 0,
+        "failed": 0,
+        "claimed": 2,
+        "concurrency": 2,
+    }
+
+
+@pytest.mark.parametrize("statement", ["BEGIN IMMEDIATE", "COMMIT"])
+@pytest.mark.parametrize("after", [False, True])
+def test_ctrl_c_next_to_begin_or_commit_leaves_no_open_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statement: str, after: bool
+) -> None:
+    armed: list[str] = []
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+            cut = sql in armed
+            if cut:
+                armed.clear()
+                if not after:
+                    raise KeyboardInterrupt
+            cursor = super().execute(sql, *args)
+            if cut:
+                raise KeyboardInterrupt
+            return cursor
+
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: real_connect(*a, **(kw | {"factory": Connection}))
+    )
+    with SqliteQueueStore(tmp_path / "queue.db") as store:
+        (job_id,) = add_jobs(store, 1)
+        armed.append(statement)
+        with pytest.raises(KeyboardInterrupt):
+            store.update_job(job_id, priority=7)
+        assert armed == []
+        assert not store._connection().in_transaction
+        committed = statement == "COMMIT" and after
+        assert store.get_job(job_id).priority == (7 if committed else 0)
+
+
+@pytest.mark.parametrize("step", ["stop", "rm", "network rm"])
+@pytest.mark.parametrize("first_ctrl_c", [False, True])
+def test_second_ctrl_c_does_not_leave_the_proxy(
+    docker_queue: Any, monkeypatch: pytest.MonkeyPatch, step: str, first_ctrl_c: bool
+) -> None:
+    """The real session and teardown against the fake docker."""
+    proxies: list[Any] = []
+    cuts: list[list[str]] = []
+    real_start, real_run = vllm_proxy.start_isolated_proxy, subprocess.run
+    monkeypatch.setattr(vllm_proxy, "_wait_for_proxy_ready", lambda *args, **kwargs: None)
+    state = read_state(docker_queue.state_path)
+    state["networks"]["bridge"] = {"Name": "bridge"}  # the proxy's way out
+    docker_queue.state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    def start(**kwargs: Any) -> Any:
+        proxies.append(real_start(**kwargs))
+        return proxies[-1]
+
+    def run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        names = (proxies[-1].container_name, proxies[-1].network_name) if proxies else ()
+        if names and cmd[-1] in names and " ".join(cmd[1:]).startswith(step) and len(cuts) < 3:
+            cuts.append(cmd)
+            raise KeyboardInterrupt
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(vllm_proxy, "start_isolated_proxy", start)
+    monkeypatch.setattr(subprocess, "run", run)
+    stopped = threading.Event()
+
+    def run_agent(self: Any, request: Any) -> Any:
+        if not first_ctrl_c:
+            raise RuntimeError("the agent failed")
+        press_ctrl_c()
+        assert stopped.wait(GUARD)
+        raise AttemptInterruptedError("cut")
+
+    monkeypatch.setattr(DockerAttemptExecutor, "run_agent", run_agent)
+    monkeypatch.setattr(DockerAttemptExecutor, "request_stop", lambda self: stopped.set())
+    assert queue_add(docker_queue) == 0
+    assert queue_drain(docker_queue) == 130
+    assert len(cuts) == 3
+    state = read_state(docker_queue.state_path)
+    assert (state["containers"], list(state["networks"])) == ({}, ["bridge"])
+    with SqliteQueueStore(docker_queue.paths.db_path) as store:
+        (record,) = store.list_drain_runs()
+        assert record.status == ("interrupted" if first_ctrl_c else "failed")

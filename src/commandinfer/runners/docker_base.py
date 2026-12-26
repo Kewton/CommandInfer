@@ -76,7 +76,12 @@ from commandinfer.runners.base import (
     RunnerUnavailableError,
     VerifyExecution,
 )
-from commandinfer.runners.local_repo import _remove_path
+from commandinfer.runners.local_repo import (
+    CONTEXT_BUDGET_ENV_NAME,
+    JOB_OVERRIDABLE_ENV_NAMES,
+    MODEL_ENV_NAME,
+    _remove_path,
+)
 
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -93,10 +98,6 @@ OUT_CONTAINER_DIR = "/out"
 
 DEFAULT_PROBE_IMAGE = "python:3.12-slim"
 TOKEN_ENV_NAMES = ("COMMANDINFER_API_KEY", "OPENAI_API_KEY")
-MODEL_ENV_NAME = "COMMANDINFER_MODEL"
-CONTEXT_BUDGET_ENV_NAME = "COMMANDINFER_CONTEXT_BUDGET"
-# The only COMMANDINFER_* names a job's extra_env may set itself.
-JOB_OVERRIDABLE_ENV_NAMES = frozenset({MODEL_ENV_NAME, CONTEXT_BUDGET_ENV_NAME})
 
 EXCLUDED_DIR_NAMES = frozenset(
     {

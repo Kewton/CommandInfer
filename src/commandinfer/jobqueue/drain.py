@@ -73,6 +73,8 @@ from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
 TLS_PROBE_TIMEOUT_SECONDS = 5.0
 # How long an interrupted drain waits for its workers to clean up.
 WORKER_STOP_TIMEOUT_SECONDS = 60.0
+# Each run needs one more Ctrl-C, so this only bounds a step that cannot succeed.
+MAX_INTERRUPTED_STEP_RUNS = 100
 # The proxy uses one thread per connection; one attempt may hold several.
 PROXY_PIDS_BASE = 64
 PROXY_PIDS_PER_ATTEMPT = 32
@@ -826,13 +828,20 @@ def _served_model_name(instance: Any) -> str | None:
     return name.strip() if isinstance(name, str) and name.strip() else None
 
 
-def _retry_on_interrupt(step: Callable[[], None]) -> None:
-    """Finish one idempotent stop step although the user presses Ctrl-C again."""
-    for _ in range(3):
+def _retry_on_interrupt(step: Callable[[], Any]) -> KeyboardInterrupt | None:
+    """Finish one idempotent stop step although the user presses Ctrl-C again.
+
+    Returns the last interrupt that cut the step, for a caller that must not lose it.
+    """
+    cut: KeyboardInterrupt | None = None
+    for _ in range(MAX_INTERRUPTED_STEP_RUNS):
         try:
-            return step()
-        except KeyboardInterrupt:
-            continue
+            step()
+            return cut
+        except KeyboardInterrupt as exc:
+            cut = exc
+    assert cut is not None
+    raise cut
 
 
 @dataclass(eq=False)
@@ -886,6 +895,7 @@ class _AttemptScheduler:
         self._wake = threading.Event()
         self._stopping = threading.Event()
         self._finished_before_stop: frozenset[tuple[int, int]] | None = None
+        self._stop_deadline: float | None = None
         self._running: dict[tuple[int, int], _RunningAttempt] = {}
         self._claimed: set[tuple[int, int]] = set()
         # Finished attempts, each counted once: key -> whether the job failed.
@@ -1014,24 +1024,30 @@ class _AttemptScheduler:
                     pass
 
     def finish_stop(self, timeout: float) -> None:
-        """Wait for the workers up to ``timeout`` and record every open attempt."""
-        deadline = time.monotonic() + timeout
+        """Wait for the workers up to ``timeout`` and record every open attempt.
+
+        Run it again after a KeyboardInterrupt: it goes on where it was cut, and
+        does not wait for the workers any more.
+        """
+        if self._stop_deadline is None:
+            self._stop_deadline = time.monotonic() + timeout
         for entry in list(self._running.values()):
             while entry.started and not entry.done.is_set():
-                remaining = deadline - time.monotonic()
+                remaining = self._stop_deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 try:
                     entry.done.wait(remaining)
                 except KeyboardInterrupt:
-                    deadline = time.monotonic()  # a second Ctrl-C ends the waiting
+                    # A second Ctrl-C ends the waiting.
+                    self._stop_deadline = time.monotonic()
         try:
-            _retry_on_interrupt(self._adopt_unstarted_claims)
+            self._adopt_unstarted_claims()
         except Exception:
             pass  # the attempts known here are still recorded; the next drain reconciles
         for entry in list(self._running.values()):
             try:
-                _retry_on_interrupt(lambda entry=entry: self._record_stopped(entry))
+                self._record_stopped(entry)
             except Exception:
                 # Left "running" on purpose: the next drain reconciles it.
                 continue
@@ -1049,7 +1065,12 @@ class _AttemptScheduler:
         if entry.key in self._finished:
             self._running.pop(entry.key, None)
             return
-        if self._store.get_attempt(*entry.key).status != "running":
+        status = self._store.get_attempt(*entry.key).status
+        if status == "interrupted":
+            # Recorded by a run of this step that was cut; never counted as processed.
+            self._running.pop(entry.key, None)
+            return
+        if status != "running":
             # Recorded, but interrupted before it was counted.
             failed = self._store.get_job(entry.key[0]).status == "failed"
             self._settle(entry, failed=failed)
@@ -1140,7 +1161,8 @@ def run_drain(
     drain is interrupted it runs right after the running attempts were told to stop,
     and before anything waits for a worker or for Docker cleanup.
 
-    ``context_budget`` is the model's context length, or None when it is unknown.
+    ``context_budget`` is the model's context length minus the reserve for the
+    output, or None when the length is unknown.
 
     With Kev enabled, one drain uses exactly one Kev destination.  Jobs are
     scanned in ``priority DESC, id ASC`` order; the first host-verified Kev
@@ -1264,9 +1286,11 @@ def run_drain(
             if session is None:
                 return
             try:
-                session.stop()
+                cut = _retry_on_interrupt(session.stop)
             except Exception:
-                pass
+                return
+            if cut is not None:
+                raise cut
 
         try:
             reconciled = lock.reconcile(
@@ -1712,7 +1736,7 @@ def run_drain(
                     release_provider()
                 except (DrainExecutionError, KeyboardInterrupt) as release_exc:
                     exc.add_note(str(release_exc) or "provider shutdown was interrupted")
-                scheduler.finish_stop(WORKER_STOP_TIMEOUT_SECONDS)
+                _retry_on_interrupt(lambda: scheduler.finish_stop(WORKER_STOP_TIMEOUT_SECONDS))
                 processed, failed, claimed = scheduler.counts()
                 raise
             finally:
@@ -1736,8 +1760,16 @@ def run_drain(
                 }
                 if concurrency is not None or docker_concurrency is not None:
                     summary["concurrency"] = limit
-                store.finish_drain_run(drain_id, status=status, summary_json=summary)
-                _write_drain_summary(paths, drain_id, details)
+
+                def record_drain() -> None:
+                    # A run that was cut may already have committed the row.
+                    if store.get_drain_run(drain_id).status == "running":
+                        store.finish_drain_run(drain_id, status=status, summary_json=summary)
+                    _write_drain_summary(paths, drain_id, details)
+
+                cut = _retry_on_interrupt(record_drain)
+                if cut is not None:
+                    raise cut
             return DrainOutcome(
                 exit_code=1 if failed else 0,
                 processed=processed,

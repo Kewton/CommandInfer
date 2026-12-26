@@ -71,6 +71,7 @@ from commandinfer.runners.local_repo import (
     ARTIFACT_AGENT_LOG_FILENAME,
     ARTIFACT_RESULT_FILENAME,
     ARTIFACT_VERIFY_LOG_FILENAME,
+    JOB_OVERRIDABLE_ENV_NAMES,
     resolve_base_sha,
 )
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
@@ -347,7 +348,9 @@ def _parse_env_items(items: Sequence[str]) -> dict[str, str]:
     return result
 
 
-def _validate_extra_env(extra_env: Mapping[str, Any] | None) -> dict[str, str]:
+def _validate_extra_env(
+    extra_env: Mapping[str, Any] | None, *, allowed: frozenset[str] = frozenset()
+) -> dict[str, str]:
     if extra_env is None:
         return {}
     if not isinstance(extra_env, Mapping):
@@ -359,7 +362,8 @@ def _validate_extra_env(extra_env: Mapping[str, Any] | None) -> dict[str, str]:
             raise QueueCliError(f"invalid environment variable name {key!r}")
         if not isinstance(value, str):
             raise QueueCliError(f"environment variable {key!r} must have a string value")
-        if key.startswith(_FORBIDDEN_ENV_PREFIXES) or key in forbidden_exact:
+        reserved = key.startswith(_FORBIDDEN_ENV_PREFIXES) and key not in allowed
+        if reserved or key in forbidden_exact:
             raise QueueCliError(f"environment variable {key!r} is reserved or a provider secret")
         result[key] = value
     return result
@@ -554,7 +558,7 @@ def _build_job_fields(
         raise QueueCliError("--image is required for target_mode=image")
 
     approved_json, policy_version = _destination_fields(data_policy, approved_destinations)
-    normalized_env = _validate_extra_env(extra_env)
+    normalized_env = _validate_extra_env(extra_env, allowed=JOB_OVERRIDABLE_ENV_NAMES)
     normalized_options = _validate_harness_options(harness_options)
     normalized_tags: list[str] | None = None
     if tags:
@@ -1188,6 +1192,16 @@ def _known_context_length(args: argparse.Namespace) -> int | None:
     return value
 
 
+def _known_context_budget(args: argparse.Namespace) -> int | None:
+    """Return the known context length minus the reserve, as ``exec`` and ``batch`` do."""
+    from commandinfer.cli import DEFAULT_CONTEXT_RESERVE  # that module imports this one
+
+    length = _known_context_length(args)
+    if length is None or length <= DEFAULT_CONTEXT_RESERVE:
+        return None
+    return length - DEFAULT_CONTEXT_RESERVE
+
+
 def _cmd_drain(
     args: argparse.Namespace,
     db: str | None,
@@ -1244,7 +1258,7 @@ def _cmd_drain(
             task_image=args.task_image,
             upstream_api_key=upstream_api_key,
             extra_secret_envs=extra_secret_envs,
-            context_budget=_known_context_length(args),
+            context_budget=_known_context_budget(args),
         )
     if outcome.no_candidates:
         print("No claimable jobs matched the destination policy.")
