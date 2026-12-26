@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from commandinfer.adapters import adapter_names
+from commandinfer.config import load_model_config
 from commandinfer.contracts.agent_result import parse_result_json
 from commandinfer.jobqueue.apply import (
     ApplyAfterWriteError,
@@ -279,8 +280,21 @@ def _build_queue_parser(
     if not _has_option(drain_parser, "--endpoint-url"):
         drain_parser.add_argument("--endpoint-url", default=None)
     drain_parser.add_argument("--destination-id", default=None)
-    drain_parser.add_argument("--concurrency", type=_positive_int, default=None)
-    drain_parser.add_argument("--docker-concurrency", type=_positive_int, default=None)
+    drain_parser.add_argument(
+        "--concurrency",
+        type=_positive_int,
+        default=None,
+        help="Attempts to run at the same time (default: 1).",
+    )
+    drain_parser.add_argument(
+        "--docker-concurrency",
+        type=_positive_int,
+        default=None,
+        help=(
+            "Separate cap on attempt containers running at the same time; the smaller of "
+            "this and --concurrency applies."
+        ),
+    )
     drain_parser.add_argument(
         "--isolate-network",
         action="store_true",
@@ -1156,6 +1170,24 @@ def _cmd_logs(args: argparse.Namespace, db: str | None) -> int:
     return 0
 
 
+def _known_context_length(args: argparse.Namespace) -> int | None:
+    """Return the context length the user or the model config states, never a default."""
+    explicit = getattr(args, "context_length", None)
+    if explicit is not None:
+        return int(explicit)
+    config_name = getattr(args, "config", None)
+    if not isinstance(config_name, str) or not config_name.strip():
+        return None
+    try:
+        vllm = load_model_config(config_name).get("vllm")
+    except (FileNotFoundError, ValueError):
+        return None  # the provider reports a config that it needs and cannot load
+    value = vllm.get("max_model_len") if isinstance(vllm, Mapping) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
 def _cmd_drain(
     args: argparse.Namespace,
     db: str | None,
@@ -1212,6 +1244,7 @@ def _cmd_drain(
             task_image=args.task_image,
             upstream_api_key=upstream_api_key,
             extra_secret_envs=extra_secret_envs,
+            context_budget=_known_context_length(args),
         )
     if outcome.no_candidates:
         print("No claimable jobs matched the destination policy.")

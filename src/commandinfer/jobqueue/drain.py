@@ -5,10 +5,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import ipaddress
+import json
 import socket
 import ssl
+import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from commandinfer.contracts.agent_result import AgentResult, AttemptDecision, decide_attempt
@@ -25,6 +29,7 @@ from commandinfer.jobqueue.policy import (
     verify_connection_target,
 )
 from commandinfer.jobqueue.store import (
+    AttemptRecord,
     JobRecord,
     PolicyViolationError,
     SqliteQueueStore,
@@ -52,6 +57,7 @@ from commandinfer.runners import (
 from commandinfer.runners.base import AUDIT_COUNTER_FIELDS
 from commandinfer.runners import docker_base as _docker_base
 from commandinfer.runners.docker_base import (
+    AttemptInterruptedError,
     DockerIsolationConfig,
     DrainProxySession,
     IsolationPreflight,
@@ -65,6 +71,11 @@ from commandinfer import vllm_proxy
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
 
 TLS_PROBE_TIMEOUT_SECONDS = 5.0
+# How long an interrupted drain waits for its workers to clean up.
+WORKER_STOP_TIMEOUT_SECONDS = 60.0
+# The proxy uses one thread per connection; one attempt may hold several.
+PROXY_PIDS_BASE = 64
+PROXY_PIDS_PER_ATTEMPT = 32
 _DOCKER_ORIGINALS = {
     "DrainProxySession": _docker_base.DrainProxySession,
     "inspect_and_pin_image": _docker_base.inspect_and_pin_image,
@@ -114,6 +125,21 @@ class DrainOutcome:
     claimed: int = 0
     drain_id: int | None = None
     no_candidates: bool = False
+    # Attempts that could run at once; None when the drain ended before deciding it.
+    concurrency: int | None = None
+
+
+def effective_concurrency(concurrency: int | None, docker_concurrency: int | None) -> int:
+    """Return how many attempts may run at once: the smaller of both limits."""
+    jobs = 1 if concurrency is None else concurrency
+    return jobs if docker_concurrency is None else min(jobs, docker_concurrency)
+
+
+def proxy_pids_limit_for(concurrency: int) -> int:
+    """Return the proxy sidecar's pids limit, never below the fixed default."""
+    return max(
+        vllm_proxy.DEFAULT_PIDS_LIMIT, PROXY_PIDS_BASE + PROXY_PIDS_PER_ATTEMPT * concurrency
+    )
 
 
 def resolve_drain_provider(provider_name: str | None) -> tuple[str, Any]:
@@ -794,6 +820,292 @@ def _attempt_completion_fields(outcome: AttemptOutcome) -> dict[str, Any]:
     return fields
 
 
+def _served_model_name(instance: Any) -> str | None:
+    metadata = getattr(instance, "metadata", None)
+    name = metadata.get("served_model_name") if isinstance(metadata, Mapping) else None
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+def _retry_on_interrupt(step: Callable[[], None]) -> None:
+    """Finish one idempotent stop step although the user presses Ctrl-C again."""
+    for _ in range(3):
+        try:
+            return step()
+        except KeyboardInterrupt:
+            continue
+
+
+@dataclass(eq=False)
+class _RunningAttempt:
+    """One claimed attempt; the worker writes its fields before setting ``done``."""
+
+    job: JobRecord
+    attempt: AttemptRecord
+    thread: threading.Thread | None = None
+    done: threading.Event = field(default_factory=threading.Event)
+    outcome: AttemptOutcome | None = None
+    error: BaseException | None = None
+
+    @property
+    def key(self) -> tuple[int, int]:
+        return int(self.attempt.job_id), int(self.attempt.attempt_no)
+
+    @property
+    def started(self) -> bool:
+        return self.thread is not None and self.thread.ident is not None
+
+
+class _AttemptScheduler:
+    """Claims and records on the calling thread; runs each attempt on a worker.
+
+    Stopping has separate steps, so that the caller can release a paid provider
+    between them: :meth:`signal_stop` only notifies, :meth:`finish_stop` waits for
+    the workers up to a deadline and records what was interrupted.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: SqliteQueueStore,
+        paths: QueuePaths,
+        runners: Mapping[str, JobRunner],
+        drain_id: int,
+        limit: int,
+        policy_checker: Callable[[JobRecord], tuple[bool, tuple[str, ...]]],
+        reclaim: Callable[[Mapping[str, Any]], bool],
+        model_name: str | None = None,
+    ) -> None:
+        self._store = store
+        self._paths = paths
+        self._runners = runners
+        self._drain_id = drain_id
+        self._limit = limit
+        self._policy_checker = policy_checker
+        self._reclaim = reclaim
+        self._model_name = model_name
+        self._wake = threading.Event()
+        self._stopping = threading.Event()
+        self._finished_before_stop: frozenset[tuple[int, int]] | None = None
+        self._running: dict[tuple[int, int], _RunningAttempt] = {}
+        self._claimed: set[tuple[int, int]] = set()
+        # Finished attempts, each counted once: key -> whether the job failed.
+        self._finished: dict[tuple[int, int], bool] = {}
+
+    def counts(self) -> tuple[int, int, int]:
+        """Return how many attempts were processed, failed and claimed."""
+        return len(self._finished), sum(self._finished.values()), len(self._claimed)
+
+    def run(self) -> None:
+        """Run until no job can be claimed and every worker has finished."""
+        while True:
+            while len(self._running) < self._limit:
+                attempt = self._store.claim_next_job(
+                    drain_id=self._drain_id,
+                    policy_checker=self._policy_checker,
+                    model_name=self._model_name,
+                )
+                if attempt is None:
+                    break
+                self._start(attempt)
+            if not self._running:
+                return
+            self._wake.wait()
+            self._wake.clear()
+            for entry in list(self._running.values()):
+                if entry.done.is_set():
+                    self._record(entry)
+
+    def _start(self, attempt: AttemptRecord) -> None:
+        entry = _RunningAttempt(job=self._store.get_job(attempt.job_id), attempt=attempt)
+        self._claimed.add(entry.key)
+        self._running[entry.key] = entry
+        runner = self._runners.get(entry.job.target_mode)
+        if runner is None:
+            raise RunnerUnavailableError(
+                f"no runner is available for target_mode {entry.job.target_mode!r}"
+            )
+        # A daemon thread: a worker stuck past the stop deadline cannot keep the
+        # process alive.
+        entry.thread = threading.Thread(
+            target=self._work,
+            args=(entry, runner),
+            name=f"commandinfer-attempt-{entry.key[0]}-{entry.key[1]}",
+            daemon=True,
+        )
+        entry.thread.start()
+
+    def _work(self, entry: _RunningAttempt, runner: JobRunner) -> None:
+        try:
+            if self._stopping.is_set():
+                raise AttemptInterruptedError("attempt interrupted by the drain")
+            entry.outcome = runner.run_attempt(
+                AttemptRequest(job=entry.job, attempt=entry.attempt, paths=self._paths)
+            )
+        except BaseException as exc:
+            entry.error = exc
+        finally:
+            self._store.close_thread_connection()
+            entry.done.set()
+            self._wake.set()
+
+    def _settle(self, entry: _RunningAttempt, *, failed: bool) -> None:
+        self._finished[entry.key] = failed
+        self._running.pop(entry.key, None)
+
+    def _record(self, entry: _RunningAttempt) -> None:
+        """Record an attempt whose worker returned."""
+        error = entry.error
+        if error is not None:
+            if not isinstance(error, Exception):
+                raise error
+            self._store.complete_attempt(
+                entry.attempt.job_id,
+                entry.attempt.attempt_no,
+                target_status="failed",
+                drain_id=self._drain_id,
+                attempt_status="failed",
+                last_error=str(error) or type(error).__name__,
+            )
+            self._settle(entry, failed=True)
+            return
+        outcome = entry.outcome
+        assert outcome is not None
+        job = entry.job
+        decision = decide_attempt(
+            outcome.result,
+            allow_empty_patch=bool(job.allow_empty_patch),
+            attempt_count=job.attempt_count,
+            max_attempts=job.max_attempts,
+            verify_cmd=job.verify_cmd,
+        )
+        self._store.complete_attempt(
+            entry.attempt.job_id,
+            entry.attempt.attempt_no,
+            target_status=decision.status,
+            drain_id=self._drain_id,
+            attempt_status=_attempt_status(outcome.result, decision),
+            result=outcome.result,
+            result_path=outcome.result_path,
+            patch_path=outcome.patch_path,
+            retry_reason=decision.retry_reason,
+            last_error=outcome.last_error,
+            **_attempt_completion_fields(outcome),
+        )
+        self._settle(entry, failed=decision.status == "failed")
+
+    def signal_stop(self) -> None:
+        """Stop claiming and interrupt the running attempts, without waiting."""
+        if self._finished_before_stop is None:
+            self._finished_before_stop = frozenset(
+                key for key, entry in list(self._running.items()) if entry.done.is_set()
+            )
+        self._stopping.set()
+        notified: set[int] = set()
+        for runner in self._runners.values():
+            for target in (runner, getattr(runner, "executor", None)):
+                request_stop = getattr(target, "request_stop", None)
+                if not callable(request_stop) or id(target) in notified:
+                    continue
+                notified.add(id(target))
+                try:
+                    request_stop()
+                except Exception:
+                    # The deadline and the reclaim in finish_stop() still apply.
+                    pass
+
+    def finish_stop(self, timeout: float) -> None:
+        """Wait for the workers up to ``timeout`` and record every open attempt."""
+        deadline = time.monotonic() + timeout
+        for entry in list(self._running.values()):
+            while entry.started and not entry.done.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    entry.done.wait(remaining)
+                except KeyboardInterrupt:
+                    deadline = time.monotonic()  # a second Ctrl-C ends the waiting
+        try:
+            _retry_on_interrupt(self._adopt_unstarted_claims)
+        except Exception:
+            pass  # the attempts known here are still recorded; the next drain reconciles
+        for entry in list(self._running.values()):
+            try:
+                _retry_on_interrupt(lambda entry=entry: self._record_stopped(entry))
+            except Exception:
+                # Left "running" on purpose: the next drain reconciles it.
+                continue
+
+    def _adopt_unstarted_claims(self) -> None:
+        """Pick up a claim that was committed right before the interrupt."""
+        for job in self._store.list_jobs(status="running"):
+            key = (int(job.id), int(job.attempt_count))
+            if job.current_drain_id != self._drain_id or key in self._running:
+                continue
+            self._claimed.add(key)
+            self._running[key] = _RunningAttempt(job=job, attempt=self._store.get_attempt(*key))
+
+    def _record_stopped(self, entry: _RunningAttempt) -> None:
+        if entry.key in self._finished:
+            self._running.pop(entry.key, None)
+            return
+        if self._store.get_attempt(*entry.key).status != "running":
+            # Recorded, but interrupted before it was counted.
+            failed = self._store.get_job(entry.key[0]).status == "failed"
+            self._settle(entry, failed=failed)
+            return
+        finished = entry.done.is_set() and (
+            entry.error is None
+            or (
+                isinstance(entry.error, Exception)
+                and entry.key in (self._finished_before_stop or frozenset())
+            )
+        )
+        if finished:
+            self._record(entry)
+            return
+        last_error = "interrupted"
+        metadata = self._runner_metadata(entry.key)
+        if metadata is not None and not self._reclaim_quietly(metadata):
+            last_error = (
+                "interrupted; Docker cleanup was not confirmed "
+                f"(container {metadata.get('edit_container')}, "
+                f"network {metadata.get('network_name')})"
+            )
+        self._store.complete_attempt(
+            *entry.key,
+            target_status="failed",
+            drain_id=self._drain_id,
+            attempt_status="interrupted",
+            last_error=last_error,
+        )
+        self._running.pop(entry.key, None)
+
+    def _runner_metadata(self, key: tuple[int, int]) -> Mapping[str, Any] | None:
+        raw = self._store.get_attempt(*key).runner_metadata_json
+        if not isinstance(raw, str):
+            return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, Mapping) and parsed.get("ownership") else None
+
+    def _reclaim_quietly(self, metadata: Mapping[str, Any]) -> bool:
+        try:
+            return bool(self._reclaim(metadata))
+        except Exception:
+            return False
+
+
+def _write_drain_summary(paths: QueuePaths, drain_id: int, summary: Mapping[str, Any]) -> None:
+    """Best effort: the database row, not this file, is the record of the drain."""
+    data = json.dumps(dict(summary), sort_keys=True, indent=2) + "\n"
+    try:
+        _docker_base._write_private_file_atomic(
+            paths.drains_dir / str(drain_id) / "summary.json", data.encode("utf-8")
+        )
+    except OSError:
+        pass
+
+
 def run_drain(
     *,
     paths: QueuePaths,
@@ -815,8 +1127,20 @@ def run_drain(
     upstream_api_key: str | None = None,
     extra_secret_envs: Iterable[str] = (),
     kev_enabled: bool | None = None,
+    context_budget: int | None = None,
+    on_provider_stop: Callable[[Any], None] | None = None,
 ) -> DrainOutcome:
     """Run the drain control flow: preflight, lock, reconcile, policy, claim/run.
+
+    This thread claims jobs and records results; up to ``concurrency`` attempts
+    (capped by ``docker_concurrency``) run on worker threads.
+
+    ``on_provider_stop`` is called with the provider on every way out after its
+    preparation began; once, or again if a Ctrl-C cut the first call.  When the
+    drain is interrupted it runs right after the running attempts were told to stop,
+    and before anything waits for a worker or for Docker cleanup.
+
+    ``context_budget`` is the model's context length, or None when it is unknown.
 
     With Kev enabled, one drain uses exactly one Kev destination.  Jobs are
     scanned in ``priority DESC, id ASC`` order; the first host-verified Kev
@@ -847,6 +1171,12 @@ def run_drain(
         raise DrainConfigError("--task-image must be a non-empty string")
     if docker_config is not None and not isinstance(docker_config, DockerIsolationConfig):
         raise DrainConfigError("docker_config must be a DockerIsolationConfig")
+    if context_budget is not None and (
+        isinstance(context_budget, bool)
+        or not isinstance(context_budget, int)
+        or context_budget <= 0
+    ):
+        raise DrainConfigError("context_budget must be a positive integer")
     if not isinstance(endpoint_url, str) or not endpoint_url.strip():
         raise DrainConfigError(
             "--endpoint-url is required for queue drain so the destination policy can be checked"
@@ -880,6 +1210,8 @@ def run_drain(
     lock.acquire()
     try:
         proxy_session: Any = None
+        # Extended with the provider's own names once the provider exists.
+        child_secrets: tuple[str, ...] = secrets
 
         def reclaim_hook(metadata: Mapping[str, Any]) -> bool:
             network_name = metadata.get("network_name")
@@ -891,14 +1223,15 @@ def run_drain(
                 and proxy_container.strip()
             ):
                 try:
-                    vllm_proxy.disconnect_container_from_network(
-                        network_name.strip(),
-                        proxy_container.strip(),
-                        docker_bin=base_docker_config.docker_bin,
-                        force=True,
-                        timeout=base_docker_config.cleanup_timeout_s,
-                        host_env=_docker_base._safe_child_env(secrets),
-                    )
+                    with getattr(proxy_session, "network_lock", None) or nullcontext():
+                        vllm_proxy.disconnect_container_from_network(
+                            network_name.strip(),
+                            proxy_container.strip(),
+                            docker_bin=base_docker_config.docker_bin,
+                            force=True,
+                            timeout=base_docker_config.cleanup_timeout_s,
+                            host_env=_docker_base._safe_child_env(child_secrets),
+                        )
                 except Exception:
                     pass
             return bool(
@@ -907,9 +1240,25 @@ def run_drain(
                     docker_bin=base_docker_config.docker_bin,
                     workspaces_dir=paths.workspaces_dir,
                     cleanup_timeout_s=base_docker_config.cleanup_timeout_s,
-                    extra_secret_envs=secrets,
+                    extra_secret_envs=child_secrets,
                 )
             )
+
+        provider: Any = None
+        provider_open = False
+
+        def release_provider() -> None:
+            nonlocal provider_open
+            if not provider_open:
+                return
+            try:
+                if on_provider_stop is not None:
+                    on_provider_stop(provider)
+            except Exception as exc:
+                provider_open = False
+                raise DrainExecutionError(f"provider shutdown failed: {exc}") from exc
+            # A KeyboardInterrupt leaves it open: the outer finally tries again.
+            provider_open = False
 
         def stop_proxy_quietly(session: Any) -> None:
             if session is None:
@@ -1165,6 +1514,7 @@ def run_drain(
                             f"failed to start isolated proxy sidecar: {exc}"
                         ) from None
 
+                proxy_started = False
                 try:
                     preflight: IsolationPreflight = _docker_symbol(
                         "preflight_strict_isolation", preflight_strict_isolation
@@ -1178,6 +1528,7 @@ def run_drain(
                         raise
                     proxy_session = make_session(secrets)
                     start_session(proxy_session)
+                    proxy_started = True
                     try:
                         preflight = _docker_symbol(
                             "preflight_strict_isolation", preflight_strict_isolation
@@ -1211,18 +1562,20 @@ def run_drain(
                     raise DrainExecutionError(f"provider creation failed: {exc}") from exc
                 secret_names = _provider_secret_names(provider)
                 merged_secrets = list(dict.fromkeys([*secrets, *secret_names]))
+                child_secrets = tuple(merged_secrets)
                 if proxy_session is not None:
                     existing_secrets = tuple(getattr(proxy_session, "extra_secret_envs", ()) or ())
                     if any(name not in existing_secrets for name in merged_secrets):
                         stop_proxy_quietly(proxy_session)
                         proxy_session = None
+                        proxy_started = False
                     else:
                         updater = getattr(proxy_session, "add_extra_secret_envs", None)
                         if callable(updater):
                             updater(secret_names)
                 if proxy_session is None:
+                    # Started below, once the provider is ready and the limits are known.
                     proxy_session = make_session(merged_secrets)
-                    start_session(proxy_session)
                     try:
                         proxy_session.config = effective_config
                     except Exception:
@@ -1243,22 +1596,22 @@ def run_drain(
                         **payload,
                     )
 
-                configured_ids: set[int] = set()
-                for runner in docker_runners.values():
-                    if id(runner) in configured_ids:
-                        continue
-                    configured_ids.add(id(runner))
-                    configure = getattr(runner, "configure_docker", None)
-                    if callable(configure):
+                def configure_runners(config: DockerIsolationConfig) -> None:
+                    for runner in {id(item): item for item in docker_runners.values()}.values():
+                        configure = getattr(runner, "configure_docker", None)
+                        if not callable(configure):
+                            continue
                         try:
                             configure(
                                 proxy_session,
-                                docker_config=effective_config,
-                                task_image=effective_config.default_task_image,
+                                docker_config=config,
+                                task_image=config.default_task_image,
                                 on_runtime_update=runtime_update,
                             )
                         except (TypeError, ValueError) as exc:
                             raise DrainConfigError(str(exc)) from None
+
+                configure_runners(effective_config)
 
                 applied_secret_ids: set[int] = set()
                 for runner in runners.values():
@@ -1272,7 +1625,28 @@ def run_drain(
                     updater = getattr(proxy_session, "add_extra_secret_envs", None)
                     if callable(updater):
                         updater(merged_secrets)
-                _prepare_provider(provider)
+                provider_open = True
+                model_name = _served_model_name(_prepare_provider(provider))
+                limit = effective_concurrency(concurrency, docker_concurrency)
+                if model_name is not None or context_budget is not None:
+                    effective_config = replace(
+                        effective_config, model_name=model_name, context_budget=context_budget
+                    )
+                    try:
+                        proxy_session.config = effective_config
+                    except Exception:
+                        pass
+                    configure_runners(effective_config)
+                pids_limit = proxy_pids_limit_for(limit)
+                if proxy_started and pids_limit > getattr(
+                    proxy_session, "proxy_pids_limit", vllm_proxy.DEFAULT_PIDS_LIMIT
+                ):
+                    # The preflight needed a proxy before the limits were known.
+                    stop_proxy_quietly(proxy_session)
+                    proxy_started = False
+                if not proxy_started:
+                    proxy_session.proxy_pids_limit = pids_limit
+                    start_session(proxy_session)
             else:
                 try:
                     provider = build_provider()
@@ -1284,8 +1658,11 @@ def run_drain(
                     raise DrainExecutionError(str(exc)) from exc
                 except Exception as exc:
                     raise DrainExecutionError(f"provider creation failed: {exc}") from exc
-                _prepare_provider(provider)
+                provider_open = True
+                model_name = _served_model_name(_prepare_provider(provider))
+                limit = effective_concurrency(concurrency, docker_concurrency)
                 merged_secrets = list(dict.fromkeys([*secrets, *_provider_secret_names(provider)]))
+                child_secrets = tuple(merged_secrets)
                 if merged_secrets:
                     applied_secret_ids = set()
                     for runner in runners.values():
@@ -1308,97 +1685,35 @@ def run_drain(
                 started_at=utc_now(),
                 provider_name=provider_key,
             )
-            processed = 0
-            failed = 0
-            claimed = 0
+            scheduler = _AttemptScheduler(
+                store=store,
+                paths=paths,
+                runners=runners,
+                drain_id=drain_id,
+                limit=limit,
+                policy_checker=policy_checker,
+                reclaim=reclaim_hook,
+                model_name=model_name,
+            )
+            processed = failed = claimed = 0
             interrupted = False
             drain_error = False
             try:
-                while True:
-                    attempt = store.claim_next_job(drain_id=drain_id, policy_checker=policy_checker)
-                    if attempt is None:
-                        break
-                    claimed += 1
-                    attempt_completed = False
-                    processed_before = processed
-                    failed_before = failed
-                    try:
-                        job = store.get_job(attempt.job_id)
-                        runner = runners.get(job.target_mode)
-                        if runner is None:
-                            raise RunnerUnavailableError(
-                                f"no runner is available for target_mode {job.target_mode!r}"
-                            )
-                        try:
-                            outcome: AttemptOutcome = runner.run_attempt(
-                                AttemptRequest(job=job, attempt=attempt, paths=paths)
-                            )
-                        except (KeyboardInterrupt, SystemExit):
-                            raise
-                        except Exception as exc:
-                            store.complete_attempt(
-                                attempt.job_id,
-                                attempt.attempt_no,
-                                target_status="failed",
-                                drain_id=drain_id,
-                                attempt_status="failed",
-                                last_error=str(exc) or type(exc).__name__,
-                            )
-                            processed, failed, attempt_completed = (
-                                processed + 1,
-                                failed + 1,
-                                True,
-                            )
-                            continue
-                        decision = decide_attempt(
-                            outcome.result,
-                            allow_empty_patch=bool(job.allow_empty_patch),
-                            attempt_count=job.attempt_count,
-                            max_attempts=job.max_attempts,
-                            verify_cmd=job.verify_cmd,
-                        )
-                        attempt_status = _attempt_status(outcome.result, decision)
-                        store.complete_attempt(
-                            attempt.job_id,
-                            attempt.attempt_no,
-                            target_status=decision.status,
-                            drain_id=drain_id,
-                            attempt_status=attempt_status,
-                            result=outcome.result,
-                            result_path=outcome.result_path,
-                            patch_path=outcome.patch_path,
-                            retry_reason=decision.retry_reason,
-                            last_error=outcome.last_error,
-                            **_attempt_completion_fields(outcome),
-                        )
-                        fail = decision.status == "failed"
-                        processed, failed, attempt_completed = (
-                            processed + 1,
-                            failed + fail,
-                            True,
-                        )
-                    except KeyboardInterrupt:
-                        if not attempt_completed:
-                            current_attempt = store.get_attempt(attempt.job_id, attempt.attempt_no)
-                            if current_attempt.status == "running":
-                                store.complete_attempt(
-                                    attempt.job_id,
-                                    attempt.attempt_no,
-                                    target_status="failed",
-                                    drain_id=drain_id,
-                                    attempt_status="interrupted",
-                                    last_error="interrupted",
-                                )
-                            else:
-                                processed = max(processed, processed_before + 1)
-                                if store.get_job(attempt.job_id).status == "failed":
-                                    failed = max(failed, failed_before + 1)
-                        raise
-            except KeyboardInterrupt:
-                interrupted = True
-                raise
-            except BaseException:
-                drain_error = True
+                scheduler.run()
+                processed, failed, claimed = scheduler.counts()
+            except BaseException as exc:
+                interrupted = isinstance(exc, KeyboardInterrupt)
+                drain_error = not interrupted
+                # (1) Notify only.  (2) Release the provider: nothing before this
+                # point waits for a worker or for Docker.  (3) Wait with a deadline
+                # and record; the proxy stops in the outer finally.
+                _retry_on_interrupt(scheduler.signal_stop)
+                try:
+                    release_provider()
+                except (DrainExecutionError, KeyboardInterrupt) as release_exc:
+                    exc.add_note(str(release_exc) or "provider shutdown was interrupted")
+                scheduler.finish_stop(WORKER_STOP_TIMEOUT_SECONDS)
+                processed, failed, claimed = scheduler.counts()
                 raise
             finally:
                 status = (
@@ -1406,17 +1721,36 @@ def run_drain(
                     if interrupted
                     else ("failed" if (failed or drain_error) else "completed")
                 )
-                summary = {"processed": processed, "failed": failed, "claimed": claimed}
+                summary: dict[str, Any] = {
+                    "processed": processed,
+                    "failed": failed,
+                    "claimed": claimed,
+                }
+                details = {
+                    **summary,
+                    "drain_id": drain_id,
+                    "status": status,
+                    "concurrency": limit,
+                    "model_name": model_name,
+                    "context_budget": context_budget,
+                }
+                if concurrency is not None or docker_concurrency is not None:
+                    summary["concurrency"] = limit
                 store.finish_drain_run(drain_id, status=status, summary_json=summary)
+                _write_drain_summary(paths, drain_id, details)
             return DrainOutcome(
                 exit_code=1 if failed else 0,
                 processed=processed,
                 failed=failed,
                 claimed=claimed,
                 drain_id=drain_id,
+                concurrency=limit,
             )
         finally:
-            stop_proxy_quietly(proxy_session)
+            try:
+                release_provider()
+            finally:
+                stop_proxy_quietly(proxy_session)
     finally:
         lock.release()
 
@@ -1427,7 +1761,9 @@ __all__ = [
     "DrainExecutionError",
     "DrainOutcome",
     "build_policy_checker",
+    "effective_concurrency",
     "preflight_runners",
+    "proxy_pids_limit_for",
     "resolve_drain_provider",
     "run_drain",
 ]

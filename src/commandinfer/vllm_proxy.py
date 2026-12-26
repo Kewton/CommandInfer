@@ -81,6 +81,11 @@ DEFAULT_PIDS_LIMIT = 128
 DEFAULT_REVOKE_GRACE_SECONDS = 10.0
 DEFAULT_TOKEN_TABLE_POLL_SECONDS = 0.1
 DEFAULT_IDLE_CONNECTION_TIMEOUT = 30.0
+PROXY_LISTEN_BACKLOG = 128
+# Short retries while the host replaces tokens.json; 503 only after the last one.
+TOKENS_MISSING_ATTEMPTS = 4
+TOKENS_CHANGED_ATTEMPTS = 8
+TOKENS_RETRY_SECONDS = 0.005
 MAX_CHUNKED_LINE_BYTES = 65536
 MAX_CHUNKED_TRAILER_LINES = 100
 MAX_CHUNKED_TRAILER_BYTES = 65536
@@ -557,9 +562,26 @@ def _file_signature(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def _refresh_directory_entry(path: Path) -> None:
+    """List the parent of ``path`` so that a bind mount drops a stale entry.
+
+    After the host replaces a file, a Docker Desktop bind mount can keep the old
+    directory entry for seconds: ``stat()`` returns the old attributes and
+    ``open()`` raises ``FileNotFoundError``.  A failed listing is ignored; only
+    the ``stat()`` and ``open()`` that follow decide whether the file is available.
+    """
+    try:
+        os.listdir(path.parent)
+    except OSError:
+        pass
+
+
 def _load_tokens_table_from_path(path: Path) -> ProxyTokenTable:
     last_error: TokenTableError | None = None
-    for _attempt in range(3):
+    for attempt in range(TOKENS_CHANGED_ATTEMPTS):
+        if attempt:
+            time.sleep(TOKENS_RETRY_SECONDS)
+            _refresh_directory_entry(path)
         try:
             st_before = path.stat()
         except FileNotFoundError:
@@ -1085,6 +1107,10 @@ class _RequestCancelled(ConnectionAbortedError):
     """Raised internally when an in-flight request is interrupted by revocation."""
 
 
+def _is_ipv6_pair(pair: tuple[str, int]) -> bool:
+    return ":" in pair[0]
+
+
 def _resolve_pinned_addrs(
     cfg: UpstreamConfig,
     raw_addrs: str | Iterable[str] | None,
@@ -1092,6 +1118,7 @@ def _resolve_pinned_addrs(
     field_name: str,
 ) -> tuple[tuple[str, int], ...]:
     entries = _parse_approved_addr_entries(raw_addrs)
+    # sorted() is stable: IPv4 goes first and the given order is kept otherwise.
     if entries:
         matching: list[tuple[str, int]] = []
         for ip_text, port in entries:
@@ -1103,9 +1130,9 @@ def _resolve_pinned_addrs(
             raise ValueError(
                 f"approved upstream addresses for {field_name} do not match port {cfg.port}"
             )
-        return tuple(matching)
+        return tuple(sorted(matching, key=_is_ipv6_pair))
     if cfg.host == "host.docker.internal":
-        return _resolve_host_once(cfg.host, cfg.port)
+        return tuple(sorted(_resolve_host_once(cfg.host, cfg.port), key=_is_ipv6_pair))
     flag = "--approved-kev-upstream-addrs" if field_name == "kev" else "--approved-upstream-addrs"
     raise ValueError(
         f"token auth requires an approved upstream address for {field_name}; pass {flag}"
@@ -1692,37 +1719,44 @@ class ProxyAuditController:
             self._dirty = True
         return changed
 
-    def _reload_table_locked(self) -> bool:
+    def _reload_table_locked(self, *, refresh_entry: bool = True) -> bool:
+        """Reload ``tokens.json`` when it changed; return whether the state changed.
+
+        ``refresh_entry=False`` skips the first listing of the parent directory for
+        a caller whose request has just listed it.  A retry always lists again.
+        """
         path = self.tokens_file
-        # After the host replaces the file, a Docker Desktop bind mount can keep a
-        # stale directory entry for seconds: stat() returns the old attributes and
-        # open() raises FileNotFoundError.  Listing the parent refreshes the entry.
-        # Only stat() and open() below decide whether the table is available.
-        try:
-            os.listdir(path.parent)
-        except OSError:
-            pass
-        try:
-            signature = _file_signature(path)
-        except TokenTableError as exc:
+        table: ProxyTokenTable | None = None
+        signature: tuple[int, int, int] | None = None
+        for attempt in range(TOKENS_MISSING_ATTEMPTS):
+            if attempt:
+                time.sleep(TOKENS_RETRY_SECONDS)
+            if attempt or refresh_entry:
+                _refresh_directory_entry(path)
+            try:
+                signature = _file_signature(path)
+            except TokenTableError as exc:
+                self._last_signature = None
+                return self._set_table_unavailable_locked("invalid", str(exc))
+            if signature is None:
+                self._last_signature = None
+                continue
+            if self._last_signature == signature and time.monotonic() < self._revalidate_at:
+                return False
+            # Bind mounts can briefly expose new metadata together with old or partial
+            # content after an atomic replace.  A signature is therefore remembered only
+            # for a table that was accepted, and only until the revalidation TTL expires;
+            # every other outcome leaves it unset so that the next check reads again.
             self._last_signature = None
-            return self._set_table_unavailable_locked("invalid", str(exc))
-        if signature is None:
-            self._last_signature = None
+            try:
+                table = _load_tokens_table_from_path(path)
+            except FileNotFoundError:
+                continue
+            except TokenTableError as exc:
+                return self._set_table_unavailable_locked("invalid", str(exc))
+            break
+        if table is None:
             return self._set_table_unavailable_locked("missing", "tokens_file_missing")
-        if self._last_signature == signature and time.monotonic() < self._revalidate_at:
-            return False
-        # Bind mounts can briefly expose new metadata together with old or partial
-        # content after an atomic replace.  A signature is therefore remembered only
-        # for a table that was accepted, and only until the revalidation TTL expires;
-        # every other outcome leaves it unset so that the next check reads again.
-        self._last_signature = None
-        try:
-            table = _load_tokens_table_from_path(path)
-        except FileNotFoundError:
-            return self._set_table_unavailable_locked("missing", "tokens_file_missing")
-        except TokenTableError as exc:
-            return self._set_table_unavailable_locked("invalid", str(exc))
         content_key = _table_content_key(table)
         if table.generation < self._last_generation:
             return self._set_table_unavailable_locked("invalid", "generation_regression")
@@ -1868,7 +1902,8 @@ class ProxyAuditController:
         with self._lock:
             if self._shutting_down:
                 return "shutting_down", None
-            if self._reload_table_locked():
+            # refresh_table() has listed the directory for this request already.
+            if self._reload_table_locked(refresh_entry=False):
                 self._write_stats_locked()
             if self._table_state != "ok" or self._table is None:
                 return "table_error", None
@@ -2111,6 +2146,7 @@ class ProxyAuditController:
 class _VLLMProxyServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = PROXY_LISTEN_BACKLOG
 
     def __init__(
         self,
