@@ -54,6 +54,8 @@ from commandinfer.jobqueue.provider_session import (
     LaunchPlan,
     ManagedSession,
     WakeSignal,
+    collect_orphans,
+    forget_collected_instances,
     plan_launch,
     uncollected_message,
 )
@@ -1288,6 +1290,10 @@ def run_drain(
     not allowed, and the instance is terminated and confirmed gone on every way out
     (:class:`ManagedSession`) in place of ``on_provider_stop``.
 
+    ``reconcile_terminate_orphans`` lets a billed drain first terminate the instances that
+    earlier drains of this database left (:func:`collect_orphans`). Without it no
+    termination is requested. While one of them is not proven gone, the drain fails.
+
     ``context_budget`` is the model's context length minus the reserve for the
     output, or None when the length is unknown.
 
@@ -1588,6 +1594,32 @@ def run_drain(
                 reconcile_policy=reconcile_policy,
                 reclaim_hook=reclaim_hook,
             )
+            if launch is not None:
+                if reconcile_terminate_orphans and reconciled.unreclaimed_resources:
+                    try:
+                        collector = create_provider()
+                    except ProviderConfigError as exc:
+                        raise DrainConfigError(str(exc)) from None
+                    except Exception as exc:
+                        raise DrainExecutionError(f"provider creation failed: {exc}") from exc
+                    collect_orphans(
+                        lock=lock,
+                        store=store,
+                        provider=collector,
+                        provider_key=provider_key,
+                        clock=clock,
+                        warn=warn,
+                    )
+                    reconciled = replace(
+                        reconciled,
+                        unreclaimed_resources=tuple(store.list_unreclaimed_resources()),
+                    )
+                forget_collected_instances(lock=lock, store=store, warn=warn)
+            elif reconcile_terminate_orphans:
+                warn(
+                    f"--reconcile-terminate-orphans has no effect with provider {provider_key!r}, "
+                    "which is not billed"
+                )
             if launch is not None and reconciled.unreclaimed_resources:
                 raise DrainExecutionError(
                     uncollected_message(paths, list(reconciled.unreclaimed_resources))
