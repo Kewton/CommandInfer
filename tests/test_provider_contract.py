@@ -515,7 +515,7 @@ class _RunPodMock:
         return len(self.live_pods)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        if request.url.host == "api.runpod.io":
+        if request.url.path == "/graphql":
             body = json.loads(request.content.decode("utf-8"))
             query = body["query"]
             if "podFindAndDeployOnDemand" in query:
@@ -555,7 +555,7 @@ class _RunPodMock:
                 return httpx.Response(200, json={"data": {"podTerminate": None}})
             raise AssertionError(f"Unexpected GraphQL query: {query}")
 
-        if request.url.host == "rest.runpod.io":
+        if request.url.path.startswith("/v2/pods/"):
             self.mock_terminate_calls += 1
             if self.fail_terminate:
                 return httpx.Response(400, text="bad request")

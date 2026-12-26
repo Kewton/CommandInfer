@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import json
 import logging
 import math
 import os
@@ -47,7 +48,7 @@ from commandinfer.providers.base import (
 logger = logging.getLogger(__name__)
 
 RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
-RUNPOD_REST_API_URL = "https://rest.runpod.io/v1"
+RUNPOD_REST_API_URL = "https://api.runpod.io/v2"
 RUNPOD_PROXY_URL_TEMPLATE = "https://{pod_id}-{port}.proxy.runpod.net"
 
 RUNPOD_CONSOLE_PODS_URL = "https://console.runpod.io/pods"
@@ -57,6 +58,9 @@ _OWNERSHIP_REF_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 DEFAULT_MAX_HEALTH_AUTH_ERRORS = 3
 DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS = 10.0
+# Limit for one whole check of a pod, which can take several requests.
+DEFAULT_STATUS_CHECK_TIMEOUT_SECONDS = 30.0
+MAX_REST_LIST_PAGES = 20
 DEFAULT_COST_CACHE_TTL_SECONDS = 60.0
 DEFAULT_GRAPHQL_MAX_RETRIES = 2
 DEFAULT_RETRY_BACKOFF_CAP_SECONDS = 15.0
@@ -173,6 +177,42 @@ class _RunPodRequestError(ProviderError):
         super().__init__(message)
         self.not_created = not_created
         self.permission_denied = permission_denied
+
+
+class _RestError(Exception):
+    """A REST answer that does not settle the question. The message is already redacted."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        auth_error: bool = False,
+        retryable: bool = False,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.auth_error = auth_error
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+
+def _json_or_none(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except (ValueError, RecursionError):
+        return None
+
+
+def _is_rest_not_found(response: httpx.Response) -> bool:
+    """Return True for a 404 in the v2 error form; a withdrawn API can answer any other 404."""
+    body = _json_or_none(response)
+    return (
+        response.status_code == 404
+        and isinstance(body, dict)
+        and type(body.get("status")) is int
+        and body["status"] == 404
+        and all(isinstance(body.get(k), str) and body[k].strip() for k in ("title", "detail"))
+    )
 
 
 def _graphql_error_code(error: Any) -> str | None:
@@ -517,9 +557,18 @@ class RunPodProvider(ComputeProvider):
     def _redact(self, text: Any) -> str:
         """Remove known secret values (an API error can echo the request) from ``text``."""
         redacted = str(text)
-        for secret in sorted(self._secret_values, key=len, reverse=True):
+        forms: set[str] = set()
+        for secret in self._secret_values:
+            # An error can also show a value escaped, e.g. h11 prints an illegal header's bytes.
+            escaped_bytes = repr(secret.encode("utf-8", "backslashreplace"))[2:-1]
+            forms |= {secret, secret.strip(), repr(secret)[1:-1], escaped_bytes}
+            forms.add(json.dumps(secret)[1:-1])
+        for secret in sorted(forms - {""}, key=len, reverse=True):
             redacted = redacted.replace(secret, "[REDACTED]")
         return redacted
+
+    def _describe_http_error(self, exc: httpx.HTTPError) -> str:
+        return self._redact(str(exc) or type(exc).__name__)
 
     def _graphql(
         self,
@@ -539,6 +588,9 @@ class RunPodProvider(ComputeProvider):
         max_attempts = (1 + self._max_graphql_retries) if retry_on_429 else 1
 
         for attempt in range(1, max_attempts + 1):
+            # Raised outside the handler: the HTTP exception, kept as a cause or context,
+            # could show a key in a traceback.
+            request_error: str | None = None
             try:
                 response = self._client.post(
                     self._api_url,
@@ -547,9 +599,9 @@ class RunPodProvider(ComputeProvider):
                     **request_options,
                 )
             except httpx.HTTPError as exc:
-                raise _RunPodRequestError(
-                    self._redact(f"RunPod API request failed: {exc or type(exc).__name__}")
-                ) from exc
+                request_error = self._describe_http_error(exc)
+            if request_error is not None:
+                raise _RunPodRequestError(f"RunPod API request failed: {request_error}")
 
             if response.status_code in (401, 403):
                 raise AuthenticationError(
@@ -575,15 +627,13 @@ class RunPodProvider(ComputeProvider):
                     not_created=True,
                 )
 
-            try:
-                response.raise_for_status()
-            except httpx.HTTPStatusError as exc:
+            if not response.is_success:
                 raise _RunPodRequestError(
                     self._redact(
                         f"RunPod API returned HTTP {response.status_code}: {response.text}"
                     ),
                     not_created=response.status_code in _NOT_CREATED_HTTP_STATUSES,
-                ) from exc
+                )
 
             try:
                 payload = response.json()
@@ -989,7 +1039,7 @@ class RunPodProvider(ComputeProvider):
                     last_error = f"HTTP {response.status_code}"
             except httpx.HTTPError as exc:
                 consecutive_auth_errors = 0
-                last_error = str(exc)
+                last_error = self._describe_http_error(exc)
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1112,102 +1162,210 @@ class RunPodProvider(ComputeProvider):
             )
             return round((uptime_seconds / 3600.0) * float(hourly_rate), 6)
 
-    def _terminate_via_rest(self, instance_id: str) -> None:
-        """Terminate a RunPod pod via the REST API (DELETE /v1/pods/{id}).
+    def _rest_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        timeout: float,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        try:
+            return self._client.request(
+                method,
+                f"{self._rest_api_url}{path}",
+                params=params,
+                headers={
+                    "Authorization": f"Bearer {self._api_key}",
+                    "User-Agent": self._user_agent,
+                },
+                timeout=timeout,
+            )
+        except httpx.HTTPError as exc:
+            reason = self._describe_http_error(exc)
+        raise _RestError(f"REST {method} network error: {reason}", retryable=True)
 
-        Treats HTTP 200, 204, and 404 (already deleted) as idempotent success,
-        retries transient 429/5xx/network errors with short backoff, and performs
-        a best-effort GET verification only when DELETE outcome is ambiguous.
+    def _rest_get(
+        self, path: str, deadline: float | None, params: dict[str, str] | None = None
+    ) -> httpx.Response:
+        """Send a GET limited to the time left; send nothing once ``deadline`` has passed."""
+        timeout = DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise _RestError("time ran out before the REST API answered", retryable=True)
+        return self._rest_request("GET", path, timeout=timeout, params=params)
+
+    def _rest_status_error(self, method: str, response: httpx.Response) -> _RestError:
+        status = response.status_code
+        message = f"REST {method} returned HTTP {status}"
+        if method == "DELETE":
+            message = self._redact(f"{message}: {response.text}")
+        return _RestError(
+            message,
+            auth_error=status in (401, 403),
+            retryable=status == 429 or status >= 500,
+            retry_after=self._parse_retry_after_seconds(response) if status == 429 else None,
+        )
+
+    def _list_pods_via_rest(
+        self, deadline: float | None
+    ) -> tuple[list[list[dict[str, Any]]], _RestError | None]:
+        """Read ``GET /v2/pods`` to its last page.
+
+        Returns the pages that were read and, when the list was not read to its end, the
+        reason. Only a result without a reason can prove that a pod is absent.
         """
-        pod_url = f"{self._rest_api_url}/pods/{instance_id}"
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "User-Agent": self._user_agent,
-        }
-        last_error: str = "unknown error"
+        pages: list[list[dict[str, Any]]] = []
+        seen_cursors: set[str] = set()
+        params: dict[str, str] | None = None
+        try:
+            for _ in range(MAX_REST_LIST_PAGES):
+                response = self._rest_get("/pods", deadline, params)
+                if response.status_code != 200:
+                    raise self._rest_status_error("GET pod list", response)
+                body = _json_or_none(response)
+                pods = body.get("pods") if isinstance(body, dict) else None
+                if not isinstance(pods, list) or not all(
+                    isinstance(pod, dict) and isinstance(pod.get("id"), str) and pod["id"]
+                    for pod in pods
+                ):
+                    raise _RestError("REST pod list has an unknown form")
+                pages.append(pods)
 
-        for attempt in range(1, self._rest_terminate_attempts + 1):
-            ambiguous = False
-            try:
-                response = self._client.delete(pod_url, headers=headers, timeout=15.0)
-            except httpx.HTTPError as exc:
-                last_error = f"REST DELETE network error: {exc}"
-                ambiguous = True
-                # Best-effort check if pod was already deleted despite network error
-                try:
-                    verify_resp = self._client.get(pod_url, headers=headers, timeout=10.0)
-                    if verify_resp.status_code == 404:
-                        logger.info(
-                            "REST GET confirmed RunPod instance %s is already deleted (HTTP 404).",
-                            instance_id,
-                        )
-                        return
-                except httpx.HTTPError:
-                    pass
+                pagination = body.get("pagination")
+                if not isinstance(pagination, dict):
+                    raise _RestError("REST pod list has no pagination")
+                has_next, cursor = pagination.get("hasNextPage"), pagination.get("nextCursor")
+                if has_next is False and cursor in (None, ""):
+                    return pages, None
+                if has_next is not True or not isinstance(cursor, str) or not cursor:
+                    raise _RestError("REST pod list has an unknown pagination")
+                if cursor in seen_cursors:
+                    raise _RestError("REST pod list repeated a page cursor")
+                seen_cursors.add(cursor)
+                params = {"cursor": cursor}
+            raise _RestError(f"REST pod list has more than {MAX_REST_LIST_PAGES} pages")
+        except _RestError as exc:
+            return pages, exc
+
+    def _status_after_rest_404(
+        self, instance_id: str, response: httpx.Response, deadline: float
+    ) -> InstanceStatusResult:
+        """Decide what a 404 means: gone only if the complete pod list does not have the pod.
+
+        Raises ``_RestError`` when that cannot be decided.
+        """
+        if not _is_rest_not_found(response):
+            raise _RestError("REST HTTP 404 is not a v2 'not found' answer")
+        pages, error = self._list_pods_via_rest(deadline)
+        for pod in (pod for pods in pages for pod in pods):
+            if pod["id"] == instance_id:
+                status = pod.get("status")
+                return InstanceStatusResult(
+                    supported=True,
+                    exists=True,
+                    provider_status=status if isinstance(status, str) else None,
+                    detail="REST HTTP 404, but the pod is still listed",
+                )
+        if error is not None:
+            raise error
+        return InstanceStatusResult(
+            supported=True, exists=False, detail="REST HTTP 404 and the pod is not listed"
+        )
+
+    def _query_instance_via_rest(self, instance_id: str, deadline: float) -> InstanceStatusResult:
+        """Return whether the pod exists; raise ``_RestError`` when that is not clear."""
+        response = self._rest_get(f"/pods/{instance_id}", deadline)
+        if response.status_code == 404:
+            return self._status_after_rest_404(instance_id, response, deadline)
+        if response.status_code != 200:
+            raise self._rest_status_error("GET", response)
+        body = _json_or_none(response)
+        if not isinstance(body, dict) or body.get("id") != instance_id:
+            raise _RestError("REST returned an unknown pod response")
+        status = body.get("status")
+        return InstanceStatusResult(
+            supported=True,
+            exists=True,
+            provider_status=status if isinstance(status, str) else None,
+            detail="REST returned the pod",
+        )
+
+    def _rest_delete_once(self, instance_id: str) -> None:
+        """Send one DELETE; raise ``_RestError`` unless the pod is deleted or proven absent."""
+        response: httpx.Response | None = None
+        try:
+            response = self._rest_request("DELETE", f"/pods/{instance_id}", timeout=15.0)
+        except _RestError as exc:
+            outcome = str(exc)
+        else:
+            if response.status_code == 204:
+                return
+            if response.status_code != 404 and not response.is_success:
+                raise self._rest_status_error("DELETE", response)
+            outcome = f"REST DELETE returned HTTP {response.status_code}"
+
+        deadline = time.monotonic() + DEFAULT_STATUS_CHECK_TIMEOUT_SECONDS
+        try:
+            if response is not None and response.status_code == 404:
+                status = self._status_after_rest_404(instance_id, response, deadline)
             else:
-                if response.status_code in (200, 204, 404):
-                    logger.info(
-                        "Terminated RunPod instance %s via REST fallback (HTTP %d).",
-                        instance_id,
-                        response.status_code,
-                    )
-                    return
+                status = self._query_instance_via_rest(instance_id, deadline)
+        except _RestError as exc:
+            exc.args = (f"{outcome}; {exc}",)
+            raise
+        if status.exists is not False:
+            raise _RestError(f"{outcome}; {status.detail}", retryable=True)
 
-                if response.status_code in (401, 403):
-                    raise AuthenticationError(
-                        f"RunPod REST API authentication failed (HTTP {response.status_code})."
-                    )
+    def _terminate_via_rest(self, instance_id: str) -> None:
+        """Terminate a RunPod pod via the REST API (DELETE /v2/pods/{id}).
 
-                last_error = f"REST DELETE returned HTTP {response.status_code}: {response.text}"
-                if response.status_code != 429 and response.status_code < 500:
-                    raise ProviderError(last_error)
+        HTTP 204 is success. A 404, another 2xx or a network error is success only when the
+        pod is proven absent. 429, 5xx, network errors and a pod that is still listed are
+        retried from the DELETE; every other answer fails at once.
+        """
+        attempt = 1
+        while True:
+            try:
+                self._rest_delete_once(instance_id)
+            except _RestError as exc:
+                failure = exc
+            else:
+                logger.info("Terminated RunPod instance %s via REST fallback.", instance_id)
+                return
 
-                if attempt < self._rest_terminate_attempts:
-                    raw_delay = (
-                        self._parse_retry_after_seconds(response)
-                        if response.status_code == 429
-                        else None
-                    )
-                    base_delay = (
-                        raw_delay
-                        if raw_delay is not None
-                        else (self._rest_retry_backoff_seconds * attempt)
-                    )
-                    delay = min(base_delay, self._retry_backoff_cap_seconds)
-                    logger.warning(
-                        "RunPod REST DELETE for %s returned HTTP %d (attempt %d/%d); retrying in %.2fs.",
-                        instance_id,
-                        response.status_code,
-                        attempt,
-                        self._rest_terminate_attempts,
-                        delay,
-                    )
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
+            if failure.auth_error or not failure.retryable:
+                break
+            if attempt >= self._rest_terminate_attempts:
+                break
+            base_delay = (
+                failure.retry_after
+                if failure.retry_after is not None
+                else self._rest_retry_backoff_seconds * attempt
+            )
+            delay = min(base_delay, self._retry_backoff_cap_seconds)
+            logger.warning(
+                "RunPod REST termination of %s failed (attempt %d/%d: %s); retrying in %.2fs.",
+                instance_id,
+                attempt,
+                self._rest_terminate_attempts,
+                failure,
+                delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
+            attempt += 1
 
-            if ambiguous and attempt < self._rest_terminate_attempts:
-                delay = min(
-                    self._rest_retry_backoff_seconds * attempt,
-                    self._retry_backoff_cap_seconds,
-                )
-                logger.warning(
-                    "RunPod REST DELETE for %s hit network error (attempt %d/%d); retrying in %.2fs.",
-                    instance_id,
-                    attempt,
-                    self._rest_terminate_attempts,
-                    delay,
-                )
-                if delay > 0:
-                    time.sleep(delay)
-
-        raise ProviderError(last_error)
+        if failure.auth_error:
+            raise AuthenticationError(f"RunPod REST API authentication failed ({failure}).")
+        raise ProviderError(str(failure))
 
     def terminate(self, instance_id: str) -> None:
         """Permanently terminate the RunPod pod (never stops/pauses).
 
         Attempts GraphQL ``podTerminate`` first (without waiting on 429 lockouts)
-        and immediately falls back to RunPod REST ``DELETE /v1/pods/{id}`` on any
+        and immediately falls back to RunPod REST ``DELETE /v2/pods/{id}`` on any
         non-authentication ``ProviderError``.
 
         An acknowledged request is not proof of termination. A repeated call is skipped
@@ -1237,7 +1395,7 @@ class RunPodProvider(ComputeProvider):
         except ProviderError as exc:
             graphql_error = exc
             logger.warning(
-                "RunPod GraphQL podTerminate failed for %s (%s); falling back to REST DELETE /v1/pods/%s.",
+                "RunPod GraphQL podTerminate failed for %s (%s); falling back to REST DELETE /v2/pods/%s.",
                 instance_id,
                 exc,
                 instance_id,
@@ -1271,18 +1429,14 @@ class RunPodProvider(ComputeProvider):
             if instance is not None:
                 instance.status = InstanceStatus.TERMINATED
 
-    def _rest_get(self, path: str, timeout: float) -> httpx.Response:
-        return self._client.get(
-            f"{self._rest_api_url}{path}",
-            headers={
-                "Authorization": f"Bearer {self._api_key}",
-                "User-Agent": self._user_agent,
-            },
-            timeout=timeout,
-        )
+    def _query_instance(self, instance_id: str, deadline: float) -> InstanceStatusResult:
+        """Ask GraphQL, then REST if GraphQL gave no answer, whether the pod exists.
 
-    def _query_instance(self, instance_id: str, timeout: float) -> InstanceStatusResult:
-        """Ask GraphQL, then REST if GraphQL gave no answer, whether the pod exists."""
+        No request is sent after ``deadline``, and none gets a longer timeout than the time left.
+        """
+        timeout = min(DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS, deadline - time.monotonic())
+        if timeout <= 0:
+            return InstanceStatusResult(supported=True, detail="time ran out before the check")
         try:
             data = self._graphql(
                 _GET_POD_QUERY,
@@ -1313,43 +1467,11 @@ class RunPodProvider(ComputeProvider):
             detail = "GraphQL returned an unknown pod response"
 
         try:
-            response = self._rest_get(f"/pods/{instance_id}", timeout)
-            if response.status_code == 404:
-                # A withdrawn API answers 404 for every path, which says nothing about the pod.
-                if self._rest_get("/pods", timeout).status_code in (404, 410):
-                    return InstanceStatusResult(
-                        supported=True, detail=f"{detail}; the REST API is not available"
-                    )
-                return InstanceStatusResult(supported=True, exists=False, detail="REST HTTP 404")
-            if response.status_code in (401, 403):
-                return InstanceStatusResult(
-                    supported=True,
-                    auth_error=True,
-                    detail=f"{detail}; REST HTTP {response.status_code}",
-                )
-            if response.status_code != 200:
-                return InstanceStatusResult(
-                    supported=True, detail=f"{detail}; REST HTTP {response.status_code}"
-                )
-            body = response.json()
-        except httpx.HTTPError as exc:
-            reason = self._redact(exc or type(exc).__name__)
+            return self._query_instance_via_rest(instance_id, deadline)
+        except _RestError as exc:
             return InstanceStatusResult(
-                supported=True, detail=f"{detail}; REST request failed: {reason}"
+                supported=True, auth_error=exc.auth_error, detail=f"{detail}; {exc}"
             )
-        except (ValueError, RecursionError):
-            body = None
-        if isinstance(body, dict) and body.get("id") == instance_id:
-            status = body.get("desiredStatus")
-            return InstanceStatusResult(
-                supported=True,
-                exists=True,
-                provider_status=status if isinstance(status, str) else None,
-                detail="REST returned the pod",
-            )
-        return InstanceStatusResult(
-            supported=True, detail=f"{detail}; REST returned an unknown pod response"
-        )
 
     def _record_termination_check(self, instance_id: str, result: InstanceStatusResult) -> None:
         """Let an observation, not a past acknowledgement, decide the tracked status."""
@@ -1364,71 +1486,67 @@ class RunPodProvider(ComputeProvider):
                 # ERROR makes terminate() and terminate_all() send the request again.
                 instance.status = InstanceStatus.ERROR
 
-    def get_instance_status(self, instance_id: str) -> InstanceStatusResult:
-        """Return whether the pod still exists, asking the API once."""
-        result = self._query_instance(instance_id, DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS)
-        self._record_termination_check(instance_id, result)
+    def _check_instance(self, instance_id: str, deadline: float) -> InstanceStatusResult:
+        """Query the pod and record the answer, also when the query is interrupted."""
+        result = InstanceStatusResult(supported=True, detail="the check was interrupted")
+        try:
+            result = self._query_instance(instance_id, deadline)
+        finally:
+            self._record_termination_check(instance_id, result)
         return result
 
-    def confirm_terminated(self, instance_id: str, *, timeout: float) -> TerminationConfirmation:
-        """Poll until the pod is gone (REST 404 or GraphQL ``pod: null``) or time runs out.
+    def get_instance_status(self, instance_id: str) -> InstanceStatusResult:
+        """Return whether the pod still exists, asking the API once."""
+        return self._check_instance(
+            instance_id, time.monotonic() + DEFAULT_STATUS_CHECK_TIMEOUT_SECONDS
+        )
 
-        ``EXITED``, transient errors and permission errors are never a confirmation. The
-        API is asked at least once, also with ``timeout=0``.
+    def confirm_terminated(self, instance_id: str, *, timeout: float) -> TerminationConfirmation:
+        """Poll until the pod is gone (GraphQL ``pod: null`` or proven by REST) or time runs out.
+
+        ``EXITED``, transient errors and permission errors are never a confirmation.
+        ``timeout=0`` checks once, within ``DEFAULT_STATUS_CHECK_TIMEOUT_SECONDS``; otherwise
+        no request is sent after ``timeout``.
         """
         if not math.isfinite(timeout) or timeout < 0:
             raise ProviderConfigError("confirm_terminated timeout must be finite and >= 0.")
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + (timeout or DEFAULT_STATUS_CHECK_TIMEOUT_SECONDS)
         while True:
-            request_timeout = min(
-                DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS, max(0.5, deadline - time.monotonic())
-            )
-            result = self._query_instance(instance_id, request_timeout)
-            remaining = deadline - time.monotonic()
-            if result.exists is False or result.auth_error or remaining <= 0:
+            result = self._check_instance(instance_id, deadline)
+            if result.exists is False or result.auth_error or timeout == 0:
                 break
-            time.sleep(min(max(self._poll_interval, 0.01), remaining))
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(max(self._poll_interval, 0.01), remaining))
+            if time.monotonic() >= deadline:
+                break
 
-        self._record_termination_check(instance_id, result)
         detail = result.detail
         if result.provider_status:
-            detail = f"{detail} (desiredStatus={result.provider_status})"
+            detail = f"{detail} (status={result.provider_status})"
         return TerminationConfirmation(
             confirmed=result.exists is False, supported=True, detail=detail
         )
 
     def _find_via_rest(self, ownership_ref: str) -> OwnershipLookupRoute:
-        try:
-            response = self._rest_get("/pods", DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS)
-            if response.status_code != 200:
-                return OwnershipLookupRoute(
-                    name="rest",
-                    auth_error=response.status_code in (401, 403),
-                    error=f"HTTP {response.status_code}",
-                )
-            body = response.json()
-            if isinstance(body, dict):
-                # Paginated form; anything but an explicit "no" counts as another page.
-                pagination = body.get("pagination")
-                has_more = not (
-                    isinstance(pagination, dict) and pagination.get("hasNextPage") is False
-                )
-                pods = body.get("pods")
-            else:
-                # v1 returns every pod in one plain array.
-                has_more = "next" in response.links
-                pods = body
-            instance_ids = _matching_pod_ids(pods, ownership_ref)
-        except httpx.HTTPError as exc:
-            return OwnershipLookupRoute(
-                name="rest", error=self._redact(f"request failed: {exc or type(exc).__name__}")
-            )
-        except _UnknownResponseShape as exc:
-            return OwnershipLookupRoute(name="rest", error=str(exc))
-        except (ValueError, RecursionError):
-            return OwnershipLookupRoute(name="rest", error="invalid JSON")
+        pages, error = self._list_pods_via_rest(None)
+        instance_ids: list[str] = []
+        pages_read = 0
+        for pods in pages:
+            try:
+                instance_ids.extend(_matching_pod_ids(pods, ownership_ref))
+            except _UnknownResponseShape as exc:
+                error = _RestError(str(exc))
+                break
+            pages_read += 1
+        # IDs found before a failure stay visible; ``has_more`` keeps the lookup incomplete.
         return OwnershipLookupRoute(
-            name="rest", ok=True, instance_ids=instance_ids, has_more=has_more
+            name="rest",
+            ok=pages_read > 0,
+            instance_ids=tuple(dict.fromkeys(instance_ids)),
+            has_more=error is not None,
+            auth_error=error is not None and error.auth_error,
+            error=None if error is None else str(error),
         )
 
     def _find_via_graphql(self, ownership_ref: str) -> tuple[OwnershipLookupRoute, str | None]:

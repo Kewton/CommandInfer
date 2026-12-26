@@ -845,7 +845,7 @@ def test_batch_runpod_provider_graphql_429_terminates_via_rest_and_bounds_graphq
     rest_delete_calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "api.runpod.io":
+        if request.url.path == "/graphql":
             body = json.loads(request.content.decode("utf-8"))
             query = body["query"]
             if "podFindAndDeployOnDemand" in query:
@@ -883,7 +883,7 @@ def test_batch_runpod_provider_graphql_429_terminates_via_rest_and_bounds_graphq
                 )
             raise AssertionError(f"Unexpected GraphQL query: {query}")
 
-        if request.url.host == "rest.runpod.io" and request.method == "DELETE":
+        if request.url.path.startswith("/v2/pods/") and request.method == "DELETE":
             rest_delete_calls.append(request.url.path)
             return httpx.Response(204)
 
@@ -937,8 +937,8 @@ def test_batch_runpod_provider_graphql_429_terminates_via_rest_and_bounds_graphq
     assert rc == 0
     # Cached get_cost_estimate + throttled _monitor must keep GraphQL GetPod calls minimal
     assert graphql_get_pod_calls["n"] <= 1
-    # GraphQL 429 during terminate() must immediately fall back to REST DELETE /v1/pods/pod_e2e_429
-    assert rest_delete_calls == ["/v1/pods/pod_e2e_429"]
+    # GraphQL 429 during terminate() must immediately fall back to REST DELETE /v2/pods/pod_e2e_429
+    assert rest_delete_calls == ["/v2/pods/pod_e2e_429"]
 
 
 def test_batch_task_mode_validation_and_docker_detection(tmp_path: Path) -> None:
