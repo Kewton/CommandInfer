@@ -1621,6 +1621,7 @@ def _container_create_command(
     attempt_no: int | None = None,
     shell_command: str | None = None,
     user: tuple[int, int] | None = None,
+    platform: str | None = None,
 ) -> list[str]:
     cmd = [
         config.docker_bin,
@@ -1643,6 +1644,8 @@ def _container_create_command(
         "--security-opt",
         "no-new-privileges:true",
     ]
+    if platform is not None:
+        cmd.append(f"--platform={platform}")
     cmd.extend(_host_user_create_args(user))
     if config.disable_ipv6:
         cmd.extend(["--sysctl", "net.ipv6.conf.all.disable_ipv6=1"])
@@ -2365,6 +2368,7 @@ class _EditState:
     network_created: bool = False
     proxy_connected: bool = False
     token_id: str | None = None
+    platform: str | None = None
 
 
 @dataclass
@@ -2719,6 +2723,30 @@ class DockerAttemptExecutor:
             raise RunnerUnavailableError(f"strict Docker isolation is unavailable: {exc}") from None
         state.network_created = True
 
+    # Hooks for an executor whose edit container is not a mounted clone.
+
+    def _container_platform(self, job: Any) -> str | None:
+        """Return the ``--platform`` of the edit container; ``None`` omits it."""
+        del job
+        return None
+
+    def _edit_mounts(self, state: _EditState) -> list[ContainerMount]:
+        """Return every bind mount of the edit container."""
+        mounts = [
+            ContainerMount(state.workspace, CONTAINER_WORKDIR, False),
+            ContainerMount(state.out_dir, OUT_CONTAINER_DIR, False),
+        ]
+        if state.config_dir is not None:
+            mounts.append(ContainerMount(state.config_dir, CONFIG_CONTAINER_DIR, True))
+        mounts.extend(state.assets.mounts)
+        return mounts
+
+    def _prepare_edit_container(self, state: _EditState, request: ExecutionRequest) -> None:
+        """Run before a token exists; an exception means the agent never starts."""
+
+    def _settle_edit_container(self, state: _EditState) -> None:
+        """Run after the agent ended (or timed out), before its output is read."""
+
     def _create_idle_container(
         self,
         state: _EditState,
@@ -2739,6 +2767,7 @@ class DockerAttemptExecutor:
             job_id=state.key[0],
             attempt_no=state.key[1],
             user=self._container_user(state.workspace),
+            platform=state.platform,
         )
         result = _run_docker_text(
             cmd,
@@ -3005,6 +3034,7 @@ class DockerAttemptExecutor:
                 out_dir=out_dir,
                 config_dir=config_dir,
                 temp_dirs=temp_dirs,
+                platform=self._container_platform(job),
             )
             self._emit_runtime(
                 request,
@@ -3014,11 +3044,7 @@ class DockerAttemptExecutor:
             self._create_attempt_network(state)
             state.proxy_connected = True
             self._proxy.connect_attempt_network(network_name)
-            mounts: list[ContainerMount] = [ContainerMount(workspace, CONTAINER_WORKDIR, False)]
-            mounts.append(ContainerMount(out_dir, OUT_CONTAINER_DIR, False))
-            if config_dir is not None:
-                mounts.append(ContainerMount(config_dir, CONFIG_CONTAINER_DIR, True))
-            mounts.extend(assets.mounts)
+            mounts = self._edit_mounts(state)
             state.container_created = True
             if not self._create_idle_container(
                 state,
@@ -3031,6 +3057,7 @@ class DockerAttemptExecutor:
             start = self._start_container(edit_container)
             if not start.ok:
                 raise RunnerExecutionError(f"failed to start edit container: {start.detail()}")
+            self._prepare_edit_container(state, request)
             container_ip = _container_ip(
                 self.config.docker_bin,
                 edit_container,
@@ -3090,6 +3117,11 @@ class DockerAttemptExecutor:
                     self._active_tokens.pop(state.token_id, None)
         assert state is not None and out_dir is not None
         oom = self._inspect_oom(edit_container)
+        try:
+            self._settle_edit_container(state)
+        except BaseException:
+            self._cleanup_edit_state(state)
+            raise
         report = _read_agent_report(out_dir)
         execution = AgentExecution(
             exit_code=exec_result.exit_code,
@@ -3136,20 +3168,20 @@ class DockerAttemptExecutor:
         *,
         timeout: float,
         max_stdout: int,
+        env: Mapping[str, str] | None = None,
+        input_bytes: bytes | None = None,
     ) -> _StreamResult:
-        cmd = [
-            self.config.docker_bin,
-            "exec",
-            "-i",
-            state.edit_container,
-            *argv,
-        ]
+        cmd = [self.config.docker_bin, "exec", "-i"]
+        for name, value in (env or {}).items():
+            cmd.extend(["-e", f"{name}={value}"])
+        cmd.extend([state.edit_container, *argv])
         return self._exec_streaming(
             cmd,
             env=self._control_env(),
             timeout=timeout,
             max_stdout=max_stdout,
             max_stderr=65536,
+            input_bytes=input_bytes,
         )
 
     @staticmethod
