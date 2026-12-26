@@ -914,15 +914,16 @@ def _python_cost_estimate_for_budget(value: Any, *, budget_enabled: bool) -> tup
     """Normalize a Python provider cost estimate for the batch budget guard.
 
     Returns ``(estimate, remember)``.  ``NaN`` and ``-inf`` are unknown (``None``) and
-    never replace the last finite estimate.  ``+inf`` still reports over budget when a
-    budget cap is configured, without replacing the last finite estimate.  Other values
-    keep their previous pass-through behavior for ``batch._safe_cost()`` to convert.
+    never replace the last estimate.  ``+inf`` still reports over budget when a budget
+    cap is configured and is remembered so concurrent re-reads see it; the summary
+    keeps its own last finite estimate separately.  Other values keep their previous
+    pass-through behavior for ``batch._safe_cost()`` to convert.
     """
     if type(value) is float:
         if math.isfinite(value):
             return value, True
         if value == math.inf and budget_enabled:
-            return value, False
+            return value, True
         return None, False
     if type(value) is int:
         try:

@@ -1314,6 +1314,8 @@ def run_drain(
                         break
                     claimed += 1
                     attempt_completed = False
+                    processed_before = processed
+                    failed_before = failed
                     try:
                         job = store.get_job(attempt.job_id)
                         runner = runners.get(job.target_mode)
@@ -1336,9 +1338,11 @@ def run_drain(
                                 attempt_status="failed",
                                 last_error=str(exc) or type(exc).__name__,
                             )
-                            attempt_completed = True
-                            processed += 1
-                            failed += 1
+                            processed, failed, attempt_completed = (
+                                processed + 1,
+                                failed + 1,
+                                True,
+                            )
                             continue
                         decision = decide_attempt(
                             outcome.result,
@@ -1361,10 +1365,12 @@ def run_drain(
                             last_error=outcome.last_error,
                             **_attempt_completion_fields(outcome),
                         )
-                        attempt_completed = True
-                        processed += 1
-                        if decision.status == "failed":
-                            failed += 1
+                        fail = decision.status == "failed"
+                        processed, failed, attempt_completed = (
+                            processed + 1,
+                            failed + fail,
+                            True,
+                        )
                     except KeyboardInterrupt:
                         if not attempt_completed:
                             current_attempt = store.get_attempt(attempt.job_id, attempt.attempt_no)
@@ -1378,9 +1384,9 @@ def run_drain(
                                     last_error="interrupted",
                                 )
                             else:
-                                processed += 1
+                                processed = max(processed, processed_before + 1)
                                 if store.get_job(attempt.job_id).status == "failed":
-                                    failed += 1
+                                    failed = max(failed, failed_before + 1)
                         raise
             except KeyboardInterrupt:
                 interrupted = True
