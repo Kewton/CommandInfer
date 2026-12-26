@@ -12577,7 +12577,16 @@ def _reject_json_constant(token: str) -> Any:
     raise AssertionError(f"non-strict JSON constant {token}")
 
 
+@pytest.mark.parametrize(
+    ("second_estimate", "expected_cost"),
+    [
+        ("0.60", 0.60),
+        ('float("inf")', 0.1),
+    ],
+)
 def test_python_batch_concurrent_capability_change_over_budget_stops_with_budget_exceeded(
+    second_estimate: str,
+    expected_cost: float,
     tmp_path: Path,
     isolate_commandinfer_config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -12588,51 +12597,14 @@ def test_python_batch_concurrent_capability_change_over_budget_stops_with_budget
     _install_fake_timer(monkeypatch)
     monkeypatch.setattr(batch, "check_vllm_health", lambda *a, **kw: True)
     monkeypatch.setattr(batch, "fetch_vllm_metrics", lambda *a, **kw: None)
-    sync = _install_provider_sync(monkeypatch)
-    sync.cost_second_cached = threading.Event()  # type: ignore[attr-defined]
-    sync.cost_stop_printed = threading.Event()  # type: ignore[attr-defined]
     term_log = tmp_path / "term.log"
     provider = _write_provider(
         tmp_path / "p.py",
-        top_level=f"""
-{_SYNC_IMPORT}
+        top_level="""
 import threading as _threading
 
 _cost_lock = _threading.Lock()
 _cost_calls = 0
-
-
-class _FirstCost:
-    def __init__(self, value):
-        self.value = value
-        self._done = False
-        self._lock = _threading.Lock()
-
-    def __float__(self):
-        with self._lock:
-            if self._done:
-                return self.value
-            self._done = True
-        if not _sync_module.sync.cost_second_cached.wait(10):
-            raise AssertionError("second estimate never arrived")
-        return self.value
-
-
-class _SecondCost:
-    def __init__(self, value):
-        self.value = value
-        self._done = False
-        self._lock = _threading.Lock()
-
-    def __float__(self):
-        with self._lock:
-            first = not self._done
-            self._done = True
-        if first:
-            _sync_module.sync.cost_second_cached.set()
-            if not _sync_module.sync.cost_stop_printed.wait(10):
-                raise AssertionError("stop was never triggered")
-        return self.value
 """,
         class_members="""
 @classmethod
@@ -12640,17 +12612,17 @@ def hourly_rate(cls, gpu_type, **options):
     return 1.0
 """,
         default_instance_id="py-1",
-        cost_body="""
+        cost_body=f"""
 global _cost_calls
 with _cost_lock:
     _cost_calls += 1
     call_no = _cost_calls
 if call_no == 1:
-    return _FirstCost(0.10)
+    return 0.10
 self.capabilities = ProviderCapabilities(
     billing=False, managed_lifecycle=True, default_concurrency=2
 )
-return _SecondCost(0.60)
+return {second_estimate}
 """,
         terminate_body=_logging_body(term_log, "str(instance_id)"),
     )
@@ -12676,52 +12648,66 @@ return _SecondCost(0.60)
         ),
         encoding="utf-8",
     )
-    original_stderr = sys.stderr
+    second_cost_returned = threading.Event()
+    stop_recorded = threading.Event()
+    trace_state = threading.local()
 
-    class _StopStream:
-        def __init__(self) -> None:
-            self._buffer = ""
-
-        def write(self, text: str) -> int:
-            self._buffer += text
+    def trace(frame: Any, event: str, arg: Any) -> Any:
+        if frame.f_code.co_filename == batch.__file__:
+            name = frame.f_code.co_name
+            thread = threading.current_thread()
             if (
-                "Budget limit reached" in self._buffer
-                or "Python provider capabilities changed" in self._buffer
+                name == "_safe_cost"
+                and event == "return"
+                and thread.name.startswith("batch-worker-")
+                and arg is not None
             ):
-                sync.cost_stop_printed.set()  # type: ignore[attr-defined]
-                self._buffer = ""
-            return original_stderr.write(text)
+                returns = getattr(trace_state, "safe_cost_returns", 0) + 1
+                trace_state.safe_cost_returns = returns
+                if returns == 1:
+                    if arg == 0.10:
+                        if not second_cost_returned.wait(10):
+                            raise AssertionError("second estimate never arrived")
+                    else:
+                        second_cost_returned.set()
+                        if not stop_recorded.wait(10):
+                            raise AssertionError("stop was never triggered")
+            elif (
+                name == "_trigger_stop"
+                and event == "return"
+                and thread.name.startswith("batch-worker-")
+            ):
+                stop_recorded.set()
+        return trace
 
-        def flush(self) -> None:
-            original_stderr.flush()
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(original_stderr, name)
-
-    monkeypatch.setattr(sys, "stderr", _StopStream())
-    capsys.readouterr()
-    rc = cli.main(
-        _state_args(
-            state,
-            "batch",
-            "--provider",
-            "my-py",
-            "--config",
-            "qwen3.8-27b",
-            "--tasks",
-            str(tasks_path),
-            "--output-dir",
-            str(tmp_path / "out"),
-            "--concurrency",
-            "2",
-            "--max-budget-usd",
-            "0.50",
-            "--drain-timeout",
-            "5",
-            "--progress-interval",
-            "3600",
+    previous_trace = threading.gettrace()
+    threading.settrace(trace)
+    try:
+        capsys.readouterr()
+        rc = cli.main(
+            _state_args(
+                state,
+                "batch",
+                "--provider",
+                "my-py",
+                "--config",
+                "qwen3.8-27b",
+                "--tasks",
+                str(tasks_path),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--concurrency",
+                "2",
+                "--max-budget-usd",
+                "0.50",
+                "--drain-timeout",
+                "5",
+                "--progress-interval",
+                "3600",
+            )
         )
-    )
+    finally:
+        threading.settrace(previous_trace)
     captured = capsys.readouterr()
     assert rc == 2
     assert term_log.read_text(encoding="utf-8").splitlines() == ["py-1"]
@@ -12729,6 +12715,7 @@ return _SecondCost(0.60)
     summary_text = (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
     summary = json.loads(summary_text, parse_constant=_reject_json_constant)
     assert summary["stop_reason"] == "budget_exceeded"
+    assert summary["estimated_cost_usd"] == expected_cost
     assert "changed capabilities" in captured.err
     started = tasks_log.read_text(encoding="utf-8").splitlines() if tasks_log.exists() else []
     assert started == []
@@ -13046,6 +13033,7 @@ def test_python_batch_summary_refreshes_increasing_estimate_without_budget(
     term_log = tmp_path / "term.log"
     cost_log = tmp_path / "cost.log"
     cost_called = tmp_path / "cost_called"
+    during_count = tmp_path / "during_count"
     provider = _write_provider(
         tmp_path / "p.py",
         top_level=f"""
@@ -13082,17 +13070,49 @@ return value
     task_script = (
         "import pathlib, time\n"
         f"called = pathlib.Path({str(cost_called)!r})\n"
-        "deadline = time.monotonic() + 5\n"
+        f"cost_log = pathlib.Path({str(cost_log)!r})\n"
+        f"during = pathlib.Path({str(during_count)!r})\n"
+        "deadline = time.monotonic() + 30\n"
         "while not called.exists():\n"
         "    if time.monotonic() > deadline:\n"
         "        raise SystemExit(2)\n"
         "    time.sleep(0.001)\n"
+        "lines = cost_log.read_text(encoding='utf-8').splitlines() if cost_log.exists() else []\n"
+        "during.write_text(str(len(lines)), encoding='utf-8')\n"
     )
     tasks_path = tmp_path / "tasks.jsonl"
     tasks_path.write_text(
         json.dumps({"id": "t1", "cmd": [sys.executable, "-c", task_script]}) + "\n",
         encoding="utf-8",
     )
+    real_time = batch.time
+    original_format_progress = batch.format_progress_line
+
+    class _ControlledTime:
+        def __init__(self) -> None:
+            self.frozen: float | None = None
+            self.last = 0.0
+
+        def monotonic(self) -> float:
+            if self.frozen is not None:
+                return self.frozen
+            value = real_time.monotonic()
+            if threading.current_thread().name == "batch-monitor":
+                self.last = value
+            return value
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_time, name)
+
+    controlled_time = _ControlledTime()
+
+    def format_and_freeze(*args: Any, **kwargs: Any) -> str:
+        if controlled_time.frozen is None:
+            controlled_time.frozen = controlled_time.last
+        return original_format_progress(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "time", controlled_time)
+    monkeypatch.setattr(batch, "format_progress_line", format_and_freeze)
     capsys.readouterr()
     rc = cli.main(
         _state_args(
@@ -13124,7 +13144,8 @@ return value
     )
     assert summary["stop_reason"] == "completed"
     values = [float(line) for line in cost_log.read_text(encoding="utf-8").splitlines()]
-    assert len(values) >= 2
+    during = int(during_count.read_text(encoding="utf-8"))
+    assert len(values) > during
     assert values == sorted(values)
     assert values[-1] > values[0]
     assert summary["estimated_cost_usd"] == values[-1]

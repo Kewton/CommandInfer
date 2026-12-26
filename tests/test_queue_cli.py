@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -1799,6 +1800,223 @@ def test_queue_logs_follow_separates_agent_and_verify_without_trailing_newline(
     rc = run_queue(["logs", str(job_id), "--db", str(db), "-f"])
     assert rc == 0
     assert capsys.readouterr().out == "agent without newline\nverify line\n"
+
+
+@pytest.mark.parametrize(
+    ("agent_bytes", "expected"),
+    [
+        (b"agent\xe3\x81", "agent\ufffd\nverify line\n"),
+        (b"agent\n\xe3\x81", "agent\n\ufffd\nverify line\n"),
+    ],
+)
+def test_queue_logs_follow_flushes_incomplete_utf8_before_separating_newline(
+    agent_bytes: bytes,
+    expected: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    db = tmp_path / "queue.db"
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = store.create_job(
+            target_mode="repo",
+            repo_path=str(repo),
+            base_ref="HEAD",
+            base_sha=base_sha,
+            prompt="follow logs incomplete utf8",
+            agent_harness="commandagent",
+        )
+        drain_id = store.record_drain_run(
+            status="running", resource_status="none", started_at=utc_now()
+        )
+        attempt = store.claim_next_job(
+            drain_id=drain_id,
+            policy_checker=lambda job: (True, ("local-inference",)),
+        )
+        assert attempt is not None
+        attempt_dir = paths.state_root / "jobs" / str(job_id) / f"attempt-{attempt.attempt_no}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        (attempt_dir / "agent.log").write_bytes(agent_bytes)
+        (attempt_dir / "verify.log").write_bytes(b"verify line\n")
+        store.complete_attempt(
+            job_id,
+            attempt.attempt_no,
+            target_status="failed",
+            drain_id=drain_id,
+            attempt_status="failed",
+            last_error="finished",
+        )
+    rc = run_queue(["logs", str(job_id), "--db", str(db)])
+    assert rc == 0
+    assert capsys.readouterr().out == expected
+    rc = run_queue(["logs", str(job_id), "--db", str(db), "-f"])
+    assert rc == 0
+    assert capsys.readouterr().out == expected
+
+
+def test_queue_logs_follow_flushes_later_incomplete_utf8_after_verify_started(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    db = tmp_path / "queue.db"
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = store.create_job(
+            target_mode="repo",
+            repo_path=str(repo),
+            base_ref="HEAD",
+            base_sha=base_sha,
+            prompt="follow logs appended incomplete utf8",
+            agent_harness="commandagent",
+        )
+        drain_id = store.record_drain_run(
+            status="running", resource_status="none", started_at=utc_now()
+        )
+        attempt = store.claim_next_job(
+            drain_id=drain_id,
+            policy_checker=lambda job: (True, ("local-inference",)),
+        )
+        assert attempt is not None
+        attempt_no = attempt.attempt_no
+        attempt_dir = paths.state_root / "jobs" / str(job_id) / f"attempt-{attempt_no}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        agent_log_path = attempt_dir / "agent.log"
+        agent_log_path.write_bytes(b"agent\n")
+        (attempt_dir / "verify.log").write_bytes(b"verify line\n")
+    sleep_calls = 0
+
+    def fake_sleep(delay: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 1:
+            with agent_log_path.open("ab") as handle:
+                handle.write(b"more\xe3\x81")
+        elif sleep_calls == 2:
+            with SqliteQueueStore(paths.db_path) as writer:
+                writer.complete_attempt(
+                    job_id,
+                    attempt_no,
+                    target_status="failed",
+                    drain_id=drain_id,
+                    attempt_status="failed",
+                    last_error="finished",
+                )
+        else:
+            raise AssertionError("follow loop did not stop")
+
+    monkeypatch.setattr(jobqueue_cli.time, "sleep", fake_sleep)
+    rc = run_queue(["logs", str(job_id), "--db", str(db), "-f"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert sleep_calls == 2
+    assert out.count("more") == 1
+    assert out.count("\ufffd") == 1
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected_job_status", "expected_attempt_status", "expected_failed"),
+    [
+        ("verified job", "verified_ready", "succeeded", 0),
+        ("fail job", "failed", "failed", 1),
+    ],
+)
+def test_queue_drain_interrupt_between_attempt_commit_and_counters_records_once(
+    prompt: str,
+    expected_job_status: str,
+    expected_attempt_status: str,
+    expected_failed: int,
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.jobqueue import drain as drain_module
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    db = tmp_path / "queue.db"
+    write_destinations(isolate_commandinfer_config_dir)
+    rc = run_queue(
+        [
+            "add",
+            "--db",
+            str(db),
+            "--repo",
+            str(repo),
+            "--prompt",
+            prompt,
+            "--verify-cmd",
+            "pytest -q",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    job_id = sorted(jobs_by_id(db))[0]
+    original_complete = SqliteQueueStore.complete_attempt
+    armed = False
+    interrupted = False
+
+    source_lines, start_line = inspect.getsourcelines(drain_module.run_drain)
+    counter_lines = {
+        start_line + offset
+        for offset, text in enumerate(source_lines)
+        if text.lstrip().startswith(("processed,", "processed +="))
+    }
+
+    def complete_and_arm(
+        self: SqliteQueueStore, job_id_arg: int, attempt_no: int, **kwargs: Any
+    ) -> Any:
+        nonlocal armed
+        result = original_complete(self, job_id_arg, attempt_no, **kwargs)
+        armed = True
+        return result
+
+    def trace(frame: Any, event: str, arg: Any) -> Any:
+        nonlocal armed, interrupted
+        if (
+            event == "line"
+            and armed
+            and frame.f_code is drain_module.run_drain.__code__
+            and frame.f_lineno in counter_lines
+        ):
+            armed = False
+            interrupted = True
+            raise KeyboardInterrupt
+        return trace
+
+    monkeypatch.setattr(SqliteQueueStore, "complete_attempt", complete_and_arm)
+    previous_trace = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        rc = run_queue(
+            drain_args(db),
+            runner_factory=lambda mode: FakeJobRunner(),
+            provider_factory=lambda **_: FakeEndpointProvider(),
+        )
+    finally:
+        sys.settrace(previous_trace)
+    assert interrupted is True
+    assert rc == 130
+    capsys.readouterr()
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        job = store.get_job(job_id)
+        assert job.status == expected_job_status
+        attempt = store.get_attempt(job_id, 1)
+        assert attempt.status == expected_attempt_status
+        drains = store.list_drain_runs()
+        assert len(drains) == 1
+        assert drains[0].status == "interrupted"
+        assert json.loads(drains[0].summary_json or "{}") == {
+            "processed": 1,
+            "failed": expected_failed,
+            "claimed": 1,
+        }
 
 
 @pytest.mark.parametrize(

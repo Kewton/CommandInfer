@@ -1095,10 +1095,19 @@ def _cmd_logs(args: argparse.Namespace, db: str | None) -> int:
         emitted = [False for _ in stream_refs]
         ended_with_newline = [True for _ in stream_refs]
 
+        def _flush_tail(index: int) -> None:
+            tail_text = decoders[index].decode(b"", final=True)
+            if tail_text:
+                print(tail_text, end="", flush=True)
+                emitted[index] = True
+                ended_with_newline[index] = tail_text.endswith("\n")
+
         def _emit(index: int, text: str) -> None:
             if not text:
                 return
             for earlier in range(index):
+                if emitted[earlier] or offsets[earlier] > 0:
+                    _flush_tail(earlier)
                 if emitted[earlier] and not ended_with_newline[earlier]:
                     print("", flush=True)
                     ended_with_newline[earlier] = True
@@ -1125,9 +1134,8 @@ def _cmd_logs(args: argparse.Namespace, db: str | None) -> int:
                         _emit(index, text)
             if done:
                 for index in range(len(stream_refs)):
-                    tail_text = decoders[index].decode(b"", final=True)
-                    if tail_text:
-                        _emit(index, tail_text)
+                    if offsets[index] > 0 or emitted[index]:
+                        _flush_tail(index)
                     if emitted[index] and not ended_with_newline[index]:
                         print("", flush=True)
                         ended_with_newline[index] = True
