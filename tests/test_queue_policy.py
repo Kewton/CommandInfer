@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,8 +11,11 @@ import pytest
 
 from commandinfer.config import ConfigError
 from commandinfer.jobqueue.policy import (
+    Destination,
     DestinationPolicyDecision,
+    DestinationRegistry,
     authorize_destination,
+    authorize_dynamic_destination,
     connection_target,
     evaluate_job_policy,
     filter_allowed_destinations,
@@ -19,6 +23,7 @@ from commandinfer.jobqueue.policy import (
     load_destination_registry,
     resolve_import_policy,
     verify_connection_target,
+    verify_dynamic_connection_target,
 )
 from commandinfer.jobqueue.store import PolicyViolationError, SqliteQueueStore
 
@@ -694,3 +699,333 @@ def test_retry_inherits_policy_and_rechecks_registry(
         assert job.attempt_count == 1
         assert job.destination_policy_version == registry.approval_version
         assert len(store.list_attempts(job_id)) == 1
+
+
+# --- Dynamic destinations (Issue #107) ---------------------------------------
+
+POD_ID = "abc123pod456"
+POD_URL = f"https://{POD_ID}-8000.proxy.runpod.net"
+PUBLIC_IP = "104.16.0.1"
+
+
+def dynamic_entry(**overrides: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "provider": "runpod",
+        "kind": "inference",
+        "locality": "cloud",
+        "owner": "admin",
+        "route": "provider",
+        "admin_verified_local": False,
+    }
+    entry.update(overrides)
+    return entry
+
+
+def dynamic_registry(config_dir: Path) -> DestinationRegistry:
+    write_registry(config_dir, base_destinations() | {"runpod-inference": dynamic_entry()})
+    return load_destination_registry(config_dir)
+
+
+def dynamic_destination(config_dir: Path) -> Destination:
+    destination = dynamic_registry(config_dir).get("runpod-inference")
+    assert destination is not None
+    return destination
+
+
+@pytest.fixture
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the policy must not resolve or connect")
+
+    monkeypatch.setattr("socket.getaddrinfo", refuse)
+    monkeypatch.setattr("socket.create_connection", refuse)
+
+
+def test_existing_digests_are_unchanged(config_dir: Path) -> None:
+    """Fixed values computed before dynamic destinations were added."""
+    write_registry(config_dir)
+    registry = load_destination_registry(config_dir)
+    assert registry.approval_version == (
+        "1:3f38f227955173dc07654f2002fe2c0d2f454eb563374c5cb379ae673ee81b5d"
+    )
+    expected = {
+        "local-inference": "bebf3712f66c72dd1d242d0587d359596d9e105106882d13f9e756df90905365",
+        "local-kev": "7b08dd93ee5987dc7e0aae0ef0b6046de2427ddee665c17efbcd201560c8c8d2",
+        "cloud-inference": "7bca9254ce1bc91621dab48576fd514ef6dab6a74a135cd0b562e3d46c0d0c16",
+    }
+    for destination_id, digest in expected.items():
+        assert registry.destinations[destination_id].digest == digest
+
+    # Adding a dynamic entry leaves the other entries' digests alone.
+    extended = dynamic_registry(config_dir)
+    for destination_id, digest in expected.items():
+        assert extended.destinations[destination_id].digest == digest
+
+
+def test_dynamic_destination_is_loaded_without_url(config_dir: Path) -> None:
+    destination = dynamic_destination(config_dir)
+    assert destination.provider == "runpod"
+    assert destination.route == "provider"
+    assert destination.url == ""
+    assert destination.host == ""
+    assert destination.normalized_definition() == dynamic_entry()
+    # A fixed provider-route entry stays a fixed destination.
+    fixed = load_destination_registry(config_dir).get("cloud-inference")
+    assert fixed is not None and fixed.provider is None
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        dynamic_entry(url=POD_URL),
+        dynamic_entry(allowed_ips=["104.16.0.0/12"]),
+        dynamic_entry(tls_identity={"server_name": "x", "spki_sha256": "y"}),
+        dynamic_entry(unknown=1),
+        dynamic_entry(provider="other"),
+        dynamic_entry(provider="RunPod"),
+        dynamic_entry(provider=None),
+        dynamic_entry(provider=["runpod"]),
+        dynamic_entry(route="direct"),
+        dynamic_entry(route="tunnel"),
+        dynamic_entry(kind="kev"),
+        dynamic_entry(kind="execution"),
+        dynamic_entry(locality="local"),
+        dynamic_entry(locality="private"),
+        dynamic_entry(admin_verified_local=True),
+        dynamic_entry(admin_verified_local=0),
+        dynamic_entry(owner=" "),
+        *(
+            {key: value for key, value in dynamic_entry().items() if key != missing}
+            for missing in dynamic_entry()
+        ),
+    ],
+)
+def test_dynamic_destination_format_errors(config_dir: Path, entry: dict[str, Any]) -> None:
+    write_registry(config_dir, {"bad": entry})
+    with pytest.raises(ConfigError):
+        load_destination_registry(config_dir)
+
+
+def test_local_only_never_allows_dynamic_destination(config_dir: Path) -> None:
+    registry = dynamic_registry(config_dir)
+    explicit = evaluate_job_policy(
+        data_policy="local_only",
+        approved_destination_ids=["runpod-inference"],
+        destination_policy_version=registry.approval_version,
+        registry=registry,
+    )
+    assert explicit.allowed is False
+    implicit = evaluate_job_policy(
+        data_policy="local_only",
+        approved_destination_ids=None,
+        destination_policy_version=None,
+        registry=registry,
+    )
+    assert implicit.destination_ids == ("local-inference",)
+    for decision in (explicit, implicit):
+        with pytest.raises(PolicyViolationError):
+            authorize_dynamic_destination(decision, "runpod-inference", provider="runpod")
+
+    write_registry(config_dir, {"runpod-inference": dynamic_entry()})
+    only_dynamic = evaluate_job_policy(
+        data_policy="local_only",
+        approved_destination_ids=None,
+        destination_policy_version=None,
+        registry=load_destination_registry(config_dir),
+    )
+    assert only_dynamic.allowed is False
+
+    # Even a hand-built decision that claims to allow it is refused.
+    destination = registry.destinations["runpod-inference"]
+    forged = DestinationPolicyDecision(
+        allowed=True,
+        data_policy="local_only",
+        destination_ids=(destination.id,),
+        destinations=(replace(destination, route="direct"),),
+        policy_version=registry.approval_version,
+    )
+    with pytest.raises(PolicyViolationError, match="local_only"):
+        authorize_dynamic_destination(forged, destination.id, provider="runpod")
+
+
+def test_dynamic_destination_policy_and_approval_version(config_dir: Path) -> None:
+    write_registry(config_dir)
+    old_version = load_destination_registry(config_dir).approval_version
+    registry = dynamic_registry(config_dir)
+    assert registry.approval_version != old_version
+
+    def evaluate(policy: str, ids: list[str] | None, version: str | None):
+        return evaluate_job_policy(
+            data_policy=policy,
+            approved_destination_ids=ids,
+            destination_policy_version=version,
+            registry=registry,
+        )
+
+    ids = ["runpod-inference"]
+    for allowed in (
+        evaluate("approved_endpoints", ids, registry.approval_version),
+        evaluate("cloud_allowed", ids, None),
+        evaluate("cloud_allowed", None, registry.approval_version),
+    ):
+        destination = authorize_dynamic_destination(allowed, "runpod-inference", provider="runpod")
+        assert destination.id == "runpod-inference"
+        with pytest.raises(PolicyViolationError):
+            authorize_dynamic_destination(allowed, "runpod-inference", provider="other")
+
+    for denied in (
+        evaluate("approved_endpoints", ids, None),
+        evaluate("approved_endpoints", ids, old_version),
+        evaluate("approved_endpoints", None, registry.approval_version),
+        evaluate("approved_endpoints", ["cloud-inference"], registry.approval_version),
+        evaluate("cloud_allowed", ids, old_version),
+        evaluate("cloud_allowed", ["cloud-inference"], None),
+    ):
+        with pytest.raises(PolicyViolationError):
+            authorize_dynamic_destination(denied, "runpod-inference", provider="runpod")
+
+    # A fixed URL behind route: provider does not approve a launch.
+    fixed = evaluate("cloud_allowed", ["cloud-inference"], None)
+    with pytest.raises(PolicyViolationError):
+        authorize_dynamic_destination(fixed, "cloud-inference", provider="runpod")
+
+
+def check_dynamic(destination: Destination, **overrides: Any):
+    arguments: dict[str, Any] = {
+        "instance_id": POD_ID,
+        "internal_port": 8000,
+        "url": POD_URL,
+        "port": 443,
+        "resolved_addresses": [PUBLIC_IP],
+    }
+    return verify_dynamic_connection_target(destination, **(arguments | overrides))
+
+
+def test_dynamic_connection_allows_only_the_launched_instance(
+    config_dir: Path, no_network: None
+) -> None:
+    destination = dynamic_destination(config_dir)
+    result = check_dynamic(
+        destination, resolved_addresses=[PUBLIC_IP, "2606:4700::1", "2606:4700:0::1", PUBLIC_IP]
+    )
+    assert result.allowed is True
+    assert result.reason is None
+    assert result.target is not None
+    assert result.target.url == f"{POD_URL}/v1"
+    assert result.target.host == f"{POD_ID}-8000.proxy.runpod.net"
+    assert result.target.port == 443
+    assert result.target.allowed_ips == (PUBLIC_IP, "2606:4700::1")
+    assert result.target.tls_identity is None
+
+    other_port = check_dynamic(
+        destination, internal_port=9000, url=f"https://{POD_ID}-9000.proxy.runpod.net"
+    )
+    assert other_port.allowed is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://other999pod-8000.proxy.runpod.net",
+        f"https://{POD_ID}-8001.proxy.runpod.net",
+        f"https://{POD_ID}.proxy.runpod.net",
+        f"https://{POD_ID}-8000.proxy.runpod.net.evil.example",
+        f"https://{POD_ID}-8000.proxy.runpod.net.",
+        f"https://{POD_ID}-8000.proxy.runpod.com",
+        f"https://{POD_ID}-8000.proxy-runpod.net",
+        f"https://{POD_ID}-8000.evilproxy.runpod.net",
+        f"https://x.{POD_ID}-8000.proxy.runpod.net",
+        f"https://{POD_ID}-8000.x.proxy.runpod.net",
+        f"http://{POD_ID}-8000.proxy.runpod.net",
+        f"https://user:hunter2@{POD_ID}-8000.proxy.runpod.net",
+        f"https://{POD_ID}-8000.proxy.runpod.net@evil.example",
+        f"https://{POD_ID}-8000.proxy.runpod.net:8000",
+        f"{POD_URL}/other",
+        f"{POD_URL}?a=b",
+        f"{POD_URL}\n",
+        POD_URL.upper(),
+        "",
+        None,
+    ],
+)
+def test_dynamic_connection_rejects_other_urls(
+    config_dir: Path, no_network: None, url: Any
+) -> None:
+    result = check_dynamic(dynamic_destination(config_dir), url=url)
+    assert result.allowed is False
+    assert result.target is None
+    assert "hunter2" not in (result.reason or "")
+
+
+@pytest.mark.parametrize(
+    "addresses",
+    [
+        ["10.0.0.1"],
+        ["172.16.0.1"],
+        ["192.168.1.1"],
+        ["127.0.0.1"],
+        ["169.254.169.254"],
+        ["100.64.0.1"],
+        ["0.0.0.0"],
+        ["224.0.0.1"],
+        ["240.0.0.1"],
+        ["::1"],
+        ["fe80::1"],
+        ["fd00::1"],
+        ["ff0e::1"],
+        ["::ffff:10.0.0.1"],
+        ["64:ff9b::a00:1"],
+        ["2002:a00:1::1"],
+        ["2606:4700::1%en0"],
+        [PUBLIC_IP, "10.0.0.1"],
+        ["not-an-ip"],
+        [f"{PUBLIC_IP}/32"],
+        [None],
+        [],
+        None,
+        PUBLIC_IP,
+    ],
+)
+def test_dynamic_connection_rejects_non_public_addresses(
+    config_dir: Path, no_network: None, addresses: Any
+) -> None:
+    result = check_dynamic(dynamic_destination(config_dir), resolved_addresses=addresses)
+    assert result.allowed is False
+    assert result.target is None
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"port": 8000},
+        {"port": 443.0},
+        {"internal_port": 443},
+        {"internal_port": 0, "url": f"https://{POD_ID}-0.proxy.runpod.net"},
+        {"internal_port": 65536, "url": f"https://{POD_ID}-65536.proxy.runpod.net"},
+        {"internal_port": True, "url": f"https://{POD_ID}-True.proxy.runpod.net"},
+        {"internal_port": "8000"},
+        *(
+            {"instance_id": bad, "url": f"https://{bad}-8000.proxy.runpod.net"}
+            for bad in ("", "evil.example/x", "a.b", "user@pod", "pod-1", "POD", "pod\n", "a" * 58)
+        ),
+        {"instance_id": None},
+    ],
+)
+def test_dynamic_connection_rejects_bad_instance_or_port(
+    config_dir: Path, no_network: None, overrides: dict[str, Any]
+) -> None:
+    assert check_dynamic(dynamic_destination(config_dir), **overrides).allowed is False
+
+
+def test_fixed_and_dynamic_checks_do_not_mix(config_dir: Path, no_network: None) -> None:
+    registry = dynamic_registry(config_dir)
+    dynamic = registry.destinations["runpod-inference"]
+    for url in (POD_URL, "", "https://api.example.com"):
+        result = verify_connection_target(
+            dynamic, url=url, port=443, resolved_addresses=[PUBLIC_IP]
+        )
+        assert result.allowed is False
+        assert "dynamic destination" in (result.reason or "")
+    with pytest.raises(PolicyViolationError):
+        connection_target(dynamic)
+    assert check_dynamic(registry.destinations["cloud-inference"]).allowed is False

@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import socket
 import stat
 from collections.abc import Callable, Mapping, Sequence
@@ -30,11 +31,22 @@ POLICY_ROUTES: dict[str, frozenset[str]] = {
     "cloud_allowed": frozenset(ROUTES),
 }
 DESTINATIONS_FILENAME = "destinations.yaml"
+DYNAMIC_PROVIDERS = ("runpod",)
+DYNAMIC_DESTINATION_PORT = 443
 
 _REQUIRED_DESTINATION_KEYS = frozenset(
     {"url", "kind", "locality", "owner", "route", "admin_verified_local"}
 )
 _OPTIONAL_DESTINATION_KEYS = frozenset({"allowed_ips", "tls_identity"})
+# A dynamic destination has no URL until its instance starts, so nothing that
+# describes a fixed peer (url, allowed_ips, tls_identity) may be written for it.
+_DYNAMIC_DESTINATION_KEYS = frozenset(
+    {"provider", "kind", "locality", "owner", "route", "admin_verified_local"}
+)
+# Lowercase letters and digits only: the id becomes part of a single DNS label
+# (63 characters at most, including "-<port>") and must not add another one.
+_RUNPOD_INSTANCE_ID_PATTERN = re.compile(r"[a-z0-9]{1,57}")
+_IPV6_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
 _ALLOWED_TOP_KEYS = frozenset({"version", "destinations"})
 
 
@@ -48,7 +60,12 @@ class TLSIdentity:
 
 @dataclass(frozen=True)
 class Destination:
-    """One approved destination from ``destinations.yaml``."""
+    """One approved destination from ``destinations.yaml``.
+
+    ``provider`` is set only for a dynamic destination, whose URL is known after
+    its instance starts: ``url`` and ``host`` are then empty, and only
+    :func:`verify_dynamic_connection_target` can allow a connection.
+    """
 
     id: str
     url: str
@@ -62,8 +79,18 @@ class Destination:
     admin_verified_local: bool
     allowed_ips: tuple[str, ...] = ()
     tls_identity: TLSIdentity | None = None
+    provider: str | None = None
 
     def normalized_definition(self) -> dict[str, Any]:
+        if self.provider is not None:
+            return {
+                "provider": self.provider,
+                "kind": self.kind,
+                "locality": self.locality,
+                "owner": self.owner,
+                "route": self.route,
+                "admin_verified_local": self.admin_verified_local,
+            }
         definition: dict[str, Any] = {
             "url": self.url,
             "kind": self.kind,
@@ -137,11 +164,16 @@ class ConnectionTarget:
 
 @dataclass(frozen=True)
 class ConnectionCheckResult:
-    """Result of checking an actual connection target against a destination."""
+    """Result of checking an actual connection target against a destination.
+
+    ``target`` is set only when a dynamic destination is allowed; its
+    ``allowed_ips`` are the verified addresses the connection must be pinned to.
+    """
 
     allowed: bool
     destination_id: str
     reason: str | None = None
+    target: ConnectionTarget | None = None
 
 
 def _canonical_json(payload: Any) -> str:
@@ -188,9 +220,49 @@ def _parse_tls_identity(value: Any, label: str) -> TLSIdentity:
     return TLSIdentity(server_name=server_name, spki_sha256=spki_sha256)
 
 
+def _parse_dynamic_destination(
+    destination_id: str, data: Mapping[Any, Any], label: str
+) -> Destination:
+    keys = set(data)
+    unknown = keys - _DYNAMIC_DESTINATION_KEYS
+    if unknown:
+        raise ConfigError(
+            f"{label} has keys not allowed with provider: {sorted(str(key) for key in unknown)}"
+        )
+    missing = _DYNAMIC_DESTINATION_KEYS - keys
+    if missing:
+        raise ConfigError(f"{label} is missing keys: {sorted(missing)}")
+    provider = data["provider"]
+    if provider not in DYNAMIC_PROVIDERS:
+        raise ConfigError(f"{label}.provider must be one of {DYNAMIC_PROVIDERS}")
+    if data["route"] != "provider":
+        raise ConfigError(f"{label}.route must be 'provider' when provider is set")
+    if data["kind"] != "inference":
+        raise ConfigError(f"{label}.kind must be 'inference' when provider is set")
+    if data["locality"] != "cloud":
+        raise ConfigError(f"{label}.locality must be 'cloud' when provider is set")
+    if data["admin_verified_local"] is not False:
+        raise ConfigError(f"{label}.admin_verified_local must be false when provider is set")
+    return Destination(
+        id=destination_id,
+        url="",
+        scheme="https",
+        host="",
+        port=DYNAMIC_DESTINATION_PORT,
+        kind="inference",
+        locality="cloud",
+        owner=_non_blank_string(data["owner"], f"{label}.owner"),
+        route="provider",
+        admin_verified_local=False,
+        provider=provider,
+    )
+
+
 def _parse_destination(destination_id: str, data: Any, label: str) -> Destination:
     if not isinstance(data, Mapping):
         raise ConfigError(f"{label} must be a mapping")
+    if "provider" in data:
+        return _parse_dynamic_destination(destination_id, data, label)
     keys = set(data)
     unknown = keys - _REQUIRED_DESTINATION_KEYS - _OPTIONAL_DESTINATION_KEYS
     if unknown:
@@ -523,8 +595,30 @@ def authorize_destination(
     return destination
 
 
+def authorize_dynamic_destination(
+    decision: DestinationPolicyDecision, destination_id: str, *, provider: str
+) -> Destination:
+    """Before launch: return the dynamic destination the job may use, or raise.
+
+    This starts nothing. After the instance starts, the actual URL must still
+    pass :func:`verify_dynamic_connection_target`.
+    """
+    destination = authorize_destination(decision, destination_id, kind="inference")
+    if decision.data_policy == "local_only":
+        raise PolicyViolationError("local_only never allows a dynamic destination")
+    if destination.provider is None or destination.provider != provider:
+        raise PolicyViolationError(
+            f"destination {destination_id!r} is not a dynamic {provider!r} destination"
+        )
+    return destination
+
+
 def connection_target(destination: Destination) -> ConnectionTarget:
     """Return the host, port, allowed addresses and TLS identity to verify."""
+    if destination.provider is not None:
+        raise PolicyViolationError(
+            f"destination {destination.id!r} is dynamic and has no target before launch"
+        )
     return ConnectionTarget(
         destination_id=destination.id,
         url=destination.url,
@@ -548,6 +642,92 @@ def _default_resolver(host: str) -> Sequence[str]:
     return addresses
 
 
+def _is_public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if address.is_multicast or not address.is_global:
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        # Outside 2000::/3 an address can embed a private IPv4 one (NAT64,
+        # IPv4-mapped); 6to4 and Teredo do so inside it.
+        return (
+            address in _IPV6_GLOBAL_UNICAST
+            and address.scope_id is None
+            and address.sixtofour is None
+            and address.teredo is None
+        )
+    return True
+
+
+def verify_dynamic_connection_target(
+    destination: Destination,
+    *,
+    instance_id: str,
+    internal_port: int,
+    url: str,
+    port: int,
+    resolved_addresses: Sequence[str],
+) -> ConnectionCheckResult:
+    """After launch: verify the actual URL of the instance this run started.
+
+    ``internal_port`` is the port inside the instance, which is part of the host
+    name; ``port`` is the port to connect to, always 443. This resolves and
+    connects to nothing. When allowed, the caller connects to
+    ``result.target.url`` with the usual CA and host name verification, and only
+    to the addresses in ``result.target.allowed_ips``.
+    """
+
+    def deny(reason: str) -> ConnectionCheckResult:
+        return ConnectionCheckResult(False, destination.id, reason)
+
+    if (
+        destination.provider != "runpod"
+        or destination.route != "provider"
+        or destination.kind != "inference"
+        or destination.locality != "cloud"
+    ):
+        return deny("destination is not a dynamic runpod destination")
+    if not isinstance(instance_id, str) or not _RUNPOD_INSTANCE_ID_PATTERN.fullmatch(instance_id):
+        return deny("invalid instance_id")
+    if type(internal_port) is not int or not 1 <= internal_port <= 65535:
+        return deny("invalid internal_port")
+    if type(port) is not int or port != DYNAMIC_DESTINATION_PORT:
+        return deny(f"connection port must be {DYNAMIC_DESTINATION_PORT}")
+    host = f"{instance_id}-{internal_port}.proxy.runpod.net"
+    # Compare the raw string, not a parsed URL, so no normalization can make a
+    # different URL look equal. The actual URL may hold credentials: never echo it.
+    if url != f"https://{host}":
+        return deny(f"URL does not match https://{host}")
+
+    if isinstance(resolved_addresses, str) or not resolved_addresses:
+        return deny("no resolved addresses")
+    pinned: list[str] = []
+    for raw in resolved_addresses:
+        if not isinstance(raw, str):
+            return deny("invalid resolved address")
+        try:
+            address = ipaddress.ip_address(raw)
+        except ValueError:
+            return deny(f"invalid resolved address {raw!r}")
+        if not _is_public_address(address):
+            return deny(f"resolved address {address} is not public")
+        if str(address) not in pinned:
+            pinned.append(str(address))
+    return ConnectionCheckResult(
+        True,
+        destination.id,
+        target=ConnectionTarget(
+            destination_id=destination.id,
+            url=f"https://{host}/v1",
+            scheme="https",
+            host=host,
+            port=DYNAMIC_DESTINATION_PORT,
+            route=destination.route,
+            locality=destination.locality,
+            allowed_ips=tuple(pinned),
+            tls_identity=None,
+        ),
+    )
+
+
 def verify_connection_target(
     destination: Destination,
     *,
@@ -560,6 +740,10 @@ def verify_connection_target(
     kev_enabled: bool = False,
 ) -> ConnectionCheckResult:
     """Verify the actual connection target (URL, port, addresses, TLS identity)."""
+    if destination.provider is not None:
+        return ConnectionCheckResult(
+            False, destination.id, "dynamic destination needs the launched instance to be verified"
+        )
     if destination.kind == "kev" and not kev_enabled:
         return ConnectionCheckResult(False, destination.id, "kev destination requires KEV_ENABLED")
     try:
@@ -647,6 +831,8 @@ __all__ = [
     "DATA_POLICIES",
     "DESTINATION_KINDS",
     "DESTINATIONS_FILENAME",
+    "DYNAMIC_DESTINATION_PORT",
+    "DYNAMIC_PROVIDERS",
     "LOCALITIES",
     "POLICY_ROUTES",
     "ROUTES",
@@ -657,6 +843,7 @@ __all__ = [
     "DestinationRegistry",
     "TLSIdentity",
     "authorize_destination",
+    "authorize_dynamic_destination",
     "connection_target",
     "evaluate_job_policy",
     "filter_allowed_destinations",
@@ -664,4 +851,5 @@ __all__ = [
     "load_destination_registry",
     "resolve_import_policy",
     "verify_connection_target",
+    "verify_dynamic_connection_target",
 ]
