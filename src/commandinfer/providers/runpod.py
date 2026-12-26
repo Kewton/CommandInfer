@@ -7,6 +7,7 @@ import atexit
 import logging
 import math
 import os
+import re
 import secrets
 import shlex
 import sys
@@ -26,10 +27,15 @@ from commandinfer.providers.base import (
     HealthCheckTimeoutError,
     InstanceInfo,
     InstanceStatus,
+    InstanceStatusResult,
+    OwnershipLookup,
+    OwnershipLookupRoute,
     ProviderCapabilities,
     ProviderConfigError,
     ProviderError,
     ProvisionError,
+    ProvisionOutcomeUnknownError,
+    TerminationConfirmation,
     TerminationError,
     apply_vllm_overrides,
     build_vllm_args,
@@ -44,7 +50,13 @@ RUNPOD_GRAPHQL_URL = "https://api.runpod.io/graphql"
 RUNPOD_REST_API_URL = "https://rest.runpod.io/v1"
 RUNPOD_PROXY_URL_TEMPLATE = "https://{pod_id}-{port}.proxy.runpod.net"
 
+RUNPOD_CONSOLE_PODS_URL = "https://console.runpod.io/pods"
+
+OWNERSHIP_REF_ENV_NAME = "COMMANDINFER_OWNERSHIP_REF"
+_OWNERSHIP_REF_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
 DEFAULT_MAX_HEALTH_AUTH_ERRORS = 3
+DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS = 10.0
 DEFAULT_COST_CACHE_TTL_SECONDS = 60.0
 DEFAULT_GRAPHQL_MAX_RETRIES = 2
 DEFAULT_RETRY_BACKOFF_CAP_SECONDS = 15.0
@@ -120,6 +132,134 @@ mutation TerminatePod($input: PodTerminateInput!) {
   podTerminate(input: $input)
 }
 """
+
+_LIST_PODS_QUERY = """
+query ListPods {
+  myself {
+    id
+    pods {
+      id
+      name
+      desiredStatus
+      env
+    }
+  }
+}
+"""
+
+# HTTP statuses of a create request that prove no pod was created. Every other failure
+# status (5xx, 408, 409, redirects, ...) leaves the outcome unknown.
+_NOT_CREATED_HTTP_STATUSES = frozenset({400, 404, 405, 413, 415, 422, 429})
+_NOT_CREATED_GRAPHQL_CODES = frozenset(
+    {"SUPPLY_CONSTRAINT", "BAD_USER_INPUT", "GRAPHQL_VALIDATION_FAILED", "GRAPHQL_PARSE_FAILED"}
+)
+_NOT_CREATED_GRAPHQL_MESSAGES = (
+    "no longer any instances available",
+    "no instances available",
+    "no instances currently available",
+    "out of stock",
+    "does not have the resources to deploy your pod",
+)
+_PERMISSION_GRAPHQL_CODES = frozenset({"UNAUTHENTICATED", "UNAUTHORIZED", "FORBIDDEN"})
+_SECRET_ENV_NAME_PATTERN = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
+
+
+class _RunPodRequestError(ProviderError):
+    """A failed GraphQL request; ``not_created`` is True only for a proven non-creation."""
+
+    def __init__(
+        self, message: str, *, not_created: bool = False, permission_denied: bool = False
+    ) -> None:
+        super().__init__(message)
+        self.not_created = not_created
+        self.permission_denied = permission_denied
+
+
+def _graphql_error_code(error: Any) -> str | None:
+    extensions = error.get("extensions") if isinstance(error, dict) else None
+    code = extensions.get("code") if isinstance(extensions, dict) else None
+    return code if isinstance(code, str) else None
+
+
+def _graphql_errors_prove_not_created(payload: Mapping[str, Any]) -> bool:
+    errors = payload.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return False
+    data = payload.get("data")
+    if data is not None and not (
+        isinstance(data, dict) and all(value is None for value in data.values())
+    ):
+        return False
+    for error in errors:
+        if not isinstance(error, dict):
+            return False
+        message = str(error.get("message") or "").lower()
+        if not (
+            _graphql_error_code(error) in _NOT_CREATED_GRAPHQL_CODES
+            or any(known in message for known in _NOT_CREATED_GRAPHQL_MESSAGES)
+        ):
+            return False
+    return True
+
+
+def validate_ownership_ref(ownership_ref: Any) -> str:
+    """Return a usable ownership reference or raise ``ProviderConfigError``."""
+    if not isinstance(ownership_ref, str) or not _OWNERSHIP_REF_PATTERN.fullmatch(ownership_ref):
+        raise ProviderConfigError(
+            "ownership_ref must be 1-128 characters of A-Z a-z 0-9 . _ : - "
+            "and start with a letter or digit."
+        )
+    return ownership_ref
+
+
+class _UnknownResponseShape(ValueError):
+    """A lookup response that cannot be read; it must not be counted as zero matches."""
+
+
+def _pod_env_ownership_ref(env: Any) -> str | None:
+    """Read the ownership variable from a REST (map) or GraphQL (``K=V`` list) ``env``."""
+    if env is None:
+        return None
+    if isinstance(env, dict):
+        value = env.get(OWNERSHIP_REF_ENV_NAME)
+        return None if value is None else str(value)
+    if not isinstance(env, list):
+        raise _UnknownResponseShape("pod env has an unknown form")
+    for item in env:
+        if isinstance(item, str):
+            key, _, value = item.partition("=")
+        elif isinstance(item, dict) and "key" in item:
+            key, value = item["key"], str(item.get("value"))
+        else:
+            raise _UnknownResponseShape("pod env has an unknown form")
+        if key == OWNERSHIP_REF_ENV_NAME:
+            return value
+    return None
+
+
+def _matching_pod_ids(pods: Any, ownership_ref: str) -> tuple[str, ...]:
+    """Return IDs of pods owned by exactly ``ownership_ref``.
+
+    The environment variable decides when present (a pod can be renamed); otherwise the
+    pod name does. Any unreadable entry fails the whole list.
+    """
+    if not isinstance(pods, list):
+        raise _UnknownResponseShape("pod list is missing or has an unknown form")
+    matches: list[str] = []
+    for pod in pods:
+        if not isinstance(pod, dict):
+            raise _UnknownResponseShape("pod entry has an unknown form")
+        pod_id = pod.get("id")
+        if not isinstance(pod_id, str) or not pod_id:
+            raise _UnknownResponseShape("pod entry has no ID")
+        owner = _pod_env_ownership_ref(pod.get("env"))
+        if owner is None:
+            owner = pod.get("name")
+            if not isinstance(owner, str):
+                raise _UnknownResponseShape("pod entry has neither a name nor an owner")
+        if owner == ownership_ref:
+            matches.append(pod_id)
+    return tuple(matches)
 
 
 def resolve_gpu_type_id(gpu_type: str) -> str:
@@ -229,7 +369,7 @@ class RunPodProvider(ComputeProvider):
                 help="RunPod cloud tier: SECURE or COMMUNITY (default: SECURE; SECURE required for Network Volumes).",
             )
             return
-        if subcommand == "batch":
+        if subcommand in ("batch", "drain"):
             parser.add_argument(
                 "--volume-id",
                 default=os.environ.get("RUNPOD_VOLUME_ID"),
@@ -252,7 +392,7 @@ class RunPodProvider(ComputeProvider):
     @classmethod
     def validate_cli_args(cls, args: argparse.Namespace, subcommand: str) -> None:
         """Reject COMMUNITY cloud combined with a Network Volume before provisioning."""
-        if subcommand != "batch":
+        if subcommand not in ("batch", "drain"):
             return
         if getattr(args, "reuse", False) or getattr(args, "instance_id", None):
             return
@@ -346,6 +486,9 @@ class RunPodProvider(ComputeProvider):
         self._max_runtime_timers: dict[str, threading.Timer] = {}
         self._idle_timers: dict[str, threading.Timer] = {}
         self._closed = False
+        self._secret_values: set[str] = {
+            value for value in (resolved_key, vllm_api_key, os.environ.get("HF_TOKEN")) if value
+        }
 
         if terminate_on_exit:
             atexit.register(self.terminate_all)
@@ -371,14 +514,23 @@ class RunPodProvider(ComputeProvider):
             pass
         return None
 
+    def _redact(self, text: Any) -> str:
+        """Remove known secret values (an API error can echo the request) from ``text``."""
+        redacted = str(text)
+        for secret in sorted(self._secret_values, key=len, reverse=True):
+            redacted = redacted.replace(secret, "[REDACTED]")
+        return redacted
+
     def _graphql(
         self,
         query: str,
         variables: dict[str, Any],
         *,
         retry_on_429: bool = True,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """Execute a RunPod GraphQL request and return the ``data`` payload."""
+        request_options: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
@@ -392,9 +544,12 @@ class RunPodProvider(ComputeProvider):
                     self._api_url,
                     json={"query": query, "variables": variables},
                     headers=headers,
+                    **request_options,
                 )
             except httpx.HTTPError as exc:
-                raise ProviderError(f"RunPod API request failed: {exc}") from exc
+                raise _RunPodRequestError(
+                    self._redact(f"RunPod API request failed: {exc or type(exc).__name__}")
+                ) from exc
 
             if response.status_code in (401, 403):
                 raise AuthenticationError(
@@ -415,23 +570,47 @@ class RunPodProvider(ComputeProvider):
                     if delay > 0:
                         time.sleep(delay)
                     continue
-                raise ProviderError(f"RunPod API returned HTTP 429: {response.text}")
+                raise _RunPodRequestError(
+                    self._redact(f"RunPod API returned HTTP 429: {response.text}"),
+                    not_created=True,
+                )
 
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
-                raise ProviderError(
-                    f"RunPod API returned HTTP {response.status_code}: {response.text}"
+                raise _RunPodRequestError(
+                    self._redact(
+                        f"RunPod API returned HTTP {response.status_code}: {response.text}"
+                    ),
+                    not_created=response.status_code in _NOT_CREATED_HTTP_STATUSES,
                 ) from exc
 
-            payload = response.json()
-            if payload.get("errors"):
-                messages = "; ".join(str(err.get("message", err)) for err in payload["errors"])
-                raise ProviderError(f"RunPod GraphQL error: {messages}")
+            try:
+                payload = response.json()
+            except (ValueError, RecursionError):
+                raise _RunPodRequestError("RunPod API returned invalid JSON.") from None
+            if not isinstance(payload, dict):
+                raise _RunPodRequestError("RunPod API returned an unexpected JSON value.")
+            errors = payload.get("errors")
+            if errors:
+                error_list = errors if isinstance(errors, list) else [errors]
+                messages = "; ".join(
+                    str(err.get("message", err)) if isinstance(err, dict) else str(err)
+                    for err in error_list
+                )
+                raise _RunPodRequestError(
+                    self._redact(f"RunPod GraphQL error: {messages}"),
+                    not_created=_graphql_errors_prove_not_created(payload),
+                    permission_denied=any(
+                        _graphql_error_code(err) in _PERMISSION_GRAPHQL_CODES for err in error_list
+                    ),
+                )
 
             data = payload.get("data")
             if not isinstance(data, dict):
-                raise ProviderError(f"Unexpected RunPod GraphQL response: {payload}")
+                raise _RunPodRequestError(
+                    self._redact(f"Unexpected RunPod GraphQL response: {payload}")
+                )
             return data
 
         raise ProviderError("RunPod GraphQL request exhausted retry attempts.")
@@ -443,13 +622,21 @@ class RunPodProvider(ComputeProvider):
         volume_id: str | None = None,
         fallback_gpus: list[str] | None = None,
         vllm_overrides: Mapping[str, Any] | None = None,
+        *,
+        ownership_ref: str | None = None,
     ) -> InstanceInfo:
         """Create and start a RunPod GPU pod with optional Network Volume mount.
 
         If provisioning the primary ``gpu_type`` fails (e.g., out of stock in the
         Network Volume's data center), automatically tries each GPU in
         ``fallback_gpus`` (or ``hardware.fallback_gpus`` from the model config).
+        The next GPU is tried only when the failure proves that no pod was created;
+        otherwise ``ProvisionOutcomeUnknownError`` is raised without another request.
+
+        ``ownership_ref`` becomes the pod name and ``COMMANDINFER_OWNERSHIP_REF``.
         """
+        if ownership_ref is not None:
+            validate_ownership_ref(ownership_ref)
         config = apply_vllm_overrides(load_model_config(model_config), vllm_overrides)
         runtime_cfg = config.get("runtime", {})
         hardware_cfg = config.get("hardware", {})
@@ -510,6 +697,14 @@ class RunPodProvider(ComputeProvider):
             resolved_vllm_api_key = f"ci-{secrets.token_urlsafe(32)}"
         if resolved_vllm_api_key:
             env_map["VLLM_API_KEY"] = resolved_vllm_api_key
+        if ownership_ref is not None:
+            env_map[OWNERSHIP_REF_ENV_NAME] = ownership_ref
+        # Rebound, not mutated: a timer thread may be redacting at the same time.
+        self._secret_values = self._secret_values | {
+            value
+            for key, value in env_map.items()
+            if key == "VLLM_API_KEY" or (len(value) >= 8 and _SECRET_ENV_NAME_PATTERN.search(key))
+        }
 
         pod: dict[str, Any] | None = None
         selected_gpu_type_id = primary_gpu
@@ -543,11 +738,12 @@ class RunPodProvider(ComputeProvider):
                         "MAX_RUNTIME_SECONDS", str(int(candidate_max_runtime))
                     )
 
+            pod_name = ownership_ref or f"commandinfer-{config_name}-{int(time.time())}"
             pod_input: dict[str, Any] = {
                 "cloudType": self._cloud_type,
                 "gpuCount": 1,
                 "gpuTypeId": gpu_type_id,
-                "name": f"commandinfer-{config_name}-{int(time.time())}",
+                "name": pod_name,
                 "imageName": image_name,
                 "ports": f"{port}/http",
                 "containerDiskInGb": container_disk_gb,
@@ -566,6 +762,10 @@ class RunPodProvider(ComputeProvider):
             except AuthenticationError:
                 raise
             except ProviderError as exc:
+                if not getattr(exc, "not_created", False):
+                    raise self._provision_outcome_unknown(
+                        gpu_type_id, pod_name, str(exc), ownership_ref
+                    ) from exc
                 errors.append(f"{gpu_type_id}: {exc}")
                 logger.warning(
                     "RunPod provision failed for GPU %s (%s); trying next fallback if available.",
@@ -575,11 +775,13 @@ class RunPodProvider(ComputeProvider):
                 continue
 
             candidate_pod = data.get("podFindAndDeployOnDemand")
-            if candidate_pod and candidate_pod.get("id"):
-                pod = candidate_pod
-                selected_gpu_type_id = gpu_type_id
-                break
-            errors.append(f"{gpu_type_id}: RunPod did not return a pod ID ({data})")
+            if not isinstance(candidate_pod, dict) or not candidate_pod.get("id"):
+                raise self._provision_outcome_unknown(
+                    gpu_type_id, pod_name, "RunPod did not return a pod ID", ownership_ref
+                )
+            pod = candidate_pod
+            selected_gpu_type_id = gpu_type_id
+            break
 
         if pod is None:
             raise ProvisionError(
@@ -682,6 +884,21 @@ class RunPodProvider(ComputeProvider):
             self._arm_deadman_timers(pod_id, max_runtime_seconds=timer_max_runtime)
 
         return instance
+
+    @staticmethod
+    def _provision_outcome_unknown(
+        gpu_type_id: str,
+        pod_name: str,
+        reason: str,
+        ownership_ref: str | None,
+    ) -> ProvisionOutcomeUnknownError:
+        return ProvisionOutcomeUnknownError(
+            f"The result of creating a RunPod pod on {gpu_type_id} is unknown ({reason}). "
+            "A pod may be running and billing, so no other GPU was tried. Check "
+            f"{RUNPOD_CONSOLE_PODS_URL} for a pod named {pod_name!r} and terminate it if it "
+            "is there.",
+            ownership_ref=ownership_ref,
+        )
 
     @staticmethod
     def _warn_actual_rate_higher(
@@ -992,6 +1209,10 @@ class RunPodProvider(ComputeProvider):
         Attempts GraphQL ``podTerminate`` first (without waiting on 429 lockouts)
         and immediately falls back to RunPod REST ``DELETE /v1/pods/{id}`` on any
         non-authentication ``ProviderError``.
+
+        An acknowledged request is not proof of termination. A repeated call is skipped
+        only until ``confirm_terminated`` or ``get_instance_status`` fails to see the pod
+        gone; from then on the request is sent again.
         """
         with self._lock:
             self._cancel_timers(instance_id)
@@ -1049,6 +1270,208 @@ class RunPodProvider(ComputeProvider):
             self._cost_cache.pop(instance_id, None)
             if instance is not None:
                 instance.status = InstanceStatus.TERMINATED
+
+    def _rest_get(self, path: str, timeout: float) -> httpx.Response:
+        return self._client.get(
+            f"{self._rest_api_url}{path}",
+            headers={
+                "Authorization": f"Bearer {self._api_key}",
+                "User-Agent": self._user_agent,
+            },
+            timeout=timeout,
+        )
+
+    def _query_instance(self, instance_id: str, timeout: float) -> InstanceStatusResult:
+        """Ask GraphQL, then REST if GraphQL gave no answer, whether the pod exists."""
+        try:
+            data = self._graphql(
+                _GET_POD_QUERY,
+                {"input": {"podId": instance_id}},
+                retry_on_429=False,
+                timeout=timeout,
+            )
+        except AuthenticationError as exc:
+            return InstanceStatusResult(supported=True, auth_error=True, detail=str(exc))
+        except ProviderError as exc:
+            detail = str(exc)
+            if getattr(exc, "permission_denied", False):
+                return InstanceStatusResult(supported=True, auth_error=True, detail=detail)
+        else:
+            pod = data.get("pod")
+            if "pod" in data and pod is None:
+                return InstanceStatusResult(
+                    supported=True, exists=False, detail="GraphQL pod: null"
+                )
+            if isinstance(pod, dict) and pod.get("id") == instance_id:
+                status = pod.get("desiredStatus")
+                return InstanceStatusResult(
+                    supported=True,
+                    exists=True,
+                    provider_status=status if isinstance(status, str) else None,
+                    detail="GraphQL returned the pod",
+                )
+            detail = "GraphQL returned an unknown pod response"
+
+        try:
+            response = self._rest_get(f"/pods/{instance_id}", timeout)
+            if response.status_code == 404:
+                # A withdrawn API answers 404 for every path, which says nothing about the pod.
+                if self._rest_get("/pods", timeout).status_code in (404, 410):
+                    return InstanceStatusResult(
+                        supported=True, detail=f"{detail}; the REST API is not available"
+                    )
+                return InstanceStatusResult(supported=True, exists=False, detail="REST HTTP 404")
+            if response.status_code in (401, 403):
+                return InstanceStatusResult(
+                    supported=True,
+                    auth_error=True,
+                    detail=f"{detail}; REST HTTP {response.status_code}",
+                )
+            if response.status_code != 200:
+                return InstanceStatusResult(
+                    supported=True, detail=f"{detail}; REST HTTP {response.status_code}"
+                )
+            body = response.json()
+        except httpx.HTTPError as exc:
+            reason = self._redact(exc or type(exc).__name__)
+            return InstanceStatusResult(
+                supported=True, detail=f"{detail}; REST request failed: {reason}"
+            )
+        except (ValueError, RecursionError):
+            body = None
+        if isinstance(body, dict) and body.get("id") == instance_id:
+            status = body.get("desiredStatus")
+            return InstanceStatusResult(
+                supported=True,
+                exists=True,
+                provider_status=status if isinstance(status, str) else None,
+                detail="REST returned the pod",
+            )
+        return InstanceStatusResult(
+            supported=True, detail=f"{detail}; REST returned an unknown pod response"
+        )
+
+    def _record_termination_check(self, instance_id: str, result: InstanceStatusResult) -> None:
+        """Let an observation, not a past acknowledgement, decide the tracked status."""
+        with self._lock:
+            instance = self._instances.get(instance_id)
+            if result.exists is False:
+                self._cancel_timers(instance_id)
+                self._cost_cache.pop(instance_id, None)
+                if instance is not None:
+                    instance.status = InstanceStatus.TERMINATED
+            elif instance is not None and instance.status == InstanceStatus.TERMINATED:
+                # ERROR makes terminate() and terminate_all() send the request again.
+                instance.status = InstanceStatus.ERROR
+
+    def get_instance_status(self, instance_id: str) -> InstanceStatusResult:
+        """Return whether the pod still exists, asking the API once."""
+        result = self._query_instance(instance_id, DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS)
+        self._record_termination_check(instance_id, result)
+        return result
+
+    def confirm_terminated(self, instance_id: str, *, timeout: float) -> TerminationConfirmation:
+        """Poll until the pod is gone (REST 404 or GraphQL ``pod: null``) or time runs out.
+
+        ``EXITED``, transient errors and permission errors are never a confirmation. The
+        API is asked at least once, also with ``timeout=0``.
+        """
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ProviderConfigError("confirm_terminated timeout must be finite and >= 0.")
+        deadline = time.monotonic() + timeout
+        while True:
+            request_timeout = min(
+                DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS, max(0.5, deadline - time.monotonic())
+            )
+            result = self._query_instance(instance_id, request_timeout)
+            remaining = deadline - time.monotonic()
+            if result.exists is False or result.auth_error or remaining <= 0:
+                break
+            time.sleep(min(max(self._poll_interval, 0.01), remaining))
+
+        self._record_termination_check(instance_id, result)
+        detail = result.detail
+        if result.provider_status:
+            detail = f"{detail} (desiredStatus={result.provider_status})"
+        return TerminationConfirmation(
+            confirmed=result.exists is False, supported=True, detail=detail
+        )
+
+    def _find_via_rest(self, ownership_ref: str) -> OwnershipLookupRoute:
+        try:
+            response = self._rest_get("/pods", DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS)
+            if response.status_code != 200:
+                return OwnershipLookupRoute(
+                    name="rest",
+                    auth_error=response.status_code in (401, 403),
+                    error=f"HTTP {response.status_code}",
+                )
+            body = response.json()
+            if isinstance(body, dict):
+                # Paginated form; anything but an explicit "no" counts as another page.
+                pagination = body.get("pagination")
+                has_more = not (
+                    isinstance(pagination, dict) and pagination.get("hasNextPage") is False
+                )
+                pods = body.get("pods")
+            else:
+                # v1 returns every pod in one plain array.
+                has_more = "next" in response.links
+                pods = body
+            instance_ids = _matching_pod_ids(pods, ownership_ref)
+        except httpx.HTTPError as exc:
+            return OwnershipLookupRoute(
+                name="rest", error=self._redact(f"request failed: {exc or type(exc).__name__}")
+            )
+        except _UnknownResponseShape as exc:
+            return OwnershipLookupRoute(name="rest", error=str(exc))
+        except (ValueError, RecursionError):
+            return OwnershipLookupRoute(name="rest", error="invalid JSON")
+        return OwnershipLookupRoute(
+            name="rest", ok=True, instance_ids=instance_ids, has_more=has_more
+        )
+
+    def _find_via_graphql(self, ownership_ref: str) -> tuple[OwnershipLookupRoute, str | None]:
+        account_id: str | None = None
+        try:
+            data = self._graphql(
+                _LIST_PODS_QUERY,
+                {},
+                retry_on_429=False,
+                timeout=DEFAULT_STATUS_REQUEST_TIMEOUT_SECONDS,
+            )
+            myself = data.get("myself")
+            if not isinstance(myself, dict):
+                raise _UnknownResponseShape("GraphQL returned no account")
+            raw_account_id = myself.get("id")
+            if isinstance(raw_account_id, str) and raw_account_id:
+                account_id = raw_account_id
+            instance_ids = _matching_pod_ids(myself.get("pods"), ownership_ref)
+        except (ProviderError, _UnknownResponseShape) as exc:
+            route = OwnershipLookupRoute(
+                name="graphql",
+                auth_error=isinstance(exc, AuthenticationError)
+                or getattr(exc, "permission_denied", False),
+                error=str(exc),
+            )
+            return route, account_id
+        # myself.pods has no paging: one response holds every pod.
+        route = OwnershipLookupRoute(
+            name="graphql", ok=True, instance_ids=instance_ids, has_more=False
+        )
+        return route, account_id
+
+    def find_instances_by_ownership_ref(self, ownership_ref: str) -> OwnershipLookup:
+        """Look the reference up through REST and GraphQL; failures stay visible per route."""
+        validate_ownership_ref(ownership_ref)
+        rest_route = self._find_via_rest(ownership_ref)
+        graphql_route, account_id = self._find_via_graphql(ownership_ref)
+        return OwnershipLookup(
+            ownership_ref=ownership_ref,
+            supported=True,
+            account_id=account_id,
+            routes=(rest_route, graphql_route),
+        )
 
     def record_activity(self, instance_id: str) -> None:
         """Reset the idle watchdog timer for an active instance."""

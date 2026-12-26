@@ -158,6 +158,17 @@ class ProvisionError(ProviderError):
     """Raised when provisioning a GPU instance fails."""
 
 
+class ProvisionOutcomeUnknownError(ProvisionError):
+    """Raised when a create request may have started a billed instance.
+
+    The request must not be sent again: the first one may already have succeeded.
+    """
+
+    def __init__(self, message: str, *, ownership_ref: str | None = None) -> None:
+        super().__init__(message)
+        self.ownership_ref = ownership_ref
+
+
 class HealthCheckTimeoutError(ProviderError):
     """Raised when an instance fails to become ready within the timeout."""
 
@@ -175,6 +186,80 @@ class InstanceStatus(str, Enum):
     TERMINATING = "terminating"
     TERMINATED = "terminated"
     ERROR = "error"
+
+
+@dataclass(frozen=True)
+class InstanceStatusResult:
+    """What the provider's API currently says about one instance.
+
+    ``exists`` is ``None`` when that could not be determined (unsupported, request
+    failure, permission error, unknown response); it never means "gone".
+    """
+
+    supported: bool = False
+    exists: bool | None = None
+    provider_status: str | None = None
+    auth_error: bool = False
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class TerminationConfirmation:
+    """Result of ``confirm_terminated``; truthy only when termination was confirmed."""
+
+    confirmed: bool = False
+    supported: bool = False
+    detail: str = ""
+
+    def __bool__(self) -> bool:
+        return self.confirmed
+
+
+@dataclass(frozen=True)
+class OwnershipLookupRoute:
+    """Outcome of one lookup route. ``instance_ids`` is meaningful only when ``ok``."""
+
+    name: str
+    ok: bool = False
+    instance_ids: tuple[str, ...] = ()
+    has_more: bool = True
+    auth_error: bool = False
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class OwnershipLookup:
+    """Instances carrying an ownership reference, with the evidence behind the answer.
+
+    An empty ``instance_ids`` proves absence only when ``complete`` is true.
+    """
+
+    ownership_ref: str
+    supported: bool = False
+    account_id: str | None = None
+    routes: tuple[OwnershipLookupRoute, ...] = ()
+
+    @property
+    def instance_ids(self) -> tuple[str, ...]:
+        """Return the distinct matching IDs over the routes that succeeded."""
+        return tuple(
+            dict.fromkeys(
+                instance_id
+                for route in self.routes
+                if route.ok
+                for instance_id in route.instance_ids
+            )
+        )
+
+    @property
+    def complete(self) -> bool:
+        """Return True when every route succeeded, had no further page, and named the account."""
+        return (
+            self.supported
+            and self.account_id is not None
+            and bool(self.routes)
+            and all(route.ok and not route.has_more for route in self.routes)
+        )
 
 
 @dataclass
@@ -862,6 +947,9 @@ class ComputeProvider(ABC):
             model_config: Path or name of the model YAML config.
             volume_id: Optional persistent network volume ID to mount at ``/workspace``.
 
+        An implementation may also declare an ``ownership_ref`` keyword and attach it to
+        the instance; it is passed only to implementations that declare it.
+
         Returns:
             InstanceInfo containing the instance ID and OpenAI-compatible endpoint URL.
         """
@@ -880,6 +968,32 @@ class ComputeProvider(ABC):
 
         Implementations MUST terminate (delete) rather than stop/pause the instance.
         """
+
+    def accepts_ownership_ref(self) -> bool:
+        """Return True when ``provision`` declares an ``ownership_ref`` parameter.
+
+        ``**kwargs`` alone does not count: it could swallow the reference silently.
+        """
+        try:
+            parameter = inspect.signature(self.provision).parameters.get("ownership_ref")
+        except (TypeError, ValueError):
+            return False
+        return parameter is not None and parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+
+    def get_instance_status(self, instance_id: str) -> InstanceStatusResult:
+        """Ask the provider whether the instance still exists (default: unsupported)."""
+        return InstanceStatusResult(detail="get_instance_status is not supported")
+
+    def confirm_terminated(self, instance_id: str, *, timeout: float) -> TerminationConfirmation:
+        """Wait up to ``timeout`` seconds for proof of termination (default: unsupported)."""
+        return TerminationConfirmation(detail="confirm_terminated is not supported")
+
+    def find_instances_by_ownership_ref(self, ownership_ref: str) -> OwnershipLookup:
+        """Find instances created with ``ownership_ref`` (default: unsupported)."""
+        return OwnershipLookup(ownership_ref=ownership_ref)
 
     @contextmanager
     def _python_managed_instance(
@@ -1071,13 +1185,21 @@ class ComputeProvider(ABC):
         on_terminated: Callable[[InstanceInfo], None] | None = None,
         *,
         python_config: Mapping[str, Any] | None = None,
+        ownership_ref: str | None = None,
     ) -> Iterator[InstanceInfo]:
         """Provision, wait for readiness, and guarantee termination on exit.
 
         ``on_provisioned`` runs immediately after ``provision`` returns (before
         readiness waiting) and ``on_terminated`` runs only after ``terminate``
         succeeds. Both hooks are optional for backward compatibility.
+
+        ``ownership_ref`` is rejected before provisioning when the provider cannot
+        attach it, so an untraceable instance is never started.
         """
+        if ownership_ref is not None and (
+            python_config is not None or not ComputeProvider.accepts_ownership_ref(self)
+        ):
+            raise ProviderConfigError("This provider does not support ownership_ref.")
         if python_config is not None:
             with ComputeProvider._python_managed_instance(
                 self,
@@ -1109,6 +1231,8 @@ class ComputeProvider(ABC):
         }
         if vllm_overrides:
             provision_kwargs["vllm_overrides"] = vllm_overrides
+        if ownership_ref is not None:
+            provision_kwargs["ownership_ref"] = ownership_ref
         startup_guard_factory = getattr(self, "command_startup_guard", None)
         startup_guard_cm = (
             startup_guard_factory() if callable(startup_guard_factory) else nullcontext()
