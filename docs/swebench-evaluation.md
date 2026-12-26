@@ -385,7 +385,21 @@ commandinfer queue import-swebench --db "$QUEUE_DB" \
 
 ### 6.4 送り先と並列度の設定
 
-送り先は `~/.config/commandinfer/destinations.yaml` に登録します（RunPod は `provider: runpod`、`locality: cloud`、`route: provider`）。並列度は同じフォルダの `concurrency.yaml` に送り先とモデルごとに書きます。
+送り先は `~/.config/commandinfer/destinations.yaml` に登録します。RunPod の項目は次の 6 つのキーがすべて必須で、`owner` 以外の値はこのとおりに書きます（`runpod-cloud` は任意の送り先 ID、`owner` は管理者の名前）。
+
+```yaml
+version: 1
+destinations:
+  runpod-cloud:
+    provider: runpod
+    kind: inference
+    locality: cloud
+    owner: admin
+    route: provider
+    admin_verified_local: false
+```
+
+並列度は同じフォルダの `concurrency.yaml` に送り先とモデルごとに書きます。
 
 ```yaml
 version: 1
@@ -401,11 +415,13 @@ providers:
 ```bash
 commandinfer queue drain --db "$QUEUE_DB" \
   --provider runpod --config qwen3.8-27b-nvfp4-131k \
-  --max-runtime 14400 --max-budget-usd 10 \
+  --max-runtime 14400 --max-budget-usd 24 \
   --max-consecutive-errors 20
 ```
 
-- `--max-runtime`（既定 3600 秒）は Pod の作成要求から消えるまでの上限で、終了処理の猶予も含みます。`--max-budget-usd` は候補 GPU の最高単価で時間に換算され、短い方が効きます。
+- `--max-runtime`（既定 3600 秒）は Pod の作成要求から消えるまでの上限で、終了処理の猶予も含みます。`--max-budget-usd` は候補 GPU の最高単価で時間に換算され、短い方が効きます。安い GPU で起動しても期限は延びません。
+- 上の例の 24 ドルは、候補で最も高い B200 の組み込み単価（$5.98/時）で 4 時間分に合わせた値です。単価は変わるので、実行前に確かめてください（`rates.yaml` で上書きできます）。
+- 高い代替 GPU を使わないときは、モデル設定の YAML を別名で `~/.config/commandinfer/configs/` にコピーして `fallback_gpus: []` にし、`--config` にその名前（別の場所ならパス）を指定します。`--gpu` だけでは代替 GPU は候補から外れません。`concurrency.yaml` の `models` には、コピーのファイル名（拡張子なし）か、設定の `served_model_name` を書きます。
 - 時間の目安は「問題数 ÷ 並列度 × 1 問の時間 ＋ 起動時間」です。**上の数値は例です。** 少ない問題数（`--limit`、別の計測名）で 1 問の時間を測ってから決めてください。
 - `--max-consecutive-errors`（既定 5）は続けて失敗した回数で止めます。キューでは空パッチとタイムアウトも失敗に数えるため、難しい問題が続くと計測の途中で止まることがあります。
 - コンテキスト予算（`--context-budget`、既定 65536）が送り先のコンテキスト長より大きいジョブがあると、Pod を起動せずに終了コード 2 で止まります。たとえば `qwen3.8-27b` の設定は 40960 なので、既定の予算では動きません。取り込み時の予算を下げるか、長いコンテキストの設定を使います。`verify_cmd` を持つイメージのジョブも同じく拒否します。実行中に追加された場合は、そのジョブだけを取り出さずに警告します。
@@ -420,7 +436,7 @@ commandinfer queue export-swebench --db "$QUEUE_DB" --run-name q38_100 --out "$O
 
 python3 scripts/swebench_eval.py score \
   --dataset "$EVAL_ROOT/datasets/swebench_verified.jsonl" \
-  --instance-ids "$(grep -v '^#' "$EVAL_ROOT/datasets/ids_100.txt" | paste -sd, -)" \
+  --instance-ids "$(sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' "$EVAL_ROOT/datasets/ids_100.txt" | paste -sd, -)" \
   --patches-dir "$OUT/patches" \
   --model-name "commandagent-queue__qwen3.8-27b-nvfp4" \
   --run-id q38_100 \
