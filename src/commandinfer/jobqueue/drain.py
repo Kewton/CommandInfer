@@ -16,6 +16,14 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from commandinfer.contracts.agent_result import AgentResult, AttemptDecision, decide_attempt
+from commandinfer.jobqueue.concurrency import (
+    SOURCE_DEFAULT,
+    ConcurrencyDecision,
+    decide_concurrency,
+    load_concurrency_config,
+    lookup_concurrency,
+    memory_warning,
+)
 from commandinfer.jobqueue.lock import QueueLock, QueuePaths
 from commandinfer.jobqueue.policy import (
     Destination,
@@ -133,8 +141,9 @@ class DrainOutcome:
 
 def effective_concurrency(concurrency: int | None, docker_concurrency: int | None) -> int:
     """Return how many attempts may run at once: the smaller of both limits."""
-    jobs = 1 if concurrency is None else concurrency
-    return jobs if docker_concurrency is None else min(jobs, docker_concurrency)
+    return decide_concurrency(
+        None, concurrency=concurrency, docker_concurrency=docker_concurrency
+    ).limit
 
 
 def proxy_pids_limit_for(concurrency: int) -> int:
@@ -822,6 +831,37 @@ def _attempt_completion_fields(outcome: AttemptOutcome) -> dict[str, Any]:
     return fields
 
 
+def _concurrency_destination_ids(
+    registry: DestinationRegistry, destination_id: str | None, endpoint_url: str
+) -> tuple[str, ...]:
+    """Return the destinations whose limits apply to this drain.
+
+    Without ``--destination-id`` these are all the ids registered for the URL, not
+    only those of the jobs seen so far: a job added later may use another one.
+    """
+    if destination_id is not None:
+        return (destination_id,)
+    return tuple(
+        item.id
+        for item in registry.destinations.values()
+        if item.kind == "inference" and item.provider is None and item.url == endpoint_url
+    )
+
+
+def _docker_total_memory(config: DockerIsolationConfig, secrets: Iterable[str]) -> int | None:
+    """Return the memory Docker has, or None when it cannot be read."""
+    try:
+        info = _docker_base._run_docker_text(
+            [config.docker_bin, "info", "--format", "{{json .}}"],
+            env=_docker_base._safe_child_env(secrets),
+            timeout=config.stats_timeout_s,
+        )
+        total = json.loads(info.stdout)["MemTotal"] if info.ok else None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return total if type(total) is int and total > 0 else None
+
+
 def _served_model_name(instance: Any) -> str | None:
     metadata = getattr(instance, "metadata", None)
     name = metadata.get("served_model_name") if isinstance(metadata, Mapping) else None
@@ -1149,12 +1189,17 @@ def run_drain(
     extra_secret_envs: Iterable[str] = (),
     kev_enabled: bool | None = None,
     context_budget: int | None = None,
+    model_config_name: str | None = None,
+    on_warning: Callable[[str], None] | None = None,
     on_provider_stop: Callable[[Any], None] | None = None,
 ) -> DrainOutcome:
     """Run the drain control flow: preflight, lock, reconcile, policy, claim/run.
 
     This thread claims jobs and records results; up to ``concurrency`` attempts
-    (capped by ``docker_concurrency``) run on worker threads.
+    (capped by ``docker_concurrency``) run on worker threads.  A limit that is None
+    comes from ``concurrency.yaml``, looked up by destination and by model:
+    ``model_config_name``, then the served model name.  ``on_warning`` receives
+    messages about limits that look too high; they never stop the drain.
 
     ``on_provider_stop`` is called with the provider on every way out after its
     preparation began; once, or again if a Ctrl-C cut the first call.  When the
@@ -1199,6 +1244,10 @@ def run_drain(
         or context_budget <= 0
     ):
         raise DrainConfigError("context_budget must be a positive integer")
+    try:
+        concurrency_config = load_concurrency_config()
+    except ValueError as exc:
+        raise DrainConfigError(str(exc)) from None
     if not isinstance(endpoint_url, str) or not endpoint_url.strip():
         raise DrainConfigError(
             "--endpoint-url is required for queue drain so the destination policy can be checked"
@@ -1291,6 +1340,29 @@ def run_drain(
                 return
             if cut is not None:
                 raise cut
+
+        def decide_limit(model_name: str | None) -> ConcurrencyDecision:
+            result = decide_concurrency(
+                lookup_concurrency(
+                    concurrency_config,
+                    destination_ids=_concurrency_destination_ids(
+                        registry, destination_id, normalized_endpoint_url
+                    ),
+                    provider=provider_key,
+                    config_name=model_config_name,
+                    served_model_name=model_name,
+                ),
+                concurrency=concurrency,
+                docker_concurrency=docker_concurrency,
+                configured_docker_concurrency=concurrency_config.docker_concurrency,
+            )
+            for message in result.warnings:
+                warn(message)
+            return result
+
+        def warn(message: str) -> None:
+            if on_warning is not None:
+                on_warning(message)
 
         try:
             reconciled = lock.reconcile(
@@ -1574,6 +1646,8 @@ def run_drain(
                         proxy_session.config = effective_config
                     except Exception:
                         pass
+                # Read before the provider starts, so that it never waits for this.
+                docker_memory = _docker_total_memory(effective_config, secrets)
                 try:
                     provider = build_provider()
                 except ProviderConfigError as exc:
@@ -1651,7 +1725,11 @@ def run_drain(
                         updater(merged_secrets)
                 provider_open = True
                 model_name = _served_model_name(_prepare_provider(provider))
-                limit = effective_concurrency(concurrency, docker_concurrency)
+                limit_decision = decide_limit(model_name)
+                limit = limit_decision.limit
+                memory_message = memory_warning(limit, effective_config.memory, docker_memory)
+                if memory_message is not None:
+                    warn(memory_message)
                 if model_name is not None or context_budget is not None:
                     effective_config = replace(
                         effective_config, model_name=model_name, context_budget=context_budget
@@ -1684,7 +1762,8 @@ def run_drain(
                     raise DrainExecutionError(f"provider creation failed: {exc}") from exc
                 provider_open = True
                 model_name = _served_model_name(_prepare_provider(provider))
-                limit = effective_concurrency(concurrency, docker_concurrency)
+                limit_decision = decide_limit(model_name)
+                limit = limit_decision.limit
                 merged_secrets = list(dict.fromkeys([*secrets, *_provider_secret_names(provider)]))
                 child_secrets = tuple(merged_secrets)
                 if merged_secrets:
@@ -1755,10 +1834,15 @@ def run_drain(
                     "drain_id": drain_id,
                     "status": status,
                     "concurrency": limit,
+                    "concurrency_source": limit_decision.source,
                     "model_name": model_name,
                     "context_budget": context_budget,
                 }
-                if concurrency is not None or docker_concurrency is not None:
+                if (
+                    concurrency is not None
+                    or docker_concurrency is not None
+                    or limit_decision.source != SOURCE_DEFAULT
+                ):
                     summary["concurrency"] = limit
 
                 def record_drain() -> None:
