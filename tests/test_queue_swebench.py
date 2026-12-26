@@ -275,6 +275,84 @@ def test_defaults_are_those_of_prepare(bench: Bench) -> None:
     assert env == batch_env
 
 
+EXTRA = ["--offline", "--profile", "generic", "two words", "--offline"]
+
+
+def test_extra_args_are_the_only_difference(bench: Bench) -> None:
+    bench.add_task(ONE)
+    assert bench.run_import() == 0
+    assert bench.run_import(*(f"--extra-arg={item}" for item in EXTRA), run="run-2") == 0
+    plain, extra = (job.to_dict() for job in bench.jobs())
+    options = json.loads(plain.pop("harness_options_json"))
+    # Without the option nothing is registered that was not registered before.
+    assert sorted(options) == [
+        "chat_timeout_secs",
+        "config_toml",
+        "execution_mode",
+        "include_untracked",
+        "preset",
+    ]
+    assert json.loads(extra.pop("harness_options_json")) == {**options, "extra_args": EXTRA}
+    # The prompt (no network notice), the environment and the isolation among them.
+    different = {name for name in plain if plain[name] != extra[name]}
+    assert different <= {"id", "tags_json", "created_at", "updated_at"}
+
+
+def batch_argv(tmp_path: Path, mode: str, extra: list[str], prompt: str) -> list[str]:
+    """Run the container script of ``swebench_task_runner.py`` and return the agent's argv."""
+    root = tmp_path / "batch-container"
+    for name in ("in", "out/run", "out/patches", "testbed"):
+        (root / name).mkdir(parents=True)
+    (root / "in" / "prompt.txt").write_text(prompt, encoding="utf-8")
+    (root / "in" / "config.toml").touch()
+    agent = root / "agent"
+    agent.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        f"open({str(root / 'argv.json')!r}, 'w').write(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    agent.chmod(0o755)
+    script = swebench_task_runner.CONTAINER_ENTRYPOINT_SCRIPT
+    for old, new in (
+        ("/usr/local/bin/commandagent", agent),
+        ("/testbed", root / "testbed"),
+        ("/in/", f"{root}/in/"),
+        ("/out/", f"{root}/out/"),
+    ):
+        assert old in script
+        script = script.replace(old, str(new))
+    command = ["bash", "-c", script, "--", "preset", "40", "600", "a.patch", mode, *extra]
+    subprocess.run(command, check=True, capture_output=True)
+    return json.loads((root / "argv.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("mode", ["prompt", "plan-run", "ultra-plan-run"])
+def test_extra_args_reach_the_agent_as_in_batch(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    configure_recording_session(monkeypatch, bench.tmp_path)
+    monkeypatch.setattr(drain_module, "_resolve_host_addresses", lambda _h, _p: ("127.0.0.1",))
+    bench.add_task(ONE)
+    options = [f"--extra-arg={item}" for item in EXTRA]
+    assert bench.run_import("--execution-mode", mode, *options) == 0
+    argv = ["drain", "--db", str(bench.db), "--provider", "endpoint", "--endpoint-url", DEST_URL]
+    argv += ["--served-model-name", "m", "--context-length", "65536"]
+    argv += ["--proxy-image", "test-image:tag"]
+    code = cmd_queue(argv, provider_factory=RecordingProvider)
+    (job,) = bench.jobs()
+    assert code == 0, job.last_error
+    (line,) = bench.agent_log.read_text(encoding="utf-8").splitlines()
+
+    def tail(args: list[str]) -> list[str]:
+        # The shell drops the line breaks at the end of the prompt (known difference).
+        return [arg.rstrip("\n") for arg in args[args.index("--summary-json") :]]
+
+    queued = tail(json.loads(line)["argv"])
+    assert queued == tail(batch_argv(bench.tmp_path, mode, EXTRA, job.prompt))
+    after = [] if mode == "prompt" else ["--", job.prompt.rstrip("\n")]
+    assert queued == ["--summary-json", *EXTRA, *after]
+
+
 def test_registered_fields(bench: Bench) -> None:
     base = bench.add_task(ONE)
     bench.add_task(TWO, image="local/two:v1")
@@ -428,6 +506,11 @@ def test_selection(bench: Bench) -> None:
         (["--isolation-policy", "proxy_only"], "unrecognized arguments"),
         (["--data-policy", "approved_endpoints"], "at least one approved destination"),
         (["--docker-platform", "linux/arm64"], "x86_64"),
+        (["--extra-arg="], "--extra-arg number 1 is blank"),
+        (["--extra-arg=--offline", "--extra-arg= \t"], "--extra-arg number 2 is blank"),
+        (["--extra-arg=a\nb"], "--extra-arg number 1 must not contain"),
+        (["--extra-arg=a\r"], "--extra-arg number 1 must not contain"),
+        (["--extra-arg=a\0b"], "--extra-arg number 1 must not contain"),
     ],
 )
 def test_bad_input_is_refused_before_docker(
