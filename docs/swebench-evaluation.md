@@ -340,7 +340,114 @@ Docker モードで `KEV_ENABLED=true`（およびホスト側 `KEV_UPSTREAM_URL
 
 ---
 
-## 6. トラブルシューティング
+## 6. キュー経由の計測（`queue import-swebench` / `queue export-swebench`）
+
+`commandinfer batch` の代わりにジョブキューで推論し、結果を同じスクリプトで採点・分析する手順です。プロンプト・`config.toml`・既定値は `prepare --mode docker` と同じで、ネットワークは常に隔離されます。設計は [design-zero-trust-queue.md](design-zero-trust-queue.md) の 10 章を参照してください。
+
+### 6.1 イメージの準備（GPU 課金 `$0`）
+
+4 章 Step 0 の手順で、CommandAgent の musl バイナリと対象問題のイメージを用意します。プロキシ用イメージ（`pull --isolate-network` で取得）も必要です。取り込みと実行は何も pull しません。
+
+### 6.2 問題の選び方
+
+問題 ID を 1 行に 1 つ書いたファイルを作ります（`#` 以降はコメント）。結果を見てから問題を入れ替えないよう、**推論の前に**決めて保存します。例: 全 ID から固定の乱数種で 100 問を選ぶ。
+
+```bash
+python3 - "$EVAL_ROOT/datasets/swebench_verified.jsonl" > "$EVAL_ROOT/datasets/ids_100.txt" <<'PY'
+import json, random, sys
+ids = sorted(json.loads(line)["instance_id"] for line in open(sys.argv[1], encoding="utf-8"))
+print("\n".join(sorted(random.Random(55).sample(ids, 100))))
+PY
+```
+
+### 6.3 取り込み（GPU 課金 `$0`）
+
+```bash
+QUEUE_DB="$EVAL_ROOT/queue_q38_100/queue.db"
+mkdir -p "$(dirname "$QUEUE_DB")"
+commandinfer queue import-swebench --db "$QUEUE_DB" \
+  --dataset "$EVAL_ROOT/datasets/swebench_verified.jsonl" \
+  --instance-ids-file "$EVAL_ROOT/datasets/ids_100.txt" \
+  --run-name q38_100 \
+  --commandagent-bin "$EVAL_ROOT/bin_v0111_linux/commandagent" \
+  --reasoning-effort medium \
+  --network-notice \
+  --data-policy cloud_allowed
+```
+
+- データセットから読むのは `instance_id`・`repo`・`base_commit`・`problem_statement`・`image` だけです。正解パッチ・正解テスト・採点用の一覧・ヒントは読み込み時に捨てます。
+- 全問のローカルイメージを、ネットワークもマウントもないコンテナで調べ、`HEAD` が `base_commit` そのもの、または `base_commit` だけを親に持つコミットのときだけ登録します。1 問でも合わない、またはイメージがないときは、該当する ID をすべて表示し、**1 問も登録せずに**終了コード 2 で止まります。
+- 差分の基準（`base_sha`）はイメージの `HEAD` なので、イメージ作成時の変更は差分に入りません。プロンプトの `Base commit:` はデータセットの `base_commit` です。エージェントが作った未追跡ファイルも、`batch` と同じく差分に入りません。
+- `--data-policy` の既定は `local_only` です。RunPod に送るときは `cloud_allowed`、送り先を限定するときは `approved_endpoints` と `--approved-destination` を指定します。
+- 既定は 1 問 1 回で、再試行しません（`--max-attempts`）。同じ計測名に同じ問題は 2 回登録できません。やり直すときは計測名を変えます。
+- `--task-timeout`（既定 1800 秒）は `batch` と同じ数え方で、エージェントはその 15 秒前に止まります。
+- `prepare` の `--extra-arg` に当たるオプションはありません。
+
+### 6.4 送り先と並列度の設定
+
+送り先は `~/.config/commandinfer/destinations.yaml` に登録します（RunPod は `provider: runpod`、`locality: cloud`、`route: provider`）。並列度は同じフォルダの `concurrency.yaml` に送り先とモデルごとに書きます。
+
+```yaml
+version: 1
+docker_concurrency: 10        # ローカル Docker で同時に動かすコンテナの上限
+providers:
+  runpod:
+    default: 4
+    models: {qwen3.8-27b-nvfp4-131k: 8}
+```
+
+### 6.5 推論（GPU 課金対象）
+
+```bash
+commandinfer queue drain --db "$QUEUE_DB" \
+  --provider runpod --config qwen3.8-27b-nvfp4-131k \
+  --max-runtime 14400 --max-budget-usd 10 \
+  --max-consecutive-errors 20
+```
+
+- `--max-runtime`（既定 3600 秒）は Pod の作成要求から消えるまでの上限で、終了処理の猶予も含みます。`--max-budget-usd` は候補 GPU の最高単価で時間に換算され、短い方が効きます。
+- 時間の目安は「問題数 ÷ 並列度 × 1 問の時間 ＋ 起動時間」です。**上の数値は例です。** 少ない問題数（`--limit`、別の計測名）で 1 問の時間を測ってから決めてください。
+- `--max-consecutive-errors`（既定 5）は続けて失敗した回数で止めます。キューでは空パッチとタイムアウトも失敗に数えるため、難しい問題が続くと計測の途中で止まることがあります。
+- コンテキスト予算（`--context-budget`、既定 65536）が送り先のコンテキスト長より大きいジョブがあると、Pod を起動せずに終了コード 2 で止まります。たとえば `qwen3.8-27b` の設定は 40960 なので、既定の予算では動きません。取り込み時の予算を下げるか、長いコンテキストの設定を使います。`verify_cmd` を持つイメージのジョブも同じく拒否します。実行中に追加された場合は、そのジョブだけを取り出さずに警告します。
+- 上限で止まったときは、残りの問題だけが次の `queue drain` で動きます。途中で切れた問題は自動ではやり直さず、書き出しでは `aborted` になります。やり直すときは `commandinfer queue retry` を使います。
+- 終了後は `commandinfer queue status --db "$QUEUE_DB"` と RunPod のコンソールで、Pod が残っていないことを確認します。
+
+### 6.6 書き出しと採点（GPU 課金 `$0`）
+
+```bash
+OUT="$EVAL_ROOT/export_q38_100"   # 新しい、または空のフォルダ
+commandinfer queue export-swebench --db "$QUEUE_DB" --run-name q38_100 --out "$OUT"
+
+python3 scripts/swebench_eval.py score \
+  --dataset "$EVAL_ROOT/datasets/swebench_verified.jsonl" \
+  --instance-ids "$(grep -v '^#' "$EVAL_ROOT/datasets/ids_100.txt" | paste -sd, -)" \
+  --patches-dir "$OUT/patches" \
+  --model-name "commandagent-queue__qwen3.8-27b-nvfp4" \
+  --run-id q38_100 \
+  --report-dir "$EVAL_ROOT/eval_results" \
+  --swebench-python "$EVAL_ROOT/.venv/bin/python"
+
+python3 scripts/swebench_eval.py compare \
+  --run "Queue=$OUT/batch:$EVAL_ROOT/eval_results/commandagent-queue__qwen3.8-27b-nvfp4.q38_100.json:$OUT/patches"
+```
+
+`analyze` には `batch=$OUT/batch,runs=$OUT/runs` を渡します。
+
+| 出力 | 内容 |
+| :--- | :--- |
+| `patches/<instance_id>.patch` | 安全検査を通った空でない差分。タイムアウトや失敗の問題も含む |
+| `batch/results.jsonl` | 1 問 1 行。`status` は `batch` と同じ語（`ok`・`failed`・`timeout`・`aborted`）、`patch` は差分の扱い（`exported`・`empty`・`refused`・`interrupted`・`none`） |
+| `batch/summary.json` | 件数・時間・コスト。最後に書くので、これがないフォルダは書き出しの途中 |
+| `runs/<instance_id>/events.jsonl` | CommandAgent のイベント |
+
+- 1 問に試行が複数あるときは、終わった試行のうち最後のものを使います。中断した試行しかなければ `aborted` で、失敗には数えず、差分も出しません。始まっていない問題は `summary.json` の `unstarted` の件数だけです。採点では、どちらも空パッチとして扱われます。
+- 同じ計測名に同じ問題のジョブが 2 つある、実行中の試行がある、差分が記録と一致しない、のどれかなら、何も書かずに終了コード 2 で止まります。
+- コストと時間は、計測に使った drain ごとの値を 1 回ずつ足したものです。他のジョブも動いた drain は `shared_drain_ids` に出て、その分も含みます。分からない値は `null` です。`endpoint` は課金を測らないため、コストは `null` です。
+- vLLM のメトリクス（APC、TPS など）は `null` です。
+
+---
+
+## 7. トラブルシューティング
 
 - **残存コンテナの検査・強制削除**:
   ```bash

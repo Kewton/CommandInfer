@@ -11,11 +11,13 @@ import socket
 import ssl
 import threading
 import time
+import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from commandinfer.adapters.commandagent import CONFIG_TOML_OPTION, DEFAULT_PRESET
 from commandinfer.contracts.agent_result import AgentResult, AttemptDecision, decide_attempt
 from commandinfer.jobqueue.concurrency import (
     SOURCE_CLI,
@@ -83,7 +85,9 @@ from commandinfer.runners import (
     DEFAULT_TASK_IMAGE,
     AttemptOutcome,
     AttemptRequest,
+    ImageRunner,
     JobRunner,
+    RunnerError,
     RunnerUnavailableError,
     default_runner_registry,
 )
@@ -100,6 +104,7 @@ from commandinfer.runners.docker_base import (
     reclaim_owned_docker_resources,
     validate_elf_binary,
 )
+from commandinfer.runners.local_repo import CONTEXT_BUDGET_ENV_NAME
 from commandinfer import vllm_proxy
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
 
@@ -757,6 +762,71 @@ def build_policy_checker(
     return policy_checker
 
 
+def _job_context_budget(job: JobRecord) -> int | None:
+    """Return the largest context budget the job states for its agent, or None.
+
+    It is stated in the environment or in the preset that CommandAgent uses.
+    """
+
+    def json_object(raw: str | None) -> dict[str, Any]:
+        value = json.loads(raw) if raw else None
+        return value if isinstance(value, dict) else {}
+
+    stated: list[Any] = []
+    try:
+        stated.append(int(json_object(job.extra_env_json)[CONTEXT_BUDGET_ENV_NAME]))
+    except (KeyError, TypeError, ValueError):
+        pass
+    options = json_object(job.harness_options_json)
+    try:
+        presets = tomllib.loads(options[CONFIG_TOML_OPTION])["preset"]
+        stated.append(presets[options.get("preset", DEFAULT_PRESET)]["context_budget"])
+    except (KeyError, TypeError, ValueError):
+        pass  # not stated, or not a file that CommandAgent can read
+    return max((value for value in stated if type(value) is int), default=None)
+
+
+def _image_job_refusal(job: JobRecord, context_length: int | None) -> str | None:
+    """Say why this drain must not claim the ``image`` job; None for every other job."""
+    if job.target_mode != "image":
+        return None
+    try:
+        ImageRunner.check_job(job)
+    except RunnerError as exc:
+        return str(exc)
+    budget = _job_context_budget(job)
+    if context_length is not None and budget is not None and budget > context_length:
+        return (
+            f"its context budget of {budget} tokens is larger than the context length of "
+            f"the destination ({context_length})"
+        )
+    return None
+
+
+def _skip_refused_image_jobs(
+    policy_checker: Callable[[JobRecord], tuple[bool, tuple[str, ...]]],
+    context_length: int | None,
+    warn: Callable[[str], None],
+) -> Callable[[JobRecord], tuple[bool, tuple[str, ...]]]:
+    """Check jobs that were added after the drain started, before they are claimed.
+
+    Such a job stays queued: stopping here would interrupt the attempts that run.
+    """
+    warned: set[int] = set()
+
+    def checker(job: JobRecord) -> tuple[bool, tuple[str, ...]]:
+        allowed, destination_ids = policy_checker(job)
+        reason = _image_job_refusal(job, context_length) if allowed else None
+        if reason is None:
+            return allowed, destination_ids
+        if int(job.id) not in warned:
+            warned.add(int(job.id))
+            warn(f"job {job.id} is not claimed: {reason}")
+        return _deny()
+
+    return checker
+
+
 def _attempt_status(result: AgentResult, decision: AttemptDecision) -> str:
     measured = result.measured
     if measured.interrupted:
@@ -1266,6 +1336,7 @@ def run_drain(
     extra_secret_envs: Iterable[str] = (),
     kev_enabled: bool | None = None,
     context_budget: int | None = None,
+    context_length: int | None = None,
     model_config_name: str | None = None,
     on_warning: Callable[[str], None] | None = None,
     on_provider_stop: Callable[[Any], None] | None = None,
@@ -1295,7 +1366,10 @@ def run_drain(
     termination is requested. While one of them is not proven gone, the drain fails.
 
     ``context_budget`` is the model's context length minus the reserve for the
-    output, or None when the length is unknown.
+    output, or None when the length is unknown.  ``context_length`` is the length
+    before that.  An ``image`` job whose own context budget is larger, or that
+    ``ImageRunner`` never executes, ends the drain before anything is started or
+    claimed; when it is added later, it is only not claimed.
 
     With Kev enabled, one drain uses exactly one Kev destination.  Jobs are
     scanned in ``priority DESC, id ASC`` order; the first host-verified Kev
@@ -1326,12 +1400,11 @@ def run_drain(
         raise DrainConfigError("--task-image must be a non-empty string")
     if docker_config is not None and not isinstance(docker_config, DockerIsolationConfig):
         raise DrainConfigError("docker_config must be a DockerIsolationConfig")
-    if context_budget is not None and (
-        isinstance(context_budget, bool)
-        or not isinstance(context_budget, int)
-        or context_budget <= 0
-    ):
-        raise DrainConfigError("context_budget must be a positive integer")
+    for label, value in (("context_budget", context_budget), ("context_length", context_length)):
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        ):
+            raise DrainConfigError(f"{label} must be a positive integer")
     try:
         concurrency_config = load_concurrency_config()
     except ValueError as exc:
@@ -1753,6 +1826,14 @@ def run_drain(
                         candidate_jobs.append(job)
             if not candidate_jobs:
                 return DrainOutcome(exit_code=0, no_candidates=True)
+            refusals = [
+                f"job {job.id}: {reason}"
+                for job in candidate_jobs
+                if (reason := _image_job_refusal(job, context_length)) is not None
+            ]
+            if refusals:
+                raise DrainConfigError("no job was claimed; " + "; ".join(refusals))
+            policy_checker = _skip_refused_image_jobs(policy_checker, context_length, warn)
 
             docker_runners = {
                 mode: runner
