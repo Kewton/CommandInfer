@@ -429,7 +429,16 @@ def _build_queue_parser(
     )
     _add_billing_arguments(drain_parser)
     drain_parser.add_argument("--reconcile-policy", choices=RECONCILE_POLICIES, default="requeue")
-    drain_parser.add_argument("--reconcile-terminate-orphans", action="store_true", default=False)
+    drain_parser.add_argument(
+        "--reconcile-terminate-orphans",
+        action="store_true",
+        default=False,
+        help=(
+            "With a billed provider: first terminate the pods that earlier drains of this "
+            "database left, and confirm that they are gone. Needs a key of the account that "
+            "started them. Without this option such a pod only blocks the drain."
+        ),
+    )
 
     apply_parser = subparsers.add_parser("apply", help="Apply a quarantined patch safely.")
     _add_common_db(apply_parser)
@@ -960,6 +969,9 @@ def _cmd_status(args: argparse.Namespace, db: str | None) -> int:
                 "status": drain.status,
                 "resource_status": drain.resource_status,
                 "provider_name": drain.provider_name,
+                "provider_instance_id": drain.provider_instance_id,
+                "ownership_ref": drain.ownership_ref,
+                "cleanup_error": drain.cleanup_error,
                 "started_at": drain.started_at,
                 "finished_at": drain.finished_at,
             }

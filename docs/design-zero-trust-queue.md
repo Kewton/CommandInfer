@@ -6,9 +6,7 @@ not need any uncommitted note or an external repository to understand the schema
 policy, the billing safety rules, the isolation layers, the harness abstraction, or the extension
 plan.
 
-Phase 0 delivers design and contracts only. The QueueStore CRUD, leases, CLI subcommands, Docker
-execution, proxy changes and managed-provider integration arrive in later Issues. Every section
-marks what is implemented now and what is planned.
+Phase 0 delivers design and contracts only. Every section marks what is implemented and planned.
 
 ## 1. Scope and phase map
 
@@ -126,7 +124,7 @@ to be reclaimed.
 - **termination_confirmed_at** is set exactly when `resource_status = 'terminated'`, in both
   directions: a terminated resource must carry the confirmation, and a confirmation may not appear
   on a resource that is not terminated.
-- **cleanup_error** is mandatory when `resource_status = 'cleanup_failed'`.
+- **cleanup_error** is non-blank, for the operator, when `resource_status = 'cleanup_failed'`.
 - **billing_start_at, hourly_rate_usd, budget_usd, max_runtime_seconds, idle_timeout_seconds,
   max_consecutive_errors, fixed_cost_usd, deadline_at, total_cost_usd, stop_reason** record the
   cost envelope and the result. The idle timeout and the consecutive-error stop keep their existing
@@ -137,15 +135,13 @@ to be reclaimed.
 A resource that is not yet confirmed terminated is never silently forgotten. Except for
 `resource_status = 'none'`, a row must carry `ownership_ref` or `provider_instance_id`, so a later
 run can find it and reclaim it. `resource_status = 'none'` must not carry a `provider_instance_id`,
-so a row cannot claim a resource it does not have. A `cleanup_failed` row keeps a non-blank
-`cleanup_error` for the operator.
+so a row cannot claim a resource it does not have.
 
 The recovery state machine is:
 
 ```text
 none ──> provisioning ──> active ──> terminating ──> terminated
                                      └─> cleanup_failed ──> terminating
-terminated ──> (row retained; confirmation recorded)
 ```
 
 A `cleanup_failed` state blocks new launches that would depend on the same ownership scope until
@@ -299,8 +295,7 @@ providers:                    # destinations whose URL changes at every launch
 ## 5. Billing safety (Planned)
 
 Billing safety is a set of guarantees, not a best effort. A change that touches them must name the
-tests that prove they still hold. Section 5.1 is implemented. Still planned: collecting an instance
-of an earlier drain (Issue #117); Selective Retry, the command provider and `/metrics` (Issue #110).
+tests that prove they still hold. Issue #110 adds Selective Retry, the command provider, `/metrics`.
 
 ### 5.1 `queue drain --provider runpod` (Implemented)
 
@@ -338,14 +333,37 @@ The code is [provider_session.py](../src/commandinfer/jobqueue/provider_session.
   SIGTERM. `provider` in `summary.json` has the state, times, rate and its source, and the cost.
 - **Not covered.** While the process is killed, the machine sleeps or is off, or RunPod cannot be
   reached, nothing here can stop the billing. The next drain on the same database, and only on that
-  one, detects the row and refuses to launch, but the pod bills until a person terminates it.
+  one, detects the row and refuses to launch, but the pod bills until it is collected (5.2).
+
+### 5.2 Collecting a pod that an earlier drain left (Implemented)
+
+A killed drain, or an unconfirmed termination, leaves an open row and maybe a pod that still bills.
+
+1. **Check.** `commandinfer queue status --db <db> --json` shows `provider_instance_id`,
+   `ownership_ref` and `cleanup_error` of each drain. In the RunPod console of the account that
+   started it, look for that pod ID or, without an ID, for a pod named like the `ownership_ref`.
+2. **Collect.** With `RUNPOD_API_KEY` of that account, run `commandinfer queue drain --db <db>
+   --provider runpod --reconcile-terminate-orphans`. Then the drain works as usual: **a job for the
+   cloud in the queue starts a new pod.** Without the option an old pod gets no request.
+3. **Still open** (exit 1 with the reason). Terminate the pod in the console or with
+   `commandinfer down --provider runpod <pod ID>`, then repeat step 2 to close the row with proof.
+
+A row passes `terminating` and becomes `terminated` only with the proof below, tested in
+[test_queue_reconcile.py](../tests/test_queue_reconcile.py); else it is `cleanup_failed`.
+
+- **Account.** Nothing is terminated or believed unless the key belongs to the recorded account:
+  another one answers "not found" for a pod that bills. A row of another provider stays open.
+- **Known ID.** The pod is terminated and confirmed gone by its ID; an empty list is no proof.
+- **Unknown ID.** One exact match of `ownership_ref`: its ID is committed, then as above. Several:
+  nothing is terminated. None: closed only when the create request is at least 120 seconds old and
+  REST and GraphQL both answered without an error or a further page.
+- **instances.json.** A billed drain removes an entry whose drain is `terminated` in the database
+  if pod ID, `drain_id` and `ownership_ref` match.
 
 ## 6. result.json v1.0
 
 The contract implementation is [agent_result.py](../src/commandinfer/contracts/agent_result.py).
-The runner assembles the document; the agent only writes a self-report.
-
-A document looks like this:
+The runner assembles the document; the agent only writes a self-report. It looks like this:
 
 ```json
 {
@@ -356,20 +374,12 @@ A document looks like this:
   "notes": ["optional note"],
   "trusted": {
     "exit_code": 0,
-    "patch_extracted": true,
-    "patch_bytes": 42,
-    "patch_sha256": "...",
-    "verify_executed": true,
-    "verify_passed": true,
-    "verify_exit_code": 0,
+    "patch_extracted": true, "patch_bytes": 42, "patch_sha256": "...",
+    "verify_executed": true, "verify_passed": true, "verify_exit_code": 0,
     "verify_start_failed": false,
-    "security_passed": true,
-    "security_violations": [],
-    "inference_requests": 7,
-    "agent_executed_after_last_edit": true,
-    "interrupted": false,
-    "deadline_exceeded": false,
-    "config_error": false,
+    "security_passed": true, "security_violations": [],
+    "inference_requests": 7, "agent_executed_after_last_edit": true,
+    "interrupted": false, "deadline_exceeded": false, "config_error": false,
     "oom": false
   }
 }
@@ -531,19 +541,9 @@ SQLite stays the default for a single machine; the distributed store is opt-in, 
 
 ## 13. What is implemented now and what is planned
 
-Implemented in Phase 0:
-
-- the SQLite DDL, connection settings and initialization rules in
-  [schema.py](../src/commandinfer/jobqueue/schema.py);
-- the `result.json` v1.0 contract, the shared `classify_stop_reason` and the Selective Retry
-  decision in [agent_result.py](../src/commandinfer/contracts/agent_result.py);
-- the `AgentAdapter` protocol in [base.py](../src/commandinfer/adapters/base.py);
-- the re-export shim in [swebench_analyze.py](../scripts/swebench_analyze.py).
-
-Planned, with no code in this Issue: QueueStore CRUD, leases, migrations and CLI subcommands (Phase
-1); the JobRunner (Phase 2); `retry_policy.py` and the circuit breaker (Phase 3); Docker isolation
-and the independent Verify runner (Phase 4); SWE-bench integration (Phase 5); k8s/k3s runners and
-PostgreSQL (Phases 6-8).
+Phase 0 implemented the DDL in [schema.py](../src/commandinfer/jobqueue/schema.py) and the
+contracts of sections 6, 7 and 9. A section heading says (Implemented) for later additions; the
+phase map in section 1 lists what is planned.
 
 The design follows the team roles and authority in the [team harness](dev/team-harness.md). In
 particular, cost-safety and evaluation-integrity code are sensitive scope, and no worker starts a

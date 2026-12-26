@@ -7,6 +7,7 @@ so a Docker or SQLite call that never returns cannot keep a pod running (Issue #
 from __future__ import annotations
 
 import http.client
+import json
 import logging
 import math
 import os
@@ -25,7 +26,7 @@ import httpx
 
 from commandinfer import DEFAULT_USER_AGENT
 from commandinfer.config import apply_vllm_overrides, load_model_config
-from commandinfer.jobqueue.lock import QueuePaths
+from commandinfer.jobqueue.lock import QueueLock, QueuePaths, require_queue_lock
 from commandinfer.jobqueue.policy import ConnectionTarget
 from commandinfer.jobqueue.store import DrainRecord, SqliteQueueStore
 from commandinfer.providers.base import (
@@ -70,6 +71,10 @@ OVERDUE_TERMINATION_SECONDS = 60.0
 LOOKUP_ATTEMPTS = 3
 LOOKUP_INTERVAL_SECONDS = 3.0
 MAX_INTERRUPTED_RECORDS = 100
+# A pod may be missing from the lists just after its create request.
+ORPHAN_ABSENCE_SECONDS = 120.0
+# Both must list no pod before a create request without a known ID counts as "no pod".
+ORPHAN_LOOKUP_ROUTES = frozenset({"rest", "graphql"})
 
 STOP_SIGTERM = "sigterm"
 STOP_SIGINT = "sigint"
@@ -411,21 +416,218 @@ def _timestamp(value: datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _redact(value: Any, *extra: str | None) -> str:
+    """Text of ``value`` without the keys of the environment and the ``extra`` ones."""
+    text = str(value) or type(value).__name__
+    known = [os.environ.get(name) for name in (*MANAGEMENT_SECRET_ENV_NAMES, "VLLM_API_KEY")]
+    known.extend(extra)
+    for secret in sorted({item for item in known if item and item.strip()}, key=len)[::-1]:
+        text = text.replace(secret, "[REDACTED]").replace(secret.strip(), "[REDACTED]")
+    return text
+
+
 def uncollected_message(paths: QueuePaths, records: list[DrainRecord]) -> str:
     """Name what an earlier drain may have left running, and where it is recorded."""
     items = "; ".join(
         f"drain {record.id}: pod {record.provider_instance_id or 'unknown'}, "
         f"ownership_ref {record.ownership_ref}, {record.resource_status}"
+        + (f" ({record.cleanup_error})" if record.cleanup_error else "")
         for record in records
     )
     db = shlex.quote(str(paths.db_path))
     return (
         f"an instance of an earlier drain is not confirmed terminated and may still be billing "
         f"({items}). Check {RUNPOD_CONSOLE_PODS_URL} for a pod with that ID or name and "
-        f"terminate it there or with `commandinfer down --provider runpod <pod ID>`. "
+        f"terminate it there or with `commandinfer down --provider runpod <pod ID>`; "
+        "then, or to let the drain terminate it, run `queue drain --provider runpod "
+        "--reconcile-terminate-orphans` with a key of the same account. "
         f"`commandinfer queue status --db {db} --json` shows the record; no billed instance is "
         "started for this database while it is open"
     )
+
+
+def _recorded_account_id(record: DrainRecord) -> str | None:
+    """The provider account that the launch wrote into the row, or None."""
+    try:
+        account_id = json.loads(record.summary_json)["provider"]["account_id"]
+    except (TypeError, ValueError, KeyError):
+        return None
+    return account_id if isinstance(account_id, str) and account_id else None
+
+
+def _seconds_since_launch(record: DrainRecord, clock: DrainClock) -> float | None:
+    """Seconds since the create request; None when the row has no usable time."""
+    try:
+        return (clock.utc() - datetime.fromisoformat(record.billing_start_at)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+def _terminate_orphan(provider: Any, instance_id: str, clock: DrainClock) -> str | None:
+    """Repeat terminate and confirm; return None once it is gone, else what went wrong."""
+    window = BillingDeadline(clock, DEFAULT_TERMINATION_GRACE_SECONDS)
+    while True:
+        detail = "termination was not confirmed"
+        try:
+            provider.terminate(instance_id)
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+        try:
+            timeout = max(1.0, min(CONFIRM_TIMEOUT_SECONDS, window.remaining()))
+            result = provider.confirm_terminated(instance_id, timeout=timeout)
+            if result.confirmed:
+                return None
+            detail = f"{detail}; {result.detail}"
+        except Exception as exc:
+            detail = f"{detail}; {str(exc) or type(exc).__name__}"
+        left = window.remaining()
+        if left <= 0:
+            return detail
+        clock.sleep(min(TERMINATE_RETRY_SECONDS, left))
+
+
+def _collect_orphan(
+    store: SqliteQueueStore,
+    record: DrainRecord,
+    provider: Any,
+    provider_key: str,
+    clock: DrainClock,
+) -> str | None:
+    """Collect one row; return None when it is ``terminated``, else why it stays open."""
+    if record.provider_name != provider_key:
+        # A recorded name never selects or loads a provider.
+        return f"it was started by provider {record.provider_name!r}, not by {provider_key!r}"
+    if not record.ownership_ref:
+        return "its ownership_ref is not recorded"
+    account_id = _recorded_account_id(record)
+    if account_id is None:
+        return "the provider account that started it is not recorded"
+    age = _seconds_since_launch(record, clock)  # before the lookup, which takes time
+    try:
+        lookup = provider.find_instances_by_ownership_ref(record.ownership_ref)
+    except Exception as exc:
+        return f"the lookup failed: {str(exc) or type(exc).__name__}"
+    errors = "; ".join(f"{route.name}: {route.error}" for route in lookup.routes if route.error)
+    # Another account answers "not found" for this pod, which proves nothing.
+    if lookup.account_id is None:
+        return f"the account of the current key could not be identified ({errors or 'no answer'})"
+    if lookup.account_id != account_id:
+        return f"the current key belongs to another account than {account_id}, which started it"
+
+    found = lookup.instance_ids
+    instance_id = record.provider_instance_id
+    if instance_id is None:
+        if len(found) > 1:
+            return (
+                f"{len(found)} instances carry its ownership_ref: {', '.join(found)}; "
+                "nothing was terminated"
+            )
+        if found:
+            instance_id = found[0]
+    if instance_id is not None:
+        # The ID is committed before the request that ends the instance.
+        store.update_drain_resource_status(
+            record.id, resource_status="terminating", provider_instance_id=instance_id
+        )
+        failure = _terminate_orphan(provider, instance_id, clock)
+        if failure is not None:
+            return failure
+        others = [item for item in found if item != instance_id]
+        if others:
+            return f"other instances carry its ownership_ref: {', '.join(others)}"
+    else:
+        names = {route.name for route in lookup.routes}
+        if not lookup.complete or not names >= ORPHAN_LOOKUP_ROUTES:
+            return f"no instance was found, but the lookup was incomplete ({errors or 'no detail'})"
+        if age is None:
+            return "no instance was found, but the time of the create request is not recorded"
+        if age < ORPHAN_ABSENCE_SECONDS:
+            return (
+                f"no instance was found, but the create request is only {age:.0f}s old; "
+                f"try again when it is {ORPHAN_ABSENCE_SECONDS:.0f}s old"
+            )
+        store.update_drain_resource_status(record.id, resource_status="terminating")
+    store.update_drain_resource_status(
+        record.id,
+        resource_status="terminated",
+        termination_confirmed_at=_timestamp(clock.utc()),
+        cleanup_error=None,
+    )
+    return None
+
+
+def collect_orphans(
+    *,
+    lock: QueueLock,
+    store: SqliteQueueStore,
+    provider: Any,
+    provider_key: str,
+    clock: DrainClock | None = None,
+    warn: Callable[[str], None] = lambda message: None,
+) -> None:
+    """Terminate what earlier drains of this database left (``--reconcile-terminate-orphans``).
+
+    The held lock proves that those drains are over. A row becomes ``terminated`` only with
+    proof; any other row becomes ``cleanup_failed`` with the reason and still blocks a launch.
+    A crash or Ctrl-C at any point leaves a row that the next run can collect.
+    """
+    require_queue_lock(store, lock)
+    clock = clock or DrainClock()
+    for record in store.list_unreclaimed_resources():
+        failure = _collect_orphan(store, record, provider, provider_key, clock)
+        if failure is not None:
+            store.update_drain_resource_status(
+                record.id, resource_status="cleanup_failed", cleanup_error=_redact(failure)
+            )
+            continue
+        instance_id = store.get_drain_run(record.id).provider_instance_id
+        if instance_id is None:
+            warn(f"earlier drain {record.id} is closed: it left no instance")
+        else:
+            warn(f"earlier drain {record.id} is closed: instance {instance_id} is terminated")
+
+
+def forget_collected_instances(
+    *,
+    lock: QueueLock,
+    store: SqliteQueueStore,
+    warn: Callable[[str], None] = lambda message: None,
+) -> None:
+    """Remove from ``instances.json`` what the database, the authority, has as terminated.
+
+    Such an entry is left when a drain is killed between the two updates.
+    """
+    from commandinfer.cli import load_state, update_state  # that module imports this one
+
+    require_queue_lock(store, lock)
+    path = lock.paths.instances_path
+    if not path.exists():
+        return
+    rows = {row.id: row for row in store.list_drain_runs(resource_status="terminated")}
+
+    def collected(state: Mapping[str, Mapping[str, Any]]) -> list[str]:
+        keys = []
+        for key, entry in state.items():
+            drain_id = entry.get("drain_id")
+            row = rows.get(drain_id) if type(drain_id) is int else None
+            if (
+                row is not None
+                and row.provider_instance_id == key
+                and row.ownership_ref is not None
+                and row.ownership_ref == entry.get("ownership_ref")
+            ):
+                keys.append(key)
+        return keys
+
+    def remove(state: dict[str, dict[str, Any]]) -> None:
+        for key in collected(state):
+            del state[key]
+
+    try:
+        if collected(load_state(path)):
+            update_state(path, remove)
+    except Exception as exc:
+        warn(f"{path.name} was not updated: {_redact(exc)}")
 
 
 class ManagedSession:
@@ -600,13 +802,7 @@ class ManagedSession:
     # --- launch ------------------------------------------------------------------------
 
     def redact(self, value: Any) -> str:
-        text = str(value) or type(value).__name__
-        known = [os.environ.get(name) for name in (*MANAGEMENT_SECRET_ENV_NAMES, "VLLM_API_KEY")]
-        if self.instance is not None:
-            known.append(self.instance.api_key)
-        for secret in sorted({item for item in known if item and item.strip()}, key=len)[::-1]:
-            text = text.replace(secret, "[REDACTED]").replace(secret.strip(), "[REDACTED]")
-        return text
+        return _redact(value, None if self.instance is None else self.instance.api_key)
 
     def launch(self) -> InstanceInfo:
         """Record the intent, start the instance once and record its ID."""
@@ -1070,6 +1266,8 @@ __all__ = [
     "ManagedSession",
     "SignalGuard",
     "WakeSignal",
+    "collect_orphans",
+    "forget_collected_instances",
     "plan_launch",
     "uncollected_message",
 ]

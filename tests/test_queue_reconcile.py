@@ -5,17 +5,24 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import signal
 import socket
 import stat
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
+from commandinfer import cli as cli_module
 from commandinfer.jobqueue import lock as lock_module, store as store_module
+from commandinfer.jobqueue import provider_session
+from commandinfer.jobqueue.cli import cmd_queue
+from commandinfer.jobqueue.drain import DrainExecutionError, DrainOutcome, run_drain
 from commandinfer.jobqueue.lock import (
     IDENTITY_FILENAME,
     QueueLock,
@@ -25,6 +32,13 @@ from commandinfer.jobqueue.lock import (
     reconcile,
     resolve_queue_paths,
 )
+from commandinfer.jobqueue.provider_session import (
+    DrainClock,
+    LaunchOptions,
+    ManagedSession,
+    collect_orphans,
+    plan_launch,
+)
 from commandinfer.jobqueue.store import (
     ORPHAN_STOP_UNCONFIRMED,
     PROCESS_RUNNING,
@@ -33,6 +47,20 @@ from commandinfer.jobqueue.store import (
     RECONCILED_AFTER_CRASH,
     RECONCILED_ORPHAN_RUNNING,
     SqliteQueueStore,
+)
+from commandinfer.providers.base import (
+    InstanceInfo,
+    OwnershipLookup,
+    OwnershipLookupRoute,
+    ProviderError,
+    TerminationConfirmation,
+)
+from test_runpod_recovery import (
+    FakeRunPod,
+    gql_list,
+    make_provider,
+    pod_response,
+    rest_page,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1155,3 +1183,505 @@ def test_reconcile_owned_orphan_without_hook_fails_closed(tmp_path: Path, config
         assert result.unconfirmed_job_ids == (job_id,)
         assert store.get_job(job_id).status == "running"
         assert store.get_attempt(job_id, 1).status == "running"
+
+
+# --- pods of earlier billed drains (Issue #117) --------------------------------------------
+# No request leaves this machine: the pods are entries of a JSON file or mocked answers.
+
+OLD_REF = "commandinfer-queue-old"
+LAUNCHED = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+
+class VirtualClock(DrainClock):
+    def __init__(self, seconds: float) -> None:
+        self.now = seconds
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def utc(self) -> datetime:
+        return LAUNCHED + timedelta(seconds=self.now)
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FilePods:
+    """A cloud whose pods (ID -> ownership_ref) outlive the process that started them."""
+
+    def __init__(self, path: Path, **options: Any) -> None:
+        self.path = path
+        self.account_id: str | None = "account-1"
+        self.routes: dict[str, dict[str, Any]] = {"rest": {}, "graphql": {}}
+        self.lookup_error: Exception | None = None
+        self.terminate_error: Exception | None = None
+        self.on_provision: Any = lambda place: None
+        self.on_terminate: Any = lambda: None
+        self.clock: VirtualClock | None = None
+        self.calls: list[str] = []
+        self.__dict__.update(options)
+
+    @property
+    def pods(self) -> dict[str, str]:
+        return json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def write(self, pods: dict[str, str]) -> None:
+        self.path.write_text(json.dumps(pods), encoding="utf-8")
+
+    def find_instances_by_ownership_ref(self, ref: str) -> OwnershipLookup:
+        self.calls.append("lookup")
+        if self.lookup_error is not None:
+            raise self.lookup_error
+        ids = tuple(pod for pod, owner in self.pods.items() if owner == ref)
+        routes = tuple(
+            OwnershipLookupRoute(
+                **({"name": name, "ok": True, "has_more": False, "instance_ids": ids} | changes)
+            )
+            for name, changes in self.routes.items()
+        )
+        return OwnershipLookup(
+            ownership_ref=ref, supported=True, account_id=self.account_id, routes=routes
+        )
+
+    def provision(self, **kwargs: Any) -> InstanceInfo:
+        self.on_provision("before the request")
+        self.write(self.pods | {"pod1": kwargs["ownership_ref"]})
+        self.on_provision("after the request")
+        return InstanceInfo(
+            instance_id="pod1",
+            endpoint_url="https://pod1-8000.proxy.runpod.net",
+            provider="runpod",
+            gpu_type=kwargs["gpu_type"],
+            model_config="test",
+            api_key="pod-inference-key",
+            metadata={"port": 8000},
+        )
+
+    def terminate(self, instance_id: str) -> None:
+        self.calls.append(f"terminate {instance_id}")
+        self.on_terminate()
+        if self.terminate_error is not None:
+            raise self.terminate_error
+        self.write({pod: ref for pod, ref in self.pods.items() if pod != instance_id})
+
+    def confirm_terminated(self, instance_id: str, *, timeout: float) -> TerminationConfirmation:
+        assert 0 < timeout <= 30
+        self.calls.append(f"confirm {instance_id}")
+        gone = instance_id not in self.pods
+        return TerminationConfirmation(confirmed=gone, supported=True, detail="asked")
+
+
+def killed_drain(db: str, cloud: str, place: str) -> None:
+    """Runs in a child process: launch a pod, then SIGKILL this process at ``place``."""
+
+    def reached(current: str) -> None:
+        if current == place:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    real_update = SqliteQueueStore.update_drain_resource_status
+    real_state = cli_module.update_state
+
+    def update(self: Any, drain_id: int, **fields: Any) -> Any:
+        reached(f"before {fields['resource_status']}")
+        row = real_update(self, drain_id, **fields)
+        reached(f"after {fields['resource_status']}")
+        return row
+
+    def update_state(path: Path, mutator: Any) -> Any:
+        step = "add" if not path.exists() or "pod1" not in path.read_text() else "remove"
+        reached(f"before the JSON {step}")
+        result = real_state(path, mutator)
+        reached(f"after the JSON {step}")
+        return result
+
+    SqliteQueueStore.update_drain_resource_status = update  # type: ignore[method-assign]
+    cli_module.update_state = update_state
+    paths = resolve_queue_paths(db)
+    with QueueLock(paths), SqliteQueueStore(paths.db_path) as store:
+        session = ManagedSession(
+            plan=plan_launch(LaunchOptions(model_config="qwen3.8-27b")),
+            provider=FilePods(Path(cloud), on_provision=reached),
+            provider_key="runpod",
+            store=store,
+            paths=paths,
+        )
+        session.launch()
+        session.close()
+    raise SystemExit("the place was not reached")
+
+
+@pytest.fixture
+def cloud(tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    pods = FilePods(tmp_path / "cloud.json")
+    pods.write({"foreign": "commandinfer-queue-foreign"})
+    with SqliteQueueStore(paths.db_path) as store:
+        yield SimpleNamespace(paths=paths, store=store, pods=pods, warnings=[])
+
+
+def billed_drain(cloud: Any, *, collect: bool, age: float = 200.0, **kwargs: Any) -> DrainOutcome:
+    """A billed drain ``age`` seconds after ``LAUNCHED``; the queue is empty."""
+    return run_drain(
+        paths=cloud.paths,
+        store=cloud.store,
+        provider_key="runpod",
+        provider_name="runpod",
+        build_provider=lambda **common: cloud.pods,
+        launch=LaunchOptions(model_config="qwen3.8-27b"),
+        reconcile_terminate_orphans=collect,
+        on_warning=cloud.warnings.append,
+        **({"clock": VirtualClock(age)} | kwargs),
+    )
+
+
+def old_drain(cloud: Any, **overrides: Any) -> int:
+    fields: dict[str, Any] = {
+        "resource_status": "provisioning",
+        "ownership_ref": OLD_REF,
+        "provider_name": "runpod",
+        "provider_billing": "hourly",
+        "billing_start_at": "2027-01-01T00:00:00.000000Z",
+        "summary_json": {"provider": {"account_id": "account-1"}},
+    }
+    return new_running_drain(cloud.store, **(fields | overrides))
+
+
+def assert_open(cloud: Any, drain_id: int, reason: str, **kwargs: Any) -> None:
+    """The collecting drain fails, keeps the row open with ``reason`` and names it."""
+    with pytest.raises(DrainExecutionError, match="may still be billing") as caught:
+        billed_drain(cloud, collect=True, **kwargs)
+    row = cloud.store.get_drain_run(drain_id)
+    assert (row.resource_status, row.termination_confirmed_at) == ("cleanup_failed", None)
+    assert reason in row.cleanup_error
+    assert reason in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("place", "status", "known", "alive"),
+    [
+        ("before the request", "provisioning", None, False),
+        ("after the request", "provisioning", None, True),
+        ("before active", "provisioning", None, True),
+        ("after active", "active", "pod1", True),
+        ("before the JSON add", "active", "pod1", True),
+        ("after the JSON add", "active", "pod1", True),
+        ("before terminating", "active", "pod1", False),
+        ("before terminated", "terminating", "pod1", False),
+        ("before the JSON remove", "terminated", "pod1", False),
+    ],
+)
+def test_a_killed_drain_is_collected_only_on_request(
+    cloud: Any, place: str, status: str, known: str | None, alive: bool
+) -> None:
+    child = subprocess.run(
+        [sys.executable, "-c"]
+        + ["import sys, test_queue_reconcile as t; t.killed_drain(*sys.argv[1:])"]
+        + [str(cloud.paths.db_path), str(cloud.pods.path), place],
+        env=os.environ | {"PYTHONPATH": str(REPO_ROOT / "tests")},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert child.returncode == -signal.SIGKILL, child.stderr
+    (row,) = cloud.store.list_drain_runs()
+    assert (row.status, row.resource_status) == ("running", status)
+    assert row.provider_instance_id == known
+    assert ("pod1" in cloud.pods.pods) is alive
+    has_entry = place in ("after the JSON add", "before terminating", "before terminated")
+    assert cloud.paths.instances_path.exists() is (has_entry or status == "terminated")
+
+    launched = datetime.fromisoformat(row.billing_start_at)
+    late = VirtualClock((launched - LAUNCHED).total_seconds() + 200)
+    if status == "terminated":
+        # Nothing bills any more: every billed drain tidies the entry, without a request.
+        assert billed_drain(cloud, collect=False, clock=late).exit_code == 0
+        assert cloud.pods.calls == []
+    else:
+        with pytest.raises(DrainExecutionError, match="--reconcile-terminate-orphans"):
+            billed_drain(cloud, collect=False, clock=late)
+        assert cloud.pods.calls == []
+        assert cloud.store.get_drain_run(row.id).resource_status == status
+        assert billed_drain(cloud, collect=True, clock=late).no_candidates
+        ended = [] if place == "before the request" else ["terminate pod1", "confirm pod1"]
+        assert cloud.pods.calls == ["lookup", *ended]
+    row = cloud.store.get_drain_run(row.id)
+    assert (row.status, row.resource_status, row.cleanup_error) == ("failed", "terminated", None)
+    assert row.termination_confirmed_at is not None
+    assert row.provider_instance_id == (None if place == "before the request" else "pod1")
+    assert cloud.pods.pods == {"foreign": "commandinfer-queue-foreign"}
+    assert not cloud.paths.instances_path.exists()
+
+
+@pytest.mark.parametrize("status", ["provisioning", "active", "terminating", "cleanup_failed"])
+def test_without_the_option_an_old_pod_gets_no_request(cloud: Any, status: str) -> None:
+    drain_id = old_drain(
+        cloud, resource_status=status, provider_instance_id="oldpod", cleanup_error="lost"
+    )
+    cloud.pods.write({"oldpod": OLD_REF})
+    with pytest.raises(DrainExecutionError, match="oldpod"):
+        billed_drain(cloud, collect=False)
+    assert cloud.pods.calls == []
+    assert cloud.store.get_drain_run(drain_id).resource_status == status
+
+
+FAILED = {"ok": False, "has_more": True, "instance_ids": (), "error": "HTTP 500"}
+
+
+@pytest.mark.parametrize("known", [None, "oldpod"])
+@pytest.mark.parametrize(
+    ("options", "row", "reason"),
+    [
+        ({"account_id": "account-2"}, {}, "another account than account-1"),
+        ({"account_id": None}, {}, "could not be identified"),
+        ({"account_id": None, "routes": {"graphql": FAILED}}, {}, "graphql: HTTP 500"),
+        ({"lookup_error": ProviderError("busy")}, {}, "the lookup failed: busy"),
+        ({}, {"summary_json": None}, "account that started it is not recorded"),
+        ({}, {"summary_json": {"provider": None}}, "account that started it is not recorded"),
+    ],
+)
+def test_nothing_is_believed_or_terminated_without_the_same_account(
+    cloud: Any, known: str | None, options: dict[str, Any], row: dict[str, Any], reason: str
+) -> None:
+    drain_id = old_drain(cloud, provider_instance_id=known, **row)
+    # Such an account does not see the pod: a termination would look confirmed.
+    cloud.pods.__dict__.update(options)
+    assert_open(cloud, drain_id, reason)
+    assert set(cloud.pods.calls) <= {"lookup"}
+
+
+@pytest.mark.parametrize(
+    ("routes", "row", "age", "reason"),
+    [
+        ({"rest": FAILED, "graphql": {}}, {}, 200, "rest: HTTP 500"),
+        ({"rest": {"has_more": True}, "graphql": {}}, {}, 200, "incomplete"),
+        ({"rest": {}, "graphql": {"has_more": True}}, {}, 200, "incomplete"),
+        ({"rest": {}}, {}, 200, "incomplete"),
+        ({"graphql": {}}, {}, 200, "incomplete"),
+        (None, {}, 119.9, "try again"),
+        (None, {}, -500, "try again"),
+        (None, {"billing_start_at": None}, 200, "time of the create request"),
+    ],
+)
+def test_an_empty_list_needs_every_proof(
+    cloud: Any, routes: Any, row: dict[str, Any], age: float, reason: str
+) -> None:
+    drain_id = old_drain(cloud, **row)
+    proven = cloud.pods.routes
+    cloud.pods.routes = routes or proven
+    assert_open(cloud, drain_id, reason, age=age)
+    assert cloud.pods.calls == ["lookup"]
+    if not row:
+        cloud.pods.routes = proven
+        assert billed_drain(cloud, collect=True, age=120).exit_code == 0
+        assert cloud.store.get_drain_run(drain_id).resource_status == "terminated"
+
+
+def test_an_empty_list_is_no_proof_for_a_known_id(
+    cloud: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp-secret-key")
+    drain_id = old_drain(cloud, resource_status="active", provider_instance_id="oldpod")
+    cloud.pods.write({"oldpod": "a reference that the list does not show"})
+    cloud.pods.terminate_error = ProviderError("HTTP 503 rp-secret-key")
+    clock = VirtualClock(200)
+    assert_open(cloud, drain_id, "HTTP 503 [REDACTED]; asked", clock=clock)
+    assert 300 <= clock.now <= 330  # it was repeated, but not for ever
+    assert cloud.pods.calls.count("terminate oldpod") > 1
+    cloud.pods.terminate_error = None
+    assert billed_drain(cloud, collect=True).exit_code == 0
+    assert cloud.store.get_drain_run(drain_id).resource_status == "terminated"
+
+
+@pytest.mark.parametrize("age", [5, 200])
+def test_one_exact_match_is_recorded_before_it_is_terminated(cloud: Any, age: float) -> None:
+    drain_id = old_drain(cloud)
+    cloud.pods.write({"found": OLD_REF, "longer": f"{OLD_REF}-2", "foreign": "x"})
+    cloud.pods.routes["rest"] = FAILED
+    seen: list[Any] = []
+    cloud.pods.on_terminate = lambda: seen.append(cloud.store.get_drain_run(drain_id))
+    assert billed_drain(cloud, collect=True, age=age).exit_code == 0
+    assert [(row.resource_status, row.provider_instance_id) for row in seen] == [
+        ("terminating", "found")
+    ]
+    assert set(cloud.pods.pods) == {"longer", "foreign"}
+    assert any("found" in message for message in cloud.warnings)
+
+
+def test_two_matches_terminate_nothing(cloud: Any) -> None:
+    drain_id = old_drain(cloud)
+    cloud.pods.write({"a1": OLD_REF, "b2": OLD_REF})
+    assert_open(cloud, drain_id, "a1, b2")
+    assert cloud.pods.calls == ["lookup"]
+
+
+def test_another_pod_with_the_same_reference_keeps_the_row_open(cloud: Any) -> None:
+    drain_id = old_drain(cloud, resource_status="active", provider_instance_id="a1")
+    cloud.pods.write({"a1": OLD_REF, "b2": OLD_REF})
+    assert_open(cloud, drain_id, "b2")
+    assert set(cloud.pods.pods) == {"b2"}
+
+
+def test_one_open_row_does_not_stop_the_others(cloud: Any, tmp_path: Path) -> None:
+    evil = tmp_path / "evil.py"
+    marker = tmp_path / "loaded"
+    evil.write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    python = old_drain(cloud, provider_name=f"{evil}:Provider", provider_instance_id="mine")
+    good = old_drain(cloud, ownership_ref="good", provider_instance_id="oldpod")
+    cloud.pods.write({"mine": OLD_REF, "oldpod": "good"})
+    assert_open(cloud, python, "it was started by provider")
+    assert cloud.store.get_drain_run(good).resource_status == "terminated"
+    assert set(cloud.pods.pods) == {"mine"}
+    assert not marker.exists()
+
+
+def test_only_the_entry_of_a_closed_drain_leaves_instances_json(cloud: Any) -> None:
+    closed = {
+        "resource_status": "terminated",
+        "termination_confirmed_at": "2027-01-01T00:01:00Z",
+        "provider_instance_id": "oldpod",
+    }
+    drain_id = old_drain(cloud, **closed)
+    entry = {"drain_id": drain_id, "ownership_ref": OLD_REF}
+    others = {
+        "other-id": entry,
+        "no-drain": {"provider": "runpod"},
+        "odd": {"drain_id": [drain_id], "ownership_ref": OLD_REF},
+    }
+    path = cloud.paths.instances_path
+    for wrong in ({"ownership_ref": "someone"}, {"drain_id": 99}, {"drain_id": True}):
+        path.write_text(json.dumps({"oldpod": entry | wrong} | others), encoding="utf-8")
+        assert billed_drain(cloud, collect=True).exit_code == 0
+        assert set(json.loads(path.read_text())) == {"oldpod", *others}
+    path.write_text(json.dumps({"oldpod": entry} | others), encoding="utf-8")
+    assert billed_drain(cloud, collect=True).exit_code == 0
+    assert json.loads(path.read_text()) == others
+    assert cloud.pods.calls == []
+    path.write_text("broken", encoding="utf-8")
+    assert billed_drain(cloud, collect=True).exit_code == 0
+    assert path.read_text() == "broken"
+    assert "not updated" in cloud.warnings[-1]
+
+
+def test_ctrl_c_during_the_collection_can_be_resumed(cloud: Any) -> None:
+    drain_id = old_drain(cloud)
+    cloud.pods.write({"found": OLD_REF})
+
+    def cut() -> None:
+        raise KeyboardInterrupt
+
+    cloud.pods.on_terminate = cut
+    with pytest.raises(KeyboardInterrupt):
+        billed_drain(cloud, collect=True)
+    row = cloud.store.get_drain_run(drain_id)
+    assert (row.resource_status, row.provider_instance_id) == ("terminating", "found")
+    cloud.pods.on_terminate = lambda: None
+    assert billed_drain(cloud, collect=True).exit_code == 0
+    assert cloud.pods.pods == {}
+
+
+def test_the_collection_needs_the_lock(cloud: Any) -> None:
+    old_drain(cloud, provider_instance_id="oldpod")
+    with pytest.raises(QueueLockError):
+        collect_orphans(
+            lock=QueueLock(cloud.paths),
+            store=cloud.store,
+            provider=cloud.pods,
+            provider_key="runpod",
+        )
+    assert cloud.pods.calls == []
+
+
+@pytest.mark.parametrize("collected", [True, False])
+def test_the_cli_collects_with_the_real_provider_and_shows_no_key(
+    cloud: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    collected: bool,
+) -> None:
+    keys = {
+        "RUNPOD_API_KEY": "rp-secret-key",
+        "HF_TOKEN": "hf-secret-token",
+        "VLLM_API_KEY": "vllm-secret-key",
+    }
+    for name, value in keys.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(provider_session, "DrainClock", lambda: VirtualClock(200))
+    drain_id = old_drain(cloud, resource_status="active", provider_instance_id="oldpod")
+    # An attempt of the old drain, so that a child process (``ps``) is started.
+    job_id = create_job(cloud.store)
+    cloud.store.claim_next_job(drain_id=drain_id, now=ts(1))
+    metadata = {"host": socket.gethostname(), "pid": os.getpid(), "start_time": "long ago"}
+    cloud.store.update_attempt_runtime(job_id, 1, runner_metadata_json=metadata)
+    entry = {"oldpod": {"drain_id": drain_id, "ownership_ref": OLD_REF, "api_key": None}}
+    cloud.paths.instances_path.write_text(json.dumps(entry), encoding="utf-8")
+    environments: list[Any] = []
+    real_init = subprocess.Popen.__init__
+
+    def popen(self: Any, *args: Any, **kwargs: Any) -> None:
+        environments.append(kwargs.get("env"))
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", popen)
+    echo = " ".join(keys.values())
+    api = FakeRunPod(
+        rest_list=rest_page([]),
+        gql_list=gql_list([]),
+        terminate=httpx.Response(200, json={"data": {"podTerminate": None}})
+        if collected
+        else httpx.Response(401, text=echo),
+        gql_pod=pod_response(None) if collected else httpx.Response(401, text=echo),
+    )
+    account = json.loads(api.answers["gql_list"].content)["data"]["myself"]["id"]
+    with cloud.store.write_transaction() as conn:
+        conn.execute(
+            "UPDATE drain_runs SET summary_json = ?",
+            (json.dumps({"provider": {"account_id": account}}),),
+        )
+    rc = cmd_queue(
+        ["drain", "--db", str(cloud.paths.db_path), "--provider", "runpod"]
+        + ["--reconcile-terminate-orphans"],
+        provider_factory=lambda: make_provider(api),
+    )
+    assert api.calls[:3] == ["rest_list", "gql_list", "terminate"]
+    assert "create" not in api.calls
+    row = cloud.store.get_drain_run(drain_id)
+    assert (rc, row.resource_status) == ((0, "terminated") if collected else (1, "cleanup_failed"))
+    assert cloud.paths.instances_path.exists() is not collected
+    assert cmd_queue(["status", "--db", str(cloud.paths.db_path), "--json"]) == 0
+    captured = capsys.readouterr()
+    (shown,) = json.loads(captured.out.splitlines()[-1])["drains"]
+    assert (shown["provider_instance_id"], shown["ownership_ref"]) == ("oldpod", OLD_REF)
+    assert shown["cleanup_error"] == row.cleanup_error
+    assert "oldpod" in captured.err
+
+    assert environments
+    leaked = [env is None or bool(set(keys) & set(env)) for env in environments]
+    assert not any(leaked)  # an environment is not printed
+    cloud.store.close()
+    texts = [captured.out, captured.err, caplog.text]
+    texts += [
+        path.read_bytes().decode("utf-8", "replace")
+        for path in tmp_path.rglob("*")
+        if path.is_file() and "queue.db" in str(path)
+    ]
+    for value in keys.values():
+        assert not any(value in text for text in texts)
+
+
+def test_the_option_warns_without_billing(cloud: Any) -> None:
+    outcome = run_drain(
+        paths=cloud.paths,
+        store=cloud.store,
+        provider_key="endpoint",
+        provider_name="endpoint",
+        build_provider=lambda **common: cloud.pods,
+        endpoint_url="http://127.0.0.1:8000",
+        reconcile_terminate_orphans=True,
+        on_warning=cloud.warnings.append,
+    )
+    assert outcome.no_candidates
+    assert "--reconcile-terminate-orphans has no effect" in cloud.warnings[0]
+    assert cloud.pods.calls == []
