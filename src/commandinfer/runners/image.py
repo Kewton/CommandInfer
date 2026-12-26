@@ -26,6 +26,8 @@ left out.
 Object stores of submodules (``.git/modules``) are not inspected.  The programs of the
 image (Git itself, a filter that the image configures) and the stored objects are used as
 the agent left them; the patch is the agent's output, and it is always inspected as such.
+What the agent adds to ``PATH`` is not used: after the agent, Git runs from the path it had
+before, and every other program, filters included, comes from the system folders.
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ from commandinfer.runners.docker_base import (
     DockerAttemptExecutor,
     DockerIsolationConfig,
     _diff_exclude_pathspecs,
+    _container_create_command,
     _EditState,
     _is_excluded_path,
     _run_docker_text,
@@ -97,6 +100,11 @@ STOP_GRACE_SECONDS = 2
 MAX_OBJECT_LIST_BYTES = 512 * 1024 * 1024
 MAX_PATH_LIST_BYTES = 64 * 1024 * 1024
 PATHS_PER_COMMAND = 200
+
+# The only folders that programs are looked up in after the agent.
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+# The container is restarted after the agent, and this command with it.
+_IDLE_COMMAND = f"PATH={SYSTEM_PATH}; trap 'exit 0' TERM INT; while :; do sleep 1; done"
 
 # Entries of the Git directory that may name or hold history besides refs and objects.
 # The commit graph lists commits that the repack removes; the others are written by
@@ -178,6 +186,20 @@ done
 """
 _NESTED_GIT_SCRIPT = """
 cd "$1" && find . -path ./.git -prune -o -name .git -print
+"""
+_REAL_PATHS_SCRIPT = """
+for p; do
+  cd "$p" && pwd -P || exit 1
+done
+"""
+# A resolved path that resolves to something else now has a link in it.
+_SAME_FOLDERS_SCRIPT = """
+for p; do
+  cd "$p" 2> /dev/null && [ "$(pwd -P)" = "$p" ] || {
+    echo "$p is missing or a symbolic link" >&2
+    exit 1
+  }
+done
 """
 _NO_LINKS_SCRIPT = """
 for p; do
@@ -289,7 +311,7 @@ def _chunks(paths: Sequence[str]) -> Iterable[Sequence[str]]:
 
 
 def _script(script: str, *args: str) -> list[str]:
-    return ["sh", "-c", script, "sh", *args]
+    return ["/bin/sh", "-c", script, "sh", *args]
 
 
 def _split_blocks(data: bytes, count: int) -> list[tuple[str, bytes]]:
@@ -437,7 +459,11 @@ class _ImageAttempt:
 
     workdir: str
     config_files: tuple[str, ...]
+    # Found before the agent; the folders are resolved, so they have no links in them.
+    git_program: str = ""
+    work_tree: str = ""
     git_dir: str = ""
+    objects: str = ""
     settings: _GitSettings | None = None
     initial_untracked: frozenset[str] = frozenset()
     settled: bool = False
@@ -524,6 +550,33 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             mounts.append(self._stage_agent_binary(state, mount))
         return mounts
 
+    def _create_idle_container(
+        self,
+        state: _EditState,
+        *,
+        role: str,
+        name: str,
+        network: str,
+        mounts: Sequence[ContainerMount],
+    ) -> bool:
+        command = _container_create_command(
+            self.config,
+            role=role,
+            name=name,
+            image_id=state.image.digest,
+            network=network,
+            mounts=mounts,
+            ownership=state.ownership,
+            job_id=state.key[0],
+            attempt_no=state.key[1],
+            shell_command=_IDLE_COMMAND,
+            user=self._container_user(state.workspace),
+            platform=state.platform,
+        )
+        return _run_docker_text(
+            command, env=self._control_env(), timeout=self.config.cleanup_timeout_s
+        ).ok
+
     # Commands in the container
 
     def _checked(
@@ -556,8 +609,8 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         return result.stdout
 
     @staticmethod
-    def _git(workdir: str, *, literal: bool = False) -> list[str]:
-        argv = ["git", "--no-replace-objects"]
+    def _git(workdir: str, *, literal: bool = False, program: str = "git") -> list[str]:
+        argv = [program, "--no-replace-objects"]
         if literal:
             argv.append("--literal-pathspecs")
         argv += ["-C", workdir]
@@ -584,7 +637,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             self._refuse_other_repositories(state, attempt.workdir, git_dir)
             self._remove_future_history(state, attempt.workdir, git_dir, request.base_sha)
             self._clean_config(state, attempt.workdir, git_dir)
-            attempt.git_dir = git_dir
+            self._remember_paths(state, attempt, git_dir)
             untracked = self._initial_untracked(
                 state,
                 attempt.workdir,
@@ -596,6 +649,23 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             attempt.settings = self._read_settings(state, attempt.workdir, git_dir, untracked)
         for relative in attempt.config_files:
             self._place_config_file(state, attempt.workdir, relative)
+
+    def _remember_paths(self, state: _EditState, attempt: _ImageAttempt, git_dir: str) -> None:
+        """Note where Git and its folders are, for the time after the agent."""
+        found = self._checked(state, _script("command -v git"), "Git program lookup")
+        program = os.fsdecode(found).removesuffix("\n")
+        if not program.startswith("/") or "\n" in program:
+            raise RunnerExecutionError("Git program lookup returned an unexpected path")
+        output = self._checked(
+            state,
+            _script(_REAL_PATHS_SCRIPT, attempt.workdir, git_dir, f"{git_dir}/objects"),
+            "folder lookup",
+        )
+        folders = os.fsdecode(output).removesuffix("\n").split("\n")
+        if len(folders) != 3:
+            raise RunnerExecutionError("folder lookup returned unexpected paths")
+        attempt.git_program = program
+        attempt.work_tree, attempt.git_dir, attempt.objects = folders
 
     def _place_config_file(self, state: _EditState, workdir: str, relative: str) -> None:
         target = posixpath.join(workdir, relative)
@@ -901,8 +971,8 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
     def _open_output(self, state: _EditState) -> bool:
         """Let the host read and delete what the container's user wrote."""
         return _run_docker_text(
-            [self.config.docker_bin, "exec", state.edit_container]
-            + ["chmod", "-R", "a+rwX", OUT_CONTAINER_DIR],
+            [self.config.docker_bin, "exec", "-e", f"PATH={SYSTEM_PATH}", state.edit_container]
+            + _script('chmod -R a+rwX "$1"', OUT_CONTAINER_DIR),
             env=self._control_env(),
             timeout=self.config.cleanup_timeout_s,
         ).ok
@@ -930,28 +1000,43 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
 
     def _extract_patch_from_container(self, state: _EditState, request: ExecutionRequest) -> bytes:
         self._canceller.raise_if_cancelled()
-        if not request.base_sha:
-            return b""
         attempt = self._image_attempts[state.key]
         if attempt.settle_error is not None:
             raise PatchExtractionError(attempt.settle_error)
+        if not request.base_sha:
+            return b""
+        self._collect(
+            state,
+            _script(_SAME_FOLDERS_SCRIPT, attempt.work_tree, attempt.git_dir, attempt.objects),
+            "folder check",
+        )
         private = self._create_private_git(state, attempt, request.base_sha)
-        saved = self._move_attributes_away(state, attempt, private)
         env = private.select("index")
         self._forget_replaced_files(state, attempt, env)
-        include_untracked = _job_options(request.job)[1]
-        if include_untracked:
-            self._add_new_text_files(state, attempt, private, env)
+        untracked: list[str] = []
+        if _job_options(request.job)[1]:
+            # Leaves out what is in a nested repository, attribute files too.
+            git = self._git(attempt.work_tree, program=attempt.git_program)
+            untracked = _split_nul(
+                self._collect(
+                    state, [*git, "ls-files", "--others", "-z"], "untracked file listing", env
+                )
+            )
+        saved = self._move_attributes_away(state, attempt, private)
+        new = self._new_files(state, attempt, private, untracked)
+        self._add_new_text_files(
+            state, attempt, env, [p for p in new if posixpath.basename(p) != ATTRIBUTES_NAME]
+        )
         patch = self._diff(
             state,
             attempt,
-            attempt.workdir,
+            attempt.work_tree,
             env,
             [request.base_sha],
             [f":(exclude,glob)**/{ATTRIBUTES_NAME}"],
         )
         return patch + self._attributes_patch(
-            state, attempt, private, saved, request.base_sha, include_untracked
+            state, attempt, private, saved, [path for path in new if path in saved]
         )
 
     def _collect(
@@ -967,7 +1052,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             argv,
             label,
             error=PatchExtractionError,
-            env=env,
+            env={**(env or {}), "PATH": SYSTEM_PATH},
             input_bytes=input_bytes,
             max_stdout=MAX_PATH_LIST_BYTES,
         )
@@ -984,7 +1069,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         return self._checked(
             state,
             [
-                *self._git(folder),
+                *self._git(folder, program=attempt.git_program),
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
@@ -1000,7 +1085,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             ],
             "patch extraction",
             error=PatchExtractionError,
-            env=env,
+            env={**env, "PATH": SYSTEM_PATH},
             max_stdout=self.config.max_patch_bytes + 65536,
         )
 
@@ -1011,14 +1096,14 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         settings = attempt.settings
         assert settings is not None
         root = f"{attempt.git_dir}/commandinfer-{secrets.token_hex(8)}"
-        objects = f"{attempt.git_dir}/objects"
+        objects = attempt.objects
         if ":" in objects or '"' in objects:
             objects = _config_quote(objects)
         private = _PrivateGit(
             root,
             {
                 "GIT_DIR": f"{root}/repo",
-                "GIT_WORK_TREE": attempt.workdir,
+                "GIT_WORK_TREE": attempt.work_tree,
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -1042,7 +1127,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
                 "private Git settings",
                 input_bytes=content,
             )
-        git = self._git(attempt.workdir)
+        git = self._git(attempt.work_tree, program=attempt.git_program)
         attributes = rules = base_sha
         if settings.rule_files:
             self._collect(
@@ -1058,7 +1143,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             state, [*git, "read-tree", attributes], "base index creation", private.select("index")
         )
         env = private.select("rules-index", private.rules)
-        git = self._git(private.rules)
+        git = self._git(private.rules, program=attempt.git_program)
         self._collect(state, [*git, "read-tree", rules], "rule index creation", env)
         names = self._collect(
             state, [*git, "ls-files", "-z", "--", *_RULE_PATHSPECS], "rule file listing", env
@@ -1084,7 +1169,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         found = _split_nul(
             self._collect(
                 state,
-                _script(_FIND_ATTRIBUTES_SCRIPT, attempt.workdir),
+                _script(_FIND_ATTRIBUTES_SCRIPT, attempt.work_tree),
                 "attribute file search",
             )
         )
@@ -1094,7 +1179,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             start = len(saved)
             self._collect(
                 state,
-                _script(_MOVE_SCRIPT, attempt.workdir, target, str(start), *chunk),
+                _script(_MOVE_SCRIPT, attempt.work_tree, target, str(start), *chunk),
                 "attribute file move",
             )
             saved.update((path.removeprefix("./"), str(start + n)) for n, path in enumerate(chunk))
@@ -1106,11 +1191,11 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         """Count a file that became a repository as deleted, not as a new submodule."""
         found = self._collect(
             state,
-            _script(_FIND_NESTED_GIT_SCRIPT, attempt.workdir),
+            _script(_FIND_NESTED_GIT_SCRIPT, attempt.work_tree),
             "nested repository search",
         )
         folders = [posixpath.dirname(path).removeprefix("./") for path in _split_nul(found)]
-        git = self._git(attempt.workdir, literal=True)
+        git = self._git(attempt.work_tree, literal=True, program=attempt.git_program)
         for chunk in _chunks(folders):
             entries = _split_nul(
                 self._collect(
@@ -1153,7 +1238,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             state,
             _script(
                 '"$@" || [ $? -eq 1 ]',
-                *self._git(private.rules),
+                *self._git(private.rules, program=attempt.git_program),
                 *("check-ignore", "--no-index", "-z", "--stdin"),
             ),
             "ignored file detection",
@@ -1168,19 +1253,18 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         self,
         state: _EditState,
         attempt: _ImageAttempt,
-        private: _PrivateGit,
         env: Mapping[str, str],
+        paths: Sequence[str],
     ) -> None:
         """Register the agent's new text files in the private index."""
-        git = self._git(attempt.workdir, literal=True)
+        git = self._git(attempt.work_tree, literal=True, program=attempt.git_program)
 
         def run(argv: Sequence[str], label: str) -> list[str]:
             return _split_nul(self._collect(state, argv, label, env))
 
-        listed = run([*git, "ls-files", "--others", "-z"], "untracked file listing")
-        for chunk in _chunks(self._new_files(state, attempt, private, listed)):
+        for chunk in _chunks(paths):
             not_text = set(
-                run(_script(_NOT_TEXT_SCRIPT, attempt.workdir, *chunk), "file type detection")
+                run(_script(_NOT_TEXT_SCRIPT, attempt.work_tree, *chunk), "file type detection")
             )
             text = [relative for relative in chunk if relative not in not_text]
             if not text:
@@ -1205,31 +1289,44 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         attempt: _ImageAttempt,
         private: _PrivateGit,
         saved: Mapping[str, str],
-        base_sha: str,
-        include_untracked: bool,
+        new: Sequence[str],
     ) -> bytes:
         """Return the changes of the ``.gitattributes`` files themselves.
 
-        A folder of that name counts as a deleted file; its content is not collected.
+        Two trees that hold nothing else are compared, so no other change is repeated and
+        a file whose name is a folder now is not in the way.  A folder named
+        ``.gitattributes`` counts as a deleted file; its content is not collected.
         """
         settings = attempt.settings
         assert settings is not None
+        rules_env = private.select("rules-index", private.rules)
         env = private.select("attributes-index", private.rules)
-        git = self._git(private.rules)
-        self._collect(state, [*git, "read-tree", base_sha], "base index creation", env)
+        git = self._git(private.rules, program=attempt.git_program)
         listing = self._collect(
-            state, [*git, "ls-files", "-s", "-z", "--", _RULE_PATHSPECS[0]], "file listing", env
+            state,
+            [*git, "ls-files", "-s", "-z", "--", _RULE_PATHSPECS[0]],
+            "file listing",
+            rules_env,
         )
         tracked: dict[str, tuple[str, str]] = {}
         for entry in _split_nul(listing):
             info, path = entry.split("\t", 1)
             mode, name, _stage = info.split(" ")
-            tracked[path] = (mode, name)
-        wanted = [path for path in tracked if path in saved]
-        if include_untracked:
-            wanted += self._new_files(
-                state, attempt, private, [path for path in saved if path not in tracked]
+            if posixpath.basename(path) == ATTRIBUTES_NAME and path not in settings.rule_files:
+                tracked[path] = (mode, name)
+
+        def tree(entries: Sequence[str]) -> str:
+            self._collect(
+                state,
+                [*git, "update-index", "-z", "--index-info"],
+                "attribute file registration",
+                env,
+                b"".join(os.fsencode(line) + b"\0" for line in entries),
             )
+            output = self._collect(state, [*git, "write-tree"], "attribute tree creation", env)
+            return output.decode("ascii", errors="replace").strip()
+
+        wanted = [*(path for path in tracked if path in saved), *new]
         updates = [f"0 {'0' * 40}\t{path}" for path in tracked if path not in saved]
         for chunk in _chunks(wanted):
             data = self._collect(
@@ -1257,34 +1354,19 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
                     mode = old_mode
                 name = hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
                 if name != old_name:
-                    name = self._store_attributes(
-                        state, private, env, path, kind, content, old_name
-                    )
+                    name = self._store_attributes(state, git, env, path, kind, content, old_name)
                 if (mode, name) != (old_mode, old_name):
                     updates.append(f"{mode} {name}\t{path}")
         if not updates:
             return b""
-        self._collect(
-            state,
-            [*git, "update-index", "-z", "--index-info"],
-            "attribute file registration",
-            env,
-            b"".join(os.fsencode(line) + b"\0" for line in updates),
-        )
-        tree = self._collect(state, [*git, "write-tree"], "attribute tree creation", env)
+        before = tree([f"{mode} {name}\t{path}" for path, (mode, name) in tracked.items()])
         # Not from the index: Git would obey the attribute files that it holds.
-        return self._diff(
-            state,
-            attempt,
-            private.rules,
-            private.select("rules-index", private.rules),
-            [base_sha, tree.decode("ascii", errors="replace").strip()],
-        )
+        return self._diff(state, attempt, private.rules, rules_env, [before, tree(updates)])
 
     def _store_attributes(
         self,
         state: _EditState,
-        private: _PrivateGit,
+        git: Sequence[str],
         env: Mapping[str, str],
         path: str,
         kind: str,
@@ -1292,7 +1374,6 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         old_name: str,
     ) -> str:
         """Store one file as Git would on ``git add``; return its object name."""
-        git = self._git(private.rules)
         convert = kind != "l"
         if convert and old_name:
             # Like Git, leave line endings alone when the committed file has CRLF.

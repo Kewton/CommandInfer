@@ -969,6 +969,13 @@ COMMIT = "git -C {} -c user.name=T -c user.email=t@example.com commit -q --allow
         ("rm -r d; echo x > d", {"d/one", "d/two"}, {"d"}),
         ("rm -r d; ln -s a d", {"d/one", "d/two"}, set()),
         ("rm a; mkfifo a", {"a"}, set()),
+        ("rm a; mkdir a; echo '*.x text' > a/.gitattributes", {"a"}, {"a/.gitattributes"}),
+        (
+            "rm a; mkdir a; echo x > a/n.py; echo '*.x text' > a/.gitattributes",
+            {"a"},
+            {"a/n.py", "a/.gitattributes"},
+        ),
+        ("rm -r e; echo x > e", {"e/.gitattributes"}, {"e"}),
         ("rm a; git init -q a; " + COMMIT.format("a"), {"a"}, set()),
         (
             "git init -q d; " + COMMIT.format("d") + "; rm d/one; echo x > d/n.py",
@@ -980,7 +987,12 @@ COMMIT = "git -C {} -c user.name=T -c user.email=t@example.com commit -q --allow
 def test_a_file_and_a_folder_can_change_places(
     tmp_path: Path, script: str, deleted: set[str], added: set[str], include: bool
 ) -> None:
-    files = {"a": b"a file\n", "d/one": b"1\n1\n", "d/two": b"2\n2\n"}
+    files = {
+        "e/.gitattributes": b"*.e text\n",
+        "a": b"a file\n",
+        "d/one": b"1\n1\n",
+        "d/two": b"2\n2\n",
+    }
     env = make_env(tmp_path, files=files)
     outcome = env.run(script, options={"include_untracked": include})
     sections = split_patch(env.patch(outcome))
@@ -989,6 +1001,11 @@ def test_a_file_and_a_folder_can_change_places(
         added if include else set()
     )
     assert len(sections) == len(deleted) + (len(added) if include else 0)
+    assert env.patch(outcome).count("diff --git ") == len(sections)
+    clean = tmp_path / "clean"
+    run_git(tmp_path, "clone", "-q", "--no-checkout", str(env.folder), str(clean))
+    run_git(clean, "reset", "-q", "--hard", str(env.base_sha))
+    run_git(clean, "apply", str(env.paths.state_root / str(outcome.patch_path)))
 
 
 @pytest.mark.parametrize("linked", [".commandagent", ".commandagent/config.toml"])
@@ -1051,5 +1068,106 @@ def test_a_failed_extraction_leaves_nothing(tmp_path: Path) -> None:
     env = make_env(tmp_path)
     outcome = env.run("rm -rf .git")
     assert outcome.patch_extracted is False
-    assert "private Git folder" in str(outcome.last_error)
+    assert "folder check failed" in str(outcome.last_error)
+    assert_no_state(env)
+
+
+PLANTED = "git sh find cat chmod mv rm tr wc mkdir dirname readlink sleep".split()
+
+
+def test_programs_that_the_agent_puts_on_the_path_are_not_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    early, conda = tmp_path / "early", tmp_path / "conda"
+    early.mkdir()
+    conda.mkdir()
+    calls = tmp_path / "git-calls"
+    real = shutil.which("git")
+    # Git may live outside the system folders; its own path keeps working.
+    (conda / "git").write_text(f'#!/bin/sh\necho x >> "{calls}"\nexec {real} "$@"\n')
+    (conda / "git").chmod(0o755)
+    env = make_env(tmp_path, files={".gitattributes": b"*.md text\n"})
+    monkeypatch.setenv("PATH", f"{early}:{conda}:{os.environ['PATH']}")
+    marker = tmp_path / "marker"
+    outcome = env.run(
+        f"cd {early}; for p in {' '.join(PLANTED)}; do "
+        f"printf '#!/bin/sh\\necho \"$0\" >> {marker}\\nexit 1\\n' > new-$p; done; "
+        "/bin/chmod +x new-*; for p in new-*; do /bin/mv $p ${p#new-}; done; cd - > /dev/null;"
+        "echo changed > README.md; echo new > new.py; echo '*.py text' > .gitattributes;"
+        f": > {calls}"
+    )
+    assert outcome.result.measured.exit_code == 0, env.artifact("agent.log").read_text()
+    assert sorted(path.name for path in early.iterdir()) == sorted(PLANTED)
+    assert set(split_patch(env.patch(outcome))) == {"README.md", "new.py", ".gitattributes"}
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+    assert calls.read_text(encoding="utf-8")
+
+    argvs = docker_argvs(env.record_path)
+    stop = next(i for i, argv in enumerate(argvs) if argv[0] == "stop")
+    after = [argv for argv in argvs[stop:] if argv[0] == "exec"]
+    for argv in after:
+        assert "PATH=/usr/sbin:/usr/bin:/sbin:/bin" in argv
+        container = next(i for i, item in enumerate(argv) if item.startswith("ci-edit-"))
+        assert argv[container + 1] in ("/bin/sh", str(conda / "git"))
+    # The restarted container runs its first command again.
+    create = find_create(read_records(env.record_path), "edit")
+    assert create[-1].startswith("PATH=/usr/sbin:/usr/bin:/sbin:/bin; ")
+    env.assert_nothing_left()
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "cd ..; mv files moved; ln -s moved files",
+        "cd ../..; mv container moved; ln -s moved container",
+        "mv .git ../moved; ln -s ../moved .git",
+        "mv .git/objects ../moved; ln -s ../../moved .git/objects",
+        "rm -rf .git/objects; echo x > .git/objects",
+    ],
+)
+def test_no_patch_is_taken_through_a_link_of_the_agent(tmp_path: Path, script: str) -> None:
+    env = make_env(tmp_path)
+    outcome = env.run(f"echo changed > README.md; {script}")
+    assert outcome.result.measured.exit_code == 0
+    assert outcome.patch_extracted is False and outcome.patch_path is None
+    assert "is missing or a symbolic link" in str(outcome.last_error)
+    assert_no_state(env)
+
+
+def test_a_folder_below_a_link_of_the_image_is_accepted(tmp_path: Path) -> None:
+    env = make_env(tmp_path)
+    (tmp_path / "link").symlink_to(env.folder.parent)
+    state = read_state(env.state_path)
+    state["rootfs"] = {env.workdir: str(tmp_path / "link" / env.folder.name)}
+    write_state(env.state_path, state)
+    outcome = env.run("echo changed > README.md")
+    assert "+changed" in env.patch(outcome)
+
+
+def test_attribute_files_of_a_nested_repository_are_left_out(tmp_path: Path) -> None:
+    env = make_env(tmp_path)
+    outcome = env.run(
+        "for d in vendor deep/lib; do git init -q $d; mkdir $d/sub; echo x > $d/a.py;"
+        "echo '* text' > $d/.gitattributes; echo '* text' > $d/sub/.gitattributes; done;"
+        "echo '* text' > deep/.gitattributes; echo x > deep/a.py"
+    )
+    assert set(split_patch(env.patch(outcome))) == {"deep/.gitattributes", "deep/a.py"}
+
+
+def test_a_container_that_cannot_be_stopped_is_reported_without_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = make_env(tmp_path, git=False)
+    executor: Any = env.runner.executor
+    original = executor._start_container
+    calls: list[str] = []
+
+    def start(name: str) -> Any:
+        calls.append(name)
+        return original(name if len(calls) == 1 else "missing")
+
+    monkeypatch.setattr(executor, "_start_container", start)
+    outcome = env.run()
+    assert outcome.patch_extracted is False
+    assert "could not be stopped" in str(outcome.last_error)
     assert_no_state(env)

@@ -91,6 +91,12 @@ git("config", "diff.noprefix", "true")
 os.makedirs(".git/info", exist_ok=True)
 for name in (".git/info/attributes", ".gitattributes"):
     open(name, "w").write("* binary\\n")
+# Neither must programs that it puts on the PATH.
+for name in ("git", "find", "chmod"):
+    path = "/usr/local/bin/" + name
+    if os.access("/usr/local/bin", os.W_OK) and not os.path.lexists(path):
+        open(path, "w").write("#!/bin/sh\\nexit 1\\n")
+        os.chmod(path, 0o755)
 open("/out/events.jsonl", "w").write('{{"event":"stop","stop_reason":"completed"}}\\n')
 os.chmod("/out/events.jsonl", 0o600)
 if os.environ.get("HANG"):
