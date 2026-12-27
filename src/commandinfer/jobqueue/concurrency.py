@@ -293,8 +293,9 @@ def task_memory_warning(
 ) -> str | None:
     """Warn when the ``limit`` largest tasks together may use more memory than Docker has.
 
-    ``task_memory`` holds, for each task with several containers, what all its containers may
-    use together; one-container tasks are left to :func:`memory_warning`.
+    ``task_memory`` holds, for each task with several containers, the most that it may use at
+    once (its containers together, or its verifier alone); one-container tasks are left to
+    :func:`memory_warning`.
     """
     if docker_memory is None or not task_memory:
         return None
@@ -304,7 +305,7 @@ def task_memory_warning(
         return None
     gib = 1024**3
     return (
-        f"{len(largest)} tasks at once may need {total / gib:.1f} GiB with all their containers "
+        f"{len(largest)} tasks at once may need {total / gib:.1f} GiB "
         f"(the largest task {largest[0] / gib:.1f} GiB), but Docker has "
         f"{docker_memory / gib:.1f} GiB; lower the concurrency or give Docker more memory"
     )

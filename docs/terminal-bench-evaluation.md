@@ -185,14 +185,17 @@ commandinfer queue prepare-terminal-bench --tasks-dir "$TASKS41"
 ```
 
 - **イメージを作り、取得するのはこのコマンドだけです。** `queue import-terminal-bench` と `queue drain` は、今までどおり何も作らず、何も取得しません。
-- `--list-only` は、作る前に対象を確かめる引数です。1 行に 1 つ、課題・役割・すること（`build`・`pull`・`present`）・名前・作る元を、タブ区切りで標準出力に出します。何も作らず、何も取得しません。必要なディスクの目安は、`build` と `pull` の行の数から見積もってください。
+- `--list-only` は、作る前に対象を確かめる引数です。1 行に 1 つ、課題・役割・すること（`build`・`pull`・`present`・`other-platform`）・名前・作る元を、タブ区切りで標準出力に出します。何も作らず、何も取得しません。必要なディスクの目安は、`build` と `pull` の行の数から見積もってください。`other-platform` は、同じ名前のイメージが `--docker-platform` と違う platform で手元にあることを示します（使わず、作り直しもしません）。これがあるとき、または準備できない課題があるときは、終了コード 1 で終わります。
 - 作ったイメージの名前は `commandinfer-terminal-bench/<課題 ID>:<コミット>-<役割>` です。役割は `main`（エージェントが動く環境）・`service-<サービス名>`・`verifier` です。
-- Compose のサービスが外部のイメージを直接使うとき（`image:`）は、digest を書いた参照（`name@sha256:...`）だけを、その参照で取得します。digest のないものは、その課題の失敗になります。
+- Compose のサービスが外部のイメージを直接使うとき（`image:`、`build:` のない `main` を含む）は、英数字で始まり digest を書いた参照（`name@sha256:...`）だけを、その参照で取得します。digest のないものは、その課題の失敗になります。`main` に `build:` も `image:` もなければ `environment/` から作ります。
+- Compose の `build:` で使えるのは `context`・`dockerfile`・`args`・`target`・`no_cache` です。`dockerfile` は `context` からの相対で、`environment/` の中にあればよい（Compose と同じ）。`args` の値は文字列・数・真偽で、値のない名前は（Docker が端末の環境から値を取るため）断ります。`no_cache: true` は `--no-cache`、`target` は `--target` になります。ほかの設定はその課題の失敗になります。
+- 時間の上限は、構築が課題の `build_timeout_sec` の 3 倍（amd64 を別の CPU で作ると遅いため）、取得が 1 時間です。時間切れはその課題の失敗です。時間切れ・Ctrl-C・SIGTERM のときは、docker とそれが起動した子のプロセス（buildx など）をまとめて終わらせ、終わったことを確かめてから止まります。Ctrl-C・SIGTERM では残りの課題へ進まず、ほかの queue コマンドと同じ終了コード 130 で終わります。
+- 構築の途中で `tasks` フォルダのコミットや中身が変わると、その課題を失敗にし、違う中身のおそれがあるイメージの名前を示して止まります。示されたイメージは消してください（このコマンドは消しません）。
 - **すでにあるイメージは作り直しません。何も消しません。** やり直すときは同じコマンドを実行すると、足りないものだけを作ります。作り直したいイメージは、利用者が `docker image rm` で消してから実行してください。
-- 1 つの課題が失敗しても、残りの課題を続けます。最後に、失敗した課題と理由をすべて示し、終了コード 1 で終わります。verifier の作成の失敗は、出力に採点のテストが含まれることがあるため、終了コードだけを示します。
+- 1 つの課題が失敗しても、残りの課題を続けます。最後に、失敗した課題と理由をすべて示し、終了コード 1 で終わります。`main` とサービスの失敗は Docker の出力の末尾 20 行まで、verifier の失敗は、出力に採点のテストが含まれることがあるため、終了コードと時間切れだけを示します。
 - イメージの名前にコミットが入るため、`tasks` フォルダに変更・未追跡・無視のファイルがあると断ります（2.1 の取り込みと同じ）。Docker が応答しないときは、終了コード 2 で止まります。
 - 作成は Docker Hub から元のイメージを取得することがあります。取得回数の上限は 2.3 節と同じです。
-- `solution/` は開かず、Docker にも渡しません。`tests/` は verifier のイメージを作るために Docker に渡すだけで、中身を読みません。Docker には、`RUNPOD_API_KEY`・`HF_TOKEN`・そのほかの鍵を渡しません（渡すのは Docker・proxy・言語の設定の環境変数だけです）。
+- `solution/` は開かず、Docker にも渡しません。`tests/` は verifier のイメージを作るために Docker に渡すだけで、中身を読みません。Docker には、`RUNPOD_API_KEY`・`HF_TOKEN`・そのほかの鍵を渡しません。渡す環境変数は `PATH`・`HOME`・`USER`・`LOGNAME`・`TMPDIR`・`LANG`・`TZ`・`LC_*`・proxy の設定と、`DOCKER_HOST`・`DOCKER_CONFIG`・`DOCKER_CONTEXT`・`DOCKER_TLS_VERIFY`・`DOCKER_CERT_PATH`・`DOCKER_API_VERSION`・`DOCKER_BUILDKIT`・`BUILDKIT_PROGRESS`・`XDG_CONFIG_HOME`・`XDG_RUNTIME_DIR` だけです。`DOCKER_AUTH_CONFIG` などは渡しません（`docker login` の設定は `HOME`・`DOCKER_CONFIG` のファイルから読まれます）。
 - GPU の 3 課題は作りません（6.2 節）。`--task-ids`・`--task-ids-file`・`--limit` は取り込みと同じです。
 
 ### 6.2 取り込み
@@ -211,7 +214,7 @@ commandinfer queue import-terminal-bench --db "$QUEUE_DB" --version 4.1 \
 
 ### 6.3 推論と採点
 
-- 1 課題が複数のコンテナ（サービスと verifier）を使います。並列度と、課題のすべてのコンテナのメモリの合計（メモリを書いていないコンテナは `--memory` の値）が Docker のメモリを超えそうなときは、`queue drain` が警告します（止まりません）。並列度を下げるか、Docker のメモリを増やしてください。
+- 1 課題が複数のコンテナ（サービスと verifier）を使います。1 課題の必要量は、main とサービスのメモリの合計と、verifier のメモリの大きい方です（verifier はほかのコンテナを消した後に動きます）。メモリを書いていないコンテナは、runner が付ける `--memory` の値で数えます。並列度の数だけ大きい課題を足した量が Docker のメモリを超えそうなときは、`queue drain` が警告します（止まりません）。並列度を下げるか、Docker のメモリを増やしてください。数が大きすぎて計算できないときは、警告を省きます。
 
 ### 6.4 書き出し
 
@@ -220,13 +223,13 @@ commandinfer queue import-terminal-bench --db "$QUEUE_DB" --version 4.1 \
 | 場所 | キー | 内容 |
 | :--- | :--- | :--- |
 | 各行 | `agent_timeout_shortened` | 公式の値より短い制限時間で動かしたか |
-| 各行 | `task_tools_not_given` | 渡していない課題の設定（`mcp_servers` の名前と `skills`）。採点の前に失敗した試行では `null` |
+| 各行 | `task_tools_not_given` | 渡していない課題の設定（`mcp_servers` の名前と `skills`）。取り込みのときの記録から出し、試行の結果と照合します |
 | `summary.json` | `agent_timeout_policy` | `official_capped`（公式の値と上限の短い方）。2.1 は `official` |
 | `summary.json` | `agent_timeout_cap_seconds` | 上限の 3600 |
 | `summary.json` | `official_agent_timeout_seconds` | 公式の値の最小と最大 |
 | `summary.json` | `agent_timeout_shortened_tasks` | 短縮した課題の ID |
-| `summary.json` | `task_tools_not_given` | 設定を渡さなかった課題ごとの、渡さなかった設定 |
+| `summary.json` | `task_tools_not_given` | 設定を渡さなかった課題ごとの、渡さなかった設定。実行していない課題も含みます |
 
 - `score_without_excluded` の分母は取り込んだ課題数（全体なら 63）、`score_all_tasks` の分母は除外を含む 66 です。
 - 制限時間を短縮し、MCP・skills を渡していないので、公式の条件とはさらに違います。公式の順位表の値と並べないでください。
-- 公式の制限時間が取り込みのときと違う試行、短縮の記録がジョブと合わない試行があると、何も書かずに終了コード 2 で止まります。
+- 公式の制限時間が取り込みのときと違う試行、短縮や渡していない設定の記録がジョブと合わない試行、取り込みの記録（公式の制限時間・渡していない設定）が欠けている・壊れている・制限時間と合わないジョブがあると、何も書かずに終了コード 2 で止まります。

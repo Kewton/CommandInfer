@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +56,7 @@ from commandinfer.jobqueue.import_terminal_bench import (
     SCOPE_PARTIAL,
     SCOPE_TAG,
     TASK_TAG,
+    TOOLS_TAG,
     TOTAL_TASKS,
     VERSION_TAG,
     pinned_images,
@@ -104,11 +106,26 @@ class _Identity:
     scope: str
 
 
+@dataclass(frozen=True)
+class _Recorded:
+    """What the import recorded about a job's limit and the settings it did not give."""
+
+    limit: int
+    official: int
+    # Only for a version with made images.
+    tools: dict[str, Any] | None = None
+
+    @property
+    def shortened(self) -> bool | None:
+        return None if self.tools is None else self.limit < self.official
+
+
 @dataclass
 class _Collected:
     rows: list[dict[str, Any]] = field(default_factory=list)
     events: dict[str, tuple[AttemptRecord, str]] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
+    recorded: dict[str, _Recorded] = field(default_factory=dict)
 
 
 def _identity(run: _Run, run_name: str) -> _Identity:
@@ -147,7 +164,11 @@ def _number(value: Any) -> bool:
 
 
 def _read_facts(
-    paths: QueuePaths, task: _Task, attempt: AttemptRecord, identity: _Identity
+    paths: QueuePaths,
+    task: _Task,
+    attempt: AttemptRecord,
+    identity: _Identity,
+    tags: _Recorded,
 ) -> dict[str, Any]:
     """Return the :data:`_FACTS` of a finished attempt; raise when the records disagree.
 
@@ -196,15 +217,18 @@ def _read_facts(
     known("agent_exit_code", lambda value: type(value) is int)
     limit = task.job.timeout_seconds
     known("agent_timeout_seconds", lambda value: value == limit)
-    official = _official_limit(task)
+    official = tags.official
     # The import rounds the official limit up; another value means that the task has changed.
     known(
         "official_agent_timeout_seconds",
         lambda value: _number(value) and math.ceil(value) == official,
     )
     if pinned:
-        known("agent_timeout_shortened", lambda value: value == (limit < official))
-        known("task_tools_not_given", _tools_not_given)
+        known(
+            "agent_timeout_shortened",
+            lambda value: isinstance(value, bool) and value == tags.shortened,
+        )
+        known("task_tools_not_given", lambda value: value == tags.tools)
 
     reward, timed_out = facts["reward"], attempt.status == "timed_out"
     if outcome == OUTCOME_CORRECT:
@@ -226,15 +250,30 @@ def _read_facts(
     return facts
 
 
-def _official_limit(task: _Task) -> int:
-    """Return the task's own limit as the import rounded it; the applied one if not recorded."""
-    raw = tag_value(task.job, OFFICIAL_TIMEOUT_TAG)
-    if raw is None:
-        return task.job.timeout_seconds
+def _recorded(task: _Task, identity: _Identity) -> _Recorded:
+    """Read the job's tags of a version with made images; 2.1 has none and uses its limit."""
+    limit = task.job.timeout_seconds
+    if not pinned_images(identity.version):
+        return _Recorded(limit=limit, official=limit)
     try:
-        return int(raw)
-    except ValueError:
-        raise PatchInspectionError("the official time limit of the job is not a number") from None
+        raw = tag_value(task.job, OFFICIAL_TIMEOUT_TAG)
+        tools_raw = tag_value(task.job, TOOLS_TAG)
+    except ValueError as exc:
+        raise PatchInspectionError(str(exc)) from None
+    if raw is None or not re.fullmatch(r"[1-9][0-9]*", raw):
+        raise PatchInspectionError("the job does not record a valid official time limit")
+    official, cap = int(raw), DEFAULT_AGENT_TIMEOUT_SECONDS[identity.version]
+    if limit != min(official, cap):
+        raise PatchInspectionError(
+            f"the time limit of the job is not the shorter of its official one and {cap}"
+        )
+    try:
+        tools = json.loads(tools_raw) if tools_raw is not None else None
+    except (ValueError, RecursionError):
+        tools = None
+    if not _tools_not_given(tools):
+        raise PatchInspectionError("the job does not record the settings it was not given")
+    return _Recorded(limit=limit, official=official, tools=tools)
 
 
 def _tools_not_given(value: Any) -> bool:
@@ -296,13 +335,18 @@ def _status(attempt: AttemptRecord, outcome: str) -> str:
 def _collect(paths: QueuePaths, run: _Run, identity: _Identity) -> _Collected:
     result = _Collected()
     for task in run.tasks:
+        try:
+            recorded = result.recorded[task.instance_id] = _recorded(task, identity)
+        except PatchInspectionError as exc:
+            result.problems.append(f"{task.instance_id} (job {task.job.id}): {exc}")
+            continue
         attempt = task.adopted
         if attempt is None:
             continue
         interrupted = _interrupted(attempt)
         tokens: tuple[int | None, int | None] = (None, None)
         try:
-            facts = {} if interrupted else _read_facts(paths, task, attempt, identity)
+            facts = {} if interrupted else _read_facts(paths, task, attempt, identity, recorded)
             found = _read_events(paths, attempt)
             if found is not None:
                 result.events[task.instance_id] = (attempt, found.sha256)
@@ -339,8 +383,8 @@ def _collect(paths: QueuePaths, run: _Run, identity: _Identity) -> _Collected:
                 "agent_reported_completion_tokens": tokens[1],
                 **(
                     {
-                        "agent_timeout_shortened": task.job.timeout_seconds < _official_limit(task),
-                        "task_tools_not_given": facts.get("task_tools_not_given"),
+                        "agent_timeout_shortened": recorded.shortened,
+                        "task_tools_not_given": recorded.tools,
                     }
                     if pinned_images(identity.version)
                     else {}
@@ -358,7 +402,9 @@ def _score(correct: int, tasks: int | None) -> dict[str, Any]:
     }
 
 
-def _bench_summary(run: _Run, identity: _Identity, rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _bench_summary(
+    run: _Run, identity: _Identity, rows: list[dict[str, Any]], recorded: Mapping[str, _Recorded]
+) -> dict[str, Any]:
     """The part of ``summary.json`` that ``export-swebench`` does not have."""
     outcomes = {name: sum(row["outcome"] == name for row in rows) for name in _OUTCOMES}
     correct = outcomes[OUTCOME_CORRECT]
@@ -387,29 +433,27 @@ def _bench_summary(run: _Run, identity: _Identity, rows: list[dict[str, Any]]) -
             name: _total((row[f"agent_reported_{name}_tokens"] for row in rows), 0)
             for name in ("prompt", "completion")
         },
-        **(_pinned_summary(run, identity, rows) if pinned_images(identity.version) else {}),
+        **(_pinned_summary(identity, recorded) if pinned_images(identity.version) else {}),
     }
 
 
-def _pinned_summary(run: _Run, identity: _Identity, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """The time limits and the settings that were not given, for a version with made images."""
-    officials = [_official_limit(task) for task in run.tasks]
-    shortened = [
-        task.instance_id for task in run.tasks if task.job.timeout_seconds < _official_limit(task)
-    ]
+def _pinned_summary(identity: _Identity, recorded: Mapping[str, _Recorded]) -> dict[str, Any]:
+    """The time limits and the settings not given, from what the import recorded for every task."""
+    officials = [item.official for item in recorded.values()]
     not_given = {
-        row["id"]: row["task_tools_not_given"]
-        for row in rows
-        if row["task_tools_not_given"]
-        and (row["task_tools_not_given"]["mcp_servers"] or row["task_tools_not_given"]["skills"])
+        task: item.tools
+        for task, item in recorded.items()
+        if item.tools and (item.tools["mcp_servers"] or item.tools["skills"])
     }
     return {
         # The shorter of the task's own limit and the cap.
         "agent_timeout_policy": "official_capped",
         "agent_timeout_cap_seconds": DEFAULT_AGENT_TIMEOUT_SECONDS[identity.version],
         "official_agent_timeout_seconds": {"min": min(officials), "max": max(officials)},
-        "agent_timeout_shortened_tasks": sorted(shortened),
-        # By task, from the attempts that came so far; MCP servers and skills of the task.
+        "agent_timeout_shortened_tasks": sorted(
+            t for t, item in recorded.items() if item.shortened
+        ),
+        # By task: the MCP servers and skills of the task that the agent was not given.
         "task_tools_not_given": dict(sorted(not_given.items())),
     }
 
@@ -433,7 +477,7 @@ def export_run(
     summary = {
         **_summary(run, run_name, rows),
         "datasets": [f"{BENCHMARK}@{identity.version}"],
-        **_bench_summary(run, identity, rows),
+        **_bench_summary(run, identity, rows, collected.recorded),
     }
     _warn_about_run(run, warn)
 

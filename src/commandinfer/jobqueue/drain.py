@@ -1218,10 +1218,12 @@ def _docker_total_memory(config: DockerIsolationConfig, secrets: Iterable[str]) 
 
 
 def _task_memory(job: JobRecord, default_memory: str) -> int | None:
-    """Return what all containers of a Harbor task with recorded images may use together.
+    """Return what a Harbor task with recorded images may use at once, at most.
 
-    A container that states no memory gets ``default_memory``, as the runner gives it.  None for
-    other jobs, and for a task that cannot be read: the gate refuses that one.
+    Its main container and services run together; its verifier runs after they are gone, so the
+    larger of the two counts.  A container that states no memory gets ``default_memory``, as the
+    runner gives it.  None for other jobs, and for anything that cannot be read or computed: the
+    warning is then left out, and the gate refuses a task that cannot be read.
     """
     if job.target_mode != "container":
         return None
@@ -1230,14 +1232,17 @@ def _task_memory(job: JobRecord, default_memory: str) -> int | None:
         if images is None:
             return None
         separate = load_task(Path(job.target_container), images).separate
+        if separate is None:
+            return None
+        services = [
+            parse_memory_bytes(size or default_memory) for size in separate.service_memory.values()
+        ]
+        verifier = parse_memory_bytes(separate.verifier_memory or default_memory)
+        if verifier is None or any(size is None for size in services):
+            return None
+        return max(sum(size for size in services if size is not None), verifier)
     except Exception:
         return None
-    if separate is None:
-        return None
-    sizes = [parse_memory_bytes(size or default_memory) for size in separate.memory_limits()]
-    if any(size is None for size in sizes):
-        return None
-    return sum(size for size in sizes if size is not None)
 
 
 def _served_model_name(instance: Any) -> str | None:
@@ -2412,7 +2417,10 @@ def run_drain(
                     for size in (_task_memory(job, effective_config.memory) for job in docker_jobs)
                     if size is not None
                 ]
-                memory_message = task_memory_warning(limit, task_memory, docker_memory)
+                try:
+                    memory_message = task_memory_warning(limit, task_memory, docker_memory)
+                except (ArithmeticError, ValueError):
+                    memory_message = None  # a number too large to show; the drain goes on
                 if memory_message is not None:
                     warn(memory_message)
                 if model_name is not None or context_budget is not None:

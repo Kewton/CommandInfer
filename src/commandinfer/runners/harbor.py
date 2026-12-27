@@ -297,13 +297,6 @@ class SeparateTask:
     service_memory: Mapping[str, str | None] = field(default_factory=dict)
     verifier_memory: str | None = None
 
-    def memory_limits(self) -> tuple[str | None, ...]:
-        """Return the stated memory of every container of the task, the verifier last."""
-        return (
-            *(self.service_memory[name] for name in sorted(self.service_memory)),
-            self.verifier_memory,
-        )
-
 
 @dataclass(frozen=True)
 class HarborTask:

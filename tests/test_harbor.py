@@ -1010,19 +1010,30 @@ def test_settings_that_agree_are_accepted(env: Env, internet: str, mode: str) ->
 
 
 def test_the_memory_of_all_containers_of_a_task(env: Env) -> None:
-    """What the drain adds up for its warning (Issue #144)."""
+    """What the drain adds up for its warning (Issue #144).
+
+    The containers of the task run together; the verifier runs after them, so the larger counts.
+    """
     from commandinfer.jobqueue.drain import _task_memory
 
     gib = 1024**3
-    # main, api, db and the verifier state nothing: each gets the default.
-    assert _task_memory(env.job(), "4g") == 16 * gib
+    # main, api and db state nothing: each gets the default, as the runner gives it.
+    assert _task_memory(env.job(), "4g") == 12 * gib
     compose = COMPOSE.replace("    cpus: 1.5\n", "    cpus: 1.5\n    mem_limit: 1g\n")
     toml = SEPARATE_TOML.replace('workdir = "/work"', 'workdir = "/work"\nmemory_mb = 2048')
     separate_task(env.task, compose=compose, toml=toml)
-    # main and the verifier (which has the task's environment) 2 GiB, api 1 GiB, db the default.
-    assert _task_memory(env.job(), "4g") == 9 * gib
+    # main 2 GiB, api 1 GiB, db the default; the verifier (the task's environment) 2 GiB.
+    assert _task_memory(env.job(), "4g") == 7 * gib
+    separate_task(
+        env.task, compose=compose, toml=toml + "[verifier.environment]\nmemory_mb = 20480\n"
+    )
+    assert _task_memory(env.job(), "4g") == 20 * gib
     assert _task_memory(env.job(), "lots") is None
     assert (
         _task_memory(env.job(options={"harbor": {**options()["harbor"], "images": None}}), "4g")
         is None
     )
+    # A number that cannot be computed leaves the warning out.
+    huge = COMPOSE.replace("    cpus: 1.5\n", "    cpus: 1.5\n    mem_limit: " + "9" * 400 + "g\n")
+    separate_task(env.task, compose=huge, toml=toml)
+    assert _task_memory(env.job(), "4g") is None

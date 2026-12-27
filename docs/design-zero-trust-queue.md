@@ -275,8 +275,8 @@ providers:                    # destinations whose URL changes at every launch
 - **Precedence.** Attempts: `--concurrency`, then the lookup, then 1. Container cap:
   `--docker-concurrency`, then `docker_concurrency`, then none. The smaller of the two is used.
 - **Warnings** (stderr; the drain goes on). `--concurrency` is higher than the lookup, the attempts
-  times the container memory limit, or (#144) the largest multi-container Harbor tasks with all their
-  containers, need more than Docker's memory. A memory value that cannot be read is ignored.
+  times the container memory limit, or (#144) the largest Harbor tasks (each max(main + services,
+  verifier)), need more than Docker's memory. A memory value that cannot be read is ignored.
 - **Errors.** Bad syntax, a repeated or unknown key, or a limit that is not an integer of 1 or more
   ends the drain with exit code 2 before it starts a provider or claims a job. Without the file,
   only the options apply.

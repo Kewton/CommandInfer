@@ -943,9 +943,18 @@ def test_second_ctrl_c_does_not_leave_the_proxy(
         assert record.status == ("interrupted" if first_ctrl_c else "failed")
 
 
-@pytest.mark.parametrize(("concurrency", "warned"), [(1, False), (2, True)])
+@pytest.mark.parametrize(
+    ("concurrency", "warned", "scale"),
+    [(1, False, 1), (2, True, 1), (2, False, 10**400)],
+    ids=["one-at-a-time", "warned", "too-large-to-show"],
+)
 def test_the_memory_of_parallel_tasks_is_warned_about(
-    queue: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, concurrency: int, warned: bool
+    queue: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    concurrency: int,
+    warned: bool,
+    scale: int,
 ) -> None:
     """The drain adds up the largest tasks for its concurrency (Issue #144)."""
     _, store = queue
@@ -962,10 +971,11 @@ def test_the_memory_of_parallel_tasks_is_warned_about(
     gib = 1024**3
     monkeypatch.setattr(drain_module, "_docker_total_memory", lambda config, secrets: 10 * gib)
     ids = add_jobs(store, 3, docker_image="test-image:tag")
-    sizes = dict(zip(ids, (6 * gib, 5 * gib, 1 * gib), strict=True))
+    # A number too large to show leaves the warning out, and the drain goes on.
+    sizes = dict(zip(ids, (6 * gib * scale, 5 * gib, 1 * gib), strict=True))
     monkeypatch.setattr(drain_module, "_task_memory", lambda job, default: sizes[int(job.id)])
     seen: list[str] = []
-    run_drain(
+    outcome = run_drain(
         paths=queue[0],
         store=store,
         provider_key="endpoint",
@@ -976,6 +986,7 @@ def test_the_memory_of_parallel_tasks_is_warned_about(
         concurrency=concurrency,
         on_warning=seen.append,
     )
+    assert outcome.processed == 3
     found = [message for message in seen if "tasks at once" in message]
     if not warned:
         assert found == []

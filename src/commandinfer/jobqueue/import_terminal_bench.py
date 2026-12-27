@@ -71,6 +71,9 @@ RUN_TAG = "terminal-bench:run="
 SCOPE_TAG = "terminal-bench:scope="
 # Only for versions whose limit may be shortened: the task's own limit, rounded up.
 OFFICIAL_TIMEOUT_TAG = "terminal-bench:official-agent-timeout="
+# Also for those versions: the MCP servers and skills of the task that the agent is not given,
+# as JSON ``{"mcp_servers": [...], "skills": bool}``.
+TOOLS_TAG = "terminal-bench:tools-not-given="
 SCOPE_FULL = "full"
 SCOPE_PARTIAL = "partial"
 
@@ -306,6 +309,16 @@ def pin_task_images(
     return images, problems
 
 
+def tools_not_given(task: HarborTask) -> str:
+    """Return the value of :data:`TOOLS_TAG`, in the form that the runner records."""
+    separate = task.separate
+    value = {
+        "mcp_servers": [] if separate is None else list(separate.mcp_servers),
+        "skills": False if separate is None else separate.skills,
+    }
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
 def agent_timeout(task: HarborTask, version: str) -> int:
     """Return the agent's limit of a job: the task's own, at most the version's default."""
     assert task.agent_timeout is not None
@@ -368,6 +381,7 @@ def build_job_fields(
     if images is not None:
         harbor["images"] = {"services": dict(images.services), "verifier": images.verifier}
         tags.append(OFFICIAL_TIMEOUT_TAG + str(math.ceil(task.agent_timeout)))
+        tags.append(TOOLS_TAG + tools_not_given(task))
     if settings.reasoning_effort:
         env[REASONING_EFFORT_ENV] = settings.reasoning_effort
     return {
@@ -520,6 +534,7 @@ __all__ = [
     "SCOPE_PARTIAL",
     "SCOPE_TAG",
     "TASK_TAG",
+    "TOOLS_TAG",
     "TOTAL_TASKS",
     "VERSION_TAG",
     "Selection",
@@ -537,4 +552,5 @@ __all__ = [
     "read_commit",
     "register_run",
     "select_tasks",
+    "tools_not_given",
 ]
