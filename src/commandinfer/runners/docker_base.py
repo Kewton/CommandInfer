@@ -41,6 +41,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import socket
 import socketserver
 import stat
@@ -2378,6 +2379,7 @@ class _EditState:
     proxy_connected: bool = False
     token_id: str | None = None
     platform: str | None = None
+    registration: Any = None
 
 
 @dataclass
@@ -2890,17 +2892,102 @@ class DockerAttemptExecutor:
                 generation = self._revoke_token(reg)
         return _extract_audit_counters(stats if isinstance(stats, Mapping) else None, token_id)
 
+    def _register_attempt_token(
+        self, state: _EditState, request: ExecutionRequest, container_ip: str
+    ) -> Any:
+        """Register the attempt's token and wait until the proxy has loaded it."""
+        job_id, attempt_no = state.key
+        with self._proxy_token_lock:
+            reg = self._proxy.register_token(
+                job_id=str(job_id),
+                attempt=attempt_no,
+                container_ip=container_ip,
+                token_id=f"{job_id}:{attempt_no}",
+            )
+            state.registration = reg
+            state.token_id = str(getattr(reg, "token_id", f"{job_id}:{attempt_no}"))
+            with self._lock:
+                self._active_tokens[state.token_id] = reg
+            self._emit_runtime(request, {"proxy_token_id": state.token_id})
+            loaded = self._proxy.wait_for_generation(
+                int(getattr(reg, "generation", 0)),
+                token_id=state.token_id,
+                container_ip=container_ip,
+                timeout=self.config.register_timeout_s,
+            )
+        if not loaded:
+            raise RunnerExecutionError(
+                "proxy token generation was not loaded before timeout; refusing docker exec"
+            )
+        return reg
+
+    def _revoke_after_failure(self, state: _EditState) -> None:
+        """Revoke the token, if there is one, while another exception is on its way."""
+        if state.registration is None:
+            return
+        try:
+            if self._canceller.cancelled:
+                # An interrupted attempt records no counters, so it does not wait for
+                # the proxy to finalize them.
+                self._revoke_token(state.registration)
+            else:
+                self._revoke_and_finalize(state.registration)
+        except BaseException:
+            pass
+
+    def _forget_active_token(self, state: _EditState) -> None:
+        if state.token_id is not None:
+            with self._lock:
+                self._active_tokens.pop(state.token_id, None)
+
+    @staticmethod
+    def _agent_execution(
+        state: _EditState,
+        exec_result: _AgentExecResult,
+        counters: Mapping[str, int | None],
+        report: Any,
+        *,
+        oom: bool,
+    ) -> AgentExecution:
+        return AgentExecution(
+            exit_code=exec_result.exit_code,
+            report=report,
+            stop_reason=report.stop_reason,
+            agent_executed_after_last_edit=None,
+            interrupted=False,
+            deadline_exceeded=exec_result.timed_out,
+            config_error=False,
+            oom=oom,
+            logs=exec_result.logs,
+            last_error=exec_result.last_error,
+            proxy_token_id=state.token_id,
+            patch_extracted=True,
+            container_owned=True,
+            audit_counters=counters,
+            **{name: counters.get(name) for name in AUDIT_COUNTER_FIELDS},
+        )
+
     def _exec_agent(
         self,
         state: _EditState,
         request: ExecutionRequest,
         agent_env: Mapping[str, str],
         reg: Any,
+        *,
+        user: str | None = None,
+        pid_file: str | None = None,
     ) -> _AgentExecResult:
+        """Run the agent.
+
+        ``pid_file`` is a path in the container that receives the agent's
+        ``/proc/<pid>/stat`` line, which names the process and when it started.
+        """
         workdir = getattr(request, "adapter_workdir", None) or CONTAINER_WORKDIR
         if not isinstance(workdir, str) or not workdir.startswith("/"):
             workdir = CONTAINER_WORKDIR
         cmd = [self.config.docker_bin, "exec", "-i", "-w", workdir]
+        if user is not None:
+            cmd.extend(["-u", user])
         for key in sorted(agent_env):
             cmd.extend(["-e", f"{key}={agent_env[key]}"])
         for key in TOKEN_ENV_NAMES:
@@ -2911,9 +2998,17 @@ class DockerAttemptExecutor:
             'export COMMANDINFER_API_KEY="$__commandinfer_token" '
             'OPENAI_API_KEY="$__commandinfer_token"\n'
             "unset __commandinfer_token\n"
-            'exec "$@"\n'
         )
-        cmd.extend(["/bin/sh", "-c", wrapper, "sh", *state.assets.container_argv])
+        arguments = list(state.assets.container_argv)
+        if pid_file is not None:
+            wrapper += (
+                'read -r __commandinfer_stat < "/proc/$$/stat" || exit 125\n'
+                'printf "%s\\n" "$__commandinfer_stat" > "$1" || exit 125\n'
+                "unset __commandinfer_stat\nshift\n"
+            )
+            arguments.insert(0, pid_file)
+        wrapper += 'exec "$@"\n'
+        cmd.extend(["/bin/sh", "-c", wrapper, "sh", *arguments])
         exec_env = self._control_env()
         # The value-less -e flags need a client-side value to exist, but the
         # raw token is passed over stdin and the wrapper replaces the
@@ -3010,7 +3105,6 @@ class DockerAttemptExecutor:
         config_dir: Path | None = None
         temp_dirs: tuple[Path, ...] = ()
         state: _EditState | None = None
-        reg: Any = None
         counters_finalized = False
         try:
             out_dir, config_dir, temp_dirs = self._create_temp_dirs(
@@ -3076,43 +3170,14 @@ class DockerAttemptExecutor:
             )
             if container_ip is None:
                 raise RunnerExecutionError("edit container did not receive an IP address")
-            with self._proxy_token_lock:
-                reg = self._proxy.register_token(
-                    job_id=str(job_id),
-                    attempt=attempt_no,
-                    container_ip=container_ip,
-                    token_id=f"{job_id}:{attempt_no}",
-                )
-                state.token_id = str(getattr(reg, "token_id", f"{job_id}:{attempt_no}"))
-                with self._lock:
-                    self._active_tokens[state.token_id] = reg
-                self._emit_runtime(request, {"proxy_token_id": state.token_id})
-                generation = int(getattr(reg, "generation", 0))
-                loaded = self._proxy.wait_for_generation(
-                    generation,
-                    token_id=state.token_id,
-                    container_ip=container_ip,
-                    timeout=self.config.register_timeout_s,
-                )
-            if not loaded:
-                raise RunnerExecutionError(
-                    "proxy token generation was not loaded before timeout; refusing docker exec"
-                )
+            reg = self._register_attempt_token(state, request, container_ip)
             exec_result = self._exec_agent(state, request, agent_env, reg)
             counters = self._revoke_and_finalize(reg)
             counters_finalized = True
         except BaseException:
             try:
-                if reg is not None and not counters_finalized:
-                    try:
-                        if self._canceller.cancelled:
-                            # An interrupted attempt records no counters, so it does
-                            # not wait for the proxy to finalize them.
-                            self._revoke_token(reg)
-                        else:
-                            self._revoke_and_finalize(reg)
-                    except BaseException:
-                        pass
+                if state is not None and not counters_finalized:
+                    self._revoke_after_failure(state)
             finally:
                 if state is not None:
                     self._cleanup_edit_state(state)
@@ -3121,9 +3186,8 @@ class DockerAttemptExecutor:
                         _remove_path_with_timeout(path, self.config.cleanup_timeout_s)
             raise
         finally:
-            if state is not None and state.token_id is not None:
-                with self._lock:
-                    self._active_tokens.pop(state.token_id, None)
+            if state is not None:
+                self._forget_active_token(state)
         assert state is not None and out_dir is not None
         oom = self._inspect_oom(edit_container)
         try:
@@ -3132,34 +3196,7 @@ class DockerAttemptExecutor:
             self._cleanup_edit_state(state)
             raise
         report = _read_agent_report(out_dir)
-        execution = AgentExecution(
-            exit_code=exec_result.exit_code,
-            report=report,
-            stop_reason=report.stop_reason,
-            inference_requests=counters.get("inference_requests"),
-            agent_executed_after_last_edit=None,
-            interrupted=False,
-            deadline_exceeded=exec_result.timed_out,
-            config_error=False,
-            oom=oom,
-            logs=exec_result.logs,
-            last_error=exec_result.last_error,
-            proxy_token_id=state.token_id,
-            prompt_tokens=counters.get("prompt_tokens"),
-            completion_tokens=counters.get("completion_tokens"),
-            allowed_requests=counters.get("allowed_requests"),
-            rejected_403=counters.get("rejected_403"),
-            rejected_redirect=counters.get("rejected_redirect"),
-            upstream_timeout=counters.get("upstream_timeout"),
-            upstream_error=counters.get("upstream_error"),
-            client_disconnect=counters.get("client_disconnect"),
-            kev_requests=counters.get("kev_requests"),
-            bytes_in=counters.get("bytes_in"),
-            bytes_out=counters.get("bytes_out"),
-            patch_extracted=True,
-            container_owned=True,
-            audit_counters=counters,
-        )
+        execution = self._agent_execution(state, exec_result, counters, report, oom=oom)
         with self._lock:
             self._states[key] = state
             self._attempt_info[key] = _AttemptInfo(
@@ -3631,6 +3668,143 @@ def _labels_match(labels: Any, ownership: str) -> bool:
     )
 
 
+_ANONYMOUS_VOLUME_RE = re.compile(r"^[0-9a-f]{64}$")
+COMPOSE_PROJECT_LABEL_KEY = "com.docker.compose.project"
+_COMPOSE_REMOVAL_ROUNDS = 3
+
+
+def remove_owned_compose_project(
+    project: str,
+    ownership: str,
+    *,
+    docker_bin: str = "docker",
+    env: Mapping[str, str],
+    timeout: float,
+) -> bool:
+    """Remove the containers, networks and volumes of one attempt's Compose project.
+
+    Only resources with the attempt's ownership label are removed, and images never.
+    Volumes without a name cannot carry a label; they go with the container that owns
+    them.  Returns ``True`` only when a last look finds nothing of the project.
+    """
+
+    def run(*args: str) -> _DockerResult:
+        return _run_docker_text([docker_bin, *args], env=env, timeout=timeout)
+
+    def listed(kind: str) -> list[str] | None:
+        command = {
+            "container": ("ps", "-a", "-q", "--no-trunc"),
+            "network": ("network", "ls", "-q", "--no-trunc"),
+            "volume": ("volume", "ls", "-q"),
+        }[kind]
+        result = run(*command, "--filter", f"label={COMPOSE_PROJECT_LABEL_KEY}={project}")
+        return result.stdout.split() if result.ok else None
+
+    def inspected(kind: str, name: str) -> Mapping[str, Any] | None:
+        prefix = () if kind == "container" else (kind,)
+        result = run(*prefix, "inspect", "--format", "{{json .}}", name)
+        if not result.ok:
+            return None
+        try:
+            data = json.loads(result.stdout.strip() or "null")
+        except ValueError:
+            return None
+        return data if isinstance(data, Mapping) else None
+
+    def owned(kind: str, data: Mapping[str, Any]) -> bool:
+        holder = data.get("Config") if kind == "container" else data
+        return isinstance(holder, Mapping) and _labels_match(holder.get("Labels"), ownership)
+
+    anonymous: set[str] = set()
+    for _ in range(_COMPOSE_REMOVAL_ROUNDS):
+        left = 0
+        for kind in ("container", "network", "volume"):
+            names = listed(kind)
+            if names is None:
+                return False
+            left += len(names)
+            for name in names:
+                data = inspected(kind, name)
+                if data is None or not owned(kind, data):
+                    continue
+                if kind == "container":
+                    for mount in data.get("Mounts") or ():
+                        volume = mount.get("Name") if isinstance(mount, Mapping) else None
+                        if isinstance(volume, str) and _ANONYMOUS_VOLUME_RE.fullmatch(volume):
+                            anonymous.add(volume)
+                    run("rm", "-f", "-v", name)
+                else:
+                    run(kind, "rm", name)
+        if not left:
+            break
+    else:
+        # The rounds above removed something each time, so look once more.
+        if any(listed(kind) != [] for kind in ("container", "network", "volume")):
+            return False
+    for volume in sorted(anonymous):
+        result = run("volume", "inspect", "--format", "{{json .Name}}", volume)
+        if result.ok or not result.missing("no such"):
+            return False
+    return True
+
+
+def stop_process_group(
+    pid: int, *, timeout: float = 5.0, leader: subprocess.Popen[bytes] | None = None
+) -> bool:
+    """Kill the process group that ``pid`` leads; return whether nothing of it is left.
+
+    ``leader`` is that process when it is a child of this one, which has to reap it.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # macOS says so for a group of zombies; their parent reaps them soon.
+            pass
+        if leader is not None:
+            leader.poll()
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _stop_recorded_process(record: Any, extra_secret_envs: Iterable[str]) -> bool:
+    """Stop the process group an earlier drain noted, unless the id has a new owner."""
+    if not isinstance(record, Mapping) or record.get("host") != socket.gethostname():
+        return False
+    pid = record.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return False
+    noted = record.get("start_time")
+    if not isinstance(noted, str) or not noted.strip():
+        # Nothing can prove whose process this is, so it is never stopped.
+        for look in (os.kill, os.killpg):
+            try:
+                look(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass
+            return False
+        return True
+    current = _process_start_time(pid, extra_secret_envs)
+    if current is not None and current != noted:
+        return True
+    if current is None:
+        # Without its leader, nothing proves whose group it is, so it is only looked for.
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+        return False
+    return stop_process_group(pid)
+
+
 def reclaim_owned_docker_resources(
     metadata: Mapping[str, Any] | str | None,
     *,
@@ -3646,6 +3820,9 @@ def reclaim_owned_docker_resources(
     ``metadata``.  Unrelated resources with a colliding name are never deleted.
     Every cleanup step is independent: a failure is recorded but later steps
     still run.  Returns ``True`` only when no step failed.
+
+    An attempt with a ``compose_project`` (see :mod:`commandinfer.runners.harbor`) also
+    has its recorded Harbor process group stopped and everything of the project removed.
     """
     meta = _coerce_metadata(metadata)
     if meta is None:
@@ -3658,6 +3835,18 @@ def reclaim_owned_docker_resources(
     env = _safe_child_env(extra_secret_envs)
     timeout = max(0.001, float(cleanup_timeout_s))
     failed = False
+    network_missing = ("no such",)
+    project = meta.get("compose_project")
+    if isinstance(project, str) and project.strip():
+        # What current Docker versions say about a network that does not exist.
+        network_missing = ("no such", "not found")
+        process = meta.get("harbor_process")
+        if process is not None and not _stop_recorded_process(process, extra_secret_envs):
+            failed = True
+        if not remove_owned_compose_project(
+            project.strip(), ownership, docker_bin=docker_bin, env=env, timeout=timeout
+        ):
+            failed = True
     containers: list[str] = []
     for key in ("edit_container", "verify_container"):
         value = meta.get(key)
@@ -3708,7 +3897,7 @@ def reclaim_owned_docker_resources(
             timeout=timeout,
         )
         if not inspect_result.ok:
-            if not inspect_result.missing("no such"):
+            if not inspect_result.missing(*network_missing):
                 failed = True
         else:
             try:
@@ -3779,6 +3968,8 @@ __all__ = [
     "inspect_and_pin_image",
     "preflight_strict_isolation",
     "reclaim_owned_docker_resources",
+    "remove_owned_compose_project",
     "resolve_agent_assets",
+    "stop_process_group",
     "validate_elf_binary",
 ]
