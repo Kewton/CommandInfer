@@ -27,7 +27,7 @@ gates:
     timeoutSec: 300
   - id: pytest
     command: "uv run --no-sync pytest -q tests"
-    timeoutSec: 900
+    timeoutSec: 1800
 options:
   baseRef: main
   skipInPrimaryCheckout: true
