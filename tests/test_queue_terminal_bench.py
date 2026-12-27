@@ -1042,7 +1042,7 @@ def request_line(outcome: str = "allowed", reason: str | None = None) -> dict[st
     return {
         "time": "2027-01-01T00:00:01Z",
         "method": "GET",
-        "url": "http://name:p?w@deb.debian.org/debian/pool/x.deb?token=1",
+        "url": "http://name:pw@deb.debian.org/debian/pool/x.deb?token=1",
         "redirects": ["http://deb.debian.org/debian/y.deb#token=2"],
         "status": 200,
         "bytes": 10,

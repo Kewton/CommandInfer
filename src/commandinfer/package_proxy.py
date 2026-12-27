@@ -1185,15 +1185,16 @@ class _Request:
 def _loggable_url(url: str) -> str:
     """Remove userinfo, query and fragment, which may carry a secret, and bound the length.
 
-    The URL may be malformed.  When a "?" or "#" comes before the first "/" after the scheme,
-    it may be part of a password, so everything up to the last "@" goes then.
+    The URL may be malformed.  When a "?" or "#" comes before the first "/" after the scheme
+    and there is an "@" too, nobody can say where the secret ends, so all of it goes.
     """
     match = re.match(r"(?:[^/?#@]*//)?", url)
     assert match is not None
     start, rest = match[0], url[match.end() :]
     end = re.search(r"[/?#]", rest)
-    whole = end is not None and end[0] != "/"
-    userinfo, at, _host = (rest if whole or end is None else rest[: end.start()]).rpartition("@")
+    if end is not None and end[0] != "/" and "@" in rest:
+        return start[:MAX_LOGGED_URL] + "<redacted>"
+    userinfo, at, _host = (rest if end is None else rest[: end.start()]).rpartition("@")
     if at:
         rest = "<redacted>@" + rest[len(userinfo) + 1 :]
     kept = re.split(r"[?#]", rest, maxsplit=1)[0]
