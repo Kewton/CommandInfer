@@ -14,6 +14,7 @@ and removes that image afterwards.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -32,7 +33,7 @@ import pytest
 
 from commandinfer import cli, vllm_proxy
 from commandinfer.jobqueue.lock import QueuePaths, resolve_queue_paths
-from commandinfer.jobqueue.store import SqliteQueueStore
+from commandinfer.jobqueue.store import QueueStoreError, SqliteQueueStore
 from commandinfer.runners import RunnerUnavailableError
 from commandinfer.runners.harbor import HarborAttemptExecutor, find_harbor
 from test_image_runner_e2e import _docker
@@ -215,7 +216,12 @@ class Bench:
                 *("--label", "managed_by=commandinfer", "--entrypoint", "/bin/sh"),
                 *("--env", f"AGENT_SCRIPT={script}", self.source, "-c", setup + "mkdir -p /work"),
             )
-            changes = ("ENTRYPOINT []", 'CMD ["sh"]', "ENV AGENT_SCRIPT=", "VOLUME /data")
+            changes = (
+                'ENTRYPOINT ["/usr/bin/env"]',
+                'CMD ["sh"]',
+                "ENV AGENT_SCRIPT=",
+                "VOLUME /data",
+            )
             options = [part for change in changes for part in ("--change", change)]
             # A label of the container would mark everything that runs the image.
             options += ["--change", "LABEL managed_by="]
@@ -415,16 +421,24 @@ def test_the_next_drain_collects_what_a_killed_drain_left(
                 assert _docker("inspect", "--format", "{{.State.Running}}", name) == "true"
             release.set()
             code = cli.main(bench.drain_argv(1))
+            with pytest.raises(ProcessLookupError):
+                os.killpg(harbor, 0)
+            harbor = 0
         finally:
             release.set()
             if process.poll() is None:
+                if not harbor:
+                    with contextlib.suppress(QueueStoreError, KeyError):
+                        harbor = bench.metadata(1)["harbor_process"]["pid"]
                 process.kill()
                 process.wait(30)
+            if harbor:
+                # Stopped or not, no Harbor of the killed drain outlives this test.
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(harbor, signal.SIGKILL)
         captured = "".join(capfd.readouterr())
     assert code == 0, captured
     assert "not confirmed" not in captured
-    with pytest.raises(ProcessLookupError):
-        os.killpg(harbor, 0)
     with SqliteQueueStore(bench.paths.db_path) as store:
         (job,) = store.list_jobs()
         killed = store.get_attempt(1, 1)

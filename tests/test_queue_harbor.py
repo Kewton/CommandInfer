@@ -11,14 +11,25 @@ import socket
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from commandinfer.contracts.agent_result import MeasuredOutcome
+from commandinfer.contracts.agent_result import (
+    RESULT_SCHEMA_VERSION,
+    AgentReport,
+    MeasuredOutcome,
+    build_result,
+)
 from commandinfer.jobqueue import drain as drain_module
 from commandinfer.jobqueue.cli import cmd_queue
-from commandinfer.jobqueue.drain import DrainConfigError, DrainOutcome, run_drain
+from commandinfer.jobqueue.drain import (
+    DrainConfigError,
+    DrainExecutionError,
+    DrainOutcome,
+    run_drain,
+)
 from commandinfer.jobqueue.store import ConflictError, JobRecord, SqliteQueueStore, utc_now
 from commandinfer.runners import (
     AttemptOutcome,
@@ -29,7 +40,7 @@ from commandinfer.runners import (
 )
 from commandinfer.runners import harbor as harbor_module
 from commandinfer.runners.docker_base import DockerIsolationConfig
-from test_docker_runner import DIGEST_A, DIGEST_B, make_elf
+from test_docker_runner import DIGEST_A, DIGEST_B, make_elf, make_stats
 from test_drain import (
     DEST_URL,
     RecordingDrainSession,
@@ -138,6 +149,10 @@ def test_the_default_registry_serves_container_jobs() -> None:
     registry = default_runner_registry()
     assert registry.registered_names("container") == ("harbor",)
     assert isinstance(registry.resolve("container"), HarborRunner)
+    # A refused registration does not take the default away.
+    with pytest.raises(ValueError, match="non-empty name"):
+        registry.register("container", HarborRunner(), name=" ")
+    assert registry.registered_names("container") == ("harbor",)
     own = HarborRunner()
     registry.register("container", own, name="own")
     assert registry.resolve("container") is own
@@ -400,6 +415,58 @@ def test_a_task_added_without_harbor_waits(
     assert ("was not found" if prepared else "without a runner") in warning
 
 
+def test_a_repo_job_added_to_a_drain_of_tasks_waits(bench: Bench) -> None:
+    late: list[int] = []
+
+    def body(request: AttemptRequest) -> AttemptOutcome:
+        with SqliteQueueStore(bench.store.db_path) as other:
+            fields = {"target_mode": "repo", "repo_path": "/nonexistent", "base_sha": "a" * 40}
+            late.append(bench.add(other, target_container=None, **fields))
+        return success(request)
+
+    task = bench.add(image_digest=DIGEST_A)
+    runner = CallbackRunner(body)
+    runner.target_modes = frozenset({"container"})  # type: ignore[misc]
+    outcome = billed_drain(bench.billed, runner)
+    assert (outcome.exit_code, runner.keys) == (0, [(task, 1)])
+    assert (bench.job(late[0]).status, bench.job(late[0]).attempt_count) == ("queued", 0)
+    (warning,) = bench.warnings
+    assert "without a runner for repo jobs" in warning
+
+
+def test_a_mode_without_a_runner_is_refused_before_the_job_is_looked_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(drain_module, "_job_refusal", lambda *a: pytest.fail("looked at"))
+    warnings: list[str] = []
+    checker = drain_module._skip_refused_jobs(
+        lambda job: (True, ("x",)), None, frozenset({"repo"}), None, warnings.append
+    )
+    for number, mode in enumerate(("image", "container"), 1):
+        job: Any = SimpleNamespace(id=number, target_mode=mode, image_digest=None)
+        assert checker(job)[0] is False
+        assert f"without a runner for {mode} jobs" in warnings[-1]
+
+
+def test_a_task_that_cannot_be_read_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    def check(job: JobRecord) -> None:
+        raise PermissionError(13, "Permission denied", "/secret/path")
+
+    monkeypatch.setattr(drain_module, "_JOB_CHECKS", {"container": check})
+    job: Any = SimpleNamespace(target_mode="container")
+    assert drain_module._job_refusal(job, None) == "it cannot be checked: Permission denied"
+
+
+def test_a_drain_after_a_kill_prepares_only_the_runner_of_the_task(bench: Bench) -> None:
+    bench.add(image_digest=DIGEST_A)
+    dead = bench.store.record_drain_run(
+        status="running", resource_status="none", started_at=utc_now()
+    )
+    bench.store.claim_next_job(drain_id=dead, policy_checker=lambda job: (True, ("runpod-cloud",)))
+    runners = drain_module.preflight_runners(bench.store, None, allow_pending_docker=True)
+    assert set(runners) == {"container"}
+
+
 def test_the_checks_of_an_added_task_run_outside_the_claim(
     bench: Bench, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -427,7 +494,13 @@ def test_the_checks_of_an_added_task_run_outside_the_claim(
 # Consecutive errors
 
 
-def test_wrong_answers_do_not_stop_the_drain(bench: Bench) -> None:
+def test_wrong_answers_do_not_stop_the_drain(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The proxy of the fake refuses a request of each attempt unless told otherwise.
+    monkeypatch.setattr(
+        RecordingDrainSession,
+        "finalize_stats",
+        lambda self, token_id, *a, **k: make_stats(token_id, counts={"inference_requests": 2}),
+    )
     bench.fake.set(rewards={"reward": 0})
     jobs = [bench.add() for _ in range(3)]
     outcome = bench.drain(options={"max_consecutive_errors": 2})
@@ -447,7 +520,9 @@ def test_failures_of_harbor_and_of_the_grading_stop_the_drain(bench: Bench, mode
 
 
 def wrong(request: AttemptRequest, **changes: Any) -> AttemptOutcome:
-    counters = {"upstream_error": 0, "upstream_timeout": 0, "rejected_redirect": 0}
+    counters = dict.fromkeys(
+        ("upstream_error", "upstream_timeout", "rejected_redirect", "rejected_403"), 0
+    )
     counters.update({name: changes.pop(name) for name in list(changes) if name in counters})
     outcome = success(request)
     measured = MeasuredOutcome(
@@ -510,7 +585,114 @@ def test_what_counts_as_a_consecutive_error(
     assert outcome.failed == outcome.processed
 
 
+CRASHED, TIMED_OUT, WRONG = {"exit_code": 137}, {"exit_code": 124, "deadline_exceeded": True}, {}
+
+
+@pytest.mark.parametrize(
+    ("attempts", "processed", "stopped"),
+    [
+        # Only a wrong answer of an agent that ended by itself starts the count again.
+        ([CRASHED, WRONG, CRASHED, CRASHED], 4, False),
+        ([CRASHED, TIMED_OUT, CRASHED, WRONG, CRASHED, CRASHED], 6, False),
+        ([CRASHED, TIMED_OUT, CRASHED, TIMED_OUT, CRASHED, WRONG], 5, True),
+        ([TIMED_OUT] * 5, 5, False),
+    ],
+)
+def test_a_timeout_leaves_the_count_of_consecutive_errors(
+    bench: Bench, attempts: list[dict[str, Any]], processed: int, stopped: bool
+) -> None:
+    for _ in attempts:
+        bench.add(image_digest=DIGEST_A)
+    runner = CallbackRunner(lambda request: wrong(request, **attempts[request.job.id - 1]))
+    runner.target_modes = frozenset({"container"})  # type: ignore[misc]
+    outcome = billed_drain(bench.billed, runner, options={"max_consecutive_errors": 3})
+    assert outcome.stop_reason == ("max_consecutive_errors" if stopped else None)
+    assert (outcome.processed, outcome.failed) == (processed, processed)
+
+
+@pytest.mark.parametrize(
+    ("changes", "stop_reason", "expected"),
+    [
+        ({"exit_code": 0}, "completed", True),
+        ({"exit_code": 1}, "budget_exhausted", True),
+        ({}, None, True),
+        (TIMED_OUT, None, None),
+        ({}, "wall_clock", None),
+        # Broken, whether or not the time ran out as well.
+        *(
+            ({**changes, **late}, stop_reason, False)
+            for late in ({}, TIMED_OUT)
+            for changes, stop_reason in (
+                ({"oom": True}, None),
+                ({"rejected_403": 1}, None),
+                ({"rejected_403": None}, None),
+                ({"upstream_error": 1}, None),
+                ({"inference_requests": 0}, None),
+                ({}, "offline"),
+                ({}, "stream_error"),
+            )
+        ),
+        *(({"exit_code": code}, None, False) for code in (-9, 2, 125, 126, 127, 137, 143)),
+    ],
+)
+def test_what_a_graded_wrong_answer_means_for_the_count(
+    changes: dict[str, Any], stop_reason: str | None, expected: bool | None
+) -> None:
+    key = SimpleNamespace(id=1, attempt_no=1)
+    outcome = wrong(SimpleNamespace(job=key, attempt=key), **changes)  # type: ignore[arg-type]
+    report = AgentReport(schema_version=RESULT_SCHEMA_VERSION, stop_reason=stop_reason)
+    outcome = replace(outcome, result=build_result(report, outcome.result.measured))
+    for mode, meaning in (("container", expected), ("repo", False), ("image", False)):
+        job: Any = SimpleNamespace(target_mode=mode)
+        assert drain_module._attempt_succeeded(job, outcome, "failed") is meaning
+        assert drain_module._attempt_succeeded(job, outcome, "review_ready") is True
+
+
 # What a killed drain left
+
+
+def leave_proxy(bench: Bench) -> None:
+    proxy = proxy_container("p", drain_module._proxy_mark(bench.billed.paths))
+    networks = {"net-p": {"Labels": proxy["Config"]["Labels"]}}
+    bench.fake.docker(containers={"p": proxy}, networks=networks)
+
+
+@pytest.mark.parametrize("case", ["done", "unreclaimed", "unconfirmed"])
+def test_the_old_proxy_is_removed_whatever_else_stops_the_drain(bench: Bench, case: str) -> None:
+    job_id = bench.add(image_digest=DIGEST_A)
+    if case == "unconfirmed":
+        dead = bench.store.record_drain_run(
+            status="running", resource_status="none", started_at=utc_now()
+        )
+        allow = lambda job: (True, ("runpod-cloud",))  # noqa: E731
+        bench.store.claim_next_job(drain_id=dead, policy_checker=allow)
+    else:
+        bench.store.cancel_job(job_id)
+        if case == "unreclaimed":
+            bench.store.record_drain_run(
+                status="running",
+                resource_status="active",
+                ownership_ref="old-ref",
+                provider_instance_id="oldpod",
+            )
+    leave_proxy(bench)
+    if case == "done":
+        assert bench.drain().no_candidates
+    else:
+        with pytest.raises(DrainExecutionError):
+            bench.drain()
+    assert (bench.fake.state()["containers"], bench.fake.state()["networks"]) == ({}, {})
+    assert bench.billed.pods.alive == set() and "provision" not in bench.billed.pods.calls
+
+
+def test_a_runner_without_docker_looks_for_no_proxy(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(drain_module, "_remove_marked_proxies", lambda *a, **k: pytest.fail("ran"))
+    bench.add(data_policy="local_only")
+    runner = CallbackRunner(success)
+    runner.target_modes = frozenset({"container"})  # type: ignore[misc]
+    assert billed_drain(bench.billed, runner).no_candidates
 
 
 def proxy_container(name: str, mark: str) -> dict[str, Any]:

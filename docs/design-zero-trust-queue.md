@@ -505,9 +505,9 @@ refusals and cleanup. Tests: [runner](../tests/test_harbor_runner.py),
 [drain](../tests/test_queue_harbor.py), [Docker E2E](../tests/test_queue_harbor_e2e.py). `queue add
 --help` names the options. Before the launch, the drain checks the task, Harbor's version, the local
 images and the agent, and ends with exit code 2 if one does not fit; a job added later that does not
-fit stays queued with a warning. A graded wrong answer resets `--max-consecutive-errors`, unless no
-inference succeeded or the proxy saw an upstream error, timeout or redirect. After a kill, the next
-drain removes what has the attempt's or the old proxy's label.
+fit stays queued with a warning. A graded wrong answer resets `--max-consecutive-errors`; it counts
+if the agent, pod or proxy failed, and changes nothing if only the agent's time ran out. After a
+kill, the next drain removes what has the attempt's or the old proxy's label.
 
 ## 11. AttachedContainerRunner: strict and proxy_only (Planned)
 

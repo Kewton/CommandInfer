@@ -49,10 +49,16 @@ class _DefaultRunnerRegistry(RunnerRegistry):
         *,
         name: str | None = None,
     ) -> None:
-        if target_mode == "container" and self._default_container:
-            self._entries.pop(target_mode)
-            self._default_container = False
-        super().register(target_mode, runner, name=name)
+        if target_mode != "container" or not self._default_container:
+            super().register(target_mode, runner, name=name)
+            return
+        default = self._entries.pop(target_mode)
+        try:
+            super().register(target_mode, runner, name=name)
+        except BaseException:
+            self._entries[target_mode] = default
+            raise
+        self._default_container = False
 
 
 def default_runner_registry(

@@ -29,12 +29,7 @@ from commandinfer.jobqueue.concurrency import (
     lookup_concurrency,
     memory_warning,
 )
-from commandinfer.jobqueue.lock import (
-    RUNNER_METADATA_COMPOSE_PROJECT,
-    QueueLock,
-    QueuePaths,
-    default_process_probe,
-)
+from commandinfer.jobqueue.lock import QueueLock, QueuePaths, default_process_probe
 from commandinfer.jobqueue.policy import (
     DYNAMIC_DESTINATION_PORT,
     ConnectionCheckResult,
@@ -620,8 +615,6 @@ def preflight_runners(
     for job in jobs:
         if job.status in ("queued", "retry_pending") and job.attempt_count < job.max_attempts:
             modes.add(job.target_mode)
-    if not modes:
-        modes.add("repo")
     # A killed drain left this job; after the reconciliation it waits again.
     if any(
         job.target_mode == "container"
@@ -630,6 +623,8 @@ def preflight_runners(
         for job in jobs
     ):
         modes.add("container")
+    if not modes:
+        modes.add("repo")
     secrets = tuple(extra_secret_envs)
     runners: dict[str, JobRunner] = {}
     for mode in sorted(modes):
@@ -826,6 +821,8 @@ def _job_refusal(job: JobRecord, context_length: int | None) -> str | None:
         check(job)
     except RunnerError as exc:
         return str(exc)
+    except OSError as exc:
+        return f"it cannot be checked: {exc.strerror or type(exc).__name__}"
     budget = _job_context_budget(job)
     if context_length is not None and budget is not None and budget > context_length:
         return (
@@ -846,6 +843,10 @@ def _job_image(job: JobRecord) -> str | None:
         return load_task(Path(job.target_container)).docker_image
     except RunnerError as exc:
         raise RunnerUnavailableError(str(exc)) from None
+    except OSError as exc:
+        raise RunnerUnavailableError(
+            f"the task cannot be read: {exc.strerror or type(exc).__name__}"
+        ) from None
 
 
 class _ContainerJobGate:
@@ -921,14 +922,12 @@ class _ContainerJobGate:
 
 def _late_job_refusal(job: JobRecord, runner_modes: Collection[str]) -> str | None:
     """Say what the start of this drain did not prepare for the job, or None."""
-    if job.target_mode not in _JOB_CHECKS:
-        return None
     if job.target_mode not in runner_modes:
         return (
             f"this drain started without a runner for {job.target_mode} jobs; "
             "it waits for the next drain"
         )
-    if job.image_digest is None:
+    if job.target_mode in _JOB_CHECKS and job.image_digest is None:
         return "its image_digest is not recorded; it waits for the next drain"
     return None
 
@@ -950,7 +949,9 @@ def _skip_refused_jobs(
         allowed, destination_ids = policy_checker(job)
         if not allowed:
             return allowed, destination_ids
-        if job.target_mode == "container" and gate is not None:
+        if job.target_mode not in runner_modes:
+            reason = None  # nothing to look at; the refusal below says why
+        elif job.target_mode == "container" and gate is not None:
             checked, reason = gate.answer(job)
             if not checked:
                 return _deny()  # added since the last check; the next one sees it
@@ -967,26 +968,40 @@ def _skip_refused_jobs(
     return checker
 
 
-def _is_wrong_answer(job: JobRecord, outcome: AttemptOutcome) -> bool:
-    """Say whether a Harbor attempt ran to its end and only the answer was wrong.
+def _attempt_succeeded(job: JobRecord, outcome: AttemptOutcome, status: str) -> bool | None:
+    """Say what the attempt means for ``--max-consecutive-errors``.
 
-    Then the pod, the proxy, Harbor and the grading all worked, so it is no error for
-    ``--max-consecutive-errors``.  A refused, failed or timed-out answer of the inference
-    server may be why the task was not solved, so such an attempt is still an error.
+    True resets the count, False adds one and None leaves it.  A graded wrong answer of a
+    Harbor task is no error when the agent ended by itself: the pod, the proxy, Harbor and
+    the grading worked.  It is an error when the attempt shows that one of them, or the
+    agent, broke; a counter that is not known shows it too.  When only the time ran out,
+    a pod that does not answer looks the same as a long task, so that says nothing.
     """
-    measured = outcome.result.measured
-    return (
+    if status not in ("failed", "retry_pending"):
+        return True
+    result = outcome.result
+    measured = result.measured
+    if not (
         job.target_mode == "container"
         and measured.verify_executed is True
         and measured.verify_passed is False
         and not measured.interrupted
         and not measured.config_error
+        and not measured.oom
         and measured.security_passed
         and measured.patch_extracted
         and bool(measured.inference_requests)
-        and (outcome.upstream_error, outcome.upstream_timeout, outcome.rejected_redirect)
-        == (0, 0, 0)
-    )
+        and outcome.upstream_error == 0
+        and outcome.upstream_timeout == 0
+        and outcome.rejected_redirect == 0
+        and outcome.rejected_403 == 0
+        and result.stop_class not in ("offline", "stream")
+    ):
+        return False
+    if measured.deadline_exceeded or result.stop_class == "wall_clock":
+        return None
+    # CommandAgent ends with 0 or 1; a signal or a failed start gives another code.
+    return measured.exit_code in (0, 1)
 
 
 def _proxy_mark(paths: QueuePaths) -> str:
@@ -1401,10 +1416,9 @@ class _AttemptScheduler:
             **_attempt_completion_fields(outcome),
         )
         self._settle(entry, failed=decision.status == "failed")
-        self._note_result(
-            succeeded=decision.status not in ("failed", "retry_pending")
-            or _is_wrong_answer(job, outcome)
-        )
+        succeeded = _attempt_succeeded(job, outcome, decision.status)
+        if succeeded is not None:
+            self._note_result(succeeded=succeeded)
 
     def signal_stop(self) -> None:
         """Stop claiming and interrupt the running attempts, without waiting."""
@@ -1697,14 +1711,6 @@ def run_drain(
         # Extended with the provider's own names once the provider exists.
         child_secrets: tuple[str, ...] = secrets
 
-        harbor_reclaimed = False
-
-        def reconcile_hook(metadata: Mapping[str, Any]) -> bool:
-            nonlocal harbor_reclaimed
-            if metadata.get(RUNNER_METADATA_COMPOSE_PROJECT):
-                harbor_reclaimed = True
-            return reclaim_hook(metadata)
-
         def reclaim_hook(metadata: Mapping[str, Any]) -> bool:
             network_name = metadata.get("network_name")
             proxy_container = metadata.get("proxy_container")
@@ -1898,7 +1904,7 @@ def run_drain(
                 store,
                 process_probe=process_probe,
                 reconcile_policy=reconcile_policy,
-                reclaim_hook=reconcile_hook,
+                reclaim_hook=reclaim_hook,
             )
             if launch is not None:
                 if reconcile_terminate_orphans and reconciled.unreclaimed_resources:
@@ -1926,6 +1932,19 @@ def run_drain(
                     f"--reconcile-terminate-orphans has no effect with provider {provider_key!r}, "
                     "which is not billed"
                 )
+            container_runner = runners.get("container")
+            if (
+                container_runner is None or getattr(container_runner, "requires_docker", False)
+            ) and any(job.target_mode == "container" for job in store.list_jobs()):
+                # A killed drain leaves its proxy too, which holds the inference key.  It has
+                # to go even when the pod of that drain, or a job, stops this drain below.
+                if not _remove_marked_proxies(
+                    _proxy_mark(paths),
+                    docker_bin=base_docker_config.docker_bin,
+                    env=_docker_base._safe_child_env(child_secrets),
+                    timeout=base_docker_config.cleanup_timeout_s,
+                ):
+                    warn("it is not confirmed that the proxy of an earlier drain is gone")
             if launch is not None and reconciled.unreclaimed_resources:
                 raise DrainExecutionError(
                     uncollected_message(paths, list(reconciled.unreclaimed_resources))
@@ -1937,15 +1956,6 @@ def run_drain(
                     "reconcile left unconfirmed work; refusing to claim new jobs "
                     f"(unreclaimed drains: [{resources}], unconfirmed jobs: [{orphan_jobs}])"
                 )
-            if "container" in runners or harbor_reclaimed:
-                # A killed drain leaves its proxy too, which holds the inference key.
-                if not _remove_marked_proxies(
-                    _proxy_mark(paths),
-                    docker_bin=base_docker_config.docker_bin,
-                    env=_docker_base._safe_child_env(child_secrets),
-                    timeout=base_docker_config.cleanup_timeout_s,
-                ):
-                    warn("it is not confirmed that the proxy of an earlier drain is gone")
             if launch is not None:
                 plan = plan_launch(launch)
             try:
