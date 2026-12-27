@@ -99,14 +99,16 @@ def _adopt(attempts: Sequence[AttemptRecord]) -> AttemptRecord | None:
     return (finished or list(attempts) or [None])[-1]
 
 
-def _load_run(store: SqliteQueueStore, run_name: str) -> _Run:
+def _load_run(
+    store: SqliteQueueStore, run_name: str, *, run_tag: str = RUN_TAG, task_tag: str = INSTANCE_TAG
+) -> _Run:
     # One write transaction, so that no drain changes a job between two reads.
     with store.write_transaction():
         jobs = store.list_jobs()
         attempts = {int(job.id): tuple(store.list_attempts(job.id)) for job in jobs}
         drains = {int(drain.id): drain for drain in store.list_drain_runs()}
     selected = sorted(
-        (job for job in jobs if tag_value(job, RUN_TAG) == run_name), key=lambda job: job.id
+        (job for job in jobs if tag_value(job, run_tag) == run_name), key=lambda job: job.id
     )
     if not selected:
         raise SwebenchExportError(f"no job belongs to run {run_name!r}")
@@ -114,9 +116,9 @@ def _load_run(store: SqliteQueueStore, run_name: str) -> _Run:
     jobs_by_name: dict[str, list[str]] = {}
     running: list[str] = []
     for job in selected:
-        instance_id = tag_value(job, INSTANCE_TAG)
+        instance_id = tag_value(job, task_tag)
         if instance_id is None or not valid_name(instance_id):
-            raise SwebenchExportError(f"job {job.id} has no usable {INSTANCE_TAG!r} tag")
+            raise SwebenchExportError(f"job {job.id} has no usable {task_tag!r} tag")
         own = attempts[int(job.id)]
         if job.status == "running" or any(item.status == "running" for item in own):
             running.append(f"{instance_id} (job {job.id})")
@@ -165,8 +167,13 @@ def _read_patch(paths: QueuePaths, attempt: AttemptRecord) -> tuple[str, bytes]:
     return PATCH_EXPORTED, inspect_patch_bytes(artifact.data).data
 
 
-def _read_events(paths: QueuePaths, attempt: AttemptRecord) -> ArtifactBytes | None:
-    """Read the events; None when the attempt has none, an error when that is not certain."""
+def _read_events(
+    paths: QueuePaths, attempt: AttemptRecord, name: str = ARTIFACT_EVENTS_FILENAME
+) -> ArtifactBytes | None:
+    """Read the events, or the artifact ``name``.
+
+    None when the attempt has none, an error when that is not certain.
+    """
     folder = f"jobs/{attempt.job_id}/attempt-{attempt.attempt_no}"
     # An attempt that ended before its preparation has no folder either.
     may_lack_folder = attempt.result_path is None and attempt.exit_code is None
@@ -183,7 +190,7 @@ def _read_events(paths: QueuePaths, attempt: AttemptRecord) -> ArtifactBytes | N
                 os.close(fd)
                 fd = child
             try:
-                os.stat(ARTIFACT_EVENTS_FILENAME, dir_fd=fd, follow_symlinks=False)
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
                 return None
         finally:
@@ -192,9 +199,7 @@ def _read_events(paths: QueuePaths, attempt: AttemptRecord) -> ArtifactBytes | N
         raise PatchInspectionError(
             f"cannot open the folder of the events safely: {exc.strerror}"
         ) from None
-    return read_artifact_bytes(
-        paths.state_root, f"{folder}/{ARTIFACT_EVENTS_FILENAME}", max_bytes=MAX_EVENTS_BYTES
-    )
+    return read_artifact_bytes(paths.state_root, f"{folder}/{name}", max_bytes=MAX_EVENTS_BYTES)
 
 
 def _status(attempt: AttemptRecord, patch: str) -> str:
@@ -414,6 +419,62 @@ def _write_out(out: Path, fill: Callable[[_Folder, SignalGuard], None]) -> None:
         guard.restore()
 
 
+def _row(task: _Task, attempt: AttemptRecord, *, status: str, patch: str) -> dict[str, Any]:
+    """One line of ``results.jsonl``."""
+    return {
+        "id": task.instance_id,
+        "status": status,
+        "exit_code": attempt.exit_code,
+        "wall_s": _seconds(attempt.started_at, attempt.finished_at),
+        "started_at": attempt.started_at,
+        "ended_at": attempt.finished_at,
+        "patch": patch,
+        "job_id": task.job.id,
+        "attempt": attempt.attempt_no,
+    }
+
+
+def _warn_shared_drains(run: _Run, warn: Callable[[str], None]) -> None:
+    if run.shared_drain_ids:
+        warn(
+            "time and cost include jobs that do not belong to the run, in drain "
+            + ", ".join(str(item) for item in run.shared_drain_ids)
+        )
+
+
+def _write_runs(
+    root: _Folder,
+    guard: SignalGuard,
+    paths: QueuePaths,
+    events: Mapping[str, tuple[AttemptRecord, str]],
+) -> None:
+    """Write ``runs/<id>/events.jsonl``; ``events`` holds the digest of the first reading."""
+    with root.folder("runs") as runs:
+        for instance_id, (attempt, sha256) in events.items():
+            _stop_if_asked(guard)
+            # Read again: all of them together may not fit in memory.
+            try:
+                again = _read_events(paths, attempt)
+            except PatchInspectionError as exc:
+                raise SwebenchExportError(f"nothing was written: {instance_id}: {exc}") from exc
+            if again is None or again.sha256 != sha256:
+                raise SwebenchExportError(
+                    f"nothing was written: the events of {instance_id} changed during the export"
+                )
+            with runs.folder(instance_id) as folder:
+                folder.write(ARTIFACT_EVENTS_FILENAME, again.data)
+
+
+def _write_batch(
+    root: _Folder, rows: Sequence[Mapping[str, Any]], summary: Mapping[str, Any]
+) -> None:
+    with root.folder("batch") as batch:
+        lines = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+        batch.write("results.jsonl", lines.encode("utf-8"))
+        text = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
+        batch.write("summary.json", text.encode("utf-8"))
+
+
 def export_run(
     store: SqliteQueueStore,
     paths: QueuePaths,
@@ -443,52 +504,19 @@ def export_run(
             continue
         if patch == PATCH_EXPORTED:
             patches[task.instance_id] = data
-        rows.append(
-            {
-                "id": task.instance_id,
-                "status": _status(attempt, patch),
-                "exit_code": attempt.exit_code,
-                "wall_s": _seconds(attempt.started_at, attempt.finished_at),
-                "started_at": attempt.started_at,
-                "ended_at": attempt.finished_at,
-                "patch": patch,
-                "job_id": task.job.id,
-                "attempt": attempt.attempt_no,
-            }
-        )
+        rows.append(_row(task, attempt, status=_status(attempt, patch), patch=patch))
     if problems:
         raise SwebenchExportError("nothing was written:\n  " + "\n  ".join(problems))
     summary = _summary(run, run_name, rows)
-    if run.shared_drain_ids:
-        warn(
-            "time and cost include jobs that do not belong to the run, in drain "
-            + ", ".join(str(item) for item in run.shared_drain_ids)
-        )
+    _warn_shared_drains(run, warn)
 
     def fill(root: _Folder, guard: SignalGuard) -> None:
         with root.folder("patches") as folder:
             for instance_id, data in patches.items():
                 _stop_if_asked(guard)
                 folder.write(f"{instance_id}.patch", data)
-        with root.folder("runs") as runs:
-            for instance_id, (attempt, sha256) in events.items():
-                _stop_if_asked(guard)
-                # Read again: all of them together may not fit in memory.
-                try:
-                    again = _read_events(paths, attempt)
-                except PatchInspectionError as exc:
-                    raise SwebenchExportError(f"nothing was written: {instance_id}: {exc}") from exc
-                if again is None or again.sha256 != sha256:
-                    raise SwebenchExportError(
-                        f"nothing was written: the events of {instance_id} changed during the export"
-                    )
-                with runs.folder(instance_id) as folder:
-                    folder.write(ARTIFACT_EVENTS_FILENAME, again.data)
-        with root.folder("batch") as batch:
-            lines = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
-            batch.write("results.jsonl", lines.encode("utf-8"))
-            text = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
-            batch.write("summary.json", text.encode("utf-8"))
+        _write_runs(root, guard, paths, events)
+        _write_batch(root, rows, summary)
 
     _refuse_used_folder(out)
     _write_out(out, fill)

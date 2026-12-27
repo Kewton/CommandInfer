@@ -1,0 +1,766 @@
+"""Terminal-Bench import and export through the queue (Issue #133).
+
+The tasks are synthetic.  Harbor and Docker are the fakes of ``test_harbor_runner``, and the
+drain is the real one with a billed fake provider.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from commandinfer.jobqueue import export_swebench, import_terminal_bench
+from commandinfer.jobqueue.cli import cmd_queue
+from commandinfer.jobqueue.store import PROCESS_STOPPED, SqliteQueueStore
+from commandinfer.runners.harbor import EXCLUDED_TASKS, HARBOR_VERSION, HarborRunner
+from test_docker_runner import DIGEST_A, make_elf, run_git
+from test_drain_providers import _signals  # noqa: F401  (autouse)
+from test_drain_providers import env as billed  # noqa: F401  (fixture)
+from test_harbor_runner import (
+    GRADING_SENTINEL,
+    IMAGE,
+    IMAGES,
+    SECRETS,
+    SOLUTION_SENTINEL,
+    TASK_TOML,
+    TESTS_SENTINEL,
+    write_task,
+)
+from test_harbor_runner import env as fake  # noqa: F401  (fixture)
+from test_queue_harbor import Bench as HarborBench
+from test_queue_harbor import bench as harbor  # noqa: F401  (fixture)
+
+RUN = "tb-1"
+SENTINELS = (SOLUTION_SENTINEL, TESTS_SENTINEL, GRADING_SENTINEL)
+EXCLUDED = sorted(EXCLUDED_TASKS["2.1"])
+TURN = {"event": "provider_turn_duration", "prompt_eval_count": 100, "eval_count": 7}
+EVENTS = "".join(
+    json.dumps(event) + "\n" for event in ({"event": "session_start"}, TURN, TURN, {"event": "end"})
+)
+
+# Runs in place of the CommandAgent binary.
+AGENT = """
+import json, os, sys
+from pathlib import Path
+
+work = Path(sys.argv[sys.argv.index("--cwd") + 1])
+seen = {
+    "argv": sys.argv[1:],
+    "env": dict(os.environ),
+    "config": (work / ".commandagent" / "config.toml").read_text(encoding="utf-8"),
+    "files": {str(p): p.read_text("utf-8", "replace") for p in work.rglob("*") if p.is_file()},
+}
+with open(%r, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(seen) + "\\n")
+Path(os.environ["COMMANDAGENT_EVAL_EVENTS"]).write_text(%r, encoding="utf-8")
+"""
+
+
+class Bench:
+    """A checkout of synthetic tasks, the fake Docker on ``PATH`` and a queue."""
+
+    def __init__(self, tmp_path: Path, harbor: HarborBench) -> None:  # noqa: F811
+        self.tmp_path = tmp_path
+        self.harbor = harbor
+        self.fake = harbor.fake
+        self.store: SqliteQueueStore = harbor.store
+        self.paths = harbor.billed.paths
+        self.repo = tmp_path / "checkout"
+        self.tasks = self.repo / "tasks"
+        self.tasks.mkdir(parents=True)
+        run_git(self.repo, "init", "-q", "-b", "main")
+        run_git(self.repo, "config", "user.name", "Test Author")
+        run_git(self.repo, "config", "user.email", "test@example.com")
+        self.binary = tmp_path / "commandagent"
+        self.binary.write_bytes(make_elf())
+        self.binary.chmod(0o755)
+        self.out = tmp_path / "export"
+
+    def write(self, *names: str, toml: str = TASK_TOML, name: str | None = None) -> None:
+        for item in names:
+            table = f'[task]\nname = "{name or "terminal-bench/" + item}"\n'
+            write_task(self.tasks / item, toml + table)
+
+    def commit(self) -> str:
+        run_git(self.repo, "add", "-A", "-f")
+        run_git(self.repo, "commit", "-q", "--no-verify", "--allow-empty", "-m", "tasks")
+        return run_git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+    def command(self, *options: str) -> int:
+        return cmd_queue(
+            ["import-terminal-bench", "--db", str(self.paths.db_path)]
+            + ["--tasks-dir", str(self.tasks), *options]
+        )
+
+    def run_import(self, *options: str, run: str = RUN) -> int:
+        required = ["--run-name", run, "--commandagent-bin", str(self.binary)]
+        return self.command(*required, "--data-policy", "cloud_allowed", *options)
+
+    def run_export(self, run: str = RUN) -> int:
+        return cmd_queue(
+            ["export-terminal-bench", "--db", str(self.paths.db_path)]
+            + ["--run-name", run, "--out", str(self.out)]
+        )
+
+    def exported(self) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        lines = (self.out / "batch" / "results.jsonl").read_text(encoding="utf-8").splitlines()
+        summary = json.loads((self.out / "batch" / "summary.json").read_text(encoding="utf-8"))
+        return {row["id"]: row for row in map(json.loads, lines)}, summary
+
+    def ids(self) -> list[str]:
+        prefix = import_terminal_bench.TASK_TAG
+        return [
+            tag.removeprefix(prefix)
+            for job in self.store.list_jobs()
+            for tag in json.loads(job.tags_json)
+            if tag.startswith(prefix)
+        ]
+
+    # Attempts, recorded as a drain and the runner would
+
+    def start_drain(self, **fields: Any) -> int:
+        return self.store.record_drain_run(
+            status="running",
+            started_at="2027-01-01T00:00:00.000000Z",
+            provider_name="runpod",
+            **fields,
+        )
+
+    def finish_drain(self, drain_id: int, **summary: Any) -> None:
+        self.store.finish_drain_run(
+            drain_id,
+            status="completed",
+            finished_at="2027-01-01T00:01:00.000000Z",
+            total_cost_usd=1.5,
+            summary_json=summary,
+        )
+
+    def claim(self, drain_id: int, job_id: int) -> Any:
+        return self.store.claim_next_job(
+            drain_id=drain_id,
+            policy_checker=lambda job: (job.id == job_id, ("local-inference",)),
+            kev_enabled=False,
+            model_name="served",
+        )
+
+    def attempt(
+        self,
+        drain_id: int,
+        job_id: int,
+        outcome: str,
+        *,
+        timed_out: bool = False,
+        events: str | None = EVENTS,
+        log: str = "agent log\n",
+        changes: dict[str, Any] | None = None,
+    ) -> Path:
+        """Record a finished attempt; ``changes`` go to its harbor_result.json."""
+        attempt = self.claim(drain_id, job_id)
+        folder = self.paths.jobs_dir / str(job_id) / f"attempt-{attempt.attempt_no}"
+        folder.mkdir(parents=True)
+        finished = outcome != "failed"
+        facts: dict[str, Any] = {
+            "benchmark": "terminal-bench",
+            "benchmark_version": "2.1",
+            "task_id": self.ids()[job_id - 1],
+            "harbor_version": HARBOR_VERSION,
+            "isolated": True,
+            "agent_timed_out": timed_out,
+            "agent_exit_code": 124 if timed_out else 0,
+            "agent_timeout_seconds": 900,
+            "official_agent_timeout_seconds": 900.0,
+            "outcome": outcome,
+            "error": GRADING_SENTINEL,
+        }
+        facts |= {"correct": {"reward": 1.0}, "incorrect": {"reward": 0.0}}.get(outcome, {})
+        facts |= changes or {}
+        (folder / "harbor_result.json").write_text(json.dumps({"schema_version": 1, **facts}))
+        (folder / "verify.log").write_text(GRADING_SENTINEL)
+        if events is not None:
+            (folder / "events.jsonl").write_text(events, encoding="utf-8")
+        self.store.update_attempt_runtime(
+            job_id, attempt.attempt_no, runner_metadata_json={"harbor": facts}
+        )
+        recorded: dict[str, Any] = {}
+        if finished:
+            (folder / "agent.log").write_text(log, encoding="utf-8")
+            recorded = {"result_path": f"jobs/{job_id}/attempt-{attempt.attempt_no}/result.json"}
+            recorded |= {"exit_code": 0 if outcome == "correct" else facts["agent_exit_code"]}
+            recorded |= {"stop_reason": "completed", "verify_executed": False}
+        if outcome in ("correct", "incorrect"):
+            passed = outcome == "correct"
+            recorded |= {"verify_executed": True, "verify_passed": passed}
+            recorded |= {"verify_exit_code": 0 if passed else 1}
+        late = timed_out and outcome != "correct"
+        self.store.complete_attempt(
+            job_id,
+            attempt.attempt_no,
+            target_status="review_ready" if outcome == "correct" else "failed",
+            attempt_status=(
+                "succeeded" if outcome == "correct" else "timed_out" if late else "failed"
+            ),
+            last_error=GRADING_SENTINEL,
+            **recorded,
+        )
+        return folder
+
+
+@pytest.fixture
+def bench(tmp_path: Path, harbor: HarborBench, monkeypatch: pytest.MonkeyPatch) -> Bench:  # noqa: F811
+    folder = tmp_path / "docker-on-path"
+    folder.mkdir()
+    (folder / "docker").symlink_to(harbor.fake.here / "fake-docker")
+    monkeypatch.setenv("PATH", f"{folder}:{os.environ['PATH']}")
+    return Bench(tmp_path, harbor)
+
+
+@pytest.fixture
+def three(bench: Bench) -> Bench:
+    bench.write("alpha", "beta", "gamma")
+    bench.commit()
+    return bench
+
+
+def refused(bench: Bench, capsys: pytest.CaptureFixture[str], *options: str) -> str:
+    """Import, expect a refusal without a new job, and return the message."""
+    before = len(bench.store.list_jobs())
+    capsys.readouterr()
+    assert bench.run_import(*options) == 2
+    assert len(bench.store.list_jobs()) == before
+    return capsys.readouterr().err
+
+
+# --- import ------------------------------------------------------------------------------
+
+
+def test_registered_fields(bench: Bench) -> None:
+    bench.write("alpha", toml=TASK_TOML.replace("900.0", "900.5"))
+    commit = bench.commit()
+    assert bench.run_import("--reasoning-effort", "medium", "--extra-arg=--offline") == 0
+    (job,) = bench.store.list_jobs()
+    expected = {
+        "target_mode": "container",
+        "target_container": str((bench.tasks / "alpha").resolve()),
+        "isolation_policy": "strict",
+        "docker_image": IMAGE,
+        "image_digest": DIGEST_A,
+        "docker_platform": "linux/amd64",
+        "prompt": "Write the answer file.\n",
+        "verify_cmd": None,
+        "allow_empty_patch": 1,
+        "timeout_seconds": 901,
+        "max_attempts": 1,
+        "data_policy": "cloud_allowed",
+        "agent_bin_host_path": str(bench.binary.resolve()),
+    }
+    assert {name: job[name] for name in expected} == expected
+    options = json.loads(job.harness_options_json)
+    assert options["harbor"] == {
+        "benchmark": "terminal-bench",
+        "version": "2.1",
+        "task": "alpha",
+    }
+    assert "context_budget = 65536" in options["config_toml"]
+    assert options["extra_args"] == ["--offline"]
+    assert json.loads(job.extra_env_json) == {"COMMANDAGENT_COMPATIBLE_REASONING_EFFORT": "medium"}
+    assert json.loads(job.tags_json) == [
+        "terminal-bench:task=alpha",
+        "terminal-bench:version=2.1",
+        f"terminal-bench:commit={commit}",
+        f"terminal-bench:run={RUN}",
+        "terminal-bench:scope=partial",
+    ]
+    HarborRunner.check_job(job)
+
+
+def test_excluded_tasks_and_selection(bench: Bench, capsys: pytest.CaptureFixture[str]) -> None:
+    bench.write("alpha", "beta", "zeta", *EXCLUDED)
+    bench.commit()
+    assert bench.run_import(run="all") == 0
+    assert bench.ids() == ["alpha", "beta", "zeta"]
+    assert ", ".join(EXCLUDED) in capsys.readouterr().err
+    # The limit counts what is left, in the order of the IDs.
+    ids = bench.tmp_path / "ids.txt"
+    ids.write_text("zeta # last\n\nbeta\nalpha\n", encoding="utf-8")
+    assert bench.run_import("--task-ids-file", str(ids), "--limit", "2", run="two") == 0
+    assert bench.ids()[3:] == ["alpha", "beta"]
+    error = refused(bench, capsys, "--task-ids", f"alpha,{EXCLUDED[0]},Qemu-Startup,nope,beta,beta")
+    for text in (
+        f"{EXCLUDED[0]}: excluded",
+        "Qemu-Startup: excluded",
+        "nope: not in",
+        "beta: given",
+    ):
+        assert text in error
+    assert "no task was selected" in refused(bench, capsys, "--task-ids", ",")
+
+
+def test_only_version_2_1(three: Bench, capsys: pytest.CaptureFixture[str]) -> None:
+    assert "'4.1' is not supported" in refused(three, capsys, "--version", "4.1")
+
+
+def test_every_task_that_does_not_fit_is_named(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bench.fake.docker(images={**IMAGES, "arm:1": {**IMAGES[IMAGE], "Architecture": "arm64"}})
+    bench.write("good")
+    bench.write("absent", toml=TASK_TOML.replace(IMAGE, "absent:1"))
+    bench.write("arm", toml=TASK_TOML.replace(IMAGE, "arm:1"))
+    bench.write("gpu", toml=TASK_TOML + "gpus = 1\n")
+    bench.write("no-limit", toml=TASK_TOML.replace("[agent]\ntimeout_sec = 900.0\n", ""))
+    bench.write("renamed", name="terminal-bench/other")
+    bench.write("broken", toml=f"x = {GRADING_SENTINEL}\n")
+    (bench.tasks / "empty").mkdir()
+    (bench.tasks / "empty" / "notes.txt").write_text("no task\n", encoding="utf-8")
+    (bench.tasks / "link").symlink_to("good")
+    bench.commit()
+    error = refused(bench, capsys)
+    lines = [line.strip().partition(":")[0] for line in error.splitlines()[1:]]
+    assert lines == ["absent", "arm", "broken", "empty", "gpu", "link", "no-limit", "renamed"]
+    assert not any(sentinel in error for sentinel in SENTINELS)
+
+
+def test_a_task_is_registered_once_for_each_run(
+    three: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert three.run_import("--task-ids", "alpha,beta") == 0
+    error = refused(three, capsys)
+    assert "already has: alpha, beta" in error
+    assert three.run_import("--task-ids", "gamma") == 0
+    assert three.run_import(run="tb-2") == 0
+    three.commit()
+    three.write("delta")
+    three.commit()
+    assert "another commit" in refused(three, capsys, "--task-ids", "delta")
+
+
+def test_ids_that_differ_only_in_case_are_refused(
+    three: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Entry:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def is_dir(self) -> bool:
+            return True
+
+    class Listing(list):  # type: ignore[type-arg]
+        def __enter__(self) -> Listing:
+            return self
+
+        def __exit__(self, *_exc: object) -> None: ...
+
+    # The file system of this machine may not hold both.
+    monkeypatch.setattr(
+        import_terminal_bench.os, "scandir", lambda _path: Listing([Entry("beta"), Entry("Beta")])
+    )
+    with pytest.raises(
+        import_terminal_bench.TerminalBenchImportError, match="only in case"
+    ) as info:
+        import_terminal_bench.select_tasks(three.tasks, version="2.1")
+    assert "Beta:" in str(info.value) and "beta:" in str(info.value)
+
+
+def _modify(bench: Bench) -> None:
+    (bench.tasks / "alpha" / "tests" / "test.sh").write_text("true\n", encoding="utf-8")
+
+
+def _add(bench: Bench) -> None:
+    (bench.tasks / "alpha" / "extra.txt").write_text("x\n", encoding="utf-8")
+
+
+def _ignore(bench: Bench) -> None:
+    (bench.repo / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+    bench.commit()
+    (bench.tasks / "alpha" / "extra.tmp").write_text("x\n", encoding="utf-8")
+
+
+def _hide(bench: Bench) -> None:
+    run_git(bench.repo, "update-index", "--assume-unchanged", "tasks/alpha/tests/test.sh")
+    _modify(bench)
+
+
+def _no_git(bench: Bench) -> None:
+    shutil.rmtree(bench.repo / ".git")
+
+
+@pytest.mark.parametrize("change", [_modify, _add, _ignore, _hide, _no_git])
+def test_only_an_unchanged_checkout_is_imported(
+    three: Bench, capsys: pytest.CaptureFixture[str], change: Callable[[Bench], None]
+) -> None:
+    change(three)
+    error = refused(three, capsys)
+    assert ("Git checkout" if change is _no_git else "tasks/alpha/") in error
+
+
+def test_git_runs_no_program_of_the_user(three: Bench) -> None:
+    mark = three.tmp_path / "ran"
+    program = three.tmp_path / "program"
+    program.write_text(f"#!/bin/sh\nenv >> {mark}\n", encoding="utf-8")
+    program.chmod(0o755)
+    run_git(three.repo, "config", "core.fsmonitor", str(program))
+    assert three.run_import() == 0
+    assert not mark.exists()
+
+
+def test_missing_images_are_listed_and_nothing_else_happens(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bench.fake.docker(images={**IMAGES, "arm:1": {**IMAGES[IMAGE], "Architecture": "arm64"}})
+    bench.write("alpha")
+    bench.write("beta", "gamma", toml=TASK_TOML.replace(IMAGE, "absent:1"))
+    bench.write("delta", toml=TASK_TOML.replace(IMAGE, "arm:1"))
+    bench.write(EXCLUDED[0], toml=TASK_TOML.replace(IMAGE, "excluded:1"))
+    assert bench.command("--list-missing-images") == 0
+    output = capsys.readouterr()
+    assert output.out.splitlines() == ["absent:1", "arm:1"]
+    assert "linux/arm64" in output.err
+    commands = {tuple(e["argv"][:2]) for e in bench.fake.records() if e["kind"] == "docker"}
+    assert commands == {("image", "inspect")}
+    assert bench.store.list_jobs() == []
+
+
+def test_a_silent_docker_does_not_look_like_missing_images(
+    three: Bench, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = three.tmp_path / "broken"
+    broken.mkdir()
+    (broken / "docker").write_text("#!/bin/sh\necho 'Cannot connect' >&2\nexit 1\n")
+    (broken / "docker").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{broken}:{os.environ['PATH']}")
+    assert three.command("--list-missing-images") == 2
+    output = capsys.readouterr()
+    assert output.out == "" and "Cannot connect" in output.err
+
+
+# --- from the tasks to the export ----------------------------------------------------------
+
+
+def test_import_drain_export_without_a_leak(
+    three: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    agent, seen_path = three.tmp_path / "agent.py", three.tmp_path / "seen.jsonl"
+    agent.write_text(AGENT % (str(seen_path), EVENTS), encoding="utf-8")
+    script = three.fake.here / "fake-docker"
+    text, last = script.read_text(encoding="utf-8"), "    os.execvpe(args[0], args, env)\n"
+    assert text.count(last) == 1
+    swap = (
+        '    at = [i for i, arg in enumerate(args) if arg.endswith("/commandagent")]\n'
+        f"    if at:\n        args[at[0] : at[0] + 1] = [sys.executable, {str(agent)!r}]\n"
+    )
+    script.write_text(text.replace(last, swap + last), encoding="utf-8")
+
+    assert three.run_import("--task-ids", "alpha,beta") == 0
+    outcome = three.harbor.drain()
+    assert outcome.processed == 2, [job.last_error for job in three.store.list_jobs()]
+    assert three.run_export() == 0
+    rows, summary = three.exported()
+    for name in ("alpha", "beta"):
+        row = rows[name]
+        assert (row["status"], row["outcome"], row["reward"]) == ("ok", "correct", 1.0)
+        assert row["isolated"] is True and row["harbor_version"] == HARBOR_VERSION
+        assert row["agent_reported_prompt_tokens"] == 200
+        attempt = three.store.get_attempt(row["job_id"], 1)
+        assert row["prompt_tokens"] == attempt.prompt_tokens
+        assert (three.out / "runs" / name / "events.jsonl").read_text("utf-8") == EVENTS
+    assert summary["isolated"] is True
+
+    # What the agent could see, the database, the artifacts and the export.
+    seen = [json.loads(line) for line in seen_path.read_text(encoding="utf-8").splitlines()]
+    assert len(seen) == 2
+    # The fake containers share one folder, so the second agent finds what the grading of the
+    # first task left there.  That, and nothing else, is taken out.
+    left = [name for name in seen[1]["files"] if "/work/tests/" in name]
+    assert [name for name in seen[0]["files"] if "/work/tests/" in name] == []
+    for name in left:
+        del seen[1]["files"][name]
+    assert all("--prompt=Write the answer file.\n" in item["argv"] for item in seen)
+    texts = {"output": "".join(capsys.readouterr()), "agent": json.dumps(seen)}
+    for entry in three.fake.records():
+        if entry["kind"] == "step" and entry["name"] in ("agent", "harbor"):
+            texts[f"step {entry['name']}"] = json.dumps(entry)
+    for folder in (three.paths.state_root, three.out):
+        for path in folder.rglob("*"):
+            if path.is_file():
+                texts[str(path)] = path.read_bytes().decode("utf-8", errors="replace")
+    for path in three.paths.db_path.parent.glob("queue.db*"):
+        if path.is_file():
+            texts[str(path)] = path.read_bytes().decode("utf-8", errors="replace")
+    hidden = (*SENTINELS, *SECRETS.values())
+    assert [name for name, text in texts.items() if any(item in text for item in hidden)] == []
+
+
+# --- export ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def run(bench: Bench) -> Bench:
+    bench.write(*(f"task-{number}" for number in range(1, 9)))
+    bench.commit()
+    assert bench.run_import("--max-attempts", "3") == 0
+    return bench
+
+
+def test_export_tells_the_outcomes_apart(run: Bench) -> None:
+    drain_id = run.start_drain()
+    run.attempt(drain_id, 1, "correct")
+    run.attempt(drain_id, 2, "correct", timed_out=True)
+    run.attempt(drain_id, 3, "incorrect")
+    run.attempt(drain_id, 4, "incorrect", timed_out=True)
+    run.attempt(drain_id, 5, "scoring_failed")
+    run.attempt(drain_id, 6, "failed", changes={"isolated": False})
+    run.claim(drain_id, 7)
+    run.store.complete_attempt(
+        7, 1, target_status="failed", attempt_status="interrupted", last_error="interrupted"
+    )
+    run.finish_drain(drain_id, concurrency=4)
+    assert run.run_export() == 0
+    rows, summary = run.exported()
+    assert {
+        name: (row["status"], row["outcome"], row["agent_timed_out"], row["reward"])
+        for name, row in rows.items()
+    } == {
+        "task-1": ("ok", "correct", False, 1.0),
+        "task-2": ("ok", "correct", True, 1.0),
+        "task-3": ("failed", "incorrect", False, 0.0),
+        "task-4": ("timeout", "incorrect", True, 0.0),
+        "task-5": ("failed", "scoring_failed", False, None),
+        "task-6": ("failed", "failed", False, None),
+        "task-7": ("aborted", "aborted", None, None),
+    }
+    assert (rows["task-1"]["stop_reason"], rows["task-7"]["stop_reason"]) == ("completed", None)
+    limits = ("agent_timeout_seconds", "official_agent_timeout_seconds")
+    assert [rows["task-1"][name] for name in limits] == [900, 900.0]
+    expected = {
+        "batch_id": RUN,
+        "total_manifest_tasks": 8,
+        "completed_tasks": 7,
+        "succeeded": 2,
+        "failed": 4,
+        "timed_out": 1,
+        "aborted": 1,
+        "unstarted": 1,
+        "concurrency": 4,
+        "estimated_cost_usd": 1.5,
+        "wall_s": 60.0,
+        "benchmark": "terminal-bench",
+        "benchmark_version": "2.1",
+        "benchmark_commit": run_git(run.repo, "rev-parse", "HEAD").stdout.strip(),
+        "harbor_version": HARBOR_VERSION,
+        "excluded_tasks": EXCLUDED,
+        "scope": "partial",
+        "ungraded": 4,
+        "outcomes": {
+            **{"correct": 2, "incorrect": 2, "scoring_failed": 1},
+            **{"failed": 1, "aborted": 1},
+        },
+        "score_without_excluded": {"correct": 2, "tasks": 8, "score": 0.25},
+        "score_all_tasks": {"correct": None, "tasks": None, "score": None},
+        "isolated": False,  # not every attempt came to the isolation
+        "comparable_to_official_leaderboard": False,
+        "agent_timeout_seconds": {"min": 900, "max": 900},
+    }
+    assert {name: summary[name] for name in expected} == expected
+    for path in run.out.rglob("*"):
+        assert not path.is_file() or GRADING_SENTINEL not in path.read_text(encoding="utf-8")
+    assert not (run.out / "patches").exists()
+
+
+def test_the_keys_of_the_other_export_stay(run: Bench) -> None:
+    drain_id = run.start_drain()
+    run.attempt(drain_id, 1, "correct")
+    run.finish_drain(drain_id)
+    loaded = export_swebench._load_run(
+        run.store,
+        RUN,
+        run_tag=import_terminal_bench.RUN_TAG,
+        task_tag=import_terminal_bench.TASK_TAG,
+    )
+    other = export_swebench._summary(loaded, RUN, [])
+    assert run.run_export() == 0
+    _rows, summary = run.exported()
+    assert list(summary)[: len(other)] == list(other)
+    assert {name: type(summary[name]) for name in ("patches", "drains", "datasets")} == {
+        "patches": dict,
+        "drains": list,
+        "datasets": list,
+    }
+
+
+@pytest.mark.parametrize(("missing", "excluded"), [(0, 2), (1, 2), (0, 1)])
+def test_both_denominators(bench: Bench, missing: int, excluded: int) -> None:
+    """Only all 89 tasks of the version give a score over all tasks."""
+    bench.write(*(f"task-{number:02}" for number in range(87 - missing)), *EXCLUDED[:excluded])
+    bench.commit()
+    assert bench.run_import() == 0
+    drain_id = bench.start_drain()
+    bench.attempt(drain_id, 1, "correct")
+    bench.finish_drain(drain_id)
+    assert bench.run_export() == 0
+    _rows, summary = bench.exported()
+    tasks = 87 - missing
+    assert summary["score_without_excluded"] == {
+        **{"correct": 1, "tasks": tasks, "score": round(1 / tasks, 6)}
+    }
+    complete = (missing, excluded) == (0, 2)
+    full = {"correct": 1, "tasks": 89, "score": round(1 / 89, 6)}
+    part = {"correct": None, "tasks": None, "score": None}
+    assert summary["score_all_tasks"] == (full if complete else part)
+    assert summary["scope"] == ("full" if complete else "partial")
+    assert (summary["isolated"], summary["concurrency"]) == (True, None)
+
+
+def test_the_latest_finished_attempt_counts(run: Bench) -> None:
+    drain_id = run.start_drain()
+    run.attempt(drain_id, 1, "incorrect")
+    run.store.retry_job(1)
+    run.attempt(drain_id, 1, "correct")
+    # An attempt that a crash cut is not a wrong answer.
+    run.claim(drain_id, 2)
+    run.store.reconcile_orphans(process_probe=lambda _metadata: PROCESS_STOPPED)
+    assert run.run_export() == 0
+    rows, summary = run.exported()
+    assert (rows["task-1"]["attempt"], rows["task-1"]["outcome"]) == (2, "correct")
+    assert (rows["task-2"]["status"], summary["retried_tasks"]) == ("aborted", 1)
+
+
+def test_an_attempt_that_failed_before_its_preparation_needs_no_result(run: Bench) -> None:
+    drain_id = run.start_drain()
+    run.claim(drain_id, 1)
+    run.store.complete_attempt(1, 1, target_status="failed", last_error="no runner")
+    run.finish_drain(drain_id)
+    assert run.run_export() == 0
+    rows, summary = run.exported()
+    assert (rows["task-1"]["outcome"], rows["task-1"]["isolated"]) == ("failed", None)
+    assert summary["isolated"] is False
+
+
+def test_tokens_are_what_the_agent_reported_or_unknown(run: Bench) -> None:
+    cases: list[tuple[str | None, str, tuple[int | None, int | None]]] = [
+        (EVENTS, "log\n", (200, 14)),
+        (None, "log\n", (None, None)),
+        (EVENTS + '{"event": "provi', "log\n", (None, None)),
+        (EVENTS + "not json\n", "log\n", (None, None)),
+        (EVENTS, "log\n[events.jsonl truncated to 67108864 bytes]\n", (None, None)),
+        (EVENTS + json.dumps({**TURN, "eval_count": None}) + "\n", "log\n", (300, None)),
+        ('{"event": "end"}\n', "log\n", (None, None)),
+    ]
+    drain_id = run.start_drain()
+    for job_id, (events, log, _expected) in enumerate(cases, start=1):
+        run.attempt(drain_id, job_id, "correct", events=events, log=log)
+    run.finish_drain(drain_id)
+    assert run.run_export() == 0
+    rows, summary = run.exported()
+    names = ("agent_reported_prompt_tokens", "agent_reported_completion_tokens")
+    found = [tuple(row[name] for name in names) for row in rows.values()]
+    assert found == [expected for *_, expected in cases]
+    assert {(row["prompt_tokens"], row["completion_tokens"]) for row in rows.values()} == {
+        (None, None)
+    }
+    # One unknown value makes the sum unknown.
+    assert summary["agent_reported_tokens"] == {"prompt": None, "completion": None}
+
+
+def _remove(path: Path) -> None:
+    path.unlink()
+
+
+def _break(path: Path) -> None:
+    path.write_text("{", encoding="utf-8")
+
+
+def _link(path: Path) -> None:
+    path.rename(path.with_name("other.json"))
+    path.symlink_to("other.json")
+
+
+def _edit(**changes: Any) -> Callable[[Path], None]:
+    def edit(path: Path) -> None:
+        path.write_text(json.dumps({**json.loads(path.read_text()), **changes}), encoding="utf-8")
+
+    return edit
+
+
+def refused_export(run: Bench, capsys: pytest.CaptureFixture[str]) -> dict[str, str]:
+    """Export, expect that nothing is written, and return the reason for each task."""
+    capsys.readouterr()
+    assert run.run_export() == 2
+    error = capsys.readouterr().err
+    assert GRADING_SENTINEL not in error
+    assert not run.out.exists()
+    reasons = (line.strip().partition(" (job ") for line in error.splitlines()[1:])
+    return {name: reason for name, _, reason in reasons}
+
+
+def test_nothing_is_written_when_a_result_is_not_as_recorded(
+    run: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    damages = [_remove, _break, _link, _edit(reward=2.0), _edit(isolated=False), _edit(outcome="x")]
+    drain_id = run.start_drain()
+    for job_id, damage in enumerate(damages, start=1):
+        damage(run.attempt(drain_id, job_id, "correct") / "harbor_result.json")
+    _remove(run.attempt(drain_id, 7, "failed") / "harbor_result.json")
+    run.attempt(drain_id, 8, "incorrect")
+    run.finish_drain(drain_id)
+    assert list(refused_export(run, capsys)) == [f"task-{number}" for number in range(1, 8)]
+
+
+def test_a_result_that_contradicts_the_attempt_is_refused(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases: list[tuple[str, dict[str, Any], str]] = [
+        ("correct", {"reward": 0.5}, "reward"),
+        ("incorrect", {"reward": 1}, "reward"),
+        ("incorrect", {"reward": None}, "reward"),
+        ("scoring_failed", {"reward": 1}, "reward"),
+        ("correct", {"outcome": "incorrect", "reward": 0}, "outcome"),
+        ("incorrect", {"outcome": "failed", "reward": None}, "outcome"),
+        ("failed", {"outcome": "scoring_failed"}, "outcome"),
+        ("incorrect", {"agent_timed_out": True}, "agent_timed_out"),
+        ("correct", {"task_id": "case-00"}, "task_id"),
+        ("correct", {"benchmark_version": "4.1"}, "benchmark_version"),
+        ("correct", {"isolated": None}, "isolated"),
+        ("correct", {"agent_timeout_seconds": 60}, "agent_timeout_seconds"),
+        # The task was changed between the import and the drain.
+        (
+            "correct",
+            {"official_agent_timeout_seconds": 1800.0},
+            "official_agent_timeout_seconds",
+        ),
+    ]
+    names = [f"case-{number:02}" for number in range(1, len(cases) + 1)]
+    bench.write(*names)
+    bench.commit()
+    assert bench.run_import() == 0
+    drain_id = bench.start_drain()
+    for job_id, (outcome, changes, _fact) in enumerate(cases, start=1):
+        bench.attempt(drain_id, job_id, outcome, changes=changes)
+    bench.finish_drain(drain_id)
+    reasons = refused_export(bench, capsys)
+    assert list(reasons) == names
+    for reason, (*_, fact) in zip(reasons.values(), cases, strict=True):
+        assert f": {fact} in harbor_result.json contradicts the attempt" in reason
+
+
+def test_a_run_has_one_commit_and_each_task_once(
+    run: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    job = run.store.get_job(1)
+    names = ("target_mode", "target_container", "data_policy", "prompt", "agent_harness")
+    fields = {name: job[name] for name in (*names, "timeout_seconds")}
+    tags = json.loads(job.tags_json)
+    twin = run.store.create_job(**fields, tags_json=tags)
+    assert run.run_export() == 2
+    assert f"task-1 (job 1), task-1 (job {twin})" in capsys.readouterr().err
+    changed = [tag if "commit=" not in tag else "terminal-bench:commit=" + "0" * 40 for tag in tags]
+    changed[0] = "terminal-bench:task=other"
+    run.store.update_job(twin, tags_json=changed)
+    assert run.run_export() == 2
+    assert "exactly one commit" in capsys.readouterr().err
+    assert run.run_export("nothing") == 2

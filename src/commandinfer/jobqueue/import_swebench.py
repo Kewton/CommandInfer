@@ -462,7 +462,12 @@ def build_job_fields(
 
 
 def register_jobs(
-    store: SqliteQueueStore, jobs: Sequence[Mapping[str, Any]], *, run_name: str
+    store: SqliteQueueStore,
+    jobs: Sequence[Mapping[str, Any]],
+    *,
+    run_name: str,
+    run_tag: str = RUN_TAG,
+    task_tag: str = INSTANCE_TAG,
 ) -> list[int]:
     """Register every job in one transaction, or none.
 
@@ -471,15 +476,15 @@ def register_jobs(
     with store.write_transaction():
         # Compared without case, as the export does.
         known = {
-            (tag_value(job, INSTANCE_TAG) or "").casefold()
+            (tag_value(job, task_tag) or "").casefold()
             for job in store.list_jobs()
-            if tag_value(job, RUN_TAG) == run_name
+            if tag_value(job, run_tag) == run_name
         }
         names = [
-            tag.removeprefix(INSTANCE_TAG)
+            tag.removeprefix(task_tag)
             for job in jobs
             for tag in job["tags_json"]
-            if tag.startswith(INSTANCE_TAG)
+            if tag.startswith(task_tag)
         ]
         if repeated := _repeated(names):
             raise SwebenchImportError(
