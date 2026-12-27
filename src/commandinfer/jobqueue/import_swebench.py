@@ -44,6 +44,15 @@ DEFAULT_PLATFORM = "linux/amd64"
 PRESET = "commandinfer-swebench"
 PROMPT_STYLES = ("minimal", "thorough")
 REASONING_EFFORT_ENV = "COMMANDAGENT_COMPATIBLE_REASONING_EFFORT"
+# The CommandAgent settings that ``--agent-env`` may pass.  None of them holds a key, chooses a
+# destination or changes the isolation; a new name must meet the same condition.
+AGENT_ENV_NAMES = (
+    "COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE",
+    "COMMANDAGENT_BUDGET_CLOSING",
+    "COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW",
+    "COMMANDAGENT_REQUIREMENT_PLAN",
+    "COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS",
+)
 # What scripts/swebench_task_runner.py sets in every task container.
 CONTAINER_ENV: Mapping[str, str] = {
     "CONDA_DEFAULT_ENV": "testbed",
@@ -115,6 +124,8 @@ class AgentSettings:
     network_notice: bool = False
     reasoning_effort: str | None = None
     extra_args: tuple[str, ...] = ()
+    # Name and value, as check_agent_env() returns them.
+    agent_env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -295,6 +306,32 @@ def check_extra_args(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(values)
 
 
+def check_agent_env(items: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """Return the ``NAME=VALUE`` settings, or refuse them all; no message shows a value."""
+    settings: dict[str, str] = {}
+    for number, item in enumerate(items, start=1):
+        name, separator, value = item.partition("=")
+        if not separator:
+            raise SwebenchImportError(f"--agent-env number {number} is not NAME=VALUE")
+        if name == REASONING_EFFORT_ENV:
+            raise SwebenchImportError(f"--agent-env: use --reasoning-effort instead of {name}")
+        if name not in AGENT_ENV_NAMES:
+            raise SwebenchImportError(
+                f"--agent-env does not accept {name!r}; accepted: {', '.join(AGENT_ENV_NAMES)}"
+            )
+        if name in settings:
+            raise SwebenchImportError(f"--agent-env gives {name} more than once")
+        if not value.strip():
+            raise SwebenchImportError(f"--agent-env: the value of {name} is blank")
+        # Refuses line breaks and other control characters, and bytes that are not UTF-8.
+        if not value.isprintable():
+            raise SwebenchImportError(
+                f"--agent-env: the value of {name} has a character that is not printable"
+            )
+        settings[name] = value
+    return tuple(settings.items())
+
+
 def _parents(commit: bytes) -> list[str]:
     """Return the parents in a raw commit object.
 
@@ -434,6 +471,7 @@ def build_job_fields(
     env = dict(CONTAINER_ENV)
     if settings.reasoning_effort:
         env[REASONING_EFFORT_ENV] = settings.reasoning_effort
+    env.update(settings.agent_env)
     return {
         "target_mode": "image",
         "isolation_policy": "strict",
@@ -506,6 +544,7 @@ def register_jobs(
 
 
 __all__ = [
+    "AGENT_ENV_NAMES",
     "DATASET_TAG",
     "DEFAULT_PLATFORM",
     "INSTANCE_TAG",
@@ -519,6 +558,7 @@ __all__ = [
     "build_job_fields",
     "build_prompt",
     "check_agent_binary",
+    "check_agent_env",
     "check_extra_args",
     "inspect_images",
     "load_tasks",

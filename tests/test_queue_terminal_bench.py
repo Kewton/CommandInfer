@@ -496,6 +496,34 @@ def test_import_drain_export_without_a_leak(
     assert [name for name, text in texts.items() if any(item in text for item in hidden)] == []
 
 
+def test_agent_env_is_registered_and_recorded(
+    three: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name = "COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE"
+    assert "accepted: " + name in refused(three, capsys, "--agent-env=HF_TOKEN=x")
+    assert three.run_import("--task-ids=alpha", f"--agent-env={name}=once") == 0
+    outcome = three.harbor.drain()
+    assert outcome.processed == 1, [job.last_error for job in three.store.list_jobs()]
+    steps = [
+        json.dumps(entry)
+        for entry in three.fake.records()
+        if entry["kind"] == "step" and entry["name"] == "agent"
+    ]
+    assert len(steps) == 1 and name in steps[0]
+
+    assert three.run_import("--task-ids=beta", run="tb-2") == 0
+    given, plain = three.store.list_jobs()
+    assert json.loads(given.extra_env_json) == {name: "once"}
+    assert plain.extra_env_json is None
+
+    assert three.run_export() == 0
+    _rows, summary = three.exported()
+    assert summary["agent_env"] == {name: "once"}
+    three.out = three.tmp_path / "export-2"
+    assert three.run_export("tb-2") == 0
+    assert "agent_env" not in three.exported()[1]
+
+
 # --- export ------------------------------------------------------------------------------
 
 
@@ -639,6 +667,17 @@ def test_an_attempt_that_failed_before_its_preparation_needs_no_result(run: Benc
     rows, summary = run.exported()
     assert (rows["task-1"]["outcome"], rows["task-1"]["isolated"]) == ("failed", None)
     assert summary["isolated"] is False
+
+
+def test_a_reward_of_an_attempt_that_failed_after_the_grading_does_not_count(run: Bench) -> None:
+    drain_id = run.start_drain()
+    run.attempt(drain_id, 1, "failed", changes={"reward": 1.0})
+    run.finish_drain(drain_id)
+    assert run.run_export() == 0
+    rows, summary = run.exported()
+    row = rows["task-1"]
+    assert (row["status"], row["outcome"], row["reward"]) == ("failed", "failed", None)
+    assert (summary["outcomes"]["correct"], summary["ungraded"]) == (0, 8)
 
 
 def test_tokens_are_what_the_agent_reported_or_unknown(run: Bench) -> None:

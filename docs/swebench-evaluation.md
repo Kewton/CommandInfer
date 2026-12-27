@@ -384,6 +384,37 @@ commandinfer queue import-swebench --db "$QUEUE_DB" \
 - `--extra-arg` は `prepare` の `--extra-arg` と同じく、CommandAgent へ追加の引数をそのまま渡します。`=` 形式で 1 要素ずつ書き、複数回指定できます（指定した順に渡ります）。例: `--offline --profile generic` を渡すときは `--extra-arg=--offline --extra-arg=--profile --extra-arg=generic`。過去の計測と比べるときは、そのときと同じ引数を指定します。
   - 全問に同じ引数が付きます。空文字、空白だけの値、改行か NUL を含む値は、イメージを調べる前に終了コード 2 で断り、1 問も登録しません。
   - `--extra-arg=--offline` を指定しても `--network-notice` は付きません。プロンプトに 1 行を加えるときは、`--network-notice` も指定します。隔離の設定も変わりません（指定の有無によらず、常に隔離されます）。
+- `--agent-env NAME=VALUE` は、CommandAgent の設定を環境変数として全問のコンテナに渡します（複数回指定できます）。渡せるのは次の 5 つだけです。既定は何も渡しません。
+
+  | 名前 | 意味 |
+  | :--- | :--- |
+  | `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE` | `once` で、残りの呼び出しが 8 回になっても Git 管理下のファイルに変更がないとき、最も確からしい変更を行うよう 1 回だけ促す（v0.1.12 にはなく、v0.1.15 にはある。`COMMANDAGENT_BUDGET_CLOSING=once` と一緒に指定すると、この促しは出ない） |
+  | `COMMANDAGENT_BUDGET_CLOSING` | `once` で、残り 3 回のときに締めくくるよう 1 回だけ促し、失敗した確認や書き込みが残ったままの最終回答を差し戻す |
+  | `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | `once` で、最初の最終回答の前に、依頼の内容を満たしたかを 1 回見直す。`once_fresh` は、見直しを別の新しいセッションで行う |
+  | `COMMANDAGENT_REQUIREMENT_PLAN` | `once` で、実装の前に短い要求の計画を書かせる（`COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW=once` と一緒に指定すると、エージェントが開始時に失敗する） |
+  | `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` | ステップの時間の上限（ミリ秒） |
+
+  - それ以外の名前、同じ名前の 2 回の指定、空の値、改行などの制御文字を含む値は、イメージを調べる前に終了コード 2 で断り、1 問も登録しません。`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` は `--reasoning-effort` で指定します。
+  - 値が正しいかどうかは調べません。使えない値の扱いは CommandAgent の版によるので、少ない問題数で確かめてください。
+  - 値は `summary.json` にそのまま残ります。鍵などの秘密を書かないでください。
+
+#### 過去の `batch` の計測と条件をそろえる
+
+`batch` は、実行した端末にある `COMMANDAGENT_*`（イベントの出力先を除く）を**すべて**コンテナに渡します。キューは端末の環境変数を渡さず、**取り込みで指定したものだけ**を渡します。過去の SWE-bench の計測は `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE=once` を環境に入れて `batch` を実行していたので、比べるときは取り込みで同じ設定を指定します。
+
+```bash
+commandinfer queue import-swebench --db "$QUEUE_DB" \
+  --dataset "$EVAL_ROOT/datasets/swebench_verified.jsonl" \
+  --instance-ids-file "$EVAL_ROOT/datasets/ids_100.txt" \
+  --run-name q38_100_notice \
+  --commandagent-bin "$EVAL_ROOT/bin/commandagent" \
+  --reasoning-effort medium \
+  --network-notice \
+  --agent-env COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE=once \
+  --data-policy cloud_allowed
+```
+
+CommandAgent の版と、`--extra-arg`・`--network-notice` などの引数も、過去の計測と同じにします。
 
 ### 6.4 送り先と並列度の設定
 
@@ -462,6 +493,7 @@ python3 scripts/swebench_eval.py compare \
 - 同じ計測名に同じ問題のジョブが 2 つある、実行中の試行がある、差分が記録と一致しない、のどれかなら、何も書かずに終了コード 2 で止まります。
 - コストと時間は、計測に使った drain ごとの値を 1 回ずつ足したものです。他のジョブも動いた drain は `shared_drain_ids` に出て、その分も含みます。分からない値は `null` です。`endpoint` は課金を測らないため、コストは `null` です。
 - vLLM のメトリクス（APC、TPS など）は `null` です。
+- `--agent-env` を使った計測では、`summary.json` の `agent_env` に設定の名前と値が残ります。`null` は、同じ計測名の中で問題によって設定が違うことを示し、書き出しのときに警告も出ます。使わなかった計測には、このキーはありません。
 
 ---
 

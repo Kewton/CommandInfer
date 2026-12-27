@@ -88,6 +88,7 @@ commandinfer queue import-terminal-bench --db "$QUEUE_DB" \
 - **制限時間**: エージェントの制限時間は、課題ごとの公式の値です（秒未満は切り上げ）。変える引数はありません。
 - **プロンプト**: 課題の `instruction.md` をそのまま使います。そのため `import-swebench` の `--prompt-style`・`--network-notice`・`--task-timeout` はありません。
 - `--context-budget`・`--num-predict`・`--max-iterations`・`--chat-timeout-secs`・`--execution-mode`・`--extra-arg` などの意味と既定値は `import-swebench` と同じです。`--max-iterations` の既定は 40 で、制限時間より先に効くことがあります。
+- `--agent-env NAME=VALUE` で、CommandAgent の設定を環境変数として渡せます（例: `--agent-env COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE=once`）。使える名前と意味は [swebench-evaluation.md](swebench-evaluation.md) の 6.3 節と同じです。端末の環境変数は渡りません。
 - 既定は 1 課題 1 回です（`--max-attempts`）。
 
 ## 4. 推論と採点（GPU 課金対象）
@@ -132,7 +133,7 @@ commandinfer queue export-terminal-bench --db "$QUEUE_DB" \
 | `correct` | 報酬が 1 以上。時間切れの後の正解も含む | `ok` |
 | `incorrect` | 採点され、報酬が 1 未満 | `failed`（時間切れは `timeout`） |
 | `scoring_failed` | 有効な報酬がない（採点の時間切れ、Harbor の失敗など） | `failed`（時間切れは `timeout`） |
-| `failed` | 採点の前に試行が壊れた | `failed` |
+| `failed` | 採点の前、または採点の後の片付けで試行が失敗した。報酬が出ていても数えず、`reward` は `null` | `failed` |
 | `aborted` | 上限・Ctrl-C・異常終了で中断した | `aborted` |
 
 - `agent_timed_out` は、エージェントが制限時間に達したかどうかです。`agent_timeout_seconds` は適用した値、`official_agent_timeout_seconds` は公式の値です。
@@ -155,6 +156,7 @@ commandinfer queue export-terminal-bench --db "$QUEUE_DB" \
 - **公式の順位表の値と並べないでください。** エージェントは作業中に推論以外の通信ができず、公式の条件と違います。`comparable_to_official_leaderboard` は常に `false` です。
 - `isolated` は、書き出したすべての試行で隔離を確認できたときだけ `true` です。隔離の前に失敗した試行や、中断した試行があると `false` になります。課題ごとの値は各行にあります。
 - 計測どうしを比べるときは、`benchmark_commit`・`scope`・`excluded_tasks`・`harbor_version`・`concurrency`・エージェントの設定が同じことを確かめます。
+- `--agent-env` を使った計測では、`agent_env` に設定の名前と値が残ります。`null` は、課題によって設定が違うことを示し、書き出しのときに警告も出ます。使わなかった計測には、このキーはありません。
 
 ### 5.3 断られるとき
 

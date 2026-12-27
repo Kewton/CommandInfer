@@ -359,6 +359,84 @@ def test_extra_args_reach_the_agent_as_in_batch(
     assert queued == ["--summary-json", *EXTRA, *after]
 
 
+NOTICE, CAP = "COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE", "COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS"
+
+
+def test_agent_env_reaches_the_agent_and_the_summary(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only what the import was given is passed, not what this process has.
+    monkeypatch.setenv("COMMANDAGENT_BUDGET_CLOSING", "once")
+    configure_recording_session(monkeypatch, bench.tmp_path)
+    monkeypatch.setattr(drain_module, "_resolve_host_addresses", lambda _h, _p: ("127.0.0.1",))
+    bench.add_task(ONE)
+    given = {NOTICE: "once", CAP: "600000"}
+    assert bench.run_import(*(f"--agent-env={name}={given[name]}" for name in given)) == 0
+    argv = ["drain", "--db", str(bench.db), "--provider", "endpoint", "--endpoint-url", DEST_URL]
+    argv += ["--served-model-name", "m", "--context-length", "65536"]
+    argv += ["--proxy-image", "test-image:tag"]
+    code = cmd_queue(argv, provider_factory=RecordingProvider)
+    assert code == 0, [job.last_error for job in bench.jobs()]
+    (line,) = bench.agent_log.read_text(encoding="utf-8").splitlines()
+    seen = json.loads(line)["env"]
+    names = import_swebench.AGENT_ENV_NAMES
+    assert {name: seen[name] for name in names if name in seen} == given
+
+    assert bench.run_import(run="run-2") == 0
+    extra, plain = (job.to_dict() for job in bench.jobs())
+    # Without the option nothing is registered that was not registered before.
+    env = json.loads(plain["extra_env_json"])
+    assert env == dict(import_swebench.CONTAINER_ENV)
+    assert json.loads(extra["extra_env_json"]) == {**env, **given}
+    settings = ("harness_options_json", "prompt", "base_sha", "timeout_seconds", "max_iterations")
+    assert [plain[name] for name in settings] == [extra[name] for name in settings]
+
+    summaries = []
+    for run in (RUN, "run-2"):
+        assert bench.run_export(bench.tmp_path / run, run) == 0
+        summaries.append(read_export(bench.tmp_path / run)[1])
+    assert summaries[0]["agent_env"] == given
+    assert list(summaries[0]) == [*summaries[1], "agent_env"]
+
+
+def test_different_agent_env_in_one_run_is_null_with_a_warning(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bench.add_task(ONE)
+    bench.add_task(TWO)
+    assert bench.run_import("--instance-ids", ONE, "--agent-env", f"{NOTICE}=once") == 0
+    assert bench.run_import("--instance-ids", TWO) == 0
+    out = bench.tmp_path / "export"
+    assert bench.run_export(out) == 0
+    assert read_export(out)[1]["agent_env"] is None
+    assert "do not have the same --agent-env settings" in capsys.readouterr().err
+
+
+def test_agent_env_is_checked_before_docker(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bench.add_task(ONE)
+    before = bench.record_path.read_bytes()
+    cases = [
+        (["RUNPOD_API_KEY=hidden"], f"accepted: {NOTICE}, "),
+        (["COMMANDAGENT_EVAL_EVENTS=hidden"], f"accepted: {NOTICE}, "),
+        ([f" {NOTICE}=hidden"], f"accepted: {NOTICE}, "),
+        (["COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=hidden"], "use --reasoning-effort"),
+        (["hidden"], "number 1 is not NAME=VALUE"),
+        ([f"{NOTICE}=hidden", f"{NOTICE}=hidden"], "more than once"),
+        ([f"{NOTICE}="], "is blank"),
+        ([f"{NOTICE}= "], "is blank"),
+        ([f"{NOTICE}=hidden\n"], "not printable"),
+        ([f"{NOTICE}=hidden\x1b"], "not printable"),
+        ([f"{NOTICE}=hidden\udcff"], "not printable"),
+    ]
+    for items, message in cases:
+        assert bench.run_import(*(f"--agent-env={item}" for item in items)) == 2, items
+        error = capsys.readouterr().err
+        assert message in error and "hidden" not in error
+    assert bench.record_path.read_bytes() == before and not bench.db.exists()
+
+
 def test_registered_fields(bench: Bench) -> None:
     base = bench.add_task(ONE)
     bench.add_task(TWO, image="local/two:v1")
