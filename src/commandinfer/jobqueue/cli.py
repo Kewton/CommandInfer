@@ -18,6 +18,8 @@ from commandinfer.adapters import adapter_names
 from commandinfer.adapters.commandagent import COMMANDAGENT_EXECUTION_MODES
 from commandinfer.config import load_model_config
 from commandinfer.contracts.agent_result import parse_result_json
+from commandinfer.jobqueue import export_terminal_bench
+from commandinfer.jobqueue import import_terminal_bench as terminal_bench
 from commandinfer.jobqueue.apply import (
     ApplyAfterWriteError,
     ApplyDeniedError,
@@ -111,6 +113,8 @@ _QUEUE_SUBCOMMANDS = (
     "import",
     "import-swebench",
     "export-swebench",
+    "import-terminal-bench",
+    "export-terminal-bench",
     "status",
     "list",
     "show",
@@ -325,6 +329,108 @@ def _add_image_job_arguments(parser: argparse.ArgumentParser, note: str = "") ->
     )
 
 
+def _add_benchmark_job_arguments(
+    parser: argparse.ArgumentParser, defaults: AgentSettings, *limits: tuple[str, int, str]
+) -> None:
+    """Add what every benchmark import asks about CommandAgent and the jobs."""
+    parser.add_argument("--docker-platform", default=DEFAULT_PLATFORM)
+    parser.add_argument("--reasoning-effort", default=defaults.reasoning_effort)
+    for option, value, text in (
+        ("--context-budget", defaults.context_budget, "context_budget in config.toml"),
+        ("--num-predict", defaults.num_predict, "num_predict in config.toml"),
+        ("--max-iterations", defaults.max_iterations, "Iteration limit of the agent"),
+        ("--chat-timeout-secs", defaults.chat_timeout_secs, "Limit of one model response"),
+        *limits,
+    ):
+        parser.add_argument(
+            option, type=_positive_int, default=value, help=f"{text} (default: {value})."
+        )
+    parser.add_argument(
+        "--execution-mode", choices=COMMANDAGENT_EXECUTION_MODES, default=defaults.execution_mode
+    )
+    parser.add_argument(
+        "--extra-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help=(
+            "Additional argument for CommandAgent (repeatable, order is kept; write "
+            "--extra-arg=--flag for values starting with '-'). Does not change the prompt."
+        ),
+    )
+    parser.add_argument("--data-policy", choices=DATA_POLICIES, default="local_only")
+    parser.add_argument("--approved-destination", action="append", default=[], metavar="ID")
+    parser.add_argument("--priority", type=int, default=0)
+    parser.add_argument(
+        "--max-attempts", type=_positive_int, default=1, help="Default: 1, no retry."
+    )
+
+
+def _add_terminal_bench_parsers(subparsers: Any) -> None:
+    parser = subparsers.add_parser(
+        "import-terminal-bench",
+        help="Import Terminal-Bench tasks as container jobs that Harbor grades.",
+        description=(
+            "Import the tasks of a local Terminal-Bench checkout. Its commit is recorded, so the "
+            "tasks folder must be unchanged. Every image must be local (nothing is pulled). If one "
+            "task does not fit, nothing is imported. The prompt and the agent's time limit are "
+            "those of the task; excluded tasks are left out."
+        ),
+    )
+    _add_common_db(parser)
+    parser.add_argument(
+        "--tasks-dir", required=True, type=Path, help="The folder that holds the task folders."
+    )
+    parser.add_argument(
+        "--version",
+        default=terminal_bench.DEFAULT_VERSION,
+        help=f"Terminal-Bench version of the folder (default: {terminal_bench.DEFAULT_VERSION}).",
+    )
+    parser.add_argument("--run-name", help="Name that export-terminal-bench selects by.")
+    parser.add_argument(
+        "--commandagent-bin",
+        type=Path,
+        help="CommandAgent ELF binary for --docker-platform (static musl build recommended).",
+    )
+    ids = parser.add_mutually_exclusive_group()
+    ids.add_argument("--task-ids", default=None, help="Comma-separated task ids.")
+    ids.add_argument(
+        "--task-ids-file",
+        type=Path,
+        default=None,
+        help="File with one task id per line (# starts a comment).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=None,
+        help="Only the first N selected tasks in the order of their ids, excluded ones not counted.",
+    )
+    parser.add_argument(
+        "--list-missing-images",
+        action="store_true",
+        help=(
+            "Only print the images of the selected tasks that must still be pulled, one per line. "
+            "Needs neither --run-name nor --commandagent-bin."
+        ),
+    )
+    _add_benchmark_job_arguments(parser, AgentSettings())
+
+    parser = subparsers.add_parser(
+        "export-terminal-bench",
+        help="Export the results of a Terminal-Bench run.",
+        description=(
+            "Write batch/ and runs/ in the layout of export-swebench, with the reward of every "
+            "task and the score over the imported and over all tasks."
+        ),
+    )
+    _add_common_db(parser)
+    parser.add_argument(
+        "--run-name", required=True, help="Run name given to import-terminal-bench."
+    )
+    parser.add_argument("--out", required=True, type=Path, help="New or empty output folder.")
+
+
 def _add_swebench_parsers(subparsers: Any) -> None:
     defaults = AgentSettings()
     parser = subparsers.add_parser(
@@ -357,46 +463,20 @@ def _add_swebench_parsers(subparsers: Any) -> None:
     parser.add_argument(
         "--limit", type=_positive_int, default=None, help="Only the first N selected tasks."
     )
-    parser.add_argument("--docker-platform", default=DEFAULT_PLATFORM)
-    parser.add_argument("--reasoning-effort", default=defaults.reasoning_effort)
-    for option, value, text in (
-        ("--context-budget", defaults.context_budget, "context_budget in config.toml"),
-        ("--num-predict", defaults.num_predict, "num_predict in config.toml"),
-        ("--max-iterations", defaults.max_iterations, "Iteration limit of the agent"),
-        ("--chat-timeout-secs", defaults.chat_timeout_secs, "Limit of one model response"),
+    _add_benchmark_job_arguments(
+        parser,
+        defaults,
         (
             "--task-timeout",
             defaults.task_timeout,
             "Limit of one task in seconds; as in batch, the agent is stopped 15 s earlier",
         ),
-    ):
-        parser.add_argument(
-            option, type=_positive_int, default=value, help=f"{text} (default: {value})."
-        )
-    parser.add_argument(
-        "--execution-mode", choices=COMMANDAGENT_EXECUTION_MODES, default=defaults.execution_mode
     )
     parser.add_argument("--prompt-style", choices=PROMPT_STYLES, default=defaults.prompt_style)
     parser.add_argument(
         "--network-notice",
         action="store_true",
         help="Add one prompt line that says there is no network access.",
-    )
-    parser.add_argument(
-        "--extra-arg",
-        action="append",
-        default=[],
-        metavar="ARG",
-        help=(
-            "Additional argument for CommandAgent (repeatable, order is kept; write "
-            "--extra-arg=--flag for values starting with '-'). Does not imply --network-notice."
-        ),
-    )
-    parser.add_argument("--data-policy", choices=DATA_POLICIES, default="local_only")
-    parser.add_argument("--approved-destination", action="append", default=[], metavar="ID")
-    parser.add_argument("--priority", type=int, default=0)
-    parser.add_argument(
-        "--max-attempts", type=_positive_int, default=1, help="Default: 1, no retry."
     )
 
     parser = subparsers.add_parser(
@@ -478,6 +558,7 @@ def _build_queue_parser(
         import_parser, " Used for every line that does not set the field of the same name."
     )
     _add_swebench_parsers(subparsers)
+    _add_terminal_bench_parsers(subparsers)
 
     status_parser = subparsers.add_parser("status", help="Show queue status.")
     _add_common_db(status_parser)
@@ -1080,7 +1161,7 @@ def _cmd_import(args: argparse.Namespace, db: str | None) -> int:
     return 0
 
 
-def _swebench_run_name(raw: str) -> str:
+def _benchmark_run_name(raw: str) -> str:
     if not valid_name(raw):
         raise QueueCliError(
             "--run-name must start with a letter or digit and hold only letters, digits, "
@@ -1090,7 +1171,7 @@ def _swebench_run_name(raw: str) -> str:
 
 
 def _cmd_import_swebench(args: argparse.Namespace, db: str | None) -> int:
-    run_name = _swebench_run_name(args.run_name)
+    run_name = _benchmark_run_name(args.run_name)
     approved, policy_version = _destination_fields(args.data_policy, args.approved_destination)
     settings = AgentSettings(
         context_budget=args.context_budget,
@@ -1144,7 +1225,7 @@ def _cmd_import_swebench(args: argparse.Namespace, db: str | None) -> int:
 
 
 def _cmd_export_swebench(args: argparse.Namespace, db: str | None) -> int:
-    run_name = _swebench_run_name(args.run_name)
+    run_name = _benchmark_run_name(args.run_name)
     out = args.out.expanduser()
     paths = resolve_queue_paths(db)
     with SqliteQueueStore(paths.db_path) as store:
@@ -1155,7 +1236,15 @@ def _cmd_export_swebench(args: argparse.Namespace, db: str | None) -> int:
             out=out,
             warn=lambda message: _warning("export-swebench", message),
         )
-    counts = " ".join(
+    print(
+        f"Exported run {run_name} to {args.out}: patches={summary['patches']['exported']} "
+        f"{_export_counts(summary)}"
+    )
+    return 0
+
+
+def _export_counts(summary: Mapping[str, Any]) -> str:
+    return " ".join(
         f"{name}={summary[key]}"
         for name, key in (
             ("ok", "succeeded"),
@@ -1165,8 +1254,108 @@ def _cmd_export_swebench(args: argparse.Namespace, db: str | None) -> int:
             ("unstarted", "unstarted"),
         )
     )
+
+
+def _cmd_import_terminal_bench(args: argparse.Namespace, db: str | None) -> int:
+    version = terminal_bench.check_version(args.version)
+    if args.list_missing_images:
+        return _list_missing_images(args, version)
+    if args.run_name is None or args.commandagent_bin is None:
+        raise QueueCliError("--run-name and --commandagent-bin are required")
+    run_name = _benchmark_run_name(args.run_name)
+    approved, policy_version = _destination_fields(args.data_policy, args.approved_destination)
+    settings = AgentSettings(
+        context_budget=args.context_budget,
+        num_predict=args.num_predict,
+        max_iterations=args.max_iterations,
+        chat_timeout_secs=args.chat_timeout_secs,
+        execution_mode=args.execution_mode,
+        reasoning_effort=args.reasoning_effort,
+        extra_args=check_extra_args(args.extra_arg),
+    )
+    agent_bin = check_agent_binary(args.commandagent_bin, platform=args.docker_platform)
+    selection = _select_terminal_bench_tasks(args, version)
+    jobs = [
+        {
+            **fields,
+            "data_policy": args.data_policy,
+            "approved_destination_ids_json": approved,
+            "destination_policy_version": policy_version,
+            "priority": args.priority,
+            "max_attempts": args.max_attempts,
+        }
+        for fields in terminal_bench.prepare_jobs(
+            selection,
+            settings,
+            run_name=run_name,
+            agent_bin=agent_bin,
+            platform=args.docker_platform,
+        )
+    ]
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        ids = terminal_bench.register_run(store, jobs, run_name=run_name)
     print(
-        f"Exported run {run_name} to {args.out}: patches={summary['patches']['exported']} {counts}"
+        f"Imported {len(ids)} Terminal-Bench {version} jobs of run {run_name} "
+        f"({selection.scope}): {ids[0]}-{ids[-1]}"
+    )
+    return 0
+
+
+def _select_terminal_bench_tasks(
+    args: argparse.Namespace, version: str
+) -> terminal_bench.Selection:
+    task_ids: list[str] | None = None
+    if args.task_ids is not None:
+        task_ids = [item.strip() for item in args.task_ids.split(",") if item.strip()]
+    elif args.task_ids_file is not None:
+        task_ids = read_instance_ids(args.task_ids_file)
+    selection = terminal_bench.select_tasks(
+        args.tasks_dir, version=version, task_ids=task_ids, limit=args.limit
+    )
+    if task_ids is None and selection.excluded:
+        print(
+            f"[queue import-terminal-bench] excluded from version {version}: "
+            f"{', '.join(selection.excluded)}",
+            file=sys.stderr,
+        )
+    return selection
+
+
+def _list_missing_images(args: argparse.Namespace, version: str) -> int:
+    tasks, problems = terminal_bench.load_tasks(_select_terminal_bench_tasks(args, version))
+    if problems:
+        raise QueueCliError("the images are not known:\n  " + "\n  ".join(problems))
+    missing = terminal_bench.missing_images(tasks.values(), platform=args.docker_platform)
+    for image, reason in missing.items():
+        print(image)
+        if reason != "not local":
+            _warning("import-terminal-bench", reason)
+    print(
+        f"[queue import-terminal-bench] {len(missing)} images to pull for {args.docker_platform}",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def _cmd_export_terminal_bench(args: argparse.Namespace, db: str | None) -> int:
+    run_name = _benchmark_run_name(args.run_name)
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        summary = export_terminal_bench.export_run(
+            store,
+            paths,
+            run_name=run_name,
+            out=args.out.expanduser(),
+            warn=lambda message: _warning("export-terminal-bench", message),
+        )
+    scores = [summary["score_without_excluded"], summary["score_all_tasks"]]
+    correct = " and ".join(
+        f"{item['correct']}/{item['tasks']}" for item in scores if item["tasks"] is not None
+    )
+    print(
+        f"Exported run {run_name} to {args.out}: {summary['scope']}, correct {correct}; "
+        f"{_export_counts(summary)}"
     )
     return 0
 
@@ -1840,6 +2029,10 @@ def cmd_queue(
             return _cmd_import_swebench(args, db)
         if command == "export-swebench":
             return _cmd_export_swebench(args, db)
+        if command == "import-terminal-bench":
+            return _cmd_import_terminal_bench(args, db)
+        if command == "export-terminal-bench":
+            return _cmd_export_terminal_bench(args, db)
         if command == "status":
             return _cmd_status(args, db)
         if command == "list":
