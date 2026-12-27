@@ -29,13 +29,10 @@ The invariants that never change across phases:
 
 ## 2. Architecture and responsibility boundaries
 
-The platform is a set of components with narrow, testable responsibilities.
-
 - **Controller.** Accepts CLI and API requests, validates a job against the destination policy,
   persists it, and reports state. It owns no long-running work.
 - **QueueStore.** The only component that reads and writes the database. It enforces cross-row and
   cross-table conditions inside one transaction, plus lease expiry and state-transition order.
-  Phase 0 defines its schema; Phase 1 implements it.
 - **Provider.** Abstracts a compute backend: provision, inspect ownership, terminate. The RunPod
   provider is one implementation. A provider never stores a raw credential in the database.
 - **Proxy.** The only network path an agent may use. It enforces an endpoint allowlist, refuses
@@ -45,8 +42,7 @@ The platform is a set of components with narrow, testable responsibilities.
   process or container, measure the outcome, quarantine the patch, run the independent Verify,
   assemble `result.json`, and hand the attempt back to the QueueStore.
 - **AgentAdapter.** Translates a job request into a harness-specific invocation and normalizes a
-  self-report plus measurements into the shared result. It does not implement a real harness in
-  Phase 0.
+  self-report plus measurements into the shared result.
 
 The dependency direction is one way: the package under `src/commandinfer/` never imports the
 scripts under `scripts/`, and the distributed wheel stays free of the evaluation tooling.
@@ -488,9 +484,6 @@ result     = adapter.normalize_result(report, measured=measurements)
   assembler.
 - `harness_name` identifies the harness for the attempt snapshot.
 
-Phase 0 ships no real harness. A concrete adapter arrives with its harness and implements the same
-two methods.
-
 ## 10. SWE-bench zero-leakage integration (Planned)
 
 The evaluation pipeline stays zero-leakage. The queue and the runner may carry a task identifier,
@@ -503,6 +496,13 @@ Issue looks up upstream fixes, gold data or the history of an evaluated reposito
 The import reads five dataset fields and drops the rest while parsing. The export writes patches
 that match their record and pass a new inspection. The rules are in section 6 of the
 [evaluation guide](swebench-evaluation.md), the [tests](../tests/test_queue_swebench.py) check them.
+
+### 10.2 HarborRunner: Harbor tasks such as Terminal-Bench (Implemented)
+
+One `container` attempt is one trial of an external Harbor. The agent runs `isolated`, with the proxy
+as its only network; `tests/` arrive after it is stopped and its token revoked, `solution/` never.
+[harbor.py](../src/commandinfer/runners/harbor.py) describes the job row, order, results, refusals
+and cleanup; the [tests](../tests/test_harbor_runner.py) check them. No drain uses it yet.
 
 ## 11. AttachedContainerRunner: strict and proxy_only (Planned)
 

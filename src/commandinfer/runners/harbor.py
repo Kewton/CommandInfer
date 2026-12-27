@@ -1,0 +1,1342 @@
+"""Runner for Harbor tasks such as Terminal-Bench (Issue #132).
+
+``HarborRunner`` executes ``target_mode='container'`` jobs.  One attempt is one trial of the
+official Harbor, started as an external program (``harbor trial start``): Harbor starts the
+task's container and grades it, and CommandInfer runs the agent in between.
+
+``edit``
+    copies the task without ``solution/``, starts Harbor and waits until its container is
+    ready; moves the container from its own network to the attempt's internal network, where
+    only the inference proxy is reachable; registers the token and runs the agent; stops the
+    agent and revokes the token.
+``verify``
+    moves the container back to its own network, lets Harbor grade and reads the reward.
+
+Harbor and the container never receive the token: it goes to the agent's standard input only.
+The part that runs inside Harbor (:mod:`commandinfer.adapters.harbor_bridge`) says when the
+container is ready and waits for the release over a socket in the attempt's private folder.
+``tests/`` stays on the host until that release, because Harbor copies it when it grades.
+
+**Job row.**  No column is added:
+
+- ``target_container``: the absolute path of the task folder;
+- ``harness_options_json``: ``{"harbor": {"benchmark": ..., "version": ..., "task": ...}}``;
+- ``timeout_seconds``: the agent's time limit; empty means the task's own, at most 1 hour for 4.1;
+- ``docker_image`` and ``image_digest``: the pinned local image, never pulled or built;
+- ``allow_empty_patch``: 1, because the result is a reward and not a patch.
+
+The prompt is always the task's ``instruction.md``; the job's own prompt is not used.
+
+**Refusals.**  ``check_job`` refuses, without Docker, the excluded tasks of each version and tasks
+without ``docker_image``, with a Compose file, several steps, a GPU or TPU, or for Windows.  It also
+refuses a restricted network and a separate verifier environment: Harbor would pull or build other
+images for these.
+
+**Result.**  ``result.json`` keeps its shape.  ``harbor_result.json`` and
+``runner_metadata_json.harbor`` hold the reward, ``isolated``, the applied and official time limits,
+whether the agent timed out, the Harbor version and the ``outcome``:
+
+- ``correct``: a valid reward of 1 or more, also after a timeout of the agent.  ``result.json`` then
+  has ``exit_code`` 0 and no exceeded deadline, because the reward decides.  As for every job
+  without a patch, ``review_ready`` also needs at least one counted inference request;
+- ``incorrect``: a valid reward below 1;
+- ``scoring_failed``: no valid reward (verifier timeout, broken result, Harbor failure);
+- ``failed``: the attempt broke before the grading.
+
+The agent has no network, unlike in the official setting, so the rewards are not comparable to the
+public leaderboard.
+
+**Cleanup.**  All that Compose creates carries the attempt's ownership label, which is recorded
+before Harbor starts.  Every way out ends Harbor's process group, revokes the token and removes only
+what carries the label; ``reclaim_owned_docker_resources`` does the same after a killed drain.  What
+cannot be proven to be gone is reported as not confirmed.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import tempfile
+import time
+import tomllib
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from importlib import resources
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from commandinfer import vllm_proxy
+from commandinfer.jobqueue.lock import (
+    RUNNER_METADATA_COMPOSE_PROJECT,
+    RUNNER_METADATA_HARBOR_PROCESS,
+)
+from commandinfer.jobqueue.store import JobRecord
+from commandinfer.providers.registry import child_secret_env_names
+from commandinfer.runners.base import (
+    AgentExecution,
+    AttemptExecutor,
+    AttemptOutcome,
+    AttemptRequest,
+    ExecutionRequest,
+    PreparedAttempt,
+    RunnerExecutionError,
+    RunnerUnavailableError,
+    VerifyExecution,
+)
+from commandinfer.runners.docker_base import (
+    _SENSITIVE_ENV_SUFFIXES,
+    OUT_CONTAINER_DIR,
+    COMPOSE_PROJECT_LABEL_KEY,
+    AttemptInterruptedError,
+    DockerIsolationConfig,
+    _AgentExecResult,
+    _container_ip,
+    _EditState,
+    _labels_match,
+    _process_start_time,
+    _read_agent_report,
+    _run_docker_text,
+    _truncate,
+    inspect_and_pin_image,
+    remove_owned_compose_project,
+    resolve_agent_assets,
+    stop_process_group,
+)
+from commandinfer.runners.image import (
+    MAX_EVENTS_BYTES,
+    ImageAttemptExecutor,
+    ImageRunner,
+    _container_workdir,
+    _read_events,
+    _script,
+)
+from commandinfer.runners.local_repo import (
+    ARTIFACT_EVENTS_FILENAME,
+    _load_json_object,
+    _prepare_attempt_dir,
+    _QuarantinedPatch,
+    _write_private_file,
+)
+
+HARBOR_VERSION = "0.31.0"
+HARBOR_BIN_ENV = "COMMANDINFER_HARBOR_BIN"
+HARBOR_OPTION = "harbor"
+ARTIFACT_HARBOR_RESULT_FILENAME = "harbor_result.json"
+
+# Tasks that never run here: the first two need an emulated machine, the others a GPU.
+EXCLUDED_TASKS: Mapping[str, frozenset[str]] = {
+    "2.1": frozenset({"qemu-startup", "qemu-alpine-ssh"}),
+    "4.1": frozenset({"fp8-rmsnorm-gemm", "jax-speedrun-gpu", "math-eval-grader"}),
+}
+# Upper bound for jobs without ``timeout_seconds``.  Terminal-Bench 4.1 allows 8 hours.
+DEFAULT_AGENT_TIMEOUT_SECONDS: Mapping[str, int] = {"4.1": 3600}
+
+OUTCOME_CORRECT = "correct"
+OUTCOME_INCORRECT = "incorrect"
+OUTCOME_SCORING_FAILED = "scoring_failed"
+OUTCOME_FAILED = "failed"
+
+# Time that Harbor may need besides the time limits of the task.
+HARBOR_MARGIN_SECONDS = 600.0
+HARBOR_VERSION_TIMEOUT_SECONDS = 60.0
+# Harbor's own agent limit must never end the wait before the limit of this runner does.
+AGENT_TIMEOUT_SLACK_SECONDS = 24 * 3600
+POLL_SECONDS = 0.2
+MAX_RESULT_BYTES = 16 * 1024 * 1024
+MAX_SOCKET_PATH_BYTES = 100
+
+_WORK_DIR = "harbor"
+_TASK_DIR = "task"
+_SOCKET_NAME = "bridge.sock"
+_BRIDGE_MODULE = "harbor_bridge"
+_READY_MESSAGE = b"ready\n"
+_GRADE_MESSAGE = b"grade\n"
+_PID_FILE = f"{OUT_CONTAINER_DIR}/agent.pid"
+_DOCKER_CONNECTION_ENV = ("DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_API_VERSION")
+_CANARY_RE = re.compile(r"(<!--.*canary.*-->|#.*canary.*)", re.IGNORECASE)
+_MIN_SECRET_LENGTH = 6
+_REDACTED = "[redacted]"
+
+# Kill the process whose /proc/<pid>/stat line is in the file $1, and its descendants.
+# Servers that the agent left behind belong to process 1 and keep running.
+STOP_AGENT_SCRIPT = """
+field() {
+  read -r line < "/proc/$1/stat" || return 1
+  line=${line##*) }
+  n=$2
+  set -- $line
+  shift "$n"
+  echo "$1"
+} 2> /dev/null
+read -r noted < "$1" || exit 1
+root=${noted%% *}
+rest=${noted##*) }
+set -- $rest
+[ $# -ge 20 ] || exit 1
+shift 19
+[ "$(field "$root" 19)" = "$1" ] || exit 0
+kill -STOP "$root" 2> /dev/null
+tree=" $root "
+found=1
+while [ -n "$found" ]; do
+  found=
+  for entry in /proc/[0-9]*; do
+    pid=${entry#/proc/}
+    case $tree in *" $pid "*) continue ;; esac
+    parent=$(field "$pid" 1) || continue
+    case $tree in
+      *" $parent "*)
+        kill -STOP "$pid" 2> /dev/null
+        tree="$tree$pid "
+        found=1
+        ;;
+    esac
+  done
+done
+kill -KILL $tree 2> /dev/null
+tries=0
+for pid in $tree; do
+  while state=$(field "$pid" 0) && [ "$state" != Z ]; do
+    tries=$((tries + 1))
+    [ "$tries" -le 10 ] || exit 1
+    sleep 1
+  done
+done
+exit 0
+"""
+
+
+@dataclass(frozen=True)
+class HarborJob:
+    """What ``harness_options_json`` says about the task."""
+
+    benchmark: str
+    version: str
+    task: str
+
+
+@dataclass(frozen=True)
+class HarborTask:
+    """The parts of one task folder that the runner uses."""
+
+    prompt: str
+    docker_image: str
+    workdir: str | None
+    agent_user: str | None
+    agent_timeout: float | None
+    verifier_timeout: float
+    build_timeout: float
+
+
+@dataclass
+class _HarborRun:
+    """What one running trial holds."""
+
+    state: _EditState
+    request: ExecutionRequest
+    task: HarborTask
+    project: str
+    trial_name: str
+    metadata: dict[str, Any]
+    work_dir: Path
+    listener: socket.socket | None = None
+    connection: socket.socket | None = None
+    process: subprocess.Popen[bytes] | None = None
+    ready: bool = False
+    task_networks: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    released: bool | None = None
+
+
+@dataclass
+class _Record:
+    """What is remembered of an attempt after its resources are gone."""
+
+    metadata: dict[str, Any] = field(default_factory=dict)
+    facts: dict[str, Any] = field(default_factory=dict)
+    token: str = field(default="", repr=False)
+
+
+class _JobView:
+    """A job row with some columns replaced."""
+
+    def __init__(self, job: Any, **changes: Any) -> None:
+        self._job = job
+        self.__dict__.update(changes)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.__dict__["_job"], name)
+
+
+# The task folder
+
+
+def harbor_job(job: Any) -> HarborJob:
+    """Return the validated ``harbor`` harness option of a job."""
+    options = _load_json_object(getattr(job, "harness_options_json", None), "harness_options")
+    raw = options.get(HARBOR_OPTION)
+    if not isinstance(raw, Mapping):
+        raise RunnerExecutionError(f"container job requires the harness option {HARBOR_OPTION!r}")
+    values = [raw.get(name) for name in ("benchmark", "version", "task")]
+    if any(not isinstance(value, str) or not value.strip() for value in values):
+        raise RunnerExecutionError(
+            f"harness option {HARBOR_OPTION!r} requires the strings benchmark, version and task"
+        )
+    result = HarborJob(*(str(value).strip() for value in values))
+    if result.version not in EXCLUDED_TASKS:
+        raise RunnerUnavailableError(f"benchmark version {result.version!r} is not supported")
+    if result.task.rpartition("/")[2] in EXCLUDED_TASKS[result.version]:
+        raise RunnerUnavailableError(
+            f"task {result.task!r} is excluded from version {result.version}"
+        )
+    return result
+
+
+def _table(data: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    value = data.get(name, {})
+    if not isinstance(value, Mapping):
+        raise RunnerExecutionError(f"task.toml: {name} must be a table")
+    return value
+
+
+def _seconds(table: Mapping[str, Any], name: str, default: float | None) -> float | None:
+    value = table.get(name, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RunnerExecutionError(f"task.toml: {name} must be a number")
+    if not math.isfinite(value) or value <= 0:
+        raise RunnerExecutionError(f"task.toml: {name} must be positive")
+    return float(value)
+
+
+def _read_task_file(folder: Path, name: str) -> str:
+    path = folder / name
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise RunnerExecutionError(f"{name} of the task is not a regular file")
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RunnerExecutionError(f"{name} of the task cannot be read: {exc}") from None
+
+
+def _strip_canary(text: str) -> str:
+    """Drop the marker lines at the top, as Harbor does before it shows an instruction."""
+    lines = text.split("\n")
+    start = 0
+    while start < len(lines) and _CANARY_RE.fullmatch(lines[start].strip()):
+        start += 1
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    return "\n".join(lines[start:])
+
+
+def load_task(folder: Path) -> HarborTask:
+    """Read a task folder; raise when this runner cannot run it as Harbor would."""
+    try:
+        data = tomllib.loads(_read_task_file(folder, "task.toml"))
+    except tomllib.TOMLDecodeError:
+        # The message may quote the file, and the file may hold grading fields.
+        raise RunnerExecutionError("task.toml is not valid TOML") from None
+    environment = _table(data, "environment")
+    agent = _table(data, "agent")
+    verifier = _table(data, "verifier")
+
+    def refuse(reason: str) -> None:
+        raise RunnerUnavailableError(f"task is not supported: {reason}")
+
+    if data.get("steps"):
+        refuse("it has several steps")
+    if any(
+        os.path.lexists(folder / "environment" / f"docker-compose.{suffix}")
+        for suffix in ("yaml", "yml")
+    ):
+        refuse("it uses Docker Compose")
+    image = environment.get("docker_image")
+    if not isinstance(image, str) or not image.strip():
+        refuse("it has no docker_image, and images are never built")
+    gpus = environment.get("gpus")
+    if (gpus is not None and gpus != 0) or environment.get("tpu"):
+        refuse("it needs a GPU or TPU")
+    if str(environment.get("os", "linux")).lower() != "linux":
+        refuse("it does not run on Linux")
+    # Harbor would run and build further images for these.
+    if verifier.get("environment") is not None or verifier.get("environment_mode") == "separate":
+        refuse("its verifier has an environment of its own")
+    for table in (environment, agent, verifier):
+        if (
+            table.get("network_mode") not in (None, "public")
+            or table.get("allowed_hosts") is not None
+            or table.get("allow_internet") is False
+        ):
+            refuse("it restricts the network")
+
+    workdir = environment.get("workdir")
+    user = agent.get("user")
+    if workdir is not None and not isinstance(workdir, str):
+        raise RunnerExecutionError("task.toml: workdir must be a string")
+    if user is not None and (
+        isinstance(user, bool) or not isinstance(user, (int, str)) or not str(user).strip()
+    ):
+        raise RunnerExecutionError("task.toml: user must be a name or a number")
+    prompt = _strip_canary(_read_task_file(folder, "instruction.md"))
+    if not prompt.strip():
+        raise RunnerExecutionError("instruction.md of the task is empty")
+    return HarborTask(
+        prompt=prompt,
+        docker_image=str(image).strip(),
+        workdir=workdir,
+        agent_user=None if user is None else str(user).strip(),
+        agent_timeout=_seconds(agent, "timeout_sec", None),
+        verifier_timeout=_seconds(verifier, "timeout_sec", 600.0) or 600.0,
+        build_timeout=_seconds(environment, "build_timeout_sec", 600.0) or 600.0,
+    )
+
+
+def _is_solution(relative: str) -> bool:
+    return relative.split("/", 1)[0].casefold() == "solution"
+
+
+def copy_task(source: Path, target: Path) -> None:
+    """Copy a task folder without ``solution/``; refuse links that lead out of it."""
+    root = os.path.realpath(source)
+
+    def copy(relative: str) -> None:
+        folder = os.path.join(root, relative)
+        os.mkdir(target / relative, 0o700)
+        for entry in sorted(os.scandir(folder), key=lambda item: item.name):
+            name = os.path.join(relative, entry.name)
+            if _is_solution(name):
+                continue
+            if entry.is_symlink():
+                link = os.readlink(entry.path)
+                # Both the path as written and where it really ends must stay inside.
+                places = (
+                    os.path.normpath(os.path.join(relative, link)),
+                    os.path.relpath(os.path.realpath(entry.path), root),
+                )
+                if os.path.isabs(link) or any(
+                    place.split("/", 1)[0] == ".." or _is_solution(place) for place in places
+                ):
+                    raise RunnerExecutionError(f"task has a link that leaves its folder: {name}")
+                os.symlink(link, target / name)
+            elif entry.is_dir(follow_symlinks=False):
+                copy(name)
+            elif entry.is_file(follow_symlinks=False):
+                shutil.copy2(entry.path, target / name, follow_symlinks=False)
+            else:
+                raise RunnerExecutionError(f"task has a special file: {name}")
+        shutil.copystat(folder, target / relative)
+        os.chmod(target / relative, os.stat(target / relative).st_mode | 0o700)
+
+    try:
+        copy("")
+    except OSError as exc:
+        raise RunnerExecutionError(f"failed to copy the task: {exc.strerror or exc}") from None
+
+
+# Harbor
+
+
+def _harbor_env(work_dir: Path) -> dict[str, str]:
+    """Return the whole environment of a Harbor process; nothing else is inherited."""
+    home, temporary = work_dir / "home", work_dir / "tmp"
+    for folder in (home, temporary):
+        folder.mkdir(mode=0o700, exist_ok=True)
+    return {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(home),
+        "TMPDIR": str(temporary),
+        "LANG": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+        # Harbor reports every trial to its makers unless this is 0.
+        "HARBOR_TELEMETRY": "0",
+    }
+
+
+def find_harbor() -> str:
+    """Return the path of the Harbor program; raise when its version is not the pinned one."""
+    configured = os.environ.get(HARBOR_BIN_ENV, "").strip()
+    found = shutil.which(os.path.expanduser(configured) if configured else "harbor")
+    if found is None:
+        raise RunnerUnavailableError(
+            f"Harbor {HARBOR_VERSION} was not found; install it or set {HARBOR_BIN_ENV}"
+        )
+    program = os.path.abspath(found)
+    with tempfile.TemporaryDirectory(prefix="commandinfer-harbor-") as folder:
+        result = _run_docker_text(
+            [program, "--version"],
+            env=_harbor_env(Path(folder)),
+            timeout=HARBOR_VERSION_TIMEOUT_SECONDS,
+        )
+    if not result.ok:
+        raise RunnerUnavailableError(f"Harbor did not report its version: {result.detail()}")
+    version = result.stdout.strip()
+    if version != HARBOR_VERSION:
+        raise RunnerUnavailableError(
+            f"Harbor {HARBOR_VERSION} is required, not {_truncate(version, 40)!r}"
+        )
+    return program
+
+
+def _listen(path: Path) -> socket.socket:
+    """Listen on a Unix socket at ``path``, which may be too long to be bound directly."""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        if len(os.fsencode(path)) <= MAX_SOCKET_PATH_BYTES:
+            listener.bind(str(path))
+        else:
+            with tempfile.TemporaryDirectory(prefix="ci-") as short:
+                link = Path(short) / "d"
+                link.symlink_to(path.parent)
+                listener.bind(str(link / path.name))
+        os.chmod(path, 0o600)
+        listener.listen(1)
+    except OSError as exc:
+        listener.close()
+        raise RunnerExecutionError(f"failed to open the Harbor socket: {exc}") from None
+    return listener
+
+
+def _reward(result: Mapping[str, Any]) -> tuple[float | None, dict[str, Any]]:
+    """Return the valid reward of a ``result.json`` or ``None``, and all its rewards."""
+    verifier = result.get("verifier_result")
+    rewards = verifier.get("rewards") if isinstance(verifier, Mapping) else None
+    if not isinstance(rewards, Mapping):
+        return None, {}
+    numbers = {
+        str(name): value
+        for name, value in rewards.items()
+        if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    }
+    if "reward" in rewards:
+        value = numbers.get("reward")
+    else:
+        value = next(iter(numbers.values())) if len(rewards) == len(numbers) == 1 else None
+    return (None if value is None else float(value)), numbers
+
+
+class HarborAttemptExecutor(ImageAttemptExecutor):
+    """Run the agent in the container of a Harbor trial, and let Harbor grade it."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._runs: dict[tuple[int, int], _HarborRun] = {}
+        self._records: dict[tuple[int, int], _Record] = {}
+
+    # What the runner keeps of an attempt
+
+    @staticmethod
+    def _key(request: Any) -> tuple[int, int]:
+        return int(request.job.id), int(request.attempt.attempt_no)
+
+    def record(self, request: Any) -> _Record:
+        with self._lock:
+            return self._records.setdefault(self._key(request), _Record())
+
+    def forget(self, request: Any) -> None:
+        with self._lock:
+            self._records.pop(self._key(request), None)
+
+    def publish(self, request: Any) -> None:
+        """Store the facts next to the ownership record, which the update replaces."""
+        record = self.record(request)
+        self._emit_runtime(
+            request, {"runner_metadata_json": {**record.metadata, "harbor": dict(record.facts)}}
+        )
+
+    def redact(self, request: Any, text: str) -> str:
+        """Replace the attempt's token and every secret of this process."""
+        names = {"RUNPOD_API_KEY", "HF_TOKEN", *child_secret_env_names(self._extra_secret_envs)}
+        names.update(self._extra_secret_envs)
+        values = {self.record(request).token}
+        for name, value in os.environ.items():
+            if name in names or name.upper().endswith(_SENSITIVE_ENV_SUFFIXES):
+                values.add(value.strip())
+        for value in sorted(values, key=len, reverse=True):
+            if len(value) >= _MIN_SECRET_LENGTH:
+                text = text.replace(value, _REDACTED)
+        return text
+
+    # Docker
+
+    def _docker(self, *args: str, timeout: float | None = None) -> Any:
+        return _run_docker_text(
+            [self.config.docker_bin, *args],
+            env=self._control_env(),
+            timeout=self.config.cleanup_timeout_s if timeout is None else timeout,
+        )
+
+    def _docker_json(self, label: str, *args: str) -> Any:
+        result = self._docker(*args)
+        if not result.ok:
+            raise RunnerExecutionError(f"{label} failed: {result.detail()}")
+        try:
+            return json.loads(result.stdout.strip() or "null")
+        except ValueError:
+            raise RunnerExecutionError(f"{label} returned no valid JSON") from None
+
+    def image_workdir(self, image_ref: str) -> str:
+        result = self._docker(
+            "image", "inspect", "--format", "{{json .Config.WorkingDir}}", image_ref
+        )
+        if not result.ok:
+            raise RunnerUnavailableError(
+                f"local image {image_ref!r} is not available (no pull is attempted): "
+                f"{result.detail()}"
+            )
+        try:
+            value = json.loads(result.stdout.strip() or "null")
+        except ValueError:
+            value = None
+        return value if isinstance(value, str) and value.strip() else "/"
+
+    def _networks(self, container: str) -> dict[str, tuple[str, ...]]:
+        """Return the networks of a container and its names in each."""
+        data = self._docker_json(
+            "network inspection",
+            "inspect",
+            "--format",
+            "{{json .NetworkSettings.Networks}}",
+            container,
+        )
+        if not isinstance(data, Mapping):
+            raise RunnerExecutionError("network inspection returned no networks")
+        networks: dict[str, tuple[str, ...]] = {}
+        for name, settings in data.items():
+            aliases = settings.get("Aliases") if isinstance(settings, Mapping) else None
+            networks[str(name)] = tuple(item for item in aliases or () if isinstance(item, str))
+        return networks
+
+    def _change_networks(
+        self,
+        container: str,
+        *,
+        join: Mapping[str, Sequence[str]],
+        leave: Iterable[str],
+    ) -> None:
+        """Move a container between networks and prove that it is in ``join`` only."""
+        for name, aliases in join.items():
+            options = [part for alias in aliases for part in ("--alias", alias)]
+            result = self._docker("network", "connect", *options, name, container)
+            if not result.ok:
+                raise RunnerExecutionError(f"failed to connect the container: {result.detail()}")
+        for name in leave:
+            result = self._docker("network", "disconnect", name, container)
+            if not result.ok:
+                raise RunnerExecutionError(f"failed to disconnect the container: {result.detail()}")
+        if set(self._networks(container)) != set(join):
+            raise RunnerExecutionError("the container is not in the expected networks")
+
+    # Harbor
+
+    def _docker_access(self, run: _HarborRun) -> dict[str, str]:
+        """Give Harbor the same Docker daemon and Compose, without the user's Docker folder."""
+        program = shutil.which(self.config.docker_bin)
+        if program is None:
+            raise RunnerUnavailableError("the docker program was not found")
+        host = self._docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+        if not host.ok or not host.stdout.strip():
+            raise RunnerUnavailableError(f"the Docker address is unknown: {host.detail()}")
+        plugins = self._docker_json(
+            "Docker plugin search", "info", "--format", "{{json .ClientInfo.Plugins}}"
+        )
+        folders = [
+            os.path.dirname(plugin["Path"])
+            for plugin in (plugins if isinstance(plugins, list) else ())
+            if isinstance(plugin, Mapping)
+            and plugin.get("Name") == "compose"
+            and isinstance(plugin.get("Path"), str)
+        ]
+        if not folders:
+            raise RunnerUnavailableError("the Docker Compose plugin was not found")
+        config_dir, path_dir = run.work_dir / "docker", run.work_dir / "path"
+        config_dir.mkdir(mode=0o700)
+        path_dir.mkdir(mode=0o700)
+        (config_dir / "config.json").write_text(
+            json.dumps({"cliPluginsExtraDirs": folders}), encoding="utf-8"
+        )
+        # Harbor always runs a program with the name "docker".
+        (path_dir / "docker").symlink_to(os.path.abspath(program))
+        access = {name: os.environ[name] for name in _DOCKER_CONNECTION_ENV if os.environ.get(name)}
+        return {
+            **access,
+            "DOCKER_HOST": host.stdout.strip(),
+            "DOCKER_CONFIG": str(config_dir),
+            "DOCKER_DEFAULT_PLATFORM": run.state.image.platform,
+            "PATH": f"{path_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+        }
+
+    def _start_harbor(self, run: _HarborRun, program: str) -> None:
+        work_dir = run.work_dir
+        bridge_dir = work_dir / "bridge"
+        bridge_dir.mkdir(mode=0o700)
+        bridge = resources.files("commandinfer.adapters") / f"{_BRIDGE_MODULE}.py"
+        (bridge_dir / f"{_BRIDGE_MODULE}.py").write_bytes(bridge.read_bytes())
+        trials_dir = work_dir / "trials"
+        trials_dir.mkdir(mode=0o700)
+        limit = run.request.timeout_seconds or self.config.edit_timeout_s
+        config = {
+            "task": {"path": str(work_dir / _TASK_DIR)},
+            "trial_name": run.trial_name,
+            "trials_dir": str(trials_dir),
+            "agent": {
+                "import_path": f"{_BRIDGE_MODULE}:ParentAgent",
+                "override_timeout_sec": math.ceil(limit) + AGENT_TIMEOUT_SLACK_SECONDS,
+            },
+            "environment": {
+                "import_path": f"{_BRIDGE_MODULE}:LocalDockerEnvironment",
+                "force_build": False,
+                "delete": True,
+                "mounts": [
+                    {
+                        "type": "bind",
+                        "source": str(mount.source),
+                        "target": mount.target,
+                        **({"read_only": True} if mount.read_only else {}),
+                    }
+                    for mount in self._edit_mounts(run.state)
+                ],
+            },
+        }
+        config_path = work_dir / "config.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        env = {
+            **_harbor_env(work_dir),
+            **self._docker_access(run),
+            "PYTHONPATH": str(bridge_dir),
+            # Relative to the working folder: an absolute path may be too long.
+            "COMMANDINFER_HARBOR_SOCKET": _SOCKET_NAME,
+            "COMMANDINFER_HARBOR_OWNERSHIP": run.state.ownership,
+        }
+        run.listener = _listen(work_dir / _SOCKET_NAME)
+        self._canceller.raise_if_cancelled()
+        with (work_dir / "harbor.log").open("xb") as log:
+            try:
+                run.process = subprocess.Popen(
+                    [program, "trial", "start", "-c", str(config_path)],
+                    cwd=work_dir,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise RunnerExecutionError(f"failed to start Harbor: {exc}") from None
+        run.metadata[RUNNER_METADATA_HARBOR_PROCESS] = {
+            "host": run.metadata["host"],
+            "pid": run.process.pid,
+            "start_time": _process_start_time(run.process.pid, self._extra_secret_envs),
+        }
+        self._emit_runtime(run.request, {"runner_metadata_json": dict(run.metadata)})
+
+    def _harbor_running(self, run: _HarborRun) -> bool:
+        return run.process is not None and run.process.poll() is None
+
+    def _wait_until_ready(self, run: _HarborRun) -> None:
+        assert run.listener is not None
+        deadline = time.monotonic() + run.task.build_timeout + HARBOR_MARGIN_SECONDS
+        received = b""
+        while received != _READY_MESSAGE:
+            self._canceller.raise_if_cancelled()
+            if not self._harbor_running(run):
+                raise RunnerExecutionError(
+                    f"Harbor ended before the container was ready: {self._harbor_error(run)}"
+                )
+            if time.monotonic() >= deadline:
+                raise RunnerExecutionError("Harbor did not start the container in time")
+            source = run.connection or run.listener
+            source.settimeout(POLL_SECONDS)
+            try:
+                if run.connection is None:
+                    run.connection, _ = run.listener.accept()
+                    continue
+                part = run.connection.recv(len(_READY_MESSAGE) - len(received))
+            except TimeoutError:
+                continue
+            except OSError as exc:
+                raise RunnerExecutionError(f"the Harbor socket failed: {exc}") from None
+            received += part
+            if not part or not _READY_MESSAGE.startswith(received):
+                raise RunnerExecutionError("Harbor sent an unexpected message")
+        run.ready = True
+
+    def _adopt_container(self, run: _HarborRun) -> None:
+        """Find the trial's container and prove that it is ours and runs the pinned image."""
+        listed = self._docker(
+            "ps",
+            "-q",
+            "--no-trunc",
+            "--filter",
+            f"label={COMPOSE_PROJECT_LABEL_KEY}={run.project}",
+        )
+        if not listed.ok:
+            raise RunnerExecutionError(f"container search failed: {listed.detail()}")
+        found = listed.stdout.split()
+        if len(found) != 1:
+            raise RunnerExecutionError(f"Harbor started {len(found)} containers instead of one")
+        data = self._docker_json(
+            "container inspection", "inspect", "--format", "{{json .}}", found[0]
+        )
+        config = data.get("Config") if isinstance(data, Mapping) else None
+        labels = config.get("Labels") if isinstance(config, Mapping) else None
+        if not _labels_match(labels, run.state.ownership):
+            raise RunnerExecutionError("the container does not carry the attempt's ownership label")
+        if data.get("Image") != run.state.image.digest:
+            raise RunnerExecutionError("the container does not run the pinned image")
+        run.state.edit_container = found[0]
+
+    def _isolate(self, run: _HarborRun) -> None:
+        """Move the container from its own network to the attempt's internal network."""
+        state = run.state
+        run.task_networks = self._networks(state.edit_container)
+        if not run.task_networks:
+            raise RunnerExecutionError("the container has no network to return to")
+        state.network_created = True
+        self._create_attempt_network(state)
+        state.proxy_connected = True
+        self._proxy.connect_attempt_network(state.network_name)
+        self._change_networks(
+            state.edit_container, join={state.network_name: ()}, leave=run.task_networks
+        )
+        self.record(run.request).facts["isolated"] = True
+
+    def _stop_agent(self, run: _HarborRun) -> None:
+        """Stop the agent and what it is running; servers it left behind are kept."""
+        result = self._exec_streaming(
+            [
+                self.config.docker_bin,
+                "exec",
+                "-u",
+                "0",
+                run.state.edit_container,
+                *_script(STOP_AGENT_SCRIPT, _PID_FILE),
+            ],
+            env=self._control_env(),
+            timeout=self.config.git_timeout_s,
+            max_stdout=65536,
+        )
+        if result.returncode != 0 or result.timed_out:
+            detail = result.error or result.stderr.decode("utf-8", errors="replace")
+            raise RunnerExecutionError(f"the agent could not be stopped: {_truncate(detail)}")
+
+    @staticmethod
+    def _require_started(result: _AgentExecResult) -> None:
+        """An agent that never ran is a failure of the attempt, not a wrong answer."""
+        if result.timed_out or result.last_error is None:
+            return
+        # 125 to 127 come from docker exec and the shell; below 0 the client was killed.
+        ran = result.last_error == f"agent exited {result.exit_code}"
+        if not ran or result.exit_code < 0 or result.exit_code in (125, 126, 127):
+            raise RunnerExecutionError(
+                f"the agent did not run: {result.last_error}: {_truncate(result.logs)}"
+            )
+
+    def run_agent(self, request: ExecutionRequest) -> AgentExecution:
+        self._canceller.raise_if_cancelled()
+        program = find_harbor()
+        job, key = request.job, self._key(request)
+        record = self.record(request)
+        workspace = Path(request.workspace)
+        work_dir = workspace / _WORK_DIR
+        task = load_task(work_dir / _TASK_DIR)
+        image = inspect_and_pin_image(
+            task.docker_image,
+            platform=self._container_platform(job),
+            docker_bin=self.config.docker_bin,
+            expected_digest=getattr(job, "image_digest", None),
+            extra_secret_envs=self._extra_secret_envs,
+        )
+        record.facts["image_id"] = image.digest
+        assets = resolve_agent_assets(job, request.invocation, image)
+        agent_env = self._build_agent_env(request, str(self._proxy.proxy_url))
+        out_dir, config_dir, _ = self._create_temp_dirs(workspace, assets, *key)
+
+        suffix = secrets.token_hex(8)
+        ownership = secrets.token_hex(16)
+        trial_name = f"ci-{key[0]}-a{key[1]}-{suffix}"
+        # Harbor names the Compose project after the trial.
+        project = f"{trial_name}__env"
+        state = _EditState(
+            key=key,
+            image=image,
+            assets=assets,
+            ownership=ownership,
+            network_name=vllm_proxy.build_attempt_network_name(
+                f"job-{key[0]}-a{key[1]}", unique_suffix=suffix
+            ),
+            edit_container=f"{project}-main-1",
+            verify_container="",
+            workspace=workspace,
+            out_dir=out_dir,
+            config_dir=config_dir,
+            temp_dirs=(),
+        )
+        record.metadata = {
+            "host": socket.gethostname(),
+            "pid": os.getpid(),
+            "start_time": _process_start_time(os.getpid(), self._extra_secret_envs),
+            "ownership": ownership,
+            "drain_id": getattr(request.attempt, "drain_id", None),
+            "edit_container": state.edit_container,
+            "network_name": state.network_name,
+            RUNNER_METADATA_COMPOSE_PROJECT: project,
+            "workspaces": [str(workspace.resolve())],
+        }
+        run = _HarborRun(
+            state=state,
+            request=request,
+            task=task,
+            project=project,
+            trial_name=trial_name,
+            metadata=record.metadata,
+            work_dir=work_dir,
+        )
+        with self._lock:
+            self._runs[key] = run
+        counters: Mapping[str, int | None] | None = None
+        try:
+            self._emit_runtime(
+                request,
+                {"runner_metadata_json": dict(run.metadata), "container_owned": True},
+            )
+            self._start_harbor(run, program)
+            self._wait_until_ready(run)
+            self._adopt_container(run)
+            self._isolate(run)
+            workdir = str(request.adapter_workdir)
+            self._checked(state, ["test", "-d", workdir], "working folder check")
+            for relative in assets.config_files:
+                self._place_config_file(state, workdir, relative)
+            address = _container_ip(
+                self.config.docker_bin,
+                state.edit_container,
+                state.network_name,
+                env=self._control_env(),
+                timeout=self.config.cleanup_timeout_s,
+            )
+            if address is None:
+                raise RunnerExecutionError("the container did not receive an IP address")
+            registration = self._register_attempt_token(state, request, address)
+            record.token = str(getattr(registration, "token", ""))
+            result = self._exec_agent(
+                state,
+                request,
+                agent_env,
+                registration,
+                user=task.agent_user,
+                pid_file=_PID_FILE,
+            )
+            self._require_started(result)
+            self._stop_agent(run)
+            counters = self._revoke_and_finalize(registration)
+            for relative in assets.config_files:
+                target = f"{workdir.rstrip('/')}/{relative}"
+                self._checked(state, ["rm", "-f", target], "config file removal")
+            record.facts.update(
+                agent_exit_code=result.exit_code,
+                agent_timed_out=result.timed_out,
+                oom=self._inspect_oom(state.edit_container),
+            )
+        except BaseException as exc:
+            if counters is None:
+                self._revoke_after_failure(state)
+            confirmed = self._release(run)
+            if not confirmed and isinstance(exc, (RunnerExecutionError, RunnerUnavailableError)):
+                raise type(exc)(f"{exc}; {self._unconfirmed(run)}") from exc
+            raise
+        finally:
+            self._forget_active_token(state)
+        result = replace(result, logs=self.redact(request, result.logs))
+        return self._agent_execution(
+            state, result, counters, _read_agent_report(out_dir), oom=record.facts["oom"]
+        )
+
+    def collect_patch(self, request: ExecutionRequest) -> bytes:
+        """The result of a Harbor task is its reward; there is no patch."""
+        del request
+        return b""
+
+    def run_verify(self, request: ExecutionRequest, patch: bytes) -> VerifyExecution:
+        """Give the container its network back, let Harbor grade and read the reward."""
+        del patch
+        facts = self.record(request).facts
+        with self._lock:
+            run = self._runs.get(self._key(request))
+        if run is None:
+            raise RunnerExecutionError("the attempt has no running Harbor trial")
+        reward: float | None = None
+        error: str | None = None
+        try:
+            self._canceller.raise_if_cancelled()
+            self._change_networks(
+                run.state.edit_container, join=run.task_networks, leave=(run.state.network_name,)
+            )
+            self._grade(run)
+            result = self._read_result(run)
+            reward, facts["rewards"] = _reward(result)
+            exception = result.get("exception_info")
+            if isinstance(exception, Mapping):
+                facts["harbor_exception"] = str(exception.get("exception_type"))
+            if reward is None:
+                error = f"Harbor reported no valid reward ({facts.get('harbor_exception')})"
+        except RunnerExecutionError as exc:
+            error = str(exc)
+        finally:
+            confirmed = self._release(run)
+        if not confirmed:
+            facts["cleanup"] = self._unconfirmed(run)
+        if reward is None:
+            facts.update(outcome=OUTCOME_SCORING_FAILED, error=self.redact(request, error or ""))
+        else:
+            correct = reward >= 1
+            facts.update(outcome=OUTCOME_CORRECT if correct else OUTCOME_INCORRECT, reward=reward)
+        logs = self._harbor_logs(run)
+        if reward is None:
+            return VerifyExecution(
+                verify_start_failed=True, logs=self.redact(request, f"{error}\n{logs}")
+            )
+        return VerifyExecution(
+            verify_executed=True,
+            verify_passed=correct,
+            verify_exit_code=0 if correct else 1,
+            logs=logs,
+        )
+
+    def _grade(self, run: _HarborRun) -> None:
+        if run.connection is None or not self._harbor_running(run):
+            raise RunnerExecutionError("Harbor ended before the grading")
+        try:
+            run.connection.settimeout(self.config.cleanup_timeout_s)
+            run.connection.sendall(_GRADE_MESSAGE)
+        except OSError as exc:
+            raise RunnerExecutionError(f"the Harbor socket failed: {exc}") from None
+        assert run.process is not None
+        deadline = time.monotonic() + run.task.verifier_timeout + HARBOR_MARGIN_SECONDS
+        while True:
+            self._canceller.raise_if_cancelled()
+            try:
+                code = run.process.wait(timeout=POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    raise RunnerExecutionError("Harbor did not finish the grading in time")
+                continue
+            # The code is 0 for failed trials too, so it is only noted.
+            self.record(run.request).facts["harbor_exit_code"] = code
+            return
+
+    @staticmethod
+    def _read_result(run: _HarborRun) -> Mapping[str, Any]:
+        path = run.work_dir / "trials" / run.trial_name / "result.json"
+        read = _read_events(path, MAX_RESULT_BYTES)
+        if read is None or read[1]:
+            raise RunnerExecutionError("Harbor left no readable result.json")
+        try:
+            data = json.loads(read[0])
+        except (ValueError, RecursionError):
+            data = None
+        if not isinstance(data, Mapping):
+            raise RunnerExecutionError("result.json of Harbor is not a JSON object")
+        return data
+
+    def _tail(self, path: Path) -> str:
+        try:
+            with path.open("rb") as handle:
+                size = handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, size - self.config.max_log_bytes))
+                return handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def _harbor_error(self, run: _HarborRun) -> str:
+        lines = [line for line in self._tail(run.work_dir / "harbor.log").splitlines() if line]
+        return self.redact(run.request, _truncate(" ".join(lines[-3:])))
+
+    def _harbor_logs(self, run: _HarborRun) -> str:
+        parts = []
+        verifier = run.work_dir / "trials" / run.trial_name / "verifier" / "test-stdout.txt"
+        for title, path in (("harbor", run.work_dir / "harbor.log"), ("verifier", verifier)):
+            # The verifier's folder is copied from the container, so no link is followed.
+            if path.is_file() and not path.is_symlink():
+                parts.append(f"[{title}]\n{self._tail(path)}")
+        return self.redact(run.request, "\n".join(parts))
+
+    # Cleanup
+
+    @staticmethod
+    def _unconfirmed(run: _HarborRun) -> str:
+        return f"Docker cleanup was not confirmed (project {run.project})"
+
+    def _release(self, run: _HarborRun) -> bool:
+        """Stop Harbor and remove everything of the trial; return whether that is proven."""
+        if run.released is not None:
+            return run.released
+        confirmed = True
+        started = run.process is not None
+        killed = self._harbor_running(run)
+        if run.process is not None:
+            confirmed = stop_process_group(
+                run.process.pid, timeout=self.config.cleanup_timeout_s, leader=run.process
+            )
+        for connection in (run.connection, run.listener):
+            if connection is not None:
+                connection.close()
+        if started:
+            for final in (False, True):
+                removed = remove_owned_compose_project(
+                    run.project,
+                    run.state.ownership,
+                    docker_bin=self.config.docker_bin,
+                    env=self._control_env(),
+                    timeout=self.config.cleanup_timeout_s,
+                )
+                if final or not killed or run.ready:
+                    break
+                # The daemon may still finish what a killed "compose up" asked for.
+                time.sleep(1.0)
+            confirmed = removed and confirmed
+        self._cleanup_edit_state(run.state)
+        if run.state.network_created:
+            # Without the network, the proxy cannot be connected to it any more either.
+            left = self._docker("network", "inspect", run.state.network_name)
+            confirmed = left.missing("no such network", "not found") and confirmed
+        run.released = confirmed
+        self.record(run.request).facts["cleanup_confirmed"] = confirmed
+        with self._lock:
+            self._runs.pop(run.state.key, None)
+        return confirmed
+
+    def cleanup_attempt(self, request: Any) -> None:
+        with self._lock:
+            run = self._runs.get(self._key(request))
+        if run is not None:
+            self._release(run)
+
+
+class HarborRunner(ImageRunner):
+    """Run ``container`` jobs: one trial of one Harbor task per attempt."""
+
+    runner_name = "harbor"
+    target_modes = frozenset({"container"})
+
+    def _build_docker_executor(self) -> AttemptExecutor:
+        if self._proxy_session is None:
+            raise RunnerUnavailableError("HarborRunner requires a proxy session")
+        config = self._docker_config if self._docker_config is not None else DockerIsolationConfig()
+        if not isinstance(config, DockerIsolationConfig):
+            raise TypeError("docker_config must be a DockerIsolationConfig")
+        self._docker_config = config
+        self._executor = HarborAttemptExecutor(
+            self._proxy_session,
+            config=config,
+            extra_secret_envs=self._extra_secret_envs,
+            on_runtime_update=self._on_runtime_update,
+        )
+        self._pending_docker = False
+        return self._executor
+
+    def _harbor_executor(self) -> HarborAttemptExecutor:
+        executor = self._require_executor()
+        if not isinstance(executor, HarborAttemptExecutor):
+            raise RunnerUnavailableError("HarborRunner requires its own executor")
+        return executor
+
+    @staticmethod
+    def check_job(job: JobRecord | Any) -> None:
+        """Raise for a job this runner never executes; needs neither Docker nor a claim."""
+        if job.target_mode != "container":
+            raise RunnerUnavailableError(
+                f"HarborRunner does not support target_mode {job.target_mode!r}"
+            )
+        if getattr(job, "isolation_policy", None) != "strict":
+            raise RunnerUnavailableError("container jobs require isolation_policy 'strict'")
+        verify_cmd = getattr(job, "verify_cmd", None)
+        if isinstance(verify_cmd, str) and verify_cmd.strip():
+            raise RunnerUnavailableError("verify_cmd is not supported for container jobs")
+        if not getattr(job, "allow_empty_patch", 0):
+            raise RunnerUnavailableError(
+                "container jobs require allow_empty_patch: their result is a reward, not a patch"
+            )
+        harbor_job(job)
+        task = load_task(HarborRunner._task_folder(job))
+        image = getattr(job, "docker_image", None)
+        if isinstance(image, str) and image.strip() and image.strip() != task.docker_image:
+            raise RunnerExecutionError("docker_image differs between the job and task.toml")
+
+    @staticmethod
+    def _task_folder(job: Any) -> Path:
+        raw = getattr(job, "target_container", None)
+        folder = Path(raw) if isinstance(raw, str) and raw.strip() else None
+        if folder is None or not folder.is_absolute() or not folder.is_dir():
+            raise RunnerExecutionError("target_container must be the absolute path of a task")
+        return folder
+
+    def prepare(self, request: AttemptRequest) -> PreparedAttempt:
+        executor = self._harbor_executor()
+        job = request.job
+        self.check_job(job)
+        info = harbor_job(job)
+        folder = self._task_folder(job)
+        task = load_task(folder)
+        limit = getattr(job, "timeout_seconds", None)
+        if limit is None:
+            limits = (task.agent_timeout, DEFAULT_AGENT_TIMEOUT_SECONDS.get(info.version))
+            limit = min(
+                (value for value in limits if value is not None),
+                default=executor.config.edit_timeout_s,
+            )
+            limit = math.ceil(limit)
+        executor.record(request).facts.update(
+            benchmark=info.benchmark,
+            benchmark_version=info.version,
+            task_id=info.task,
+            agent_timeout_seconds=limit,
+            official_agent_timeout_seconds=task.agent_timeout,
+            agent_timeout_shortened=task.agent_timeout is not None and limit < task.agent_timeout,
+            verifier_timeout_seconds=task.verifier_timeout,
+            harbor_version=HARBOR_VERSION,
+        )
+        own_workdir = getattr(job, "workdir_in_container", None)
+        workdir = _container_workdir(
+            SimpleNamespace(
+                workdir_in_container=own_workdir
+                or task.workdir
+                or executor.image_workdir(task.docker_image)
+            )
+        )
+        prepared = super().prepare(
+            replace(
+                request,
+                job=_JobView(
+                    job,
+                    prompt=task.prompt,
+                    retry_meta_prompt=None,
+                    workdir_in_container=workdir,
+                    timeout_seconds=limit,
+                    base_sha=None,
+                ),
+            )
+        )
+        try:
+            work_dir = prepared.workspace / _WORK_DIR
+            work_dir.mkdir(mode=0o700)
+            copy_task(folder, work_dir / _TASK_DIR)
+            if load_task(work_dir / _TASK_DIR) != task:
+                raise RunnerExecutionError("the task changed while it was copied")
+        except BaseException:
+            self._remove_workspace(prepared.workspace)
+            raise
+        return prepared
+
+    def verify(
+        self,
+        prepared: PreparedAttempt,
+        edit: AgentExecution,
+        patch: bytes | None = None,
+    ) -> VerifyExecution:
+        del edit, patch
+        return self._harbor_executor().run_verify(prepared.execution_request, b"")
+
+    def _save_events(self, prepared: PreparedAttempt) -> bool:
+        request = prepared.request
+        target = (
+            self._attempt_dir(request.paths, request.job, request.attempt)
+            / ARTIFACT_EVENTS_FILENAME
+        )
+        if os.path.lexists(target):
+            return False
+        events = _read_events(
+            prepared.workspace / "out" / ARTIFACT_EVENTS_FILENAME, MAX_EVENTS_BYTES
+        )
+        if events is None:
+            return False
+        text = events[0].decode("utf-8", errors="surrogateescape")
+        text = self._harbor_executor().redact(request, text)
+        try:
+            _write_private_file(target, text.encode("utf-8", errors="surrogateescape"))
+        except OSError as exc:
+            raise RunnerExecutionError(f"failed to write attempt artifacts: {exc}") from exc
+        return events[1]
+
+    def _save_facts(self, request: AttemptRequest) -> None:
+        """Write ``harbor_result.json`` and the same facts into the attempt's metadata."""
+        executor = self._harbor_executor()
+        facts = executor.record(request).facts
+        facts.setdefault("isolated", False)
+        # The agent had no network, so the reward says nothing about the public ranking.
+        facts["comparable_to_official_leaderboard"] = False
+        data = json.dumps({"schema_version": 1, **facts}, sort_keys=True, indent=2) + "\n"
+        attempt_dir = self._attempt_dir(request.paths, request.job, request.attempt)
+        try:
+            _prepare_attempt_dir(attempt_dir)
+            _write_private_file(attempt_dir / ARTIFACT_HARBOR_RESULT_FILENAME, data.encode("utf-8"))
+        except OSError as exc:
+            raise RunnerExecutionError(f"failed to write attempt artifacts: {exc}") from exc
+        executor.publish(request)
+
+    def _assemble_outcome(
+        self,
+        prepared: PreparedAttempt,
+        edit: AgentExecution,
+        quarantine: _QuarantinedPatch,
+        verify: VerifyExecution,
+    ) -> AttemptOutcome:
+        facts = self._harbor_executor().record(prepared.request).facts
+        if verify.verify_passed is True:
+            # The reward decides.  How the agent ended is in harbor_result.json; here it
+            # would turn a solved task into a failed one.
+            edit = replace(edit, exit_code=0, deadline_exceeded=False, oom=False, last_error=None)
+        outcome = super()._assemble_outcome(prepared, edit, quarantine, verify)
+        notes = []
+        if verify.verify_start_failed:
+            notes.append(f"scoring failed: {facts.get('error')}")
+        elif verify.verify_passed is False:
+            notes.append(f"incorrect: reward {facts.get('reward')}")
+        if notes and facts.get("agent_timed_out"):
+            notes.append("agent execution timed out")
+        if facts.get("cleanup"):
+            notes.append(facts["cleanup"])
+        self._save_facts(prepared.request)
+        return replace(outcome, last_error="; ".join(notes) or None)
+
+    def run_attempt(self, request: AttemptRequest) -> AttemptOutcome:
+        executor = self._harbor_executor()
+        try:
+            return super().run_attempt(request)
+        except AttemptInterruptedError:
+            raise
+        except Exception as exc:
+            executor.record(request).facts.update(
+                outcome=OUTCOME_FAILED, error=executor.redact(request, str(exc))
+            )
+            try:
+                self._save_facts(request)
+            except Exception:
+                pass  # the failure itself is what the queue records
+            raise
+        finally:
+            executor.forget(request)
+
+
+__all__ = [
+    "ARTIFACT_HARBOR_RESULT_FILENAME",
+    "DEFAULT_AGENT_TIMEOUT_SECONDS",
+    "EXCLUDED_TASKS",
+    "HARBOR_BIN_ENV",
+    "HARBOR_OPTION",
+    "HARBOR_VERSION",
+    "HarborAttemptExecutor",
+    "HarborRunner",
+    "copy_task",
+    "find_harbor",
+    "load_task",
+]
