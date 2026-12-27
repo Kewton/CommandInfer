@@ -89,6 +89,7 @@ from commandinfer.runners.local_repo import (
     _load_json_object,
     _prepare_attempt_dir,
     _QuarantinedPatch,
+    _refuse_agent_network,
     _remove_path,
     _validate_env_mapping,
     _write_private_file,
@@ -1599,6 +1600,7 @@ class ImageRunner(LocalRepoRunner):
             raise RunnerExecutionError("image job base_sha must be a full 40-character SHA")
         _container_workdir(job)
         _job_options(job)
+        _refuse_agent_network(job)
 
     def prepare(self, request: AttemptRequest) -> PreparedAttempt:
         self._require_executor()

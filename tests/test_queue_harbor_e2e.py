@@ -31,12 +31,14 @@ from typing import Any
 
 import pytest
 
-from commandinfer import cli, vllm_proxy
+from commandinfer import cli, package_proxy, vllm_proxy
 from commandinfer.jobqueue.lock import QueuePaths, resolve_queue_paths
 from commandinfer.jobqueue.store import QueueStoreError, SqliteQueueStore
-from commandinfer.runners import RunnerUnavailableError
+from commandinfer.runners import RunnerUnavailableError, docker_base
+from commandinfer.runners.base import RunnerExecutionError
 from commandinfer.runners.harbor import HarborAttemptExecutor, find_harbor
 from test_image_runner_e2e import _docker
+from test_package_proxy import FakeRegistry, registry  # noqa: F401  (fixture)
 from test_queue_isolation_e2e import (
     _e2e_leftover_guard,  # noqa: F401  (autouse: no container or network is left)
     _pick_local_image,
@@ -630,3 +632,232 @@ def test_the_next_drain_collects_the_services_of_a_killed_drain(
 
     monkeypatch.setattr(bench, "add_task", add)
     test_the_next_drain_collects_what_a_killed_drain_left(bench, capfd)
+
+
+# --- the package registries (Issue #147) -----------------------------------------------------
+
+# Takes the place of package_proxy.py in the container.  Every registry is the fake one on this
+# host; the relay itself has no option for that.
+RELAY_START = """
+import socket
+import relay
+
+HOST, PORT = "host.docker.internal", REGISTRY_PORT
+
+
+def dialer(_context):
+    def dial(target, _addresses, timeout, connection):
+        pinned = ((socket.gethostbyname(HOST), PORT),)
+        return relay._vp._PinnedHTTPConnection(
+            target.host, target.port, pinned_addrs=pinned, timeout=timeout, lease=connection
+        )
+
+    return dial
+
+
+relay._system_resolve = lambda _host, _port: ["93.184.216.34"]
+relay._pinned_dialer = dialer
+raise SystemExit(relay.main())
+"""
+DEB_URL = "http://deb.debian.org/debian/pool/main/d/demo/demo_1%2b2%7e1_all.deb"
+FETCH_SCRIPT = f"""
+import http.client, subprocess
+relay = os.environ["http_proxy"][len("http://"):]
+
+
+def fetch(method, url):
+    connection = http.client.HTTPConnection(relay, timeout=20)
+    connection.request(method, url)
+    response = connection.getresponse()
+    response.read()
+    return response.status
+
+
+print("FETCHED=" + json.dumps({{
+    "deb": fetch("GET", {DEB_URL!r}),
+    "index": fetch("GET", "/simple/demo/"),
+    "other": fetch("GET", "http://example.com/"),
+    "connect": fetch("CONNECT", "pypi.org:443"),
+    "post": fetch("POST", {DEB_URL!r}),
+}}))
+if subprocess.run([sys.executable, "-m", "pip", "--version"], capture_output=True).returncode:
+    print("PIP=null")
+else:
+    command = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--target", "/tmp/demo"]
+    print("PIP=" + json.dumps(subprocess.run([*command, "demo"], capture_output=True).returncode))
+# A program that outlives the agent and keeps its connection to the relay.
+holder = "import socket, time; s = socket.create_connection((%r, %d)); time.sleep(600)"
+host, port = relay.split(":")
+subprocess.Popen([sys.executable, "-c", holder % (host, int(port))], start_new_session=True)
+"""
+
+
+def select_registries(bench: Bench, job_id: int) -> None:
+    """Record what ``import-terminal-bench --agent-network package-registries`` does."""
+    with SqliteQueueStore(bench.paths.db_path) as store:
+        options = json.loads(store.get_job(job_id).harness_options_json or "{}")
+        version = package_proxy.REGISTRY_LIST_VERSION
+        network = {"policy": "package-registries", "list_version": version}
+        options["harbor"]["agent_network"] = network
+        store.update_job(
+            job_id,
+            harness_options_json=options,
+            tags_json=[f"terminal-bench:agent-network=package-registries@{version}"],
+            data_policy="cloud_allowed",
+        )
+
+
+@pytest.mark.parametrize("version", ["2.1", "4.1"])
+def test_an_agent_fetches_from_the_registries_and_from_nothing_else(
+    bench: Bench,
+    registry: FakeRegistry,  # noqa: F811
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+) -> None:
+    start = bench.tmp_path / "relay_start.py"
+    start.write_text(RELAY_START.replace("REGISTRY_PORT", str(registry.port)), encoding="utf-8")
+    files = docker_base._package_proxy_files()
+    files = {**files, "relay.py": files["package_proxy.py"], "package_proxy.py": start}
+    monkeypatch.setattr(docker_base, "_package_proxy_files", lambda: files)
+    marker = "request = urllib.request.Request("
+    assert AGENT_SCRIPT.count(marker) == 1
+    script = AGENT_SCRIPT.replace(marker, FETCH_SCRIPT + marker)
+    monkeypatch.setitem(globals(), "AGENT_SCRIPT", script)
+
+    volumes: set[str] = set()
+    before_grading: list[dict[str, Any]] = []
+    original = HarborAttemptExecutor._grade
+
+    def grade(self: HarborAttemptExecutor, run: Any) -> None:
+        """Look at the relay right before Harbor may grade."""
+        volumes.update(volumes_of(run.state.edit_container))
+        session = self._package
+        status = package_proxy.read_package_proxy_status(session.status_dir) or {}
+        (row,) = status["attempts"]
+        template = "{{json .NetworkSettings.Networks}}"
+        networks = json.loads(
+            _docker("inspect", "--format", template, session.proxy_container_name)
+        )
+        before_grading.append(
+            {
+                "state": row["state"],
+                "connections": row["open_connections"],
+                "networks": sorted(networks),
+            }
+        )
+        original(self, run)
+
+    monkeypatch.setattr(HarborAttemptExecutor, "_grade", grade)
+    with FakeModel(lambda: None) as model:
+        bench.serve(model)
+        if version == "4.1":
+            bench.build_verifier()
+            # The relay then sees the address of the other service.
+            bench.add_separate_task("fetch", shared=True)
+        else:
+            bench.add_task("fetch", "done")
+        select_registries(bench, 1)
+        code = cli.main(bench.drain_argv(1))
+    output = "".join(capfd.readouterr())
+    facts = bench.metadata(1).get("harbor", {})
+    assert (code, facts.get("outcome"), facts.get("isolated")) == (0, "correct", False), output
+    assert facts["cleanup_confirmed"] is True
+    assert before_grading == [{"state": "revoked", "connections": 0, "networks": ["bridge"]}]
+    log = bench.agent_log(1)
+    seen = dict(line.split("=", 1) for line in log.splitlines() if "=" in line)
+    fetched = json.loads(seen["FETCHED"])
+    assert (fetched["deb"], fetched["index"]) == (200, 200)
+    assert {fetched[name] // 100 for name in ("other", "connect", "post")} == {4}
+    assert json.loads(seen["PIP"]) in (0, None)
+    # Nothing outside is reached without the relay.
+    bench.assert_isolated(1)
+    network = facts["agent_network"]
+    assert network["allowed"] >= 2 and network["refused"] >= 3
+    folder = bench.paths.jobs_dir / "1" / "attempt-1"
+    lines = (folder / "package_requests.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == network["requests"]
+    assert {hit["key"].split("/")[0] for hit in registry.hits} <= {
+        "deb.debian.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+    }
+    assert SENTINEL not in output and "must-not-leak" not in output
+    # The guard asserts that no container and no network is left.
+    bench.assert_nothing_leaked_or_left(volumes)
+
+
+def test_a_failed_attempt_leaves_nothing_of_the_relay(
+    bench: Bench, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    volumes: set[str] = set()
+
+    def stop_agent(self: HarborAttemptExecutor, run: Any) -> None:
+        volumes.update(volumes_of(run.state.edit_container))
+        raise RunnerExecutionError("the test breaks this attempt")
+
+    monkeypatch.setattr(HarborAttemptExecutor, "_stop_agent", stop_agent)
+    with FakeModel(lambda: None) as model:
+        bench.serve(model)
+        bench.add_task("broken", "done")
+        select_registries(bench, 1)
+        assert cli.main(bench.drain_argv(1)) == 1
+    output = "".join(capfd.readouterr())
+    facts = bench.metadata(1)["harbor"]
+    assert (facts["outcome"], facts["cleanup_confirmed"]) == ("failed", True), output
+    bench.assert_nothing_leaked_or_left(volumes)
+
+
+def test_an_interrupted_drain_leaves_nothing_of_the_relay(bench: Bench) -> None:
+    release = threading.Event()
+    with FakeModel(lambda: release.wait(WAIT_SECONDS)) as model:
+        bench.serve(model)
+        bench.add_task("cut", "done")
+        select_registries(bench, 1)
+        program = (
+            "import signal, sys; from commandinfer.cli import main; "
+            "signal.signal(signal.SIGINT, signal.default_int_handler); sys.exit(main(sys.argv[1:]))"
+        )
+        log = bench.tmp_path / "interrupted-drain.log"
+        with log.open("wb") as output:
+            process = subprocess.Popen(
+                [sys.executable, "-c", program, *bench.drain_argv(1)],
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        try:
+            deadline = time.monotonic() + WAIT_SECONDS
+            while not model.hits:
+                assert process.poll() is None and time.monotonic() < deadline, log.read_text()
+                time.sleep(0.2)
+            metadata = bench.metadata(1)
+            relay = metadata["package_proxy_container"]
+            assert _docker("inspect", "--format", "{{.State.Running}}", relay) == "true"
+            volumes = volumes_of(metadata["edit_container"])
+            process.send_signal(signal.SIGINT)
+            assert process.wait(WAIT_SECONDS) != 0
+        finally:
+            release.set()
+            if process.poll() is None:
+                process.kill()
+                process.wait(30)
+    left = subprocess.run(["docker", "inspect", relay], capture_output=True, check=False)
+    assert left.returncode != 0
+    bench.assert_nothing_leaked_or_left(volumes)
+
+
+def test_the_next_drain_collects_the_relay_of_a_killed_drain(
+    bench: Bench, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add_task = bench.add_task
+
+    def add(name: str, expected: str) -> None:
+        add_task(name, expected)
+        select_registries(bench, 1)
+
+    monkeypatch.setattr(bench, "add_task", add)
+    test_the_next_drain_collects_what_a_killed_drain_left(bench, capfd)
+    facts = bench.metadata(1, 2)
+    assert "package_proxy_container" in facts and facts["harbor"]["isolated"] is False

@@ -9,6 +9,9 @@ included, goes into the job.  The agent's time limit is the shorter of the task'
 :data:`~commandinfer.runners.harbor.DEFAULT_AGENT_TIMEOUT_SECONDS`; the task's own is kept in a
 tag, so that the export can say which tasks were shortened.
 
+With ``package_registries`` (Issue #147) the agent of every job also reaches Debian, Ubuntu and
+PyPI.  The harness option and a tag say so; without it neither exists.
+
 Zero leakage: ``solution/`` and ``tests/`` are never opened here.  Of ``task.toml`` only the
 fields that :func:`commandinfer.runners.harbor.load_task` returns and ``[task] name`` are used,
 and no message quotes the file, so its grading fields reach neither the database nor the output.
@@ -38,7 +41,14 @@ from commandinfer.jobqueue.import_swebench import (
     tag_value,
     valid_name,
 )
-from commandinfer.jobqueue.store import SqliteQueueStore
+from commandinfer.jobqueue.policy import (
+    AGENT_NETWORK_OPTION,
+    AGENT_NETWORK_TAG,
+    check_agent_network,
+    package_registries_setting,
+    package_registries_tag,
+)
+from commandinfer.jobqueue.store import PolicyViolationError, SqliteQueueStore
 from commandinfer.runners.base import RunnerError
 from commandinfer.runners.docker_base import (
     _run_docker_text,
@@ -362,6 +372,7 @@ def build_job_fields(
     agent_bin: Path,
     platform: str,
     images: TaskImages | None = None,
+    package_registries: bool = False,
 ) -> dict[str, Any]:
     """Return the fields of one job; the caller adds policy, priority and attempts."""
     assert task.agent_timeout is not None
@@ -382,6 +393,9 @@ def build_job_fields(
         harbor["images"] = {"services": dict(images.services), "verifier": images.verifier}
         tags.append(OFFICIAL_TIMEOUT_TAG + str(math.ceil(task.agent_timeout)))
         tags.append(TOOLS_TAG + tools_not_given(task))
+    if package_registries:
+        harbor[AGENT_NETWORK_OPTION] = package_registries_setting()
+        tags.append(package_registries_tag())
     if settings.reasoning_effort:
         env[REASONING_EFFORT_ENV] = settings.reasoning_effort
     return {
@@ -421,8 +435,24 @@ def prepare_jobs(
     agent_bin: Path,
     platform: str,
     docker_bin: str = "docker",
+    package_registries: bool = False,
+    data_policy: str = "local_only",
 ) -> list[dict[str, Any]]:
     """Check every chosen task and its image; name all that do not fit in one error."""
+    if package_registries:
+        # Once, before any task is read; the check of each job says the same again.
+        try:
+            check_agent_network(
+                target_mode="container",
+                data_policy=data_policy,
+                harness_options={
+                    HARBOR_OPTION: {AGENT_NETWORK_OPTION: package_registries_setting()},
+                    "extra_args": list(settings.extra_args),
+                },
+                tags=[package_registries_tag()],
+            )
+        except PolicyViolationError as exc:
+            raise TerminalBenchImportError(f"nothing was imported: {exc}") from None
     if pinned_images(selection.version):
         return _prepare_pinned_jobs(
             selection,
@@ -431,6 +461,8 @@ def prepare_jobs(
             agent_bin=agent_bin,
             platform=platform,
             docker_bin=docker_bin,
+            package_registries=package_registries,
+            data_policy=data_policy,
         )
     tasks, problems = load_tasks(selection)
     # After the tasks were read, so that what was read is what the commit holds.
@@ -449,17 +481,22 @@ def prepare_jobs(
             run_name=run_name,
             agent_bin=agent_bin,
             platform=platform,
+            package_registries=package_registries,
         )
-        _check(task_id, fields, problems)
+        _check(task_id, fields, problems, data_policy)
         jobs.append(fields)
     _refuse(sorted(problems))
     return jobs
 
 
-def _check(task_id: str, fields: Mapping[str, Any], problems: list[str]) -> None:
+def _check(task_id: str, fields: Mapping[str, Any], problems: list[str], data_policy: str) -> None:
+    row = {
+        **fields,
+        "harness_options_json": json.dumps(fields["harness_options_json"]),
+        "data_policy": data_policy,
+    }
     try:
-        options = json.dumps(fields["harness_options_json"])
-        HarborRunner.check_job(SimpleNamespace(**{**fields, "harness_options_json": options}))
+        HarborRunner.check_job(SimpleNamespace(**row))
     except RunnerError as exc:
         problems.append(f"{task_id}: {exc}")
 
@@ -472,6 +509,8 @@ def _prepare_pinned_jobs(
     agent_bin: Path,
     platform: str,
     docker_bin: str,
+    package_registries: bool,
+    data_policy: str,
 ) -> list[dict[str, Any]]:
     """The jobs of a version whose images prepare-terminal-bench made, named by the commit."""
     commit = read_commit(selection.tasks_dir)
@@ -497,8 +536,9 @@ def _prepare_pinned_jobs(
             agent_bin=agent_bin,
             platform=platform,
             images=found,
+            package_registries=package_registries,
         )
-        _check(task_id, fields, problems)
+        _check(task_id, fields, problems, data_policy)
         jobs.append(fields)
     hint = ["make the missing images with queue prepare-terminal-bench"] * bool(image_problems)
     _refuse([*sorted(problems), *hint])
@@ -510,7 +550,8 @@ def register_run(
 ) -> list[int]:
     """Register every job in one transaction, or none.
 
-    A run holds one commit of one version, and each task once; else it could not be exported.
+    A run holds one commit of one version with one network of the agent, and each task once;
+    else it could not be exported.
     """
     with store.write_transaction():
         known = [job for job in store.list_jobs() if tag_value(job, RUN_TAG) == run_name]
@@ -521,6 +562,17 @@ def register_run(
                 raise TerminalBenchImportError(
                     f"nothing was imported; run {run_name!r} has tasks of another {what}"
                 )
+        networks = {
+            next((tag for tag in job["tags_json"] if tag.startswith(AGENT_NETWORK_TAG)), None)
+            for job in jobs
+        }
+        old_networks = {tag_value(job, AGENT_NETWORK_TAG) for job in known}
+        if old_networks and networks != {
+            None if value is None else AGENT_NETWORK_TAG + value for value in old_networks
+        }:
+            raise TerminalBenchImportError(
+                f"nothing was imported; run {run_name!r} has tasks with another --agent-network"
+            )
         return register_jobs(store, jobs, run_name=run_name, run_tag=RUN_TAG, task_tag=TASK_TAG)
 
 

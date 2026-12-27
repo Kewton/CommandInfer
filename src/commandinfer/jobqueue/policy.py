@@ -18,6 +18,7 @@ import yaml
 
 from commandinfer.config import ConfigError, get_user_config_dir
 from commandinfer.jobqueue.store import PolicyViolationError
+from commandinfer.package_proxy import REGISTRY_LIST_VERSION
 from commandinfer.providers.base import ProviderConfigError
 from commandinfer.providers.endpoint import validate_endpoint_url
 
@@ -33,6 +34,12 @@ POLICY_ROUTES: dict[str, frozenset[str]] = {
 DESTINATIONS_FILENAME = "destinations.yaml"
 DYNAMIC_PROVIDERS = ("runpod",)
 DYNAMIC_DESTINATION_PORT = 443
+
+# What the agent of a Harbor job may reach besides the inference proxy (Issue #147).  The
+# harness option ``harbor.agent_network`` and the tag say the same.
+AGENT_NETWORK_OPTION = "agent_network"
+AGENT_NETWORK_TAG = "terminal-bench:agent-network="
+PACKAGE_REGISTRIES = "package-registries"
 
 _REQUIRED_DESTINATION_KEYS = frozenset(
     {"url", "kind", "locality", "owner", "route", "admin_verified_local"}
@@ -818,6 +825,79 @@ def resolve_import_policy(input_policy: str | None = None, *, cli_policy: str | 
     return "local_only"
 
 
+def _loaded(raw: Any, kind: type, label: str) -> Any:
+    """Return a JSON column as ``kind``; an empty one when it is not set."""
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise PolicyViolationError(f"{label} is not valid JSON") from None
+    if raw is None or raw == "":
+        return kind()
+    if not isinstance(raw, kind) and not (kind is list and isinstance(raw, tuple)):
+        raise PolicyViolationError(f"{label} has the wrong type")
+    return raw
+
+
+def package_registries_setting() -> dict[str, Any]:
+    """Return the value of ``harbor.agent_network`` for the current list of registries."""
+    return {"policy": PACKAGE_REGISTRIES, "list_version": REGISTRY_LIST_VERSION}
+
+
+def package_registries_tag() -> str:
+    return f"{AGENT_NETWORK_TAG}{PACKAGE_REGISTRIES}@{REGISTRY_LIST_VERSION}"
+
+
+def check_agent_network(
+    *, target_mode: Any, data_policy: Any, harness_options: Any, tags: Any
+) -> bool:
+    """Return whether the job lets its agent reach the package registries.
+
+    Raise :class:`PolicyViolationError` when it asks for that in any way that is not exactly
+    the supported one.  Every entry of the queue and every runner calls this.
+    """
+    options = _loaded(harness_options, dict, "harness_options")
+    harbor = options.get("harbor")
+    chosen = isinstance(harbor, Mapping) and AGENT_NETWORK_OPTION in harbor
+    found = [
+        tag
+        for tag in _loaded(tags, list, "tags")
+        if isinstance(tag, str) and tag.strip().startswith(AGENT_NETWORK_TAG)
+    ]
+    if not chosen and not found:
+        return False
+    name = f"harbor.{AGENT_NETWORK_OPTION}"
+    if target_mode != "container":
+        raise PolicyViolationError(f"{name} is supported only for container jobs")
+    setting = harbor[AGENT_NETWORK_OPTION] if chosen else None
+    wanted = package_registries_setting()
+    # A comparison alone would take true and 1.0 for the version 1.
+    exact = setting == wanted and type(setting["list_version"]) is int
+    if chosen and not exact:
+        raise PolicyViolationError(f"{name} must be {json.dumps(wanted)}")
+    if not chosen or found != [package_registries_tag()]:
+        raise PolicyViolationError(
+            f"{name} and exactly one tag {package_registries_tag()!r} must be given together"
+        )
+    if data_policy != "cloud_allowed":
+        raise PolicyViolationError(f"{name} requires data_policy 'cloud_allowed'")
+    extra = options.get("extra_args")
+    for value in extra if isinstance(extra, (list, tuple)) else (extra,):
+        if isinstance(value, str) and value.strip().partition("=")[0] == "--offline":
+            raise PolicyViolationError(f"{name} and the agent argument --offline contradict")
+    return True
+
+
+def check_job_agent_network(job: Any) -> bool:
+    """:func:`check_agent_network` for a job row."""
+    return check_agent_network(
+        target_mode=getattr(job, "target_mode", None),
+        data_policy=getattr(job, "data_policy", None),
+        harness_options=getattr(job, "harness_options_json", None),
+        tags=getattr(job, "tags_json", None),
+    )
+
+
 def kev_enabled_from_env(env: Mapping[str, str] | None = None) -> bool:
     """Read ``KEV_ENABLED`` with the same truthiness as the batch runner."""
     source = os.environ if env is None else env
@@ -828,6 +908,9 @@ def kev_enabled_from_env(env: Mapping[str, str] | None = None) -> bool:
 
 
 __all__ = [
+    "AGENT_NETWORK_OPTION",
+    "AGENT_NETWORK_TAG",
+    "PACKAGE_REGISTRIES",
     "DATA_POLICIES",
     "DESTINATION_KINDS",
     "DESTINATIONS_FILENAME",

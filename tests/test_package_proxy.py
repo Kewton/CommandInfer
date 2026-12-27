@@ -1115,3 +1115,139 @@ def test_runs_from_two_files_and_stops_on_sigterm(tmp_path: Path) -> None:
 def test_no_environment_variable_is_read() -> None:
     source = Path(str(pp.__file__)).read_text(encoding="utf-8")
     assert "os.environ" not in source and "getenv" not in source
+
+
+# --- fixes found by the review of the relay (Issue #147) ------------------------
+
+
+@pytest.mark.parametrize("damage", ["older", "other_content"])
+def test_a_contradicting_table_cuts_at_once(
+    relay: Relay, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    monkeypatch.setattr(pp, "TABLE_GRACE_SECONDS", 60.0)
+    path = relay.ctrl / pp.ATTEMPTS_FILE
+    good = json.loads(path.read_text())
+    bad = {**good, "generation": 0} if damage == "older" else {**good, "attempts": []}
+    with relay.connect() as sock:
+        wait_until(lambda: len(relay.server.registry._connections) == 1)
+        path.write_text(json.dumps(bad))
+        assert_closed(sock)
+    status, _, body = relay.request(DEB_URL)
+    assert (status, b"control_unavailable" in body) == (403, True)
+
+
+def test_no_new_connection_while_the_table_cannot_be_read(
+    relay: Relay, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pp, "TABLE_GRACE_SECONDS", 60.0)
+    path = relay.ctrl / pp.ATTEMPTS_FILE
+    good = path.read_text()
+    request = b"GET http://example.com/ HTTP/1.1\r\n\r\n"
+    with relay.connect() as kept:
+        wait_until(lambda: len(relay.server.registry._connections) == 1)
+        path.write_text("{")
+        wait_until(lambda: relay.server.registry._table_error is not None)
+        status, _, body = relay.request(DEB_URL)
+        assert (status, b"control_unavailable" in body) == (403, True)
+        # The connection that was open has the grace.
+        kept.sendall(request)
+        assert b"403" in kept.recv(65536)
+        path.write_text(good)
+        wait_until(lambda: relay.request(DEB_URL)[0] == 200)
+
+
+def test_the_status_file_never_lags_behind_what_was_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A change between the comparison and the writing must be written by the next round."""
+    ctrl, status_dir = tmp_path / "ctrl", tmp_path / "status"
+    pp.initialize_control_dir(ctrl)
+    registry = pp.RelayRegistry(ctrl_dir=ctrl, status_dir=status_dir, limits=pp.RelayLimits())
+    write = vllm_proxy._atomic_write_json
+    raced = threading.Event()
+
+    def race(path: Path, payload: Any, **options: Any) -> None:
+        if path.name == pp.STATUS_FILE and payload["dropped_connections"] == 1:
+            registry._dropped_connections = 2
+            raced.set()
+        write(path, payload, **options)
+
+    monkeypatch.setattr(vllm_proxy, "_atomic_write_json", race)
+    try:
+        registry._dropped_connections = 1
+        assert raced.wait(5)
+
+        def written() -> bool:
+            status = pp.read_package_proxy_status(status_dir)
+            return status is not None and status["dropped_connections"] == 2
+
+        wait_until(written)
+    finally:
+        registry.close()
+
+
+def test_closing_reads_the_table_once_more(
+    make_relay: Callable[..., Relay], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pp, "POLL_SECONDS", 60.0)
+    relay = make_relay(register=False)
+    generation = pp.register_package_attempt(relay.ctrl, **JOB)
+    relay.server.registry.close()
+    status = pp.read_package_proxy_status(relay.status_dir)
+    assert status is not None
+    assert (status["loaded_generation"], status["stopped"]) == (generation, True)
+    assert status["attempts"][0]["finalized"] is True
+
+
+def test_a_request_head_cut_by_the_revocation_is_recorded_as_revoked(relay: Relay) -> None:
+    with relay.connect() as half:
+        half.sendall(b"GET http://deb.debian.org/half HTTP/1.1\r\nAccept: ")
+        time.sleep(0.05)
+        relay.revoke()
+        assert_closed(half)
+    entry = relay.last_log()
+    assert (entry["outcome"], entry["reason"]) == ("cut", "revoked")
+
+
+def test_index_head_has_the_length_and_counts_no_bytes(relay: Relay) -> None:
+    _, _, page = relay.request("/pypi/simple/demo/")
+    status, headers, body = relay.request("/pypi/simple/demo/", method="HEAD")
+    assert (status, headers["content-length"], body) == (200, str(len(page)), b"")
+    entry = relay.last_log(2)
+    assert (entry["method"], entry["bytes"], entry["sha256"]) == ("HEAD", 0, None)
+
+
+def test_index_error_passes_retry_after(relay: Relay, registry: FakeRegistry) -> None:
+    registry.routes["pypi.org/simple/demo/"] = reply(429, b"slow down", Retry_After="7")
+    status, headers, _ = relay.request("/pypi/simple/demo/")
+    assert (status, headers["retry-after"]) == (429, "7")
+
+
+def test_gzip_index_in_several_parts(relay: Relay, registry: FakeRegistry) -> None:
+    page = json.dumps(_index_json(f"https://files.pythonhosted.org{FILE_PATH}")).encode()
+    parts = gzip.compress(page[:50]) + gzip.compress(b"") + gzip.compress(page[50:])
+    registry.routes["pypi.org/simple/demo/"] = reply(
+        200, parts, Content_Type=SIMPLE_JSON, Content_Encoding="gzip"
+    )
+    status, _, body = relay.request("/pypi/simple/demo/")
+    assert status == 200 and json.loads(body)["name"] == "demo"
+
+
+@pytest.mark.parametrize(
+    "body, reason",
+    [
+        (gzip.compress(b"x" * 600) * 2, "index_too_large"),
+        (gzip.compress(b"x") + b"garbage", "bad_index_encoding"),
+        (gzip.compress(b"x") + gzip.compress(b"y")[:-4], "bad_index_encoding"),
+    ],
+)
+def test_gzip_parts_share_the_limit(body: bytes, reason: str) -> None:
+    with pytest.raises(pp._Refused) as refused:
+        pp._decompress(body, "gzip", 1000)
+    assert refused.value.reason == reason
+
+
+def test_index_urls_carry_the_port_when_the_host_header_does_not(relay: Relay) -> None:
+    _, _, body = relay.request("/pypi/simple/demo/", headers={"Host": "ci-package-proxy"})
+    url = json.loads(body)["files"][0]["url"]
+    assert url.startswith(f"http://ci-package-proxy:{relay.port}/pypi/files/")

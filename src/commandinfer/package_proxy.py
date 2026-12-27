@@ -99,6 +99,8 @@ POLL_SECONDS = 0.1
 # A control file that cannot be read keeps the last table for this long. Then the
 # relay fails closed: it cuts every connection and refuses every request.
 TABLE_GRACE_SECONDS = 2.0
+# A table that contradicts the last one is no read error: there is no grace for it.
+_CONTRADICTIONS = frozenset({"generation_regression", "generation_content_mismatch"})
 TABLE_READ_ATTEMPTS = 5
 RESOLVE_CACHE_SECONDS = 30.0
 MAX_ADDRESSES = 4
@@ -126,6 +128,7 @@ _RESPONSE_HEADERS: tuple[str, ...] = (
 )
 # The body of an index page is rewritten, so its validators no longer describe it.
 _INDEX_RESPONSE_HEADERS: tuple[str, ...] = ("Last-Modified", "Cache-Control", "Date", "Age")
+_INDEX_ERROR_HEADERS: tuple[str, ...] = (*_INDEX_RESPONSE_HEADERS, "Retry-After")
 
 _TOKEN_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 _VISIBLE_RE = re.compile(r"[\x21-\x7e]+\Z")
@@ -463,16 +466,20 @@ def _decompress(body: bytes, encoding: str, limit: int) -> bytes:
         return body
     if encoding not in {"gzip", "x-gzip"}:
         raise _Refused("bad_index_encoding", 502)
-    decoder = zlib.decompressobj(wbits=31)
-    try:
-        plain = decoder.decompress(body, limit + 1)
-    except zlib.error:
-        raise _Refused("bad_index_encoding", 502) from None
-    if len(plain) > limit:
-        raise _Refused("index_too_large", 502)
-    if not decoder.eof or decoder.unused_data:
-        raise _Refused("bad_index_encoding", 502)
-    return plain
+    plain = b""
+    while True:  # one round for each member of the file
+        decoder = zlib.decompressobj(wbits=31)
+        try:
+            plain += decoder.decompress(body, limit + 1 - len(plain))
+        except zlib.error:
+            raise _Refused("bad_index_encoding", 502) from None
+        if len(plain) > limit:
+            raise _Refused("index_too_large", 502)
+        if not decoder.eof:
+            raise _Refused("bad_index_encoding", 502)
+        body = decoder.unused_data
+        if not body:
+            return plain
 
 
 # ---------------------------------------------------------------------------
@@ -850,7 +857,7 @@ class RelayRegistry:
             self._log_dir / UNREGISTERED_LOG, UNREGISTERED_LOG_BYTES
         )
         self.reload()
-        self._write_status()
+        self._write_status(self._status_locked())
         self._thread = threading.Thread(target=self._monitor, name="package-relay", daemon=True)
         self._thread.start()
 
@@ -885,7 +892,11 @@ class RelayRegistry:
     def _usable_locked(self) -> bool:
         if self._stopped or self._table is None:
             return False
-        return self._table_error is None or time.monotonic() - self._bad_since < TABLE_GRACE_SECONDS
+        if self._table_error is None:
+            return True
+        if self._table_error in _CONTRADICTIONS:
+            return False
+        return time.monotonic() - self._bad_since < TABLE_GRACE_SECONDS
 
     def _apply_locked(self, table: AttemptTable) -> None:
         wanted = set(table.entries)
@@ -913,11 +924,12 @@ class RelayRegistry:
     def admit(self, sock: socket.socket, client_ip: str) -> _Connection | None:
         """Track a new connection; ``None`` means that it must be closed unanswered."""
         with self._lock:
-            known = client_ip in self._by_ip
-        if not known:
-            self.reload()  # the registration may be newer than the last poll
+            current = client_ip in self._by_ip and self._table_error is None
+        if not current:
+            self.reload()  # the table may be newer than the last poll
         with self._lock:
-            usable = self._usable_locked()
+            # The grace is for the connections that are open; a new one needs a good table.
+            usable = self._usable_locked() and self._table_error is None
             record = self._by_ip.get(client_ip) if usable else None
             connection = _Connection(self, record, sock, client_ip)
             if record is None:
@@ -970,7 +982,7 @@ class RelayRegistry:
                             connection.expired = True
                             connection.cut()
                     current = self._status_locked()
-                if current != previous and self._write_status():
+                if current != previous and self._write_status(current):
                     previous = current
             except Exception as exc:  # the monitor must survive, or revocation stops working
                 sys.stderr.write(f"[package_proxy] monitor error: {type(exc).__name__}\n")
@@ -1000,9 +1012,7 @@ class RelayRegistry:
             ],
         }
 
-    def _write_status(self) -> bool:
-        with self._lock:
-            payload = self._status_locked()
+    def _write_status(self, payload: Mapping[str, Any]) -> bool:
         try:
             _vp._atomic_write_json(self._status_dir / STATUS_FILE, payload, temp_prefix=".status-")
         except OSError:
@@ -1013,6 +1023,8 @@ class RelayRegistry:
         """Cut every connection, wait for its log line and write the last status."""
         self._stop.set()
         self._thread.join(timeout=5.0)
+        # So that the last status knows a revocation that no poll has seen.
+        self.reload()
         with self._lock:
             self._stopped = True
             for record in self._attempts.values():
@@ -1027,7 +1039,9 @@ class RelayRegistry:
                 if not self._connections:
                     break
             time.sleep(0.01)
-        self._write_status()
+        with self._lock:
+            payload = self._status_locked()
+        self._write_status(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1221,8 +1235,9 @@ class _ClientHandler:
                     # Closing a socket under a running call can surface as nearly any
                     # exception, so whether the connection was cut decides first.
                     if request is None and isinstance(exc, OSError):
-                        entry.update(outcome="failed", reason="client_disconnect")
-                        return
+                        if self._connection.is_active():
+                            entry.update(outcome="failed", reason="client_disconnect")
+                        return  # else _log() records why the connection was cut
                     known = isinstance(exc, (OSError, http.client.HTTPException))
                     timed_out = isinstance(exc, TimeoutError)
                     reason = "upstream_timeout" if timed_out else "upstream_error"
@@ -1302,10 +1317,11 @@ class _ClientHandler:
         """Return ``http://<Host>`` after checking that the client means this relay."""
         host = request.header("Host") or ""
         name, colon, port = host.partition(":")
-        if name.lower() not in self._server.allowed_hosts or (
-            colon and port != str(self._server.server_address[1])
-        ):
+        own_port = str(self._server.server_address[1])
+        if name.lower() not in self._server.allowed_hosts or (colon and port != own_port):
             raise _Refused("bad_host_header")
+        if not colon and own_port != "80":
+            host = f"{name}:{own_port}"  # else the client would look for the files on port 80
         return f"http://{host}"
 
     # -- upstream
@@ -1392,6 +1408,7 @@ class _ClientHandler:
         passed = self._response_headers(response, _INDEX_RESPONSE_HEADERS)
         if response.status != 200:
             entry["status"] = response.status
+            passed = self._response_headers(response, _INDEX_ERROR_HEADERS)
             message = b"" if response.status == 304 else b"the index did not return a page\n"
             self._send(request, response.status, passed, message)
             return
@@ -1421,7 +1438,10 @@ class _ClientHandler:
             self._server.index_slots.release()
         self._registry.add_shown_paths(self._connection.record, shown)
         # The log describes the page as PyPI sent it, so that runs can be compared.
-        entry.update(status=200, bytes=len(page), sha256=hashlib.sha256(page).hexdigest())
+        # An answer to HEAD has no body, as with the package files.
+        entry["status"] = 200
+        if request.method != "HEAD":
+            entry.update(bytes=len(page), sha256=hashlib.sha256(page).hexdigest())
         self._send(request, 200, [("Content-Type", content_type), *passed], rewritten)
 
     def _relay_body(self, request: _Request, target: Target, entry: dict[str, Any]) -> None:
