@@ -5,17 +5,24 @@ Harbor and Docker are the fakes of ``test_harbor_runner``; the tasks are synthet
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import json
+import socket
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from commandinfer.runners import docker_base
 from commandinfer.runners import harbor as harbor_module
 from commandinfer.runners.base import RunnerExecutionError, RunnerUnavailableError
-from commandinfer.runners.docker_base import AttemptInterruptedError
+from commandinfer.runners.docker_base import AttemptInterruptedError, _process_start_time
 from commandinfer.runners.harbor import HarborRunner, TaskImages, load_task, read_compose
 from test_docker_runner import DIGEST_A, RAW_TOKEN
 from test_harbor_runner import (
@@ -640,3 +647,363 @@ def test_the_time_to_collect_is_part_of_the_task(tmp_path: Path) -> None:
     images = TaskImages(IMAGE, DIGEST_A, {"api": API, "db": DB}, VERIFIER)
     task = load_task(folder, images)
     assert task.separate is not None and task.separate.collect_timeout == 360.0
+
+
+# What the review of the first version found
+
+
+def when_the_agent_has_stopped(env: Env, **changes: Any) -> None:
+    """Change the fake Docker between the containers of the task and that of the verifier."""
+    executor: Any = env.runner.executor
+    stop = executor._stop_agent
+    executor._stop_agent = lambda run: (stop(run), env.docker(**changes))
+
+
+def test_a_task_whose_environment_is_a_link_is_refused(env: Env) -> None:
+    compose = "services:\n  main: {volumes: ['./tests:/x:ro']}\n"
+    (env.task / "docker-compose.yaml").write_text(compose, encoding="utf-8")
+    (env.task / "environment").rename(env.task / "other")
+    (env.task / "environment").symlink_to(".")
+    with pytest.raises(RunnerUnavailableError, match="environment/ is not a folder"):
+        HarborRunner.check_job(env.job(options=options({})))
+
+
+def test_a_task_whose_tests_are_a_link_is_refused(env: Env) -> None:
+    separate_task(env.task, "services:\n  main: {volumes: ['./grading:/x:ro']}\n")
+    (env.task / "tests").rename(env.task / "environment/grading")
+    (env.task / "tests").symlink_to("environment/grading")
+    with pytest.raises(RunnerUnavailableError, match="tests/ is not a folder"):
+        HarborRunner.check_job(env.job(options=options({})))
+
+
+def doubled(first: str, following: str, levels: int = 17) -> str:
+    lines = [f"a0: &a0 {first}"]
+    lines += [f"a{n}: &a{n} {following.format(f'*a{n - 1}')}" for n in range(1, levels + 1)]
+    return "\n".join(lines) + "\nservices: {}\n"
+
+
+@pytest.mark.parametrize(
+    "compose",
+    [
+        doubled("[x]", "[{0}, {0}]"),
+        doubled("{k: v}", "{{<<: [{0}, {0}]}}"),
+        doubled("[x]", "[{0}]", levels=60),
+        "services: " + "[" * 60 + "]" * 60,
+        "services: &loop [*loop]\n",
+    ],
+)
+def test_a_compose_file_that_grows_is_refused(env: Env, compose: str) -> None:
+    separate_task(env.task, compose)
+    with pytest.raises(RunnerUnavailableError, match="too large or too deep"):
+        HarborRunner.check_job(env.job())
+
+
+@pytest.mark.parametrize(
+    "compose",
+    [
+        service("cpus: !!int '1'"),
+        service("cpus: !!float '1.5'"),
+        service("command: !!str echo"),
+        service("command: ! echo"),
+        service("environment: !!set {A, B}"),
+        service("depends_on: {db: {condition: service_started}, ~: {condition: service_started}}"),
+        service("depends_on: {db: {condition: [service_started]}}"),
+        service(f"cpus: {'9' * 400}"),
+        service('command: "\\UFFFFFFFF"'),
+    ],
+)
+def test_unusual_yaml_values_end_as_a_refusal(env: Env, compose: str) -> None:
+    separate_task(env.task, compose)
+    with pytest.raises(RunnerUnavailableError, match="its Compose file"):
+        HarborRunner.check_job(env.job())
+
+
+@pytest.mark.parametrize(
+    ("mode", "label", "message"),
+    [
+        ("container:" + "1" * 64, "None", None),
+        ("container:" + "f" * 64, "None", "expected network"),
+        ("container:None", "None", "expected network"),
+        ("container:" + "1" * 64, None, "does not name its service"),
+        ("container:" + "1" * 64, 7, "does not name its service"),
+    ],
+)
+def test_a_service_with_the_name_none_proves_nothing(
+    env: Env, monkeypatch: pytest.MonkeyPatch, mode: str, label: Any, message: str | None
+) -> None:
+    executor: Any = env.runner.executor
+    owned = {"managed_by": "commandinfer", "commandinfer.ownership": "mine"}
+
+    def container(name: Any, image: str, mode: str, networks: dict[str, Any]) -> dict[str, Any]:
+        labels = {**owned, "com.docker.compose.service": name}
+        return {
+            "Image": image,
+            "Config": {"Labels": labels},
+            "HostConfig": {**USUAL_HOST_CONFIG, "NetworkMode": mode},
+            "NetworkSettings": {"Networks": networks},
+        }
+
+    found = {
+        "0" * 64: container("main", DIGEST_A, mode, {}),
+        "1" * 64: container(label, API, "ci-net", {"ci-net": {}}),
+    }
+    listed = SimpleNamespace(ok=True, stdout="\n".join(found))
+    monkeypatch.setattr(executor, "_docker", lambda *_args: listed)
+    monkeypatch.setattr(executor, "_docker_json", lambda _label, *args: found[args[-1]])
+    services = {"main": {"network_mode": "service:None"}, "None": {}}
+    run = SimpleNamespace(
+        project="ci-1__env",
+        state=SimpleNamespace(ownership="mine", network_name="ci-net"),
+        task=SimpleNamespace(separate=SimpleNamespace(services=services)),
+    )
+    if message is None:
+        executor._adopt_services(run, {"main": DIGEST_A, "None": API})
+        assert run.address_container == "1" * 64 and run.containers == set(found)
+    else:
+        with pytest.raises(RunnerExecutionError, match=message):
+            executor._adopt_services(run, {"main": DIGEST_A, "None": API})
+
+
+# What Docker itself states for a container that asked for nothing.
+USUAL_HOST_CONFIG = {
+    "NetworkMode": "ci-net",
+    "PidMode": "",
+    "IpcMode": "private",
+    "UTSMode": "",
+    "UsernsMode": "",
+    "CgroupnsMode": "private",
+    "Privileged": False,
+    "PublishAllPorts": False,
+    "PortBindings": {},
+    "Devices": [],
+    "DeviceRequests": None,
+    "SecurityOpt": None,
+    "CapAdd": None,
+    "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
+    "Memory": 1,
+    "NanoCpus": 1,
+    "PidsLimit": 1,
+}
+
+
+@pytest.mark.parametrize(
+    "usual",
+    [
+        {},
+        {"CapAdd": ["CAP_SYS_PTRACE"]},
+        {"DeviceRequests": [], "SecurityOpt": [], "PortBindings": None, "Devices": None},
+        {"RestartPolicy": {"Name": "", "MaximumRetryCount": 0}, "IpcMode": "shareable"},
+        {"RestartPolicy": None, "IpcMode": ""},
+    ],
+)
+def test_the_usual_settings_of_docker_are_harmless(usual: dict[str, Any]) -> None:
+    assert harbor_module._is_harmless({**USUAL_HOST_CONFIG, **usual})
+
+
+@pytest.mark.parametrize(
+    "right",
+    [
+        {"RestartPolicy": {"Name": "always"}},
+        {"RestartPolicy": {"Name": "unless-stopped"}},
+        {"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 1}},
+        {"PidMode": "container:abc"},
+        {"PidMode": "host"},
+        {"IpcMode": "container:abc"},
+        {"IpcMode": "host"},
+        {"UTSMode": "host"},
+        {"UsernsMode": "host"},
+        {"PublishAllPorts": True},
+        {"DeviceRequests": [{"Driver": "", "Count": -1, "Capabilities": [["gpu"]]}]},
+        {"SecurityOpt": ["seccomp=unconfined"]},
+    ],
+)
+def test_rights_on_the_host_are_not_harmless(right: dict[str, Any]) -> None:
+    assert not harbor_module._is_harmless({**USUAL_HOST_CONFIG, **right})
+
+
+def test_reclaim_looks_again_after_it_stopped_a_running_harbor(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    metadata = leave_behind(env)
+    process = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    metadata["harbor_process"] = {
+        "host": socket.gethostname(),
+        "pid": process.pid,
+        "start_time": _process_start_time(process.pid),
+    }
+    threading.Thread(target=process.wait, daemon=True).start()
+    late = env.state()["containers"]["ci-1__env-db-1"]
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:
+        # The daemon finishes what the killed Harbor had asked for.
+        waits.append(seconds)
+        env.docker(containers={**env.state()["containers"], "ci-1__env-db-1": late})
+
+    clock = type("Clock", (), {"sleep": staticmethod(wait), "monotonic": time.monotonic})
+    stop = docker_base.stop_process_group
+
+    def stopped(pid: int) -> bool:
+        result = stop(pid)
+        monkeypatch.setattr(docker_base, "time", clock)
+        return result
+
+    monkeypatch.setattr(docker_base, "stop_process_group", stopped)
+    assert reclaim(env, metadata) is True
+    assert waits == [1.0]
+    assert set(env.state()["containers"]) == {"foreign"}
+
+
+def test_a_verifier_with_another_network_never_grades(env: Env) -> None:
+    toml = SEPARATE_TOML + "[verifier.environment]\nallow_internet = false\n"
+    separate_task(env.task, toml=toml)
+    env.set(network="no-network")
+    when_the_agent_has_stopped(env, host_config={"NetworkMode": "bridge"})
+    env.run()
+    assert env.facts()["outcome"] == "scoring_failed"
+    assert "collect" in env.steps() and "grade" not in env.steps()
+    assert_nothing_left(env)
+
+
+@pytest.fixture
+def pinned(env: Env, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Return a maker of the bridge's environment, in this process and without Harbor."""
+    monkeypatch.syspath_prepend(str(env.here / "stubs"))
+    for name in ("agents.base", "environments.docker.docker"):
+        monkeypatch.setitem(
+            sys.modules, f"harbor.{name}", importlib.import_module(f"harbor.{name}")
+        )
+    path = Path(harbor_module.__file__).parents[1] / "adapters/harbor_bridge.py"
+    spec = importlib.util.spec_from_file_location("harbor_bridge_under_test", path)
+    assert spec is not None and spec.loader is not None
+    bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge)
+    role = {"image": VERIFIER, "images": {"main": VERIFIER}, "compose": {}}
+    plan = {"agent": role, "verifier": {**role, "network": False}}
+    (env.here / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    monkeypatch.setenv(bridge.PLAN_ENV, str(env.here / "plan.json"))
+    monkeypatch.setenv(bridge.OWNERSHIP_ENV, "mine")
+    monkeypatch.setenv("TMPDIR", str(env.here))
+    config = SimpleNamespace(docker_image=None, model_copy=lambda update: SimpleNamespace(**update))
+    return lambda session: bridge.PinnedDockerEnvironment(
+        environment_dir=env.task / "tests",
+        session_id=session,
+        trial_paths=SimpleNamespace(trial_dir=env.here),
+        task_env_config=config,
+    )
+
+
+@pytest.mark.parametrize(
+    ("labels", "host", "message"),
+    [
+        ({}, {}, None),
+        ({"managed_by": None}, {}, "ownership label"),
+        ({"commandinfer.ownership": "someone-else"}, {}, "ownership label"),
+        ({}, {"Memory": 0}, "no limit"),
+        ({}, {"NanoCpus": 0}, "no limit"),
+        ({}, {"PidsLimit": None}, "no limit"),
+        ({}, {"NetworkMode": "bridge"}, "network"),
+    ],
+)
+def test_the_bridge_checks_the_container_of_the_verifier(
+    pinned: Any, labels: dict[str, Any], host: dict[str, Any], message: str | None
+) -> None:
+    owned = {"managed_by": "commandinfer", "commandinfer.ownership": "mine"}
+    data = {
+        "Image": VERIFIER,
+        "Config": {"Labels": {**owned, "com.docker.compose.service": "main", **labels}},
+        "HostConfig": {**USUAL_HOST_CONFIG, "NetworkMode": "none", **host},
+    }
+    environment = pinned("ci-1__verifier__trial")
+
+    async def docker(*args: str) -> str:
+        return "the-container\n" if args[0] == "ps" else json.dumps(data)
+
+    environment._docker = docker
+    if message is None:
+        asyncio.run(environment._check_images())
+    else:
+        with pytest.raises(RuntimeError, match=message):
+            asyncio.run(environment._check_images())
+
+
+@pytest.mark.parametrize("session", ["ci-1__verifier__other", "ci-1", "ci-1__env__2"])
+def test_the_bridge_refuses_an_unexpected_environment(pinned: Any, session: str) -> None:
+    pinned("ci-1__env")
+    with pytest.raises(ValueError, match="unexpected environment"):
+        pinned(session)
+
+
+def test_a_proxy_that_is_still_in_the_network_prevents_the_grading(env: Env) -> None:
+    # The proxy session says that it left.
+    env.docker(strangers={"e" * 64: {"Name": "ci-vllm-proxy"}})
+    env.run()
+    assert env.facts()["outcome"] == "scoring_failed"
+    assert "not free of the proxy" in env.facts()["error"]
+    assert not {"collect", "grade"} & set(env.steps())
+
+
+@pytest.mark.parametrize("left", [None, ["x"], {"main-id": {}, "other-id": {}}])
+def test_the_network_must_be_proven_to_be_free_of_the_proxy(
+    env: Env, monkeypatch: pytest.MonkeyPatch, left: Any
+) -> None:
+    executor: Any = env.runner.executor
+    state = SimpleNamespace(network_name="ci-net", proxy_connected=True)
+    run = SimpleNamespace(state=state, containers=frozenset({"main-id", "db-id"}))
+    monkeypatch.setattr(executor, "_docker_json", lambda *_args: left)
+    with pytest.raises(RunnerExecutionError, match="not free of the proxy"):
+        executor._disconnect_proxy(run)
+    assert state.proxy_connected is True
+    monkeypatch.setattr(executor, "_docker_json", lambda *_args: {"main-id": {}})
+    executor._disconnect_proxy(run)
+    assert state.proxy_connected is False
+
+
+def test_a_stop_request_before_the_release_sends_no_release(env: Env) -> None:
+    executor: Any = env.runner.executor
+    sent: list[bytes] = []
+    run = SimpleNamespace(
+        connection=SimpleNamespace(settimeout=lambda _seconds: None, sendall=sent.append),
+        process=SimpleNamespace(poll=lambda: None),
+        task=SimpleNamespace(verifier_timeout=1.0, separate=None),
+    )
+    executor.request_stop()
+    with pytest.raises(AttemptInterruptedError):
+        executor._grade(run)
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("[verifier.environment]\nallow_internet = 0", "true or false"),
+        ('[verifier.environment]\nallow_internet = "false"', "true or false"),
+        (
+            '[verifier.environment]\nallow_internet = false\nnetwork_mode = "public"',
+            "contradict",
+        ),
+        (
+            '[verifier.environment]\nallow_internet = true\nnetwork_mode = "no-network"',
+            "contradict",
+        ),
+        ("[verifier]\ncollect = ['a command']", "list of tables"),
+        ("[verifier]\ncollect = [{ command = 'a', service = ['api'] }]", "does not have"),
+        ("[environment]\nallow_internet = 0", "true or false"),
+    ],
+)
+def test_ambiguous_settings_of_the_grading_are_refused(env: Env, text: str, message: str) -> None:
+    table, _, settings = text.partition("\n")
+    if table + "\n" in SEPARATE_TOML:
+        toml = SEPARATE_TOML.replace(table + "\n", f"{table}\n{settings}\n", 1)
+    else:
+        toml = f"{SEPARATE_TOML}{text}\n"
+    separate_task(env.task, toml=toml)
+    with pytest.raises((RunnerUnavailableError, RunnerExecutionError), match=message):
+        HarborRunner.check_job(env.job())
+
+
+@pytest.mark.parametrize(("internet", "mode"), [("true", "public"), ("false", "no-network")])
+def test_settings_that_agree_are_accepted(env: Env, internet: str, mode: str) -> None:
+    text = f'[verifier.environment]\nallow_internet = {internet}\nnetwork_mode = "{mode}"\n'
+    separate_task(env.task, toml=SEPARATE_TOML + text)
+    HarborRunner.check_job(env.job())

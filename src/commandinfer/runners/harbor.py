@@ -114,6 +114,7 @@ from commandinfer.runners.docker_base import (
     AGENT_BIN_CONTAINER_DIR,
     COMPOSE_PROJECT_LABEL_KEY,
     CONFIG_CONTAINER_DIR,
+    KILLED_COMPOSE_WAIT_SECONDS,
     OUT_CONTAINER_DIR,
     AttemptInterruptedError,
     DockerIsolationConfig,
@@ -176,6 +177,9 @@ MAX_RESULT_BYTES = 16 * 1024 * 1024
 MAX_SOCKET_PATH_BYTES = 100
 MAX_LINKS = 40
 MAX_COMPOSE_BYTES = 1024 * 1024
+# Of a Compose file, with every alias written out.
+MAX_COMPOSE_NODES = 100_000
+MAX_COMPOSE_DEPTH = 50
 # For every container of a task with recorded images; memory and CPUs have defaults only.
 CONTAINER_PIDS_LIMIT = 4096
 # Versions whose jobs may record the images of their tasks.
@@ -319,6 +323,8 @@ class _HarborRun:
     images: TaskImages | None = None
     # The container whose address the main one has: itself unless they share a network.
     address_container: str = ""
+    # The IDs of all containers of a task with recorded images.
+    containers: frozenset[str] = frozenset()
     listener: socket.socket | None = None
     connection: socket.socket | None = None
     process: subprocess.Popen[bytes] | None = None
@@ -460,6 +466,32 @@ class _ComposeLoader(yaml.SafeLoader):
         for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
     }
 
+    def fetch_tag(self) -> None:
+        # A tag such as ``!!int`` would make another type than the checks expect.
+        raise ValueError("uses a tag")
+
+
+def _load_yaml(text: str) -> Any:
+    """Return the one document of ``text``; raise when its aliases make it too large."""
+    loader = _ComposeLoader(text)
+    try:
+        root = loader.get_single_node()
+        # Before the values are made, because merge keys already copy what they refer to.
+        pending = [] if root is None else [(root, 1)]
+        count = 0
+        while pending:
+            node, depth = pending.pop()
+            count += 1
+            if count > MAX_COMPOSE_NODES or depth > MAX_COMPOSE_DEPTH:
+                raise ValueError("is too large or too deep")
+            if isinstance(node, yaml.MappingNode):
+                pending.extend((item, depth + 1) for pair in node.value for item in pair)
+            elif isinstance(node, yaml.SequenceNode):
+                pending.extend((item, depth + 1) for item in node.value)
+        return None if root is None else loader.construct_document(root)
+    finally:
+        loader.dispose()
+
 
 # What ``$`` starts in Compose: an escaped ``$``, or a variable, which is refused.
 _VARIABLE_RE = re.compile(r"\$(\$|\{|[A-Za-z_])")
@@ -538,7 +570,7 @@ def _positive_integer(value: Any) -> int:
 def _positive_number(value: Any) -> float:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)?", value):
         raise ValueError("must be a positive number")
-    if float(value) <= 0:
+    if not 0 < float(value) < math.inf:
         raise ValueError("must be a positive number")
     return float(value)
 
@@ -583,10 +615,12 @@ def _depends_on(value: Any) -> dict[str, dict[str, str]]:
         return {name: {"condition": "service_started"} for name in _texts(value)}
     if not isinstance(value, Mapping):
         raise ValueError("must be a list or a table")
-    for options in value.values():
+    for name, options in value.items():
         if (
-            not isinstance(options, Mapping)
+            not isinstance(name, str)
+            or not isinstance(options, Mapping)
             or set(options) != {"condition"}
+            or not isinstance(options["condition"], str)
             or options["condition"] not in _CONDITIONS
         ):
             raise ValueError("may only have a known condition for each service")
@@ -698,8 +732,8 @@ def read_compose(
     if len(text) > MAX_COMPOSE_BYTES:
         raise refuse("is too large")
     try:
-        data = _plain(yaml.load(text, Loader=_ComposeLoader))  # noqa: S506  (a safe loader)
-    except (yaml.YAMLError, RecursionError, TypeError):
+        data = _plain(_load_yaml(text))
+    except (yaml.YAMLError, RecursionError, TypeError, OverflowError):
         raise refuse("is not valid YAML") from None
     except ValueError as exc:
         raise refuse(str(exc)) from None
@@ -760,10 +794,22 @@ def _unlimited(table: Mapping[str, Any], service: Mapping[str, Any]) -> frozense
     return frozenset(names)
 
 
+def _is_folder(path: Path) -> bool:
+    """Whether ``path`` is a folder and not a link to one."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _load_separate(
     folder: Path, data: Mapping[str, Any], images: TaskImages, refuse: Callable[[str], None]
 ) -> SeparateTask:
     """Read what a task with recorded images has besides its main container."""
+    for name in ("environment", "tests"):
+        # Behind a link, "inside environment/" would mean another folder.
+        if not _is_folder(folder / name):
+            refuse(f"{name}/ is not a folder of its own")
     environment, verifier = _table(data, "environment"), _table(data, "verifier")
     # Harbor itself would take the environment of the task for an absent table.
     own = _table(verifier, "environment") if "environment" in verifier else environment
@@ -779,7 +825,13 @@ def _load_separate(
         own.get("allowed_hosts") is not None
     ):
         refuse("its verifier restricts the network to some hosts")
-    has_network = own.get("network_mode") != "no-network" and own.get("allow_internet") is not False
+    for table in (environment, own):
+        if not isinstance(table.get("allow_internet", True), bool):
+            raise RunnerExecutionError("task.toml: allow_internet must be true or false")
+    mode, internet = own.get("network_mode"), own.get("allow_internet")
+    if mode is not None and internet is not None and internet != (mode == "public"):
+        refuse("allow_internet and network_mode of its verifier contradict each other")
+    has_network = mode != "no-network" and internet is not False
     if not has_network and verifier.get("network_mode") is not None:
         refuse("its verifier changes the network while it runs")
     for name in ("environment/.env", "tests/.env"):
@@ -798,10 +850,11 @@ def _load_separate(
     artifacts = data.get("artifacts", [])
     if not isinstance(collect, list) or not isinstance(artifacts, list):
         raise RunnerExecutionError("task.toml: collect and artifacts must be lists")
-    collect = [item for item in collect if isinstance(item, Mapping)]
+    if not all(isinstance(item, Mapping) for item in collect):
+        raise RunnerExecutionError("task.toml: collect must be a list of tables")
     for item in (*collect, *artifacts):
         service = item.get("service") if isinstance(item, Mapping) else None
-        if service is not None and service not in services:
+        if service is not None and (not isinstance(service, str) or service not in services):
             refuse("it collects files of a service that it does not have")
     servers = environment.get("mcp_servers", [])
     if not isinstance(servers, list) or not all(isinstance(item, Mapping) for item in servers):
@@ -1481,13 +1534,14 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             labels = config.get("Labels") if isinstance(config, Mapping) else None
             if not _labels_match(labels, run.state.ownership):
                 raise RunnerExecutionError("a container does not carry the ownership label")
-            service = str(labels.get(_COMPOSE_SERVICE_LABEL_KEY))
+            service = labels.get(_COMPOSE_SERVICE_LABEL_KEY)
+            if not isinstance(service, str):
+                raise RunnerExecutionError("a container does not name its service")
             if service in services:
                 raise RunnerExecutionError(f"the service {service} has several containers")
             services[service] = {**data, "Id": container}
         if set(services) != set(images):
             raise RunnerExecutionError("the containers are not those of the services of the task")
-        ids = {data["Id"]: service for service, data in services.items()}
         assert run.task.separate is not None
         for service, data in services.items():
             if data.get("Image") != images[service]:
@@ -1498,16 +1552,17 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             wanted = run.task.separate.services[service].get("network_mode")
             networks = (data.get("NetworkSettings") or {}).get("Networks") or {}
             mode = str(host.get("NetworkMode"))
-            shared = ids.get(mode.removeprefix("container:")) if ":" in mode else None
             if wanted is None:
+                owner = data
                 fits = set(networks) == {run.state.network_name} and ":" not in mode
             else:
-                fits = not networks and f"service:{shared}" == wanted
+                owner = services[wanted.removeprefix("service:")]
+                fits = not networks and mode == f"container:{owner['Id']}"
             if not fits:
                 raise RunnerExecutionError(f"the service {service} is not in the expected network")
             if service == MAIN_SERVICE:
-                owner = data if shared is None else services[shared]
                 run.address_container = str(owner["Id"])
+        run.containers = frozenset(str(data["Id"]) for data in services.values())
         run.state.edit_container = str(services[MAIN_SERVICE]["Id"])
         run.adopted = True
 
@@ -1530,6 +1585,13 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             run.state.network_name, force=True, timeout=self.config.cleanup_timeout_s
         ):
             raise RunnerExecutionError("the proxy could not be disconnected before the grading")
+        left = self._docker_json(
+            "network inspection",
+            *("network", "inspect", "--format", "{{json .Containers}}", run.state.network_name),
+        )
+        # Whoever is not a container of the task may be the proxy under any name.
+        if not isinstance(left, Mapping) or not set(left) <= run.containers:
+            raise RunnerExecutionError("the network of the task is not free of the proxy")
         run.state.proxy_connected = False
 
     def _isolate(self, run: _HarborRun) -> None:
@@ -1805,6 +1867,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
     def _grade(self, run: _HarborRun) -> None:
         if run.connection is None or not self._harbor_running(run):
             raise RunnerExecutionError("Harbor ended before the grading")
+        self._canceller.raise_if_cancelled()
         try:
             run.connection.settimeout(self.config.cleanup_timeout_s)
             run.connection.sendall(_GRADE_MESSAGE)
@@ -1905,8 +1968,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
                 # A separate verifier starts after the container was ready.
                 if final or not killed or (run.ready and not separate):
                     break
-                # The daemon may still finish what a killed "compose up" asked for.
-                time.sleep(1.0)
+                time.sleep(KILLED_COMPOSE_WAIT_SECONDS)
             confirmed = removed and confirmed
         self._cleanup_edit_state(run.state)
         if run.state.network_created:
@@ -1926,15 +1988,34 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             self._release(run)
 
 
+# Empty for a container without them.
+_RIGHTS_ON_THE_HOST = (
+    "DeviceRequests",
+    "Devices",
+    "PidMode",
+    "PortBindings",
+    "Privileged",
+    "PublishAllPorts",
+    "SecurityOpt",
+    "UTSMode",
+    "UsernsMode",
+)
+
+
 def _is_harmless(host: Mapping[str, Any]) -> bool:
     """Whether Docker gave a container limits and no rights on the host."""
     added = {str(name).upper().removeprefix("CAP_") for name in host.get("CapAdd") or ()}
-    modes = [host.get(name) for name in ("NetworkMode", "PidMode", "IpcMode", "UTSMode")]
+    restart = host.get("RestartPolicy") or {}
+    # Docker states one of these unless the container shares the memory of another.
+    own_ipc = host.get("IpcMode") in (None, "", "none", "private", "shareable")
     limits = [host.get(name) for name in ("Memory", "NanoCpus", "PidsLimit")]
     return (
-        not any(host.get(name) for name in ("Privileged", "PortBindings", "Devices"))
+        not any(host.get(name) for name in _RIGHTS_ON_THE_HOST)
         and not added - {"SYS_PTRACE"}
-        and "host" not in modes
+        and host.get("NetworkMode") != "host"
+        and own_ipc
+        # A container that starts again would not be the one that was checked.
+        and (restart.get("Name") or "no") == "no"
         and all(isinstance(limit, int) and limit > 0 for limit in limits)
     )
 

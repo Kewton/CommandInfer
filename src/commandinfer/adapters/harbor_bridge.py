@@ -98,7 +98,13 @@ class PinnedDockerEnvironment(LocalDockerEnvironment):
 
     def __init__(self, *args: Any, session_id: str, task_env_config: Any, **kwargs: Any) -> None:
         plan = json.loads(Path(os.environ[PLAN_ENV]).read_text(encoding="utf-8"))
-        role = "agent" if session_id.endswith("__env") else "verifier"
+        if session_id.endswith("__env"):
+            role = "agent"
+        elif session_id.endswith("__verifier__trial"):
+            role = "verifier"
+        else:
+            # Its containers would be in a project that nobody removes.
+            raise ValueError("the trial has an unexpected environment")
         self._images: dict[str, str] = plan[role]["images"]
         self._without_network = plan[role].get("network") is False
         # The plan enforces the network; Harbor would build an image for that.
@@ -145,7 +151,11 @@ class PinnedDockerEnvironment(LocalDockerEnvironment):
         return output.decode("utf-8", errors="replace")
 
     async def _check_images(self) -> None:
-        """Raise unless every container that was started runs its recorded image."""
+        """Raise unless every container that was started is the one that the plan describes.
+
+        The parent looks at those of the task as well, but only this sees those of the verifier
+        before they grade.
+        """
         project = f"label=com.docker.compose.project={self.session_id.lower()}"
         containers = (
             await self._docker("ps", "-a", "-q", "--no-trunc", "--filter", project)
@@ -153,7 +163,18 @@ class PinnedDockerEnvironment(LocalDockerEnvironment):
         found = {}
         for container in containers:
             data = json.loads(await self._docker("inspect", "--format", "{{json .}}", container))
-            found[data["Config"]["Labels"]["com.docker.compose.service"]] = data["Image"]
+            labels, host = data["Config"]["Labels"], data["HostConfig"]
+            found[labels["com.docker.compose.service"]] = data["Image"]
+            if (
+                labels.get("managed_by") != "commandinfer"
+                or labels.get("commandinfer.ownership") != os.environ[OWNERSHIP_ENV]
+            ):
+                raise RuntimeError("a container does not carry the ownership label")
+            limits = [host.get(name) for name in ("Memory", "NanoCpus", "PidsLimit")]
+            if not all(isinstance(limit, int) and limit > 0 for limit in limits):
+                raise RuntimeError("a container has no limit of memory, CPUs or processes")
+            if self._without_network and host.get("NetworkMode") != "none":
+                raise RuntimeError("the verifier has a network that its task does not allow")
         if found != self._images or len(containers) != len(found):
             raise RuntimeError("the containers do not run the recorded images")
 

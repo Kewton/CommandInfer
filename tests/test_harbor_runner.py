@@ -277,6 +277,11 @@ if argv[0] in ("network", "volume"):
         value = table[name]
         text = args[args.index("--format") + 1] if "--format" in args else ""
         value = value.get("Labels") if ".Labels" in text else value
+        if ".Containers" in text:
+            value = {
+                c["Id"]: {"Name": c["Name"]} for c in state["containers"].values()
+                if name in c["NetworkSettings"]["Networks"]
+            } | state.get("strangers", {})
         end(0, json.dumps(value) + "\n")
     if verb == "rm":
         if any(name in c["NetworkSettings"]["Networks"] for c in state["containers"].values()):
