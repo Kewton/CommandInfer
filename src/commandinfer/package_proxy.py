@@ -109,6 +109,9 @@ UNREGISTERED_LOG_BYTES = 1024 * 1024
 INDEX_SLOTS = 2
 IO_CHUNK = 64 * 1024
 MAX_LOGGED_URL = 2048
+# Files of many parts exist (one for 64 KiB); empty parts must not cost time without end.
+MAX_GZIP_MEMBERS = 10_000
+_GZIP_PIECE_BYTES = 1024
 USER_AGENT = "CommandInfer"
 
 _MIB = 1024 * 1024
@@ -466,20 +469,24 @@ def _decompress(body: bytes, encoding: str, limit: int) -> bytes:
         return body
     if encoding not in {"gzip", "x-gzip"}:
         raise _Refused("bad_index_encoding", 502)
-    plain = b""
-    while True:  # one round for each member of the file
+    # Small pieces: a decoder copies what is left of its input at the end of its member.
+    source, position, plain = memoryview(body), 0, bytearray()
+    for _member in range(MAX_GZIP_MEMBERS):
         decoder = zlib.decompressobj(wbits=31)
-        try:
-            plain += decoder.decompress(body, limit + 1 - len(plain))
-        except zlib.error:
-            raise _Refused("bad_index_encoding", 502) from None
-        if len(plain) > limit:
-            raise _Refused("index_too_large", 502)
-        if not decoder.eof:
-            raise _Refused("bad_index_encoding", 502)
-        body = decoder.unused_data
-        if not body:
-            return plain
+        while not decoder.eof:
+            piece = source[position : position + _GZIP_PIECE_BYTES]
+            if not piece:
+                raise _Refused("bad_index_encoding", 502)
+            try:
+                plain += decoder.decompress(piece, limit + 1 - len(plain))
+            except zlib.error:
+                raise _Refused("bad_index_encoding", 502) from None
+            if len(plain) > limit:
+                raise _Refused("index_too_large", 502)
+            position += len(piece) - len(decoder.unused_data)
+        if position == len(body):
+            return bytes(plain)
+    raise _Refused("bad_index_encoding", 502)
 
 
 # ---------------------------------------------------------------------------
@@ -1176,10 +1183,22 @@ class _Request:
 
 
 def _loggable_url(url: str) -> str:
-    """Remove userinfo and query, which may carry a secret, and bound the length."""
-    url, question, _ = url.partition("?")
-    url = re.sub(r"^([^/]*//)?[^/]*@", r"\1<redacted>@", url)
-    return url[:MAX_LOGGED_URL] + ("?<redacted>" if question else "")
+    """Remove userinfo, query and fragment, which may carry a secret, and bound the length.
+
+    The URL may be malformed.  When a "?" or "#" comes before the first "/" after the scheme,
+    it may be part of a password, so everything up to the last "@" goes then.
+    """
+    match = re.match(r"(?:[^/?#@]*//)?", url)
+    assert match is not None
+    start, rest = match[0], url[match.end() :]
+    end = re.search(r"[/?#]", rest)
+    whole = end is not None and end[0] != "/"
+    userinfo, at, _host = (rest if whole or end is None else rest[: end.start()]).rpartition("@")
+    if at:
+        rest = "<redacted>@" + rest[len(userinfo) + 1 :]
+    kept = re.split(r"[?#]", rest, maxsplit=1)[0]
+    mark = rest[len(kept) : len(kept) + 1]
+    return (start + kept)[:MAX_LOGGED_URL] + (f"{mark}<redacted>" if mark else "")
 
 
 class _ClientHandler:

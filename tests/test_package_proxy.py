@@ -1251,3 +1251,51 @@ def test_index_urls_carry_the_port_when_the_host_header_does_not(relay: Relay) -
     _, _, body = relay.request("/pypi/simple/demo/", headers={"Host": "ci-package-proxy"})
     url = json.loads(body)["files"][0]["url"]
     assert url.startswith(f"http://ci-package-proxy:{relay.port}/pypi/files/")
+
+
+def test_many_gzip_parts_are_read_in_small_pieces(monkeypatch: pytest.MonkeyPatch) -> None:
+    sizes: list[int] = []
+    original = pp.zlib.decompressobj
+
+    class Decoder:
+        def __init__(self, wbits: int) -> None:
+            self._decoder = original(wbits=wbits)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._decoder, name)
+
+        def decompress(self, data: Any, limit: int) -> bytes:
+            sizes.append(len(data))
+            return self._decoder.decompress(data, limit)
+
+    monkeypatch.setattr(pp.zlib, "decompressobj", Decoder)
+    part, empty = gzip.compress(b"x"), gzip.compress(b"")
+    # What a decoder copies at the end of its part stays small, however long the rest is.
+    assert pp._decompress(part * 3000, "gzip", 3000) == b"x" * 3000
+    assert max(sizes) <= 1024
+    big = os.urandom(5000)
+    assert pp._decompress(gzip.compress(big), "gzip", 5000) == big
+    with pytest.raises(pp._Refused) as refused:
+        pp._decompress(empty * 10_001, "gzip", 1000)
+    assert refused.value.reason == "bad_index_encoding"
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("http://h.example/a@b/c", "http://h.example/a@b/c"),
+        ("http://h.example/a#secret", "http://h.example/a#<redacted>"),
+        ("http://h.example/a?x=secret#secret", "http://h.example/a?<redacted>"),
+        ("http://user:secret@h.example/a", "http://<redacted>@h.example/a"),
+        ("http://user:se?cret@h.example/a", "http://<redacted>@h.example/a"),
+        ("http://user:se#cret@h.example/a?secret", "http://<redacted>@h.example/a?<redacted>"),
+        ("http://user:se?cr/et@h.example/a", "http://<redacted>@h.example/a"),
+        ("http://user@secret@h.example", "http://<redacted>@h.example"),
+        ("user:se?cret@h.example:443", "<redacted>@h.example:443"),
+        ("/pypi/simple/demo/#secret", "/pypi/simple/demo/#<redacted>"),
+    ],
+)
+def test_logged_urls_have_no_secret(url: str, shown: str) -> None:
+    assert pp._loggable_url(url) == shown
+    # The export applies it once more.
+    assert pp._loggable_url(shown) == shown

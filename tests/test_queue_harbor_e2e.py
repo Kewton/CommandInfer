@@ -675,7 +675,7 @@ def fetch(method, url):
 
 print("FETCHED=" + json.dumps({{
     "deb": fetch("GET", {DEB_URL!r}),
-    "index": fetch("GET", "/simple/demo/"),
+    "index": fetch("GET", "/pypi/simple/demo/"),
     "other": fetch("GET", "http://example.com/"),
     "connect": fetch("CONNECT", "pypi.org:443"),
     "post": fetch("POST", {DEB_URL!r}),
@@ -684,7 +684,10 @@ if subprocess.run([sys.executable, "-m", "pip", "--version"], capture_output=Tru
     print("PIP=null")
 else:
     command = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--target", "/tmp/demo"]
-    print("PIP=" + json.dumps(subprocess.run([*command, "demo"], capture_output=True).returncode))
+    # The version is named because the fake registry has only a yanked one.
+    done = subprocess.run([*command, "demo==1.0"], capture_output=True, text=True)
+    print("PIP=" + json.dumps(done.returncode))
+    print("PIP_OUTPUT=" + json.dumps((done.stdout + done.stderr).splitlines()[-8:]))
 # A program that outlives the agent and keeps its connection to the relay.
 holder = "import socket, time; s = socket.create_connection((%r, %d)); time.sleep(600)"
 host, port = relay.split(":")
@@ -769,7 +772,7 @@ def test_an_agent_fetches_from_the_registries_and_from_nothing_else(
     fetched = json.loads(seen["FETCHED"])
     assert (fetched["deb"], fetched["index"]) == (200, 200)
     assert {fetched[name] // 100 for name in ("other", "connect", "post")} == {4}
-    assert json.loads(seen["PIP"]) in (0, None)
+    assert json.loads(seen["PIP"]) in (0, None), seen.get("PIP_OUTPUT")
     # Nothing outside is reached without the relay.
     bench.assert_isolated(1)
     network = facts["agent_network"]

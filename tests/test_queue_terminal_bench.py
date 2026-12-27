@@ -19,7 +19,9 @@ import pytest
 from commandinfer.jobqueue import export_swebench, import_terminal_bench, prepare_terminal_bench
 from commandinfer.jobqueue.cli import cmd_queue
 from commandinfer.jobqueue.store import PROCESS_STOPPED, SqliteQueueStore
+from commandinfer.package_proxy import RelayLimits
 from commandinfer.runners.harbor import EXCLUDED_TASKS, HARBOR_VERSION, HarborRunner
+from commandinfer.runners.image import MAX_EVENTS_BYTES
 from test_docker_runner import DIGEST_A, make_elf, run_git
 from test_drain_providers import _signals  # noqa: F401  (autouse)
 from test_drain_providers import env as billed  # noqa: F401  (fixture)
@@ -1040,8 +1042,8 @@ def request_line(outcome: str = "allowed", reason: str | None = None) -> dict[st
     return {
         "time": "2027-01-01T00:00:01Z",
         "method": "GET",
-        "url": "http://name:pw@deb.debian.org/debian/pool/x.deb?token=1",
-        "redirects": ["http://deb.debian.org/debian/y.deb?token=2"],
+        "url": "http://name:p?w@deb.debian.org/debian/pool/x.deb?token=1",
+        "redirects": ["http://deb.debian.org/debian/y.deb#token=2"],
         "status": 200,
         "bytes": 10,
         "sha256": "0" * 64,
@@ -1123,7 +1125,7 @@ def test_the_export_has_the_counts_and_a_redacted_list(three: Bench) -> None:
     text = path.read_text(encoding="utf-8")
     assert [json.loads(line)["outcome"] for line in text.splitlines()] == ["allowed", "refused"]
     assert "deb.debian.org/debian/pool/x.deb" in text
-    for hidden in ("token", "pw@", GRADING_SENTINEL):
+    for hidden in ("token", "name", "w@", GRADING_SENTINEL):
         assert hidden not in text
     assert (path.parent / "events.jsonl").read_text(encoding="utf-8") == EVENTS
 
@@ -1131,7 +1133,7 @@ def test_the_export_has_the_counts_and_a_redacted_list(three: Bench) -> None:
 def test_an_export_refuses_counts_that_the_records_do_not_show(
     bench: Bench, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    names = [f"case-{number}" for number in range(1, 8)]
+    names = [f"case-{number}" for number in range(1, 10)]
     bench.write(*names)
     bench.commit()
     assert bench.run_import(*NETWORK) == 0
@@ -1144,6 +1146,8 @@ def test_an_export_refuses_counts_that_the_records_do_not_show(
     changes = {"isolated": False, "agent_network": SETTING}
     bench.attempt(drain_id, 6, "correct", changes=changes)  # graded without counts
     _edit(isolated=True)(fetched(bench, drain_id, 7) / "harbor_result.json")
+    fetched(bench, drain_id, 8, list_version=True)
+    fetched(bench, drain_id, 9, list_version=1.0)
     bench.finish_drain(drain_id)
     assert list(refused_export(bench, capsys)) == names
 
@@ -1163,6 +1167,11 @@ def test_an_export_refuses_two_agent_networks_in_one_run(
     assert three.run_export() == 2
     assert "exactly one network" in capsys.readouterr().err
     assert not three.out.exists()
+
+
+def test_a_full_request_list_can_be_exported() -> None:
+    # The shortest secret has 6 characters and becomes "[redacted]", which has 10.
+    assert RelayLimits().max_log_bytes * 10 / 6 < MAX_EVENTS_BYTES
 
 
 def test_an_export_without_the_registries_has_nothing_of_them(run: Bench) -> None:

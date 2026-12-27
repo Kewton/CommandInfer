@@ -859,6 +859,9 @@ def _job_image(job: JobRecord) -> str | None:
         ) from None
 
 
+OLD_PROXY_LEFT = "a proxy of an earlier drain could not be removed; refusing to claim new jobs"
+
+
 class _ContainerJobGate:
     """Checks each ``container`` job once, before this drain may claim it.
 
@@ -876,6 +879,7 @@ class _ContainerJobGate:
         harbor_checked: bool,
         accepted: Iterable[int],
         package_proxy: bool = False,
+        old_proxies_gone: bool = True,
     ) -> None:
         self._store = store
         self._policy_checker = policy_checker
@@ -884,6 +888,7 @@ class _ContainerJobGate:
         self._harbor_error: str | None = None
         # Whether this drain has the package-registry relay, which only its start can make.
         self._package_proxy = package_proxy
+        self._old_proxies_gone = old_proxies_gone
         self._answers: dict[int, str | None] = {job_id: None for job_id in accepted}
         # Set when the drain pins images: checks the image and the binary of a job.
         self.pin: Callable[[JobRecord], PinnedImage] | None = None
@@ -906,6 +911,8 @@ class _ContainerJobGate:
 
     def _check(self, job: JobRecord) -> str | None:
         reason = _job_refusal(job, self._context_length)
+        if reason is None and not self._old_proxies_gone:
+            reason = OLD_PROXY_LEFT
         if reason is None and not self._package_proxy and check_job_agent_network(job):
             reason = (
                 "this drain cannot run it: it started without the package proxy; "
@@ -1759,12 +1766,33 @@ def run_drain(
         child_secrets: tuple[str, ...] = secrets
 
         package_session: Any = None
-        # Whether no proxy of a drain that is gone is left.
-        old_proxies_gone = True
+        # Whether no proxy of a drain that is gone is left; None until it was looked at.  It is
+        # looked at once, and always before this drain starts its own proxies.
+        old_proxies_gone: bool | None = None
+
+        def remove_old_proxies() -> bool:
+            gone = _remove_marked_proxies(
+                _proxy_mark(paths),
+                docker_bin=base_docker_config.docker_bin,
+                env=_docker_base._safe_child_env(child_secrets),
+                timeout=base_docker_config.cleanup_timeout_s,
+            )
+            if not gone:
+                warn("it is not confirmed that the proxy of an earlier drain is gone")
+            return gone
 
         def reclaim_hook(metadata: Mapping[str, Any]) -> bool:
-            network_name = metadata.get("network_name")
+            nonlocal old_proxies_gone
+            raw_name = metadata.get("network_name")
+            network_name = raw_name.strip() if isinstance(raw_name, str) else ""
             has_package_proxy = RUNNER_METADATA_PACKAGE_PROXY in metadata
+            if has_package_proxy and old_proxies_gone is None:
+                # The old relay knows this attempt by its address, so it has to go first.
+                try:
+                    old_proxies_gone = remove_old_proxies()
+                except Exception:
+                    old_proxies_gone = False  # the pod of that drain is still collected
+                    warn("it is not confirmed that the proxy of an earlier drain is gone")
             if has_package_proxy and not old_proxies_gone:
                 # The old relay may still know the address of the attempt: remove nothing.
                 return False
@@ -1779,16 +1807,13 @@ def run_drain(
             ):
                 proxy_container = metadata.get(key)
                 if not (
-                    isinstance(network_name, str)
-                    and network_name.strip()
-                    and isinstance(proxy_container, str)
-                    and proxy_container.strip()
+                    network_name and isinstance(proxy_container, str) and proxy_container.strip()
                 ):
                     continue
                 try:
                     with getattr(session, "network_lock", None) or nullcontext():
                         vllm_proxy.disconnect_container_from_network(
-                            network_name.strip(),
+                            network_name,
                             proxy_container.strip(),
                             docker_bin=base_docker_config.docker_bin,
                             force=True,
@@ -1973,25 +1998,6 @@ def run_drain(
                 on_warning(message)
 
         try:
-            container_runner = runners.get("container")
-            if (
-                container_runner is None or getattr(container_runner, "requires_docker", False)
-            ) and any(job.target_mode == "container" for job in store.list_jobs()):
-                # A killed drain leaves its proxies too: that of the inference holds the key,
-                # and the package proxy knows the addresses of attempts that are reclaimed
-                # next.  They have to go even when the pod of that drain, or a job, stops
-                # this drain below.
-                try:
-                    old_proxies_gone = _remove_marked_proxies(
-                        _proxy_mark(paths),
-                        docker_bin=base_docker_config.docker_bin,
-                        env=_docker_base._safe_child_env(child_secrets),
-                        timeout=base_docker_config.cleanup_timeout_s,
-                    )
-                except OSError:
-                    old_proxies_gone = False  # the pod of that drain is still collected below
-                if not old_proxies_gone:
-                    warn("it is not confirmed that the proxy of an earlier drain is gone")
             reconciled = lock.reconcile(
                 store,
                 process_probe=process_probe,
@@ -2024,6 +2030,20 @@ def run_drain(
                     f"--reconcile-terminate-orphans has no effect with provider {provider_key!r}, "
                     "which is not billed"
                 )
+            container_runner = runners.get("container")
+            if (
+                old_proxies_gone is None
+                and (
+                    container_runner is None or getattr(container_runner, "requires_docker", False)
+                )
+                and any(job.target_mode == "container" for job in store.list_jobs())
+            ):
+                # A killed drain leaves its proxies too, and that of the inference holds the key.
+                # They have to go even when the pod of that drain, or a job, stops this drain
+                # below.
+                old_proxies_gone = remove_old_proxies()
+            elif old_proxies_gone is None:
+                old_proxies_gone = True  # from here on, a proxy with the mark is this drain's
             if launch is not None and reconciled.unreclaimed_resources:
                 raise DrainExecutionError(
                     uncollected_message(paths, list(reconciled.unreclaimed_resources))
@@ -2166,9 +2186,7 @@ def run_drain(
                 raise DrainConfigError("no job was claimed; " + "; ".join(refusals))
             harbor_jobs = [int(job.id) for job in candidate_jobs if job.target_mode == "container"]
             if harbor_jobs and not old_proxies_gone:
-                raise DrainExecutionError(
-                    "a proxy of an earlier drain could not be removed; refusing to claim new jobs"
-                )
+                raise DrainExecutionError(OLD_PROXY_LEFT)
             if harbor_jobs:
                 find_harbor()
             package_jobs = any(check_job_agent_network(job) for job in candidate_jobs)
@@ -2181,6 +2199,7 @@ def run_drain(
                     harbor_checked=bool(harbor_jobs),
                     accepted=harbor_jobs,
                     package_proxy=package_jobs,
+                    old_proxies_gone=old_proxies_gone,
                 )
             policy_checker = _skip_refused_jobs(
                 policy_checker, context_length, frozenset(runners), gate, warn
@@ -2312,20 +2331,24 @@ def run_drain(
                     except (TypeError, ValueError) as exc:
                         raise DrainConfigError(str(exc)) from None
 
-                def start_session(session: Any) -> None:
+                def start_session(session: Any, *, stop_after_failure: bool = True) -> None:
+                    def stop() -> None:
+                        if stop_after_failure:
+                            stop_proxy_quietly(session)
+
                     try:
                         session.start()
                     except (KeyboardInterrupt, SystemExit):
-                        stop_proxy_quietly(session)
+                        stop()
                         raise
                     except RunnerUnavailableError:
-                        stop_proxy_quietly(session)
+                        stop()
                         raise
                     except (ValueError, ProviderConfigError) as exc:
-                        stop_proxy_quietly(session)
+                        stop()
                         raise DrainConfigError(str(exc)) from None
                     except Exception as exc:
-                        stop_proxy_quietly(session)
+                        stop()
                         raise RunnerUnavailableError(
                             f"failed to start isolated proxy sidecar: {exc}"
                         ) from None
@@ -2514,7 +2537,8 @@ def run_drain(
                 if package_session is not None:
                     package_session.config = effective_config
                     package_session.max_attempts = limit
-                    start_session(package_session)
+                    # The pod is up: shut_down() ends it first and stops the relay after it.
+                    start_session(package_session, stop_after_failure=False)
             else:
                 try:
                     provider = create_provider()

@@ -40,7 +40,8 @@ from test_docker_runner import DIGEST_A
 from test_drain import RecordingDrainSession
 from test_drain_providers import _signals  # noqa: F401  (autouse)
 from test_drain_providers import env as billed  # noqa: F401  (fixture)
-from test_harbor_runner import RAW_TOKEN, SECRETS, Env, leave_behind
+from test_drain_concurrency import success
+from test_harbor_runner import IMAGE, RAW_TOKEN, SECRETS, Env, leave_behind
 from test_harbor_runner import env as fake  # noqa: F401  (fixture)
 from test_package_proxy import FakeRegistry, Relay, registry  # noqa: F401  (fixture)
 from test_queue_harbor import HARBOR, Bench, during_first_attempt, proxy_container
@@ -81,8 +82,6 @@ class LocalSession(PackageProxySession):
 
     def start(self) -> None:
         self._note("start")
-        if "start" in self.refuse:
-            raise RunnerUnavailableError("the package proxy did not start")
         # The drain and the fakes use timeouts that are too short for a real relay.
         self.config = replace(self.config, register_timeout_s=5.0, stats_timeout_s=5.0)
         self._base = Path(self.records_path.parent) / f"relay-{len(self.created)}"
@@ -652,13 +651,29 @@ def test_the_relay_stops_although_a_ctrl_c_cuts_the_stop_of_the_inference_proxy(
     assert queue.bench.billed.pods.alive == set()
 
 
-def test_a_relay_that_does_not_start_ends_the_drain_without_an_attempt(
-    queue: Queue, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "error", [RunnerUnavailableError("the package proxy"), KeyboardInterrupt()]
+)
+def test_a_relay_that_does_not_start_ends_the_pod_before_it_is_stopped(
+    queue: Queue, monkeypatch: pytest.MonkeyPatch, error: BaseException
 ) -> None:
-    fail_at(monkeypatch, "start")
+    alive: list[set[str]] = []
+
+    def start(self: LocalSession) -> None:
+        assert queue.bench.billed.pods.alive
+        self._name = "ci-package-test"
+        raise error
+
+    monkeypatch.setattr(LocalSession, "start", start)
+    monkeypatch.setattr(
+        LocalSession,
+        "on_stop",
+        staticmethod(lambda: alive.append(set(queue.bench.billed.pods.alive))),
+    )
     job_id = queue.add()
-    with pytest.raises(RunnerUnavailableError, match="package proxy"):
+    with pytest.raises(type(error)):
         queue.bench.drain()
+    assert alive == [set()]
     assert (queue.bench.job(job_id).attempt_count, queue.bench.billed.pods.alive) == (0, set())
     assert RecordingDrainSession.created[0].stopped
 
@@ -686,6 +701,15 @@ def test_a_relay_that_dies_fails_the_attempts_that_need_it(
 
 
 # What a killed drain left
+
+
+def leave_a_pod(queue: Queue) -> None:
+    queue.bench.store.record_drain_run(
+        status="running",
+        resource_status="active",
+        ownership_ref="old-ref",
+        provider_instance_id="oldpod",
+    )
 
 
 def killed(queue: Queue, **fail: Any) -> int:
@@ -725,17 +749,21 @@ def test_the_next_drain_removes_both_proxies_and_the_attempt(queue: Queue) -> No
     assert queue.bench.warnings == []
 
 
+@pytest.mark.parametrize("error", [None, OSError("no docker"), RuntimeError("broken")])
 def test_a_relay_that_cannot_be_removed_stops_the_next_drain(
-    queue: Queue, monkeypatch: pytest.MonkeyPatch
+    queue: Queue, monkeypatch: pytest.MonkeyPatch, error: Exception | None
 ) -> None:
     job_id = killed(queue)
-    queue.bench.store.record_drain_run(
-        status="running",
-        resource_status="active",
-        ownership_ref="old-ref",
-        provider_instance_id="oldpod",
-    )
-    monkeypatch.setattr(drain_module, "_remove_marked_proxies", lambda *_a, **_k: False)
+    leave_a_pod(queue)
+    tried: list[bool] = []
+
+    def remove(*_args: Any, **_kwargs: Any) -> bool:
+        tried.append(True)
+        if error is not None:
+            raise error
+        return False
+
+    monkeypatch.setattr(drain_module, "_remove_marked_proxies", remove)
     collected: list[bool] = []
     original = drain_module.collect_orphans
 
@@ -747,13 +775,94 @@ def test_a_relay_that_cannot_be_removed_stops_the_next_drain(
     with pytest.raises(DrainExecutionError):
         queue.bench.drain(reconcile_policy="requeue", reconcile_terminate_orphans=True)
     # What an earlier drain may still pay for is looked for all the same.
-    assert collected
+    assert collected and tried == [True]
     # Its address may still be known, so nothing of the attempt was removed.
     left = queue.bench.fake.state()
     assert "attempt-net" in left["networks"] and "ci-1__env-main-1" in left["containers"]
     assert queue.bench.job(job_id).attempt_count == 1
     assert LocalSession.created == [] and "provision" not in queue.bench.billed.pods.calls
-    assert "proxy of an earlier drain" in queue.bench.warnings[0]
+    assert sum("proxy of an earlier drain" in item for item in queue.bench.warnings) == 1
+
+
+def test_a_left_pod_is_collected_before_docker_is_asked(
+    queue: Queue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue.add()
+    leave_a_pod(queue)
+    order: list[str] = []
+    collect = drain_module.collect_orphans
+
+    def first(*args: Any, **kwargs: Any) -> Any:
+        order.append("collect")
+        return collect(*args, **kwargs)
+
+    def docker(*_args: Any, **_kwargs: Any) -> Any:
+        order.append("docker")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(drain_module, "collect_orphans", first)
+    monkeypatch.setattr(docker_base, "_run_docker_text", docker)
+    with pytest.raises(KeyboardInterrupt):
+        queue.bench.drain(reconcile_terminate_orphans=True)
+    assert order == ["collect", "docker"]
+
+
+def test_a_late_task_waits_when_an_old_proxy_is_left(
+    queue: Queue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = queue.bench
+    monkeypatch.setattr(drain_module, "_remove_marked_proxies", lambda *_a, **_k: False)
+    bench.add(data_policy="local_only")  # not a candidate, but this drain has a runner for it
+    fields = {"target_mode": "repo", "repo_path": "/nonexistent", "base_sha": "a" * 40}
+    repo = bench.add(target_container=None, docker_image=IMAGE, **fields)
+    ran: list[int] = []
+
+    def run_attempt(_self: Any, request: Any) -> Any:
+        if not ran:
+            with SqliteQueueStore(bench.store.db_path) as other:
+                bench.add(other, priority=9)
+        ran.append(request.job.id)
+        return success(request)
+
+    monkeypatch.setattr(LocalRepoRunner, "run_attempt", run_attempt)
+    bench.drain()
+    assert ran == [repo]
+    late = bench.job(3)
+    assert (late.status, late.attempt_count, late.image_digest) == ("queued", 0, None)
+    (warning,) = (item for item in bench.warnings if "is not claimed" in item)
+    assert "job 3" in warning and "a proxy of an earlier drain could not be removed" in warning
+
+
+def test_a_reclaimed_attempt_leaves_its_network_to_a_relay_that_keeps_it(
+    queue: Queue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hooks: list[Any] = []
+    scheduler = drain_module._AttemptScheduler
+
+    def capture(**kwargs: Any) -> Any:
+        hooks.append(kwargs["reclaim"])
+        return scheduler(**kwargs)
+
+    seen: list[Any] = []
+    answers: list[bool] = []
+
+    def reclaim() -> None:
+        LocalSession.created[0].keep_network("net-x")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                drain_module,
+                "reclaim_owned_docker_resources",
+                lambda metadata, **_kwargs: seen.append(metadata.get("network_name")) or True,
+            )
+            for name in (" net-x ", ["net-x"]):
+                metadata = {"network_name": name, "package_proxy_container": "ci-package-test"}
+                answers.append(hooks[0](metadata))
+
+    monkeypatch.setattr(drain_module, "_AttemptScheduler", capture)
+    during_first_attempt(monkeypatch, reclaim)
+    queue.add()
+    queue.bench.drain()
+    assert (answers, seen) == ([False, True], [None, ["net-x"]])
 
 
 def test_a_proxy_that_is_left_stops_a_drain_with_tasks_before_the_paid_start(

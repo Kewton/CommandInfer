@@ -278,7 +278,7 @@ commandinfer queue import-terminal-bench --db "$QUEUE_DB" \
 | 各行・`summary.json` | `agent_network` | 条件（`policy`）、一覧の版（`list_version`）、要求の数（`requests` = `allowed` + `refused` + `failed` + `cut`）、断った理由と件数（`reasons`）、受け取ったバイト数（`bytes_down`）。中継が数を出す前に失敗した試行では、数が `null` です |
 | `summary.json` | `agent_network.tasks_with_requests` など | 要求のあった課題の数、数のない課題、記録が上限で切れた課題 |
 | `summary.json` | `comparable_to_default_agent_network` | 常に `false` |
-| `runs/<課題 ID>/package_requests.jsonl` | — | 取得の一覧（時刻・URL・状態・大きさ・SHA-256・断った理由）。URL の利用者名とクエリは消してあります |
+| `runs/<課題 ID>/package_requests.jsonl` | — | 取得の一覧（時刻・URL・状態・大きさ・SHA-256・断った理由）。URL の利用者名・パスワード・クエリ・フラグメントは消してあります |
 
 - `isolated` は `false` になります。「推論以外の通信がない」という意味を変えないためです。
 - **この条件の成績は、公式の順位表とも、既定の条件の計測とも並べないでください。** 比べるときは、`agent_network` の条件と一覧の版が同じ計測どうしにします。1 つの計測名に、違う条件や違う版は混ざりません（取り込みと書き出しで断ります）。

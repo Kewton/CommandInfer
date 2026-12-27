@@ -159,6 +159,12 @@ class _Collected:
     package_logs: dict[str, tuple[AttemptRecord, str]] = field(default_factory=dict)
 
 
+def _same_network(value: Any, version: int | None) -> bool:
+    # A comparison alone would take true and 1.0 for the version 1.
+    wanted = {"policy": PACKAGE_REGISTRIES, "list_version": version}
+    return value == wanted and type(value["list_version"]) is int
+
+
 def _package_list(job: JobRecord) -> int | None:
     """Return the version of the registry list that the job states in its tag and its options."""
     tag = tag_value(job, AGENT_NETWORK_TAG)
@@ -169,7 +175,7 @@ def _package_list(job: JobRecord) -> int | None:
         return None
     match = re.fullmatch(rf"{re.escape(PACKAGE_REGISTRIES)}@([1-9][0-9]*)", tag or "")
     version = int(match[1]) if match else None
-    if version is None or setting != {"policy": PACKAGE_REGISTRIES, "list_version": version}:
+    if version is None or not _same_network(setting, version):
         raise TerminalBenchExportError(
             f"job {job.id} does not state the network of its agent in one way"
         )
@@ -318,7 +324,8 @@ def _agent_network(value: Any, identity: _Identity, finished: bool) -> bool:
     if not isinstance(value, dict):
         return False
     counts = {name: item for name, item in value.items() if name not in identity.agent_network}
-    if {name: value.get(name) for name in identity.agent_network} != identity.agent_network:
+    stated = {name: value.get(name) for name in identity.agent_network}
+    if not _same_network(stated, identity.package_list):
         return False
     if not counts:
         return not finished  # it failed before the relay gave the counts
