@@ -6,10 +6,14 @@ the image that a build or a pull would have made.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import signal
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +61,7 @@ with (HERE / "records.jsonl").open("a") as handle:
 def end(code=0, out="", err=""):
     (HERE / "state.json").write_text(json.dumps(state))
     sys.stdout.write(out)
+    sys.stdout.flush()
     sys.stderr.write(err)
     raise SystemExit(code)
 
@@ -76,6 +81,15 @@ if argv[0] in ("build", "pull"):
         files = sorted(str(p.relative_to(context)) for p in context.rglob("*") if p.is_file())
         with (HERE / "contexts.jsonl").open("a") as handle:
             handle.write(json.dumps({"name": name, "context": str(context), "files": files}) + "\n")
+    for marker, path in state.get("touch", {}).items():
+        if marker in name:
+            Path(path).write_text("changed while built\n")
+    if any(marker in name for marker in state.get("hang", [])):
+        import subprocess, time
+        # Like buildx: a child of docker, in its process group.
+        child = subprocess.Popen(["sleep", "60"])
+        (HERE / "pids.json").write_text(json.dumps([os.getpid(), child.pid]))
+        time.sleep(60)
     for marker, reason in state["fail"].items():
         if marker in name:
             end(1, "step 1 output\n", reason + "\n")
@@ -324,3 +338,262 @@ def test_local_names() -> None:
     for task_id in ("ends-", "a..b", "_x"):
         with pytest.raises(ValueError):
             prepare.local_image_name(task_id, commit, "main")
+
+
+# --- fix 1 (Issue #144 review) ---------------------------------------------------------------
+
+
+def builds(docker: FakeDocker) -> dict[str, list[str]]:
+    """The argv of every build, by the name it tags."""
+    found = {}
+    for record in docker.records():
+        argv = record["argv"]
+        if argv[0] == "build":
+            found[argv[argv.index("--tag") + 1]] = argv
+    return found
+
+
+def test_build_settings_of_compose_are_passed_on(
+    docker: FakeDocker, checkout: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    compose = COMPOSE_41.replace(
+        "    build: ./api\n",
+        "    build:\n      context: ./api\n      dockerfile: ../Dockerfile.api\n"
+        "      no_cache: true\n      target: dev\n"
+        "      args: {LEVEL: 3, MODE: fast, ON: 'true'}\n",
+    )
+    folder = write_41(checkout.tasks / "alpha", compose=compose)
+    (folder / "environment/Dockerfile.api").write_text("FROM scratch\n", encoding="utf-8")
+    listed = compose.replace("args: {LEVEL: 3, MODE: fast, ON: 'true'}", "args: [LEVEL=3, X=]")
+    write_41(checkout.tasks / "beta", compose=listed)
+    (checkout.tasks / "beta/environment/Dockerfile.api").write_text("FROM scratch\n")
+    for name, args in (("gamma", "[LEVEL]"), ("delta", "{LEVEL: null}")):
+        write_41(
+            checkout.tasks / name,
+            compose=compose.replace("{LEVEL: 3, MODE: fast, ON: 'true'}", args),
+        )
+    write_41(checkout.tasks / "epsilon", compose=compose.replace("target: dev", "network: host"))
+    write_41(
+        checkout.tasks / "zeta",
+        compose=compose.replace("../Dockerfile.api", "../../tests/Dockerfile"),
+    )
+    for name in ("gamma", "delta", "epsilon", "zeta"):
+        (checkout.tasks / name / "environment/Dockerfile.api").write_text("FROM scratch\n")
+    commit = checkout.commit()
+    assert run(checkout) == 1
+    errors = [line for line in capsys.readouterr().err.splitlines() if "ERROR" in line]
+    assert [line.split("ERROR: ")[1].partition(":")[0] for line in errors] == [
+        "delta",
+        "epsilon",
+        "gamma",
+        "zeta",
+    ]
+    assert "has no value" in errors[0] and "has no value" in errors[2]
+    assert "may only have context, dockerfile, args, target and no_cache" in errors[1]
+    assert "is not a file in environment/" in errors[3]
+    found = builds(docker)
+    api = found[f"commandinfer-terminal-bench/alpha:{commit}-service-api"]
+    # The Dockerfile is relative to the context, and may lie beside it in environment/.
+    assert api[api.index("--file") + 1].endswith("alpha/environment/Dockerfile.api")
+    assert api[-1].endswith("alpha/environment/api")
+    pairs = [api[i + 1] for i, item in enumerate(api) if item == "--build-arg"]
+    assert pairs == ["LEVEL=3", "MODE=fast", "ON=true"]
+    assert api[api.index("--target") + 1] == "dev" and "--no-cache" in api
+    beta = found[f"commandinfer-terminal-bench/beta:{commit}-service-api"]
+    assert [beta[i + 1] for i, item in enumerate(beta) if item == "--build-arg"] == [
+        "LEVEL=3",
+        "X=",
+    ]
+    main = found[f"commandinfer-terminal-bench/alpha:{commit}-main"]
+    assert "--no-cache" not in main and "--target" not in main and "--build-arg" not in main
+
+
+def test_time_limits_of_builds_and_pulls(checkout: Checkout) -> None:
+    folder = write_41(
+        checkout.tasks / "alpha",
+        toml=TOML_41.replace('workdir = "/work"', 'workdir = "/work"\nbuild_timeout_sec = 100.0'),
+    )
+    plan = prepare.plan_task(folder, "alpha", "a" * 40)
+    limits = {spec.role: spec.timeout for spec in plan.specs}
+    # Three times the task's limit for a build; the pull limit for a pull.
+    assert limits == {"main": 300.0, "service-api": 300.0, "service-db": 3600.0, "verifier": 300.0}
+
+
+def test_main_without_build_uses_its_pinned_image(
+    docker: FakeDocker, checkout: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pinned = "example/main:2@sha256:" + "f" * 64
+    write_41(
+        checkout.tasks / "alpha",
+        compose=COMPOSE_41.replace("    build: {context: .}\n", f"    image: {pinned}\n"),
+    )
+    write_41(
+        checkout.tasks / "beta",
+        compose=COMPOSE_41.replace("    build: {context: .}\n", "    image: example/main:2\n"),
+    )
+    write_41(
+        checkout.tasks / "gamma", compose=COMPOSE_41.replace(DB_IMAGE, "-x@sha256:" + "c" * 64)
+    )
+    commit = checkout.commit()
+    assert run(checkout, "--list-only") == 1
+    output = capsys.readouterr()
+    lines = [line.split("\t") for line in output.out.splitlines()]
+    assert lines[0] == ["alpha", "main", "pull", pinned, pinned]
+    assert "beta: the image of the service main must name its digest" in output.err
+    assert "gamma: the image of the service db must name its digest" in output.err
+    plan = prepare.plan_task(checkout.tasks / "alpha", "alpha", commit)
+    assert plan.task.docker_image == pinned
+
+
+def test_the_last_lines_of_a_failed_build_are_shown(
+    docker: FakeDocker, checkout: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_41(checkout.tasks / "alpha")
+    write_41(checkout.tasks / "beta")
+    commit = checkout.commit()
+    output = "\n".join(f"output line {number:02}" for number in range(1, 31))
+    docker.set(
+        fail={
+            f"alpha:{commit}-service-api": output,
+            f"beta:{commit}-verifier": f"{output}\n{TESTS_SENTINEL}",
+        }
+    )
+    assert run(checkout) == 1
+    err = capsys.readouterr().err
+    assert "alpha: service-api: docker build exited 1" in err
+    shown = [line.strip() for line in err.splitlines() if "| output line" in line]
+    assert shown == [f"| output line {number:02}" for number in range(11, 31)]
+    assert "beta: verifier: docker build exited 1\n" in err
+    assert TESTS_SENTINEL not in err
+
+
+def test_a_commit_that_changes_during_a_build_stops_the_run(
+    docker: FakeDocker, checkout: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in ("alpha", "beta", "gamma"):
+        write_41(checkout.tasks / name)
+    commit = checkout.commit()
+    docker.set(touch={f"beta:{commit}-service-api": str(checkout.tasks / "beta" / "new.txt")})
+    assert run(checkout) == 1
+    err = capsys.readouterr().err
+    assert "beta: the commit of --tasks-dir changed while it was built" in err
+    stopped = next(line for line in err.splitlines() if "stopped before the remaining" in line)
+    assert f"commandinfer-terminal-bench/beta:{commit}-main" in stopped
+    assert f"commandinfer-terminal-bench/beta:{commit}-service-api" in stopped
+    assert f"commandinfer-terminal-bench/beta:{commit}-verifier" in stopped
+    assert "alpha" not in stopped
+    # gamma is not built; nothing is removed.
+    assert not any("gamma" in name for name in builds(docker))
+    assert not any(r["argv"][0] == "rmi" for r in docker.records())
+
+
+def test_docker_gets_only_listed_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("DOCKER_HOST", "DOCKER_CONFIG", "BUILDKIT_PROGRESS", "XDG_RUNTIME_DIR"):
+        monkeypatch.setenv(name, "kept")
+    for name in ("DOCKER_AUTH_CONFIG", "DOCKER_SOMETHING", "BUILDKIT_SECRET", "XDG_DATA_HOME"):
+        monkeypatch.setenv(name, "left out")
+    env = prepare.docker_env()
+    assert {"DOCKER_HOST", "DOCKER_CONFIG", "BUILDKIT_PROGRESS", "XDG_RUNTIME_DIR"} <= set(env)
+    assert not {"DOCKER_AUTH_CONFIG", "DOCKER_SOMETHING", "BUILDKIT_SECRET", "XDG_DATA_HOME"} & set(
+        env
+    )
+
+
+def test_list_only_shows_an_image_of_another_platform(
+    docker: FakeDocker, checkout: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_41(checkout.tasks / "alpha")
+    commit = checkout.commit()
+    main = prepare.local_image_name("alpha", commit, "main")
+    docker.set(images={main: {"Id": "sha256:" + "e" * 64, "Architecture": "arm64", "Os": "linux"}})
+    assert run(checkout, "--list-only") == 1
+    output = capsys.readouterr()
+    assert output.out.splitlines()[0].split("\t")[2] == "other-platform"
+    assert "1 present for another platform than linux/amd64" in output.err
+
+
+# --- ending the process group of docker ------------------------------------------------------
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.fixture
+def hang(docker: FakeDocker) -> Any:
+    """Make builds of a name hang with a child; return the pids, and end what is left at the end."""
+    pids_file = docker.here / "pids.json"
+
+    def pids(wait: float = 10.0) -> list[int]:
+        deadline = time.monotonic() + wait
+        while not pids_file.exists():
+            assert time.monotonic() < deadline, "the fake docker did not start"
+            time.sleep(0.02)
+        time.sleep(0.05)
+        return json.loads(pids_file.read_text())
+
+    yield pids
+    if pids_file.exists():
+        for pid in json.loads(pids_file.read_text()):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def gone(pids: list[int]) -> bool:
+    deadline = time.monotonic() + 3
+    while any(alive(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return not any(alive(pid) for pid in pids)
+
+
+def test_a_build_that_takes_too_long_is_ended_with_its_children(
+    docker: FakeDocker, checkout: Checkout, hang: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    quick = TOML_41.replace('workdir = "/work"', 'workdir = "/work"\nbuild_timeout_sec = 0.3')
+    write_41(checkout.tasks / "alpha", toml=quick)
+    write_41(checkout.tasks / "beta", toml=quick)
+    commit = checkout.commit()
+    docker.set(hang=[f"alpha:{commit}-service-api"])
+    assert run(checkout) == 1
+    assert gone(hang())
+    err = capsys.readouterr().err
+    assert "alpha: service-api: docker build timed out after 0.9 seconds" in err
+    # A timeout fails the task only.
+    assert f"commandinfer-terminal-bench/beta:{commit}-verifier" in builds(docker)
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_an_interruption_ends_the_build_with_its_children_and_the_run(
+    docker: FakeDocker,
+    checkout: Checkout,
+    hang: Any,
+    number: signal.Signals,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    sigterm = signal.getsignal(signal.SIGTERM)
+    try:
+        write_41(checkout.tasks / "alpha")
+        write_41(checkout.tasks / "beta")
+        commit = checkout.commit()
+        docker.set(hang=[f"alpha:{commit}-service-api"])
+        found: list[list[int]] = []
+
+        def send() -> None:
+            found.append(hang())
+            os.kill(os.getpid(), number)
+
+        thread = threading.Thread(target=send)
+        thread.start()
+        assert run(checkout) == 130
+        thread.join()
+        assert gone(found[0])
+        assert not any("beta" in name for name in builds(docker))
+        # SIGTERM has its handler back.
+        assert signal.getsignal(signal.SIGTERM) == sigterm
+    finally:
+        signal.signal(signal.SIGINT, previous)

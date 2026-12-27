@@ -11,8 +11,16 @@ the role::
     commandinfer-terminal-bench/<task id>:<commit>-service-<Compose service>
     commandinfer-terminal-bench/<task id>:<commit>-verifier
 
-A service that names an outside image, and a task or verifier with a ``docker_image`` of its own,
-use that image, which must name its digest (``name@sha256:...``); it is pulled by that reference.
+A service that names an outside image (``main`` included, when it has no ``build``), and a task
+or verifier with a ``docker_image`` of its own, use that image, which must name its digest
+(``name@sha256:...``); it is pulled by that reference.  A Compose ``build`` may have ``context``,
+``dockerfile`` (relative to the context, inside ``environment/``), ``args``, ``target`` and
+``no_cache``.
+
+A build may take three times the task's ``build_timeout_sec``: an amd64 image built on another CPU
+is slow.  At a timeout, Ctrl-C or SIGTERM the whole process group of ``docker`` (``buildx``
+included) is ended, and only then does the command stop.  The checkout must keep its commit while
+a task is built, or the images would carry the name of another content.
 
 An image that is already there is neither built nor pulled again, and no image is ever removed.
 When one image of a task fails, the task's other images are left alone and the other tasks go on.
@@ -27,9 +35,13 @@ from __future__ import annotations
 
 import os
 import re
+import signal
+import subprocess
+import threading
 import tomllib
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +50,7 @@ from commandinfer.runners.docker_base import (
     _run_docker_text,
     _safe_child_env,
     inspect_and_pin_image,
+    stop_process_group,
 )
 from commandinfer.runners.harbor import (
     MAIN_SERVICE,
@@ -57,26 +70,42 @@ SERVICE_ROLE_PREFIX = "service-"
 ACTION_BUILD = "build"
 ACTION_PULL = "pull"
 ACTION_PRESENT = "present"
+# There, but for another platform: neither used nor replaced.
+ACTION_OTHER_PLATFORM = "other-platform"
 
 _PULL_TIMEOUT_SECONDS = 3600.0
 _INSPECT_TIMEOUT_SECONDS = 30.0
-_PINNED_RE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
+_BUILD_TIMEOUT_FACTOR = 3
+_STOP_TIMEOUT_SECONDS = 10.0
+_PINNED_RE = re.compile(r"[A-Za-z0-9][^\s@]*@sha256:[0-9a-f]{64}")
+_ARG_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # The rules of Docker for a path component of a repository and for a tag.
 _REPOSITORY_RE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
 _TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
-_BUILD_KEYS = frozenset({"context", "dockerfile"})
-_MAX_REASON = 300
-# All of the environment that Docker gets; keys of a provider have other names.
+_BUILD_KEYS = frozenset({"context", "dockerfile", "args", "target", "no_cache"})
+_MAX_LINE = 300
+_SHOWN_LINES = 20
+# All of the environment that Docker gets.  The login of ``docker login`` is in a file below HOME
+# or DOCKER_CONFIG; a key in a variable, such as DOCKER_AUTH_CONFIG, is not passed on.
 _KEPT_ENV = frozenset(
     {"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "TZ"}
     | {f"{name}_PROXY" for name in ("HTTP", "HTTPS", "ALL", "NO")}
     | {f"{name}_proxy" for name in ("http", "https", "all", "no")}
+    | {
+        *("DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY"),
+        *("DOCKER_CERT_PATH", "DOCKER_API_VERSION", "DOCKER_BUILDKIT", "BUILDKIT_PROGRESS"),
+        *("XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"),
+    }
 )
-_KEPT_ENV_PREFIXES = ("DOCKER_", "BUILDKIT_", "LC_", "XDG_")
+_KEPT_ENV_PREFIXES = ("LC_",)
 
 
 class TerminalBenchPrepareError(ValueError):
     """The images cannot be made at all, such as when Docker does not answer (exit 2)."""
+
+
+class PrepareTerminated(KeyboardInterrupt):
+    """SIGTERM arrived; it ends the command like Ctrl-C."""
 
 
 @dataclass(frozen=True)
@@ -93,6 +122,10 @@ class ImageSpec:
     # A pull: the reference with its digest; then ``name`` is the same.
     pull: str | None = None
     timeout: float = 600.0
+    # More of a Compose build: (name, value) of each argument, the stage, and no cache.
+    build_args: tuple[tuple[str, str], ...] = ()
+    target: str | None = None
+    no_cache: bool = False
 
     @property
     def action(self) -> str:
@@ -132,6 +165,8 @@ class PrepareReport:
     pulled: list[str] = field(default_factory=list)
     present: list[str] = field(default_factory=list)
     failed: dict[str, str] = field(default_factory=dict)
+    # Why the run stopped before the remaining tasks, such as a checkout that changed.
+    stopped: str | None = None
 
 
 def local_image_name(task_id: str, commit: str, role: str) -> str:
@@ -152,21 +187,69 @@ def _inside(root: Path, relative: str, what: str) -> Path:
     return found
 
 
-def _build_source(settings: Any, root: Path, service: str) -> tuple[Path, Path]:
-    """Return the context and the Dockerfile of a Compose ``build`` below ``environment/``."""
+def _build_text(value: Any, what: str) -> str:
+    # The Compose file is read with every scalar as text: strings, numbers and booleans.
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be a string, a number or a boolean")
+    return value
+
+
+def _build_args(value: Any, service: str) -> tuple[tuple[str, str], ...]:
+    """Return each build argument with its value; one without a value would come from here."""
+    what = f"a build argument of {service}"
+    if isinstance(value, list):
+        pairs = []
+        for item in value:
+            name, separator, text = _build_text(item, what).partition("=")
+            if not separator:
+                raise ValueError(f"{what} has no value, which Docker would take from here")
+            pairs.append((name, text))
+    elif isinstance(value, Mapping):
+        pairs = []
+        for name, text in value.items():
+            if text is None:
+                raise ValueError(f"{what} has no value, which Docker would take from here")
+            pairs.append((name, _build_text(text, what)))
+    else:
+        raise ValueError(f"the build args of {service} must be a list or a table")
+    for name, _ in pairs:
+        if not isinstance(name, str) or not _ARG_NAME_RE.fullmatch(name):
+            raise ValueError(f"{what} has an unusable name")
+    return tuple(pairs)
+
+
+def _build_source(settings: Any, root: Path, service: str) -> dict[str, Any]:
+    """Return how to build a Compose ``build`` below ``environment/``, as fields of a spec."""
     if isinstance(settings, str):
         settings = {"context": settings}
     if not isinstance(settings, Mapping) or set(settings) - _BUILD_KEYS:
-        raise ValueError(f"the build of the service {service} may only have context and dockerfile")
+        raise ValueError(
+            f"the build of the service {service} may only have "
+            "context, dockerfile, args, target and no_cache"
+        )
     context = _inside(root, settings.get("context", "."), f"the build context of {service}")
     if not context.is_dir():
         raise ValueError(f"the build context of {service} is not a folder")
-    dockerfile = _inside(
-        context, settings.get("dockerfile", "Dockerfile"), f"the Dockerfile of {service}"
-    )
+    relative = settings.get("dockerfile", "Dockerfile")
+    if not isinstance(relative, str) or not relative.strip() or os.path.isabs(relative):
+        raise ValueError(f"the Dockerfile of {service} must be a relative path")
+    # Relative to the context, as for Compose; it may lie beside it, but in environment/.
+    dockerfile = Path(os.path.realpath(context / relative))
     if os.path.commonpath([dockerfile, root]) != str(root) or not dockerfile.is_file():
         raise ValueError(f"the Dockerfile of {service} is not a file in environment/")
-    return context, dockerfile
+    no_cache = settings.get("no_cache", "false")
+    if no_cache not in ("true", "false"):
+        raise ValueError(f"no_cache of the build of {service} must be true or false")
+    target = settings.get("target")
+    if target is not None and (not isinstance(target, str) or not target.strip()):
+        raise ValueError(f"target of the build of {service} must be a text")
+    return {
+        "context": context,
+        "dockerfile": dockerfile,
+        "build_args": _build_args(settings.get("args", {}), service),
+        "target": target,
+        "no_cache": no_cache == "true",
+    }
 
 
 def _pinned(reference: Any, what: str) -> str:
@@ -195,30 +278,34 @@ def plan_task(folder: Path, task_id: str, commit: str) -> TaskPlan:
         verifier="",
     )
     task = load_task(folder, placeholder)
-    timeout = task.build_timeout
+    timeout = task.build_timeout * _BUILD_TIMEOUT_FACTOR
     root = Path(os.path.realpath(folder / "environment"))
     specs: list[ImageSpec] = []
 
+    def pull(role: str, reference: str) -> ImageSpec:
+        return ImageSpec(task_id, role, reference, pull=reference, timeout=_PULL_TIMEOUT_SECONDS)
+
+    main = sources[MAIN_SERVICE]
     if task.docker_image != names[ROLE_MAIN]:
-        reference = _pinned(task.docker_image, "the docker_image of the task")
-        specs.append(ImageSpec(task_id, ROLE_MAIN, reference, pull=reference, timeout=timeout))
+        specs.append(pull(ROLE_MAIN, _pinned(task.docker_image, "the docker_image of the task")))
+    elif "build" not in main and "image" in main:
+        reference = _pinned(main["image"], "the image of the service main")
+        specs.append(pull(ROLE_MAIN, reference))
+        # The job names the image that main runs.
+        task = load_task(folder, replace(placeholder, main_name=reference))
     else:
-        build = sources[MAIN_SERVICE].get("build", ".")
-        context, dockerfile = _build_source(build, root, MAIN_SERVICE)
-        specs.append(
-            ImageSpec(task_id, ROLE_MAIN, names[ROLE_MAIN], context, dockerfile, timeout=timeout)
-        )
+        build = _build_source(main.get("build", "."), root, MAIN_SERVICE)
+        specs.append(ImageSpec(task_id, ROLE_MAIN, names[ROLE_MAIN], timeout=timeout, **build))
     for service in services:
         role = SERVICE_ROLE_PREFIX + service
         settings = sources[service]
         if "build" in settings:
-            context, dockerfile = _build_source(settings["build"], root, service)
-            specs.append(
-                ImageSpec(task_id, role, names[role], context, dockerfile, timeout=timeout)
-            )
+            build = _build_source(settings["build"], root, service)
+            specs.append(ImageSpec(task_id, role, names[role], timeout=timeout, **build))
         elif "image" in settings:
-            reference = _pinned(settings["image"], f"the image of the service {service}")
-            specs.append(ImageSpec(task_id, role, reference, pull=reference, timeout=timeout))
+            specs.append(
+                pull(role, _pinned(settings["image"], f"the image of the service {service}"))
+            )
         else:
             raise ValueError(f"the service {service} has neither build nor image")
 
@@ -227,8 +314,7 @@ def plan_task(folder: Path, task_id: str, commit: str) -> TaskPlan:
     own = verifier.get("environment") if isinstance(verifier, Mapping) else None
     image = own.get("docker_image") if isinstance(own, Mapping) else None
     if image:
-        reference = _pinned(image, "the docker_image of the verifier")
-        specs.append(ImageSpec(task_id, ROLE_VERIFIER, reference, pull=reference, timeout=timeout))
+        specs.append(pull(ROLE_VERIFIER, _pinned(image, "the docker_image of the verifier")))
     else:
         tests = Path(os.path.realpath(folder / "tests"))
         # A link could lead to another folder, such as solution/.
@@ -272,73 +358,183 @@ def image_state(name: str, *, docker_bin: str = "docker") -> bool:
     raise TerminalBenchPrepareError(f"the local images cannot be listed: {found.detail()}")
 
 
-def _short(text: str) -> str:
-    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
-    last = lines[-1] if lines else ""
-    return last if len(last) <= _MAX_REASON else last[: _MAX_REASON - 3] + "..."
+def _tail(text: str) -> list[str]:
+    """Return the last lines of an output, each one cut to a sensible length."""
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()][-_SHOWN_LINES:]
+    return [line if len(line) <= _MAX_LINE else line[: _MAX_LINE - 3] + "..." for line in lines]
+
+
+@dataclass(frozen=True)
+class _Ran:
+    returncode: int | None
+    output: str = ""
+    timed_out: bool = False
+    error: str | None = None
+
+
+def _run_group(args: Sequence[str], *, timeout: float) -> _Ran:
+    """Run ``docker`` in a process group of its own; end the whole group when it must stop.
+
+    At a timeout the group is ended and the result says so; at Ctrl-C or SIGTERM it is ended and
+    the interruption goes on, once nothing of the group is left.
+    """
+    try:
+        process = subprocess.Popen(
+            list(args),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=docker_env(),
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return _Ran(None, error=str(exc))
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        gone = stop_process_group(process.pid, timeout=_STOP_TIMEOUT_SECONDS, leader=process)
+        output, _ = process.communicate()
+        if not gone:
+            raise TerminalBenchPrepareError(
+                f"docker (process group {process.pid}) timed out and could not be ended"
+            ) from None
+        return _Ran(None, output.decode("utf-8", "replace"), timed_out=True)
+    except BaseException:
+        if not stop_process_group(process.pid, timeout=_STOP_TIMEOUT_SECONDS, leader=process):
+            raise TerminalBenchPrepareError(
+                f"docker (process group {process.pid}) was interrupted and could not be ended"
+            ) from None
+        process.communicate()
+        raise
+    return _Ran(process.returncode, output.decode("utf-8", "replace"))
+
+
+def _command(spec: ImageSpec, platform: str, docker_bin: str) -> list[str]:
+    if spec.pull is not None:
+        return [docker_bin, "pull", "--platform", platform, spec.pull]
+    assert spec.context is not None and spec.dockerfile is not None
+    args = [docker_bin, "build", "--platform", platform, "--tag", spec.name]
+    args += ["--file", str(spec.dockerfile)]
+    for name, value in spec.build_args:
+        args += ["--build-arg", f"{name}={value}"]
+    if spec.target is not None:
+        args += ["--target", spec.target]
+    if spec.no_cache:
+        args.append("--no-cache")
+    return [*args, str(spec.context)]
 
 
 def _make(spec: ImageSpec, *, platform: str, docker_bin: str) -> str | None:
     """Build or pull one image; return why it failed, or None."""
-    if spec.pull is not None:
-        args = [docker_bin, "pull", "--platform", platform, spec.pull]
-    else:
-        assert spec.context is not None and spec.dockerfile is not None
-        args = [docker_bin, "build", "--platform", platform, "--tag", spec.name]
-        args += ["--file", str(spec.dockerfile), str(spec.context)]
-    result = _run_docker_text(args, env=docker_env(), timeout=spec.timeout)
-    if result.ok:
-        return None
-    if result.timed_out:
-        return f"docker {spec.action} timed out after {spec.timeout:g} seconds"
+    result = _run_group(_command(spec, platform, docker_bin), timeout=spec.timeout)
     if result.error:
         return f"docker {spec.action} did not start: {result.error}"
-    if spec.role == ROLE_VERIFIER and spec.pull is None:
-        # Its output may quote the tests.
-        return f"docker build exited {result.returncode}"
-    detail = _short(result.stderr) or _short(result.stdout)
-    return f"docker {spec.action} exited {result.returncode}" + (f": {detail}" if detail else "")
+    if result.timed_out:
+        return f"docker {spec.action} timed out after {spec.timeout:g} seconds"
+    if result.returncode == 0:
+        return None
+    reason = f"docker {spec.action} exited {result.returncode}"
+    if spec.role == ROLE_VERIFIER:
+        # The output of its build may quote the tests.
+        return reason
+    lines = _tail(result.output)
+    return reason + "".join(f"\n    | {line}" for line in lines)
+
+
+@contextmanager
+def _sigterm_interrupts() -> Iterator[None]:
+    """Let SIGTERM interrupt like Ctrl-C while images are made."""
+
+    def interrupt(signum: int, frame: Any) -> None:
+        raise PrepareTerminated
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def prepare_images(
     plans: Mapping[str, TaskPlan],
     *,
     platform: str,
+    commit: str,
+    read_commit: Callable[[], str],
     docker_bin: str = "docker",
     progress: Callable[[str], None] = lambda message: None,
 ) -> PrepareReport:
-    """Make every image of every task that is not there yet; go on after a failure."""
+    """Make every image of every task that is not there yet; go on after a failed task.
+
+    ``read_commit`` returns the commit of the checkout, which must stay ``commit`` while a task
+    is built; when it changes, the run stops and names what was built after the change.
+    """
     report = PrepareReport()
     done: set[str] = set()
-    for task_id, plan in plans.items():
-        for spec in plan.specs:
-            if spec.name not in done:
-                if image_state(spec.name, docker_bin=docker_bin):
-                    report.present.append(spec.name)
-                else:
-                    progress(f"{task_id}: {spec.action} {spec.role} as {spec.name}")
-                    reason = _make(spec, platform=platform, docker_bin=docker_bin)
-                    if reason is not None:
-                        report.failed[task_id] = f"{spec.role}: {reason}"
-                        break
-                    (report.pulled if spec.pull else report.built).append(spec.name)
-                done.add(spec.name)
-            try:
-                inspect_and_pin_image(
-                    spec.name,
-                    platform=platform,
-                    docker_bin=docker_bin,
-                    extra_secret_envs=_left_out(),
+    with _sigterm_interrupts():
+        for task_id, plan in plans.items():
+            if read_commit() != commit:
+                report.stopped = f"--tasks-dir is no longer at commit {commit}; nothing was built"
+                report.failed[task_id] = "the commit of --tasks-dir changed"
+                return report
+            made = _prepare_task(task_id, plan, report, done, platform, docker_bin, progress)
+            if read_commit() != commit:
+                report.failed[task_id] = "the commit of --tasks-dir changed while it was built"
+                listed = ", ".join(made) or "none"
+                report.stopped = (
+                    f"--tasks-dir is no longer at commit {commit}; these images may hold another "
+                    f"content and should be removed (docker image rm): {listed}"
                 )
-            except RunnerError as exc:
-                # It is left as it is: nothing is removed or made again.
-                report.failed[task_id] = f"{spec.role}: {exc}"
-                break
+                return report
     return report
 
 
+def _prepare_task(
+    task_id: str,
+    plan: TaskPlan,
+    report: PrepareReport,
+    done: set[str],
+    platform: str,
+    docker_bin: str,
+    progress: Callable[[str], None],
+) -> list[str]:
+    """Make the images of one task; return the names of those it built."""
+    made: list[str] = []
+    for spec in plan.specs:
+        if spec.name not in done:
+            if image_state(spec.name, docker_bin=docker_bin):
+                report.present.append(spec.name)
+            else:
+                progress(f"{task_id}: {spec.action} {spec.role} as {spec.name}")
+                reason = _make(spec, platform=platform, docker_bin=docker_bin)
+                if reason is not None:
+                    report.failed[task_id] = f"{spec.role}: {reason}"
+                    return made
+                (report.pulled if spec.pull else report.built).append(spec.name)
+                if spec.pull is None:
+                    made.append(spec.name)
+            done.add(spec.name)
+        try:
+            _pin(spec.name, platform, docker_bin)
+        except RunnerError as exc:
+            # It is left as it is: nothing is removed or made again.
+            report.failed[task_id] = f"{spec.role}: {exc}"
+            return made
+    return made
+
+
+def _pin(name: str, platform: str, docker_bin: str) -> None:
+    inspect_and_pin_image(
+        name, platform=platform, docker_bin=docker_bin, extra_secret_envs=_left_out()
+    )
+
+
 def list_images(
-    plans: Mapping[str, TaskPlan], *, docker_bin: str = "docker"
+    plans: Mapping[str, TaskPlan], *, platform: str, docker_bin: str = "docker"
 ) -> list[tuple[ImageSpec, str]]:
     """Return each image with what a run would do to it, without building or pulling."""
     seen: dict[str, str] = {}
@@ -346,8 +542,14 @@ def list_images(
     for plan in plans.values():
         for spec in plan.specs:
             if spec.name not in seen:
-                present = image_state(spec.name, docker_bin=docker_bin)
-                seen[spec.name] = ACTION_PRESENT if present else spec.action
+                action = spec.action
+                if image_state(spec.name, docker_bin=docker_bin):
+                    try:
+                        _pin(spec.name, platform, docker_bin)
+                        action = ACTION_PRESENT
+                    except RunnerError:
+                        action = ACTION_OTHER_PLATFORM
+                seen[spec.name] = action
             result.append((spec, seen[spec.name]))
     return result
 
@@ -362,7 +564,8 @@ def describe(spec: ImageSpec, action: str, tasks_dir: Path) -> str:
 
 def count(actions: Iterable[str]) -> dict[str, int]:
     values = list(actions)
-    return {name: values.count(name) for name in (ACTION_BUILD, ACTION_PULL, ACTION_PRESENT)}
+    names = (ACTION_BUILD, ACTION_PULL, ACTION_PRESENT, ACTION_OTHER_PLATFORM)
+    return {name: values.count(name) for name in names}
 
 
 def failures(report: PrepareReport, problems: Sequence[str]) -> list[str]:
@@ -371,6 +574,7 @@ def failures(report: PrepareReport, problems: Sequence[str]) -> list[str]:
 
 __all__ = [
     "ACTION_BUILD",
+    "ACTION_OTHER_PLATFORM",
     "ACTION_PRESENT",
     "ACTION_PULL",
     "IMAGE_REPOSITORY",
@@ -380,6 +584,7 @@ __all__ = [
     "VERSION",
     "ImageSpec",
     "PrepareReport",
+    "PrepareTerminated",
     "TaskPlan",
     "TerminalBenchPrepareError",
     "count",

@@ -1367,7 +1367,7 @@ def _cmd_prepare_terminal_bench(args: argparse.Namespace) -> int:
     if terminal_bench.read_commit(selection.tasks_dir) != commit:
         raise QueueCliError("--tasks-dir changed its commit")
     if args.list_only:
-        listed = prepare_terminal_bench.list_images(plans)
+        listed = prepare_terminal_bench.list_images(plans, platform=args.docker_platform)
         for spec, action in listed:
             print(prepare_terminal_bench.describe(spec, action, selection.tasks_dir))
         for problem in problems:
@@ -1375,27 +1375,41 @@ def _cmd_prepare_terminal_bench(args: argparse.Namespace) -> int:
         counts = prepare_terminal_bench.count(
             {spec.name: action for spec, action in listed}.values()
         )
+        other = counts[prepare_terminal_bench.ACTION_OTHER_PLATFORM]
         print(
             f"[queue {command}] {len(plans)} tasks: {counts['build']} to build, "
             f"{counts['pull']} to pull, {counts['present']} present"
+            + (f", {other} present for another platform than {args.docker_platform}" * bool(other))
             + (f"; {len(problems)} tasks cannot be prepared" if problems else ""),
             file=sys.stderr,
         )
-        return 0
+        return 1 if problems or other else 0
+
+    def current_commit() -> str:
+        # A folder that is no longer clean is not at the commit either.
+        try:
+            return terminal_bench.read_commit(selection.tasks_dir)
+        except terminal_bench.TerminalBenchImportError:
+            return ""
+
     report = prepare_terminal_bench.prepare_images(
         plans,
         platform=args.docker_platform,
+        commit=commit,
+        read_commit=current_commit,
         progress=lambda message: print(f"[queue {command}] {message}", file=sys.stderr),
     )
     failed = prepare_terminal_bench.failures(report, problems)
     for line in failed:
         _error(command, line)
+    if report.stopped is not None:
+        _error(command, f"stopped before the remaining tasks: {report.stopped}")
     print(
         f"Prepared Terminal-Bench {version} images of commit {commit}: "
         f"{len(report.built)} built, {len(report.pulled)} pulled, "
         f"{len(report.present)} present; {len(failed)} tasks failed"
     )
-    return 1 if failed else 0
+    return 1 if failed or report.stopped is not None else 0
 
 
 def _select_terminal_bench_tasks(
