@@ -37,7 +37,7 @@ from commandinfer.jobqueue.export_swebench import (
     _summary,
     _Task,
     _total,
-    _warn_shared_drains,
+    _warn_about_run,
     _write_batch,
     _write_out,
     _write_runs,
@@ -202,7 +202,10 @@ def _read_facts(
         require(attempt.verify_passed == 0, "outcome")
     else:
         require(outcome in (OUTCOME_SCORING_FAILED, OUTCOME_FAILED), "outcome")
-        require(reward is None, "reward")
+        # An attempt that failed in the cleanup after the grading still has its reward.
+        require(reward is None or (not finished and _number(reward)), "reward")
+        # It does not count: the attempt as a whole failed.
+        facts["reward"] = None
         require(attempt.verify_passed is None, "outcome")
     require((attempt.result_path is not None) == finished, "outcome")
     if outcome in (OUTCOME_INCORRECT, OUTCOME_SCORING_FAILED):
@@ -366,7 +369,7 @@ def export_run(
         "datasets": [f"{BENCHMARK}@{identity.version}"],
         **_bench_summary(run, identity, rows),
     }
-    _warn_shared_drains(run, warn)
+    _warn_about_run(run, warn)
 
     def fill(root: _Folder, guard: SignalGuard) -> None:
         _write_runs(root, guard, paths, collected.events)

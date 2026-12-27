@@ -32,6 +32,7 @@ from commandinfer.jobqueue.apply import (
     read_artifact_bytes,
 )
 from commandinfer.jobqueue.import_swebench import (
+    AGENT_ENV_NAMES,
     DATASET_TAG,
     INSTANCE_TAG,
     RUN_TAG,
@@ -242,9 +243,19 @@ def _only(values: Iterable[Any]) -> Any:
     return distinct[0] if len(distinct) == 1 else None
 
 
+def _all_equal(values: Sequence[Any]) -> bool:
+    return all(value == values[0] for value in values)
+
+
 def _json_object(raw: str | None) -> dict[str, Any]:
     value = json.loads(raw) if raw else {}
     return value if isinstance(value, dict) else {}
+
+
+def _agent_env(job: JobRecord) -> dict[str, Any]:
+    """The settings that the import passed with ``--agent-env``."""
+    env = _json_object(job.extra_env_json)
+    return {name: env[name] for name in AGENT_ENV_NAMES if name in env}
 
 
 def _stop_reason(drains: Sequence[DrainRecord]) -> str | None:
@@ -267,6 +278,7 @@ def _summary(run: _Run, run_name: str, rows: Sequence[Mapping[str, Any]]) -> dic
     cost = _total(costs, 6)
     details = [_json_object(drain.summary_json) for drain in run.drains]
     ends = [drain.finished_at for drain in run.drains]
+    agent_envs = [_agent_env(task.job) for task in run.tasks]
     return {
         "batch_id": run_name,
         "started_at": min((d.started_at for d in run.drains if d.started_at), default=None),
@@ -316,6 +328,12 @@ def _summary(run: _Run, run_name: str, rows: Sequence[Mapping[str, Any]]) -> dic
         ],
         # Not empty: wall_s and the cost include jobs that do not belong to the run.
         "shared_drain_ids": list(run.shared_drain_ids),
+        # Only when a task has such a setting; None when the tasks do not have the same ones.
+        **(
+            {"agent_env": agent_envs[0] if _all_equal(agent_envs) else None}
+            if any(agent_envs)
+            else {}
+        ),
     }
 
 
@@ -434,7 +452,9 @@ def _row(task: _Task, attempt: AttemptRecord, *, status: str, patch: str) -> dic
     }
 
 
-def _warn_shared_drains(run: _Run, warn: Callable[[str], None]) -> None:
+def _warn_about_run(run: _Run, warn: Callable[[str], None]) -> None:
+    if not _all_equal([_agent_env(task.job) for task in run.tasks]):
+        warn("the tasks of the run do not have the same --agent-env settings; agent_env is null")
     if run.shared_drain_ids:
         warn(
             "time and cost include jobs that do not belong to the run, in drain "
@@ -508,7 +528,7 @@ def export_run(
     if problems:
         raise SwebenchExportError("nothing was written:\n  " + "\n  ".join(problems))
     summary = _summary(run, run_name, rows)
-    _warn_shared_drains(run, warn)
+    _warn_about_run(run, warn)
 
     def fill(root: _Folder, guard: SignalGuard) -> None:
         with root.folder("patches") as folder:

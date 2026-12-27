@@ -279,7 +279,9 @@ def build_job_fields(
 ) -> dict[str, Any]:
     """Return the fields of one job; the caller adds policy, priority and attempts."""
     assert task.agent_timeout is not None
-    env = {REASONING_EFFORT_ENV: settings.reasoning_effort} if settings.reasoning_effort else None
+    env = dict(settings.agent_env)
+    if settings.reasoning_effort:
+        env[REASONING_EFFORT_ENV] = settings.reasoning_effort
     return {
         "target_mode": "container",
         "target_container": str(selection.tasks_dir / task_id),
@@ -306,7 +308,7 @@ def build_job_fields(
             CONFIG_TOML_OPTION: build_config_toml(settings),
             **({"extra_args": list(settings.extra_args)} if settings.extra_args else {}),
         },
-        "extra_env_json": env,
+        "extra_env_json": env or None,
         "tags_json": [
             TASK_TAG + task_id,
             VERSION_TAG + selection.version,

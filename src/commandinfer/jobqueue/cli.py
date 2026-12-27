@@ -40,11 +40,13 @@ from commandinfer.jobqueue.drain import (
 )
 from commandinfer.jobqueue.export_swebench import export_run
 from commandinfer.jobqueue.import_swebench import (
+    AGENT_ENV_NAMES,
     DEFAULT_PLATFORM,
     PROMPT_STYLES,
     AgentSettings,
     build_job_fields,
     check_agent_binary,
+    check_agent_env,
     check_extra_args,
     inspect_images,
     load_tasks,
@@ -356,6 +358,16 @@ def _add_benchmark_job_arguments(
         help=(
             "Additional argument for CommandAgent (repeatable, order is kept; write "
             "--extra-arg=--flag for values starting with '-'). Does not change the prompt."
+        ),
+    )
+    parser.add_argument(
+        "--agent-env",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help=(
+            "CommandAgent setting for the environment of every task (repeatable); the export "
+            f"records it in summary.json. Names: {', '.join(AGENT_ENV_NAMES)}."
         ),
     )
     parser.add_argument("--data-policy", choices=DATA_POLICIES, default="local_only")
@@ -1184,6 +1196,7 @@ def _cmd_import_swebench(args: argparse.Namespace, db: str | None) -> int:
         network_notice=args.network_notice,
         reasoning_effort=args.reasoning_effort,
         extra_args=check_extra_args(args.extra_arg),
+        agent_env=check_agent_env(args.agent_env),
     )
     agent_bin = check_agent_binary(args.commandagent_bin, platform=args.docker_platform)
     instance_ids: list[str] | None = None
@@ -1272,6 +1285,7 @@ def _cmd_import_terminal_bench(args: argparse.Namespace, db: str | None) -> int:
         execution_mode=args.execution_mode,
         reasoning_effort=args.reasoning_effort,
         extra_args=check_extra_args(args.extra_arg),
+        agent_env=check_agent_env(args.agent_env),
     )
     agent_bin = check_agent_binary(args.commandagent_bin, platform=args.docker_platform)
     selection = _select_terminal_bench_tasks(args, version)
