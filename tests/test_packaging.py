@@ -442,3 +442,25 @@ def test_installed_vllm_proxy_runs_standalone(installed_venv: Path, tmp_path: Pa
     )
     assert result.returncode == 0, result.stderr
     assert "--user-agent" in result.stdout
+
+
+def test_wheel_contains_a_working_package_proxy(
+    wheel_path: Path, installed_venv: Path, tmp_path: Path
+) -> None:
+    with zipfile.ZipFile(wheel_path) as zf:
+        assert "commandinfer/package_proxy.py" in zf.namelist()
+    proxy = next(
+        (installed_venv / "lib").glob("python*/site-packages/commandinfer/package_proxy.py")
+    )
+    # -S leaves site-packages out: the relay needs only the standard library and its neighbour.
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", str(proxy), "--help"],
+        cwd=tmp_path,
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--ctrl-dir" in result.stdout
