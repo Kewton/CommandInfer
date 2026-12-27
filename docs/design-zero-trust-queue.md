@@ -479,9 +479,8 @@ result     = adapter.normalize_result(report, measured=measurements)
 
 - `build_invocation` returns an argument array, extra environment variables and any configuration
   files the runner must materialize. It never returns a shell string.
-- `normalize_result` takes the agent's self-report and the measurements as separate arguments. The
-  adapter cannot move a measured value into the trusted part from the report; it calls the shared
-  assembler.
+- `normalize_result` takes the agent's self-report and the measurements separately and calls the
+  shared assembler, so the adapter cannot move a reported value into the measured, trusted part.
 - `harness_name` identifies the harness for the attempt snapshot.
 
 ## 10. SWE-bench zero-leakage integration (Planned)
@@ -499,24 +498,28 @@ that match their record and pass a new inspection. The rules are in section 6 of
 
 ### 10.2 HarborRunner: Harbor tasks such as Terminal-Bench (Implemented)
 
-One `container` attempt is one trial of an external Harbor. The agent runs `isolated`, with the proxy
-as its only network; `tests/` arrive after it is stopped and its token revoked, `solution/` never.
-[harbor.py](../src/commandinfer/runners/harbor.py) describes the job row, order, results, refusals
-and cleanup; the [tests](../tests/test_harbor_runner.py) check them. No drain uses it yet.
+One `container` attempt is one trial of an external Harbor. The agent runs `isolated`, with the
+proxy as its only network; `tests/` arrive after it is stopped and its token revoked, `solution/`
+never. [harbor.py](../src/commandinfer/runners/harbor.py) describes the job row, order, results,
+refusals and cleanup. Tests: [runner](../tests/test_harbor_runner.py),
+[drain](../tests/test_queue_harbor.py), [Docker E2E](../tests/test_queue_harbor_e2e.py). `queue add
+--help` names the options. Before the launch, the drain checks the task, Harbor's version, the local
+images and the agent, and ends with exit code 2 if one does not fit; a job added later that does not
+fit stays queued with a warning. A graded wrong answer resets `--max-consecutive-errors`; it counts
+if the agent, pod or proxy failed, and changes nothing if only the agent's time ran out. After a
+kill, the next drain removes what has the attempt's or the old proxy's label.
 
 ## 11. AttachedContainerRunner: strict and proxy_only (Planned)
 
-An attached container is a target the queue does not create. It is reached through a runner with
-two policies.
+An attached container is a target the queue does not create. Its runner has two policies.
 
 - **strict** is the default. The attached container is placed on the per-attempt internal network.
   It still reaches a destination that `data_policy` allows, but only through the audited proxy; the
   runner adds no other egress path.
 - **proxy_only** is allowed only for a container target with `data_policy = 'cloud_allowed'`. The
-  agent talks only through the audited proxy. An existing container can keep a direct egress path
-  that the runner did not create, so `proxy_only` cannot guarantee the absence of direct external
-  communication; it guarantees that the runner adds none and routes the agent through the proxy.
-  The row CHECK rejects every other combination.
+  agent is routed through the audited proxy and the runner adds no direct egress path, but
+  `proxy_only` cannot guarantee that the existing container has none. The row CHECK rejects every
+  other combination.
 
 Both policies snapshot `isolation_level` on the attempt, so an audit can tell which policy ran.
 
@@ -527,24 +530,21 @@ The contracts are shaped so later backends do not change the queue semantics.
 ### 12.1 k8s/k3s (Phase 6-7)
 
 A Kubernetes runner maps `drain_runs.resource_status` to the lifecycle of a Job or Pod:
-`provisioning` while it is being created, `active` while it runs, `terminating` during deletion,
-and `terminated` only after the API confirms deletion. Ownership is recorded through a namespace
-and label reference. `termination_confirmed_at` is written only after that confirmation.
-`cleanup_failed` keeps the row and blocks a new launch in the same scope.
+`provisioning` while it is being created, `active` while it runs, `terminating` during deletion, and
+`terminated`, with `termination_confirmed_at`, only after the API confirms deletion. Ownership is
+recorded through a namespace and label reference. `cleanup_failed` keeps the row and blocks a new
+launch in the same scope.
 
 ### 12.2 PostgreSQL distributed QueueStore (Phase 8)
 
 A distributed QueueStore keeps the same logical schema, with the row CHECKs translated to table
-constraints and the cross-row rules from section 3.5 moved into the same transaction. The
-QueueStore interface, the `result.json` contract and the Selective Retry table do not change.
-SQLite stays the default for a single machine; the distributed store is opt-in, and the reserved
-`lease_expires_at` column already covers its leases.
+constraints and the cross-row rules from section 3.5 moved into the same transaction. The interface,
+the `result.json` contract and the Selective Retry table do not change. It is opt-in, SQLite stays
+the default for a single machine, and the reserved `lease_expires_at` column covers its leases.
 
 ## 13. What is implemented now and what is planned
 
 Phase 0 implemented the DDL in [schema.py](../src/commandinfer/jobqueue/schema.py) and the
 contracts of sections 6, 7 and 9. Headings mark later additions; section 1 lists what is planned.
-
-The design follows the team roles and authority in the [team harness](dev/team-harness.md). In
-particular, cost-safety and evaluation-integrity code are sensitive scope, and no worker starts a
-pod, sends to a paid provider or runs a real evaluation.
+The [team harness](dev/team-harness.md) has the roles and the sensitive scope (cost safety,
+evaluation integrity). No worker starts a pod, sends to a paid provider or runs a real evaluation.

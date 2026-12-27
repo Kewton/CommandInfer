@@ -26,10 +26,39 @@ from commandinfer.runners.base import (
     RunnerUnavailableError,
     VerifyExecution,
 )
+from commandinfer.runners.harbor import HarborRunner
 from commandinfer.runners.image import ImageRunner
 from commandinfer.runners.local_repo import LocalRepoRunner, resolve_base_sha
 
 DEFAULT_TASK_IMAGE = "python:3.12-slim"
+
+
+class _DefaultRunnerRegistry(RunnerRegistry):
+    """A registry whose default ``container`` runner gives way to one that is registered."""
+
+    _default_container = False
+
+    def register_default_container(self, runner: Callable[[], JobRunner], *, name: str) -> None:
+        self.register("container", runner, name=name)
+        self._default_container = True
+
+    def register(
+        self,
+        target_mode: str,
+        runner: JobRunner | Callable[[], JobRunner],
+        *,
+        name: str | None = None,
+    ) -> None:
+        if target_mode != "container" or not self._default_container:
+            super().register(target_mode, runner, name=name)
+            return
+        default = self._entries.pop(target_mode)
+        try:
+            super().register(target_mode, runner, name=name)
+        except BaseException:
+            self._entries[target_mode] = default
+            raise
+        self._default_container = False
 
 
 def default_runner_registry(
@@ -42,12 +71,14 @@ def default_runner_registry(
 ) -> RunnerRegistry:
     """Build the default registry of Docker-isolated runners.
 
-    ``repo`` jobs use :class:`LocalRepoRunner`, ``image`` jobs :class:`ImageRunner`.
+    ``repo`` jobs use :class:`LocalRepoRunner`, ``image`` jobs :class:`ImageRunner` and
+    ``container`` jobs :class:`HarborRunner`, unless the caller registers another runner
+    for them.
 
     Without an attached ``proxy_session`` the default runner stays unavailable
     until a drain runs its isolation preflight and calls ``configure_docker``.
     """
-    registry = RunnerRegistry()
+    registry = _DefaultRunnerRegistry()
     secrets = tuple(extra_secret_envs)
     registry.register(
         "repo",
@@ -70,6 +101,15 @@ def default_runner_registry(
         ),
         name="image",
     )
+    registry.register_default_container(
+        lambda: HarborRunner(
+            extra_secret_envs=secrets,
+            docker_config=docker_config,
+            proxy_session=proxy_session,
+            on_runtime_update=on_runtime_update,
+        ),
+        name="harbor",
+    )
     return registry
 
 
@@ -85,6 +125,7 @@ __all__ = [
     "AttemptRequest",
     "DEFAULT_TASK_IMAGE",
     "ExecutionRequest",
+    "HarborRunner",
     "ImageRunner",
     "JobRunner",
     "LocalRepoRunner",

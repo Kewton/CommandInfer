@@ -93,6 +93,7 @@ from commandinfer.providers.registry import (
     reset_definition_warnings,
 )
 from commandinfer.runners.base import RunnerUnavailableError
+from commandinfer.runners.harbor import HARBOR_OPTION
 from commandinfer.runners.local_repo import (
     ARTIFACT_AGENT_LOG_FILENAME,
     ARTIFACT_RESULT_FILENAME,
@@ -304,12 +305,15 @@ def _add_image_job_arguments(parser: argparse.ArgumentParser, note: str = "") ->
     parser.add_argument(
         "--agent-bin-host-path",
         default=None,
-        help=f"Agent binary on this host, mounted read-only (image jobs only).{note}",
+        help=(
+            "Agent binary on this host, mounted read-only (image jobs and Harbor tasks only)."
+            f"{note}"
+        ),
     )
     parser.add_argument(
         "--agent-bin-path",
         default=None,
-        help=f"Agent binary inside the image (image jobs only).{note}",
+        help=f"Agent binary inside the image (image jobs and Harbor tasks only).{note}",
     )
     parser.add_argument(
         "--base-sha",
@@ -434,7 +438,14 @@ def _build_queue_parser(
     add_parser.add_argument("--repo", default=None, help="Repository path for target_mode=repo.")
     add_parser.add_argument("--base-ref", default=None, help="Git ref to fix (default: HEAD).")
     add_parser.add_argument("--image", default=None, help="Docker image for image/container modes.")
-    add_parser.add_argument("--container", default=None, help="Target container name.")
+    add_parser.add_argument(
+        "--container",
+        default=None,
+        help=(
+            "Target of target_mode=container: the absolute path of a Harbor task folder, "
+            "together with --harness-option harbor=JSON and --allow-empty-patch."
+        ),
+    )
     add_parser.add_argument("--workdir", default=None, help="Working directory in the target.")
     add_parser.add_argument("--verify-cmd", default=None, help="Independent verification command.")
     add_parser.add_argument("--allow-empty-patch", action="store_true", default=False)
@@ -813,6 +824,11 @@ def _build_job_fields(
     else:
         raise QueueCliError("one of --repo, --image or --container is required")
 
+    is_harbor_job = (
+        target_mode == "container"
+        and isinstance(harness_options, Mapping)
+        and HARBOR_OPTION in harness_options
+    )
     for option, value in (
         ("agent_bin_host_path", agent_bin_host_path),
         ("agent_bin_path", agent_bin_path),
@@ -820,8 +836,13 @@ def _build_job_fields(
     ):
         if value is None:
             continue
-        if target_mode != "image":
+        if option == "base_sha" and target_mode != "image":
             raise QueueCliError(f"{option} is supported only for image jobs")
+        if target_mode != "image" and not is_harbor_job:
+            raise QueueCliError(
+                f"{option} is supported only for image jobs and for container jobs with the "
+                f"harness option {HARBOR_OPTION!r}"
+            )
         if not isinstance(value, str) or not value.strip():
             raise QueueCliError(f"{option} must be a non-blank string or omitted")
     if image_base_sha is not None:
