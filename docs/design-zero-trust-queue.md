@@ -274,9 +274,9 @@ providers:                    # destinations whose URL changes at every launch
   `endpoint` provider has no GPU type.
 - **Precedence.** Attempts: `--concurrency`, then the lookup, then 1. Container cap:
   `--docker-concurrency`, then `docker_concurrency`, then none. The smaller of the two is used.
-- **Warnings** (stderr; the drain goes on). `--concurrency` is higher than the lookup, or the
-  number of attempts times the container memory limit is more than Docker's memory. A memory value
-  that cannot be read is ignored.
+- **Warnings** (stderr; the drain goes on). `--concurrency` is higher than the lookup, the attempts
+  times the container memory limit, or (#144) the largest Harbor tasks (each max(main + services,
+  verifier)), need more than Docker's memory. A memory value that cannot be read is ignored.
 - **Errors.** Bad syntax, a repeated or unknown key, or a limit that is not an integer of 1 or more
   ends the drain with exit code 2 before it starts a provider or claims a job. Without the file,
   only the options apply.
@@ -503,11 +503,11 @@ proxy as its only network; `tests/` arrive after it is stopped and its token rev
 never. A Terminal-Bench 4.1 job records the image IDs of its Compose services and its verifier: they
 start in the internal network, unlisted Compose settings are refused, and the verifier grades in its
 own container. [Code](../src/commandinfer/runners/harbor.py), [tests](../tests/test_harbor_runner.py),
-[4.1 tests](../tests/test_harbor.py), [drain tests](../tests/test_queue_harbor.py),
-[Docker E2E](../tests/test_queue_harbor_e2e.py). Before the launch, the drain checks task, Harbor,
+[4.1 tests](../tests/test_harbor.py), [drain tests](../tests/test_queue_harbor.py), [Docker E2E](../tests/test_queue_harbor_e2e.py). Before the launch, the drain checks task, Harbor,
 local images and agent, and ends with exit code 2 if one does not fit; a job added later waits with a
 warning. A graded wrong answer resets `--max-consecutive-errors`; a failed agent, pod or proxy counts;
 a mere timeout changes nothing. After a kill, the next drain cleans up by the attempt's and proxy's labels.
+Only `queue prepare-terminal-bench` (#144, [tests](../tests/test_prepare_terminal_bench.py)) builds or pulls 4.1 images: under names of task, commit and role, outside images by digest, never rebuilt or removed; `tests/` only as the verifier's build context.
 
 ## 11. AttachedContainerRunner: strict and proxy_only (Planned)
 

@@ -487,3 +487,17 @@ def test_unreadable_docker_memory_is_ignored(monkeypatch: pytest.MonkeyPatch) ->
     assert drain_module._docker_total_memory(config, ()) is None
     monkeypatch.setattr(drain_module._docker_base, "_run_docker_text", undecodable)
     assert drain_module._docker_total_memory(config, ()) is None
+
+
+def test_task_memory_warning() -> None:
+    from commandinfer.jobqueue.concurrency import task_memory_warning
+
+    tasks = [6 * GIB, 2 * GIB, 5 * GIB]
+    # The largest tasks may run together.
+    assert task_memory_warning(1, tasks, 8 * GIB) is None
+    message = task_memory_warning(2, tasks, 8 * GIB) or ""
+    assert "2 tasks at once may need 11.0 GiB" in message
+    assert "largest task 6.0 GiB" in message and "Docker has 8.0 GiB" in message
+    assert task_memory_warning(3, tasks, 13 * GIB) is None
+    assert task_memory_warning(5, tasks, None) is None
+    assert task_memory_warning(5, [], 1) is None

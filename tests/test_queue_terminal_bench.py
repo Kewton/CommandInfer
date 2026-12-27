@@ -9,13 +9,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from commandinfer.jobqueue import export_swebench, import_terminal_bench
+from commandinfer.jobqueue import export_swebench, import_terminal_bench, prepare_terminal_bench
 from commandinfer.jobqueue.cli import cmd_queue
 from commandinfer.jobqueue.store import PROCESS_STOPPED, SqliteQueueStore
 from commandinfer.runners.harbor import EXCLUDED_TASKS, HARBOR_VERSION, HarborRunner
@@ -33,6 +34,7 @@ from test_harbor_runner import (
     write_task,
 )
 from test_harbor_runner import env as fake  # noqa: F401  (fixture)
+from test_prepare_terminal_bench import DB_IMAGE, TOML_41, images_of, write_41
 from test_queue_harbor import Bench as HarborBench
 from test_queue_harbor import bench as harbor  # noqa: F401  (fixture)
 
@@ -301,8 +303,216 @@ def test_excluded_tasks_and_selection(bench: Bench, capsys: pytest.CaptureFixtur
     assert "no task was selected" in refused(bench, capsys, "--task-ids", ",")
 
 
-def test_only_version_2_1(three: Bench, capsys: pytest.CaptureFixture[str]) -> None:
-    assert "'4.1' is not supported" in refused(three, capsys, "--version", "4.1")
+def test_only_versions_2_1_and_4_1(three: Bench, capsys: pytest.CaptureFixture[str]) -> None:
+    assert "'4.0' is not supported" in refused(three, capsys, "--version", "4.0")
+
+
+# --- version 4.1 (Issue #144) --------------------------------------------------------------
+
+
+def write_41_tasks(bench: Bench, *names: str, toml: str = TOML_41) -> None:
+    for name in names:
+        write_41(bench.tasks / name, toml=toml)
+
+
+def test_41_jobs_record_every_digest_and_the_shorter_limit(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_41_tasks(bench, "alpha")
+    write_41_tasks(bench, "beta", toml=TOML_41.replace("28800.0", "1800.5"))
+    commit = bench.commit()
+    images = {**images_of("alpha", commit), **images_of("beta", commit)}
+    bench.fake.docker(images=images)
+    assert bench.run_import("--version", "4.1") == 0
+    assert "Terminal-Bench 4.1 jobs" in capsys.readouterr().out
+    alpha, beta = bench.store.list_jobs()
+    main = prepare_terminal_bench.local_image_name("alpha", commit, "main")
+    assert (alpha.docker_image, alpha.image_digest) == (main, images[main]["Id"])
+    options = json.loads(alpha.harness_options_json)
+    assert options["harbor"] == {
+        "benchmark": "terminal-bench",
+        "version": "4.1",
+        "task": "alpha",
+        "images": {
+            "services": {
+                "api": images[f"commandinfer-terminal-bench/alpha:{commit}-service-api"]["Id"],
+                "db": images[DB_IMAGE]["Id"],
+            },
+            "verifier": images[f"commandinfer-terminal-bench/alpha:{commit}-verifier"]["Id"],
+        },
+    }
+    # The task's own limit is 8 hours; the job gets 1 hour, and the tag keeps the official one.
+    assert (alpha.timeout_seconds, beta.timeout_seconds) == (3600, 1801)
+    assert json.loads(alpha.tags_json)[1:] == [
+        "terminal-bench:version=4.1",
+        f"terminal-bench:commit={commit}",
+        f"terminal-bench:run={RUN}",
+        "terminal-bench:scope=partial",
+        "terminal-bench:official-agent-timeout=28800",
+        'terminal-bench:tools-not-given={"mcp_servers":[],"skills":false}',
+    ]
+    assert json.loads(beta.tags_json)[-2] == "terminal-bench:official-agent-timeout=1801"
+    for job in (alpha, beta):
+        HarborRunner.check_job(job)
+    # Nothing was built or pulled.
+    commands = {tuple(e["argv"][:2]) for e in bench.fake.records() if e["kind"] == "docker"}
+    assert commands == {("image", "inspect")}
+
+
+def test_41_missing_images_are_listed_and_nothing_is_registered(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_41_tasks(bench, "alpha", "beta", "gamma")
+    commit = bench.commit()
+    images = {
+        **images_of("alpha", commit),
+        **images_of("beta", commit),
+        **images_of("gamma", commit),
+    }
+    del images[f"commandinfer-terminal-bench/beta:{commit}-service-api"]
+    del images[f"commandinfer-terminal-bench/beta:{commit}-verifier"]
+    images[f"commandinfer-terminal-bench/gamma:{commit}-main"]["Architecture"] = "arm64"
+    bench.fake.docker(images=images)
+    error = refused(bench, capsys, "--version", "4.1")
+    lines = [line.strip() for line in error.splitlines()[1:]]
+    assert [line.partition(" does not fit")[0] for line in lines[:-1]] == [
+        "beta: the image of service-api",
+        "beta: the image of verifier",
+        "gamma: the image of main",
+    ]
+    assert lines[-1] == "make the missing images with queue prepare-terminal-bench"
+    assert "linux/arm64" in lines[2]
+    assert not any(sentinel in error for sentinel in SENTINELS)
+    # Version 4.1 has no images to pull by name: the list is prepare's.
+    assert bench.command("--list-missing-images", "--version", "4.1") == 2
+    assert "prepare-terminal-bench --list-only" in capsys.readouterr().err
+
+
+TOOLS = {"mcp_servers": ["claims-db"], "skills": True}
+NO_TOOLS = {"mcp_servers": [], "skills": False}
+TOML_41_TOOLS = TOML_41 + 'skills_dir = "skills"\n[[environment.mcp_servers]]\nname = "claims-db"\n'
+
+
+def facts_41(**changes: Any) -> dict[str, Any]:
+    return {
+        "benchmark_version": "4.1",
+        "agent_timeout_seconds": 3600,
+        "official_agent_timeout_seconds": 28800.0,
+        "agent_timeout_shortened": True,
+        "task_tools_not_given": NO_TOOLS,
+        **changes,
+    }
+
+
+def test_41_export_has_both_denominators_the_limits_and_what_was_not_given(
+    bench: Bench,
+) -> None:
+    names = [f"task-{number:02}" for number in range(63)]
+    write_41_tasks(bench, names[0], names[1], toml=TOML_41_TOOLS)
+    write_41_tasks(bench, *names[2:-1])
+    write_41_tasks(bench, names[-1], toml=TOML_41.replace("28800.0", "1200.0"))
+    write_41_tasks(bench, *sorted(EXCLUDED_TASKS["4.1"]))
+    commit = bench.commit()
+    bench.fake.docker(images={k: v for name in names for k, v in images_of(name, commit).items()})
+    assert bench.run_import("--version", "4.1") == 0
+    drain_id = bench.start_drain()
+    bench.attempt(drain_id, 1, "correct", changes=facts_41(task_tools_not_given=TOOLS))
+    bench.attempt(drain_id, 3, "incorrect", changes=facts_41())
+    short = facts_41(
+        agent_timeout_seconds=1200,
+        official_agent_timeout_seconds=1200.0,
+        agent_timeout_shortened=False,
+    )
+    bench.attempt(drain_id, 63, "incorrect", changes=short)
+    bench.finish_drain(drain_id)
+    assert bench.run_export() == 0
+    rows, summary = bench.exported()
+    assert summary["scope"] == "full"
+    assert summary["excluded_tasks"] == sorted(EXCLUDED_TASKS["4.1"])
+    assert summary["score_without_excluded"] == {"correct": 1, "tasks": 63, "score": 0.015873}
+    assert summary["score_all_tasks"] == {"correct": 1, "tasks": 66, "score": 0.015152}
+    assert summary["agent_timeout_policy"] == "official_capped"
+    assert summary["agent_timeout_cap_seconds"] == 3600
+    assert summary["agent_timeout_seconds"] == {"min": 1200, "max": 3600}
+    assert summary["official_agent_timeout_seconds"] == {"min": 1200, "max": 28800}
+    assert summary["agent_timeout_shortened_tasks"] == names[:-1]
+    # From what the import recorded: task-01 has not run, and still counts.
+    assert summary["task_tools_not_given"] == {"task-00": TOOLS, "task-01": TOOLS}
+    assert rows["task-00"]["agent_timeout_shortened"] is True
+    assert rows["task-00"]["official_agent_timeout_seconds"] == 28800.0
+    assert rows["task-00"]["agent_timeout_seconds"] == 3600
+    assert rows["task-00"]["task_tools_not_given"] == TOOLS
+    assert rows["task-02"]["task_tools_not_given"] == NO_TOOLS
+    assert rows["task-62"]["agent_timeout_shortened"] is False
+
+
+def test_41_export_refuses_a_limit_that_contradicts_the_job(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_41_tasks(bench, "alpha", "beta")
+    commit = bench.commit()
+    bench.fake.docker(images={**images_of("alpha", commit), **images_of("beta", commit)})
+    assert bench.run_import("--version", "4.1") == 0
+    drain_id = bench.start_drain()
+    bench.attempt(drain_id, 1, "correct", changes=facts_41(agent_timeout_shortened=False))
+    bench.attempt(drain_id, 2, "correct", changes=facts_41(official_agent_timeout_seconds=7200.0))
+    bench.finish_drain(drain_id)
+    capsys.readouterr()
+    assert bench.run_export() == 2
+    error = capsys.readouterr().err
+    assert "alpha (job 1): agent_timeout_shortened" in error
+    assert "beta (job 2): official_agent_timeout_seconds" in error
+    assert not bench.out.exists() or not any(bench.out.iterdir())
+
+
+def retag(bench: Bench, job_id: int, prefix: str, value: str | None) -> None:
+    """Replace (or with None remove) a tag of a job in the database, as a hand edit would."""
+    job = bench.store.get_job(job_id)
+    tags = [tag for tag in json.loads(job.tags_json) if not tag.startswith(prefix)]
+    tags += [] if value is None else [prefix + value]
+    with sqlite3.connect(bench.paths.db_path) as connection:
+        connection.execute("UPDATE jobs SET tags_json = ? WHERE id = ?", (json.dumps(tags), job_id))
+
+
+def test_41_export_refuses_what_the_import_did_not_record(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    names = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
+    write_41_tasks(bench, *names)
+    commit = bench.commit()
+    bench.fake.docker(images={k: v for name in names for k, v in images_of(name, commit).items()})
+    assert bench.run_import("--version", "4.1") == 0
+    official, tools = import_terminal_bench.OFFICIAL_TIMEOUT_TAG, import_terminal_bench.TOOLS_TAG
+    retag(bench, 1, official, None)
+    retag(bench, 2, official, "8h")
+    retag(bench, 3, official, "0")
+    retag(bench, 4, official, "1800")  # the job's limit is 3600, not min(1800, 3600)
+    retag(bench, 5, tools, None)
+    retag(bench, 6, tools, '{"mcp_servers": "x", "skills": false}')
+    drain_id = bench.start_drain()
+    # A shortening that is not a boolean, and settings that differ from the record.
+    bench.attempt(drain_id, 7, "correct", changes=facts_41(agent_timeout_shortened=1))
+    bench.attempt(drain_id, 8, "correct", changes=facts_41(task_tools_not_given=TOOLS))
+    bench.finish_drain(drain_id)
+    capsys.readouterr()
+    assert bench.run_export() == 2
+    lines = [line.strip() for line in capsys.readouterr().err.splitlines()[1:]]
+    assert [line.partition(" (job")[0] for line in lines] == names
+    for line in lines[:3]:
+        assert "does not record a valid official time limit" in line
+    assert "is not the shorter of its official one and 3600" in lines[3]
+    for line in lines[4:6]:
+        assert "does not record the settings it was not given" in line
+    assert "agent_timeout_shortened" in lines[6] and "task_tools_not_given" in lines[7]
+    assert not bench.out.exists() or not any(bench.out.iterdir())
+
+
+def test_2_1_does_not_read_the_tags_of_4_1(run: Bench) -> None:
+    retag(run, 1, import_terminal_bench.OFFICIAL_TIMEOUT_TAG, "nonsense")
+    drain_id = run.start_drain()
+    run.attempt(drain_id, 1, "correct")
+    run.finish_drain(drain_id)
+    assert run.run_export() == 0
 
 
 def test_every_task_that_does_not_fit_is_named(
@@ -803,3 +1013,17 @@ def test_a_run_has_one_commit_and_each_task_once(
     assert run.run_export() == 2
     assert "exactly one commit" in capsys.readouterr().err
     assert run.run_export("nothing") == 2
+
+
+def test_2_1_rows_and_summary_keep_their_keys(run: Bench) -> None:
+    drain_id = run.start_drain()
+    run.attempt(drain_id, 1, "correct")
+    run.finish_drain(drain_id)
+    assert run.run_export() == 0
+    rows, summary = run.exported()
+    assert not {"agent_timeout_shortened", "task_tools_not_given"} & set(rows["task-1"])
+    assert summary["agent_timeout_policy"] == "official"
+    for name in ("agent_timeout_cap_seconds", "agent_timeout_shortened_tasks"):
+        assert name not in summary
+    job = run.store.list_jobs()[0]
+    assert not any("official-agent-timeout" in tag for tag in json.loads(job.tags_json))
