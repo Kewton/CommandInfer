@@ -9,6 +9,10 @@ waits until the parent says that the grading may begin; in between the parent sw
 network and runs the real agent.  ``LocalDockerEnvironment`` labels what Compose creates,
 never pulls or builds, and keeps Harbor away from the container until the parent has released
 it, so that no failure or time limit inside Harbor can bring ``tests/`` in early.
+
+The ``Pinned`` classes do the same for a task with several containers and a separate verifier
+(Issue #134).  The parent wrote the images and the Compose file of both projects into a plan;
+the Compose file of the task itself is never used.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from harbor.environments.docker.docker import DockerEnvironment
 
 SOCKET_ENV = "COMMANDINFER_HARBOR_SOCKET"
 OWNERSHIP_ENV = "COMMANDINFER_HARBOR_OWNERSHIP"
+PLAN_ENV = "COMMANDINFER_HARBOR_PLAN"
 READY_MESSAGE = b"ready\n"
 GRADE_MESSAGE = b"grade\n"
 
@@ -88,6 +93,71 @@ class LocalDockerEnvironment(DockerEnvironment):
         return await super()._run_docker_compose_command(command, *args, **kwargs)
 
 
+class PinnedDockerEnvironment(LocalDockerEnvironment):
+    """The containers of a task, or its verifier, from the images that the job recorded."""
+
+    def __init__(self, *args: Any, session_id: str, task_env_config: Any, **kwargs: Any) -> None:
+        plan = json.loads(Path(os.environ[PLAN_ENV]).read_text(encoding="utf-8"))
+        role = "agent" if session_id.endswith("__env") else "verifier"
+        self._images: dict[str, str] = plan[role]["images"]
+        self._without_network = plan[role].get("network") is False
+        # The plan enforces the network; Harbor would build an image for that.
+        kwargs.update(network_policy=None, phase_network_policies=None)
+        # With an image, Harbor neither builds one nor names one itself.
+        config = task_env_config.model_copy(update={"docker_image": plan[role]["image"]})
+        DockerEnvironment.__init__(
+            self, *args, session_id=session_id, task_env_config=config, **kwargs
+        )
+        self._plan_compose_path = Path(self.trial_paths.trial_dir) / f"commandinfer-{role}.json"
+        self._plan_compose_path.write_text(json.dumps(plan[role]["compose"]), encoding="utf-8")
+
+    @property
+    def _docker_compose_paths(self) -> list[Path]:
+        paths = list(DockerEnvironment._docker_compose_paths.fget(self))
+        own = self._environment_docker_compose_path
+        if own in paths:
+            # In the same place, because later files of Harbor take precedence over it.
+            return [self._plan_compose_path if path == own else path for path in paths]
+        return [*paths, self._plan_compose_path]
+
+    def validate_network_policy_support(self, network_policy: Any = None) -> None:
+        if (
+            self._without_network
+            and network_policy is not None
+            and network_policy.network_mode.value == "no-network"
+        ):
+            return
+        super().validate_network_policy_support(network_policy)
+
+    async def _run_docker_compose_command(self, command: list[str], *args: Any, **kwargs: Any):
+        result = await super()._run_docker_compose_command(command, *args, **kwargs)
+        if command and command[0] == "up":
+            await self._check_images()
+        return result
+
+    async def _docker(self, *args: str) -> str:
+        process = await asyncio.create_subprocess_exec(
+            "docker", *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE
+        )
+        output, _ = await process.communicate()
+        if process.returncode:
+            raise RuntimeError(f"docker {args[0]} failed")
+        return output.decode("utf-8", errors="replace")
+
+    async def _check_images(self) -> None:
+        """Raise unless every container that was started runs its recorded image."""
+        project = f"label=com.docker.compose.project={self.session_id.lower()}"
+        containers = (
+            await self._docker("ps", "-a", "-q", "--no-trunc", "--filter", project)
+        ).split()
+        found = {}
+        for container in containers:
+            data = json.loads(await self._docker("inspect", "--format", "{{json .}}", container))
+            found[data["Config"]["Labels"]["com.docker.compose.service"]] = data["Image"]
+        if found != self._images or len(containers) != len(found):
+            raise RuntimeError("the containers do not run the recorded images")
+
+
 class ParentAgent(BaseAgent):
     """Hands the container to the parent process and waits for its release."""
 
@@ -115,3 +185,14 @@ class ParentAgent(BaseAgent):
         if answer != GRADE_MESSAGE:
             raise RuntimeError("the parent process did not release the grading")
         _Gate.closed = False
+
+
+class PinnedParentAgent(ParentAgent):
+    """Accepts tasks with MCP servers and skills, but gives them to no one."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Harbor would refuse the task; that they were not given is in the result.
+        self.capabilities = self.capabilities.model_copy(
+            update={"mcp_servers": True, "mcp_http_headers": True, "skills": True}
+        )

@@ -70,7 +70,7 @@ workdir = "/work"
 """
 
 FAKE_DOCKER = r"""#!__PYTHON__
-import fcntl, json, os, re, shutil, subprocess, sys
+import fcntl, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 HERE = Path(__HERE__)
@@ -115,6 +115,11 @@ def container(name):
     missing("container", name)
 
 
+def find_image(ref):
+    images = state["images"]
+    return images.get(ref) or next((i for i in images.values() if i["Id"] == ref), None)
+
+
 def host_paths(text, item):
     places = {m["Destination"]: m["Source"] for m in item["Mounts"] if m.get("Source")}
     places["/work"] = str(ROOT / "work")
@@ -137,7 +142,7 @@ if argv[0] == "info":
     plugins = [] if fails("plugin") else [{"Name": "compose", "Path": "/fake/plugins/docker-compose"}]
     end(0, json.dumps(plugins) + "\n")
 if argv[:2] == ["image", "inspect"]:
-    image = state["images"].get(argv[-1])
+    image = find_image(argv[-1])
     if image is None:
         end(1, "[]\n", "Error: No such image\n")
     end(0, json.dumps(image["WorkingDir"] if "WorkingDir" in argv[3] else image) + "\n")
@@ -154,36 +159,70 @@ if argv[0] == "compose":
     name = project + "-main-1"
     if verb == "up":
         assert os.environ["DOCKER_HOST"] == "unix:///fake/docker.sock"
-        main, labels = {}, {}
+        services, network = {}, {}
         for data in files:
-            main.update({k: v for k, v in data["services"]["main"].items() if k != "labels"})
-            labels.update(data["services"]["main"].get("labels", {}))
-            network_labels = data.get("networks", {}).get("default", {}).get("labels", {})
+            network.update(data.get("networks", {}).get("default", {}))
+            for service, settings in data["services"].items():
+                known = services.setdefault(service, {"labels": {}})
+                known["labels"].update(settings.get("labels", {}))
+                known.setdefault("mounts", []).extend(settings.get("volumes", []))
+                known.update({k: v for k, v in settings.items() if k not in ("labels", "volumes")})
         own = {"com.docker.compose.project": project}
         volume = "a" * 64
         state["volumes"][volume] = {"Name": volume, "Labels": {"com.docker.volume.anonymous": ""}}
-        state["networks"][project + "_default"] = {"Labels": {**own, **network_labels}}
-        state["containers"][name] = {
-            "Id": "c0ffee" + project.encode().hex()[:58],
-            "Name": name,
-            "Image": state.get("running_image") or state["images"][main["image"]]["Id"],
-            "Config": {"Labels": {**own, **({} if fails("labels") else labels)}},
-            "Mounts": [
-                {"Source": m["source"], "Destination": m["target"], "RW": not m.get("read_only")}
-                for m in main.get("volumes", [])
-            ] + [{"Type": "volume", "Name": volume, "Destination": "/data"}],
-            "State": {"OOMKilled": state["oom"]},
-            "NetworkSettings": {"Networks": {
-                project + "_default": {"Aliases": [name, "main"], "IPAddress": "172.30.0.2"}
-            }},
+        if network.get("external"):
+            joined = network["name"]
+            assert joined in state["networks"]
+        else:
+            joined = project + "_default"
+            state["networks"][joined] = {"Labels": {**own, **network.get("labels", {})}}
+        ids = {
+            service: "c0ffee" + project.encode().hex()[:58] if service == "main"
+            else hashlib.sha256((project + service).encode()).hexdigest()
+            for service in services
         }
+        if fails("lost-service"):
+            services.popitem()
+        for number, (service, settings) in enumerate(sorted(services.items())):
+            name = f"{project}-{service}-1"
+            shared = settings.get("network_mode", "")
+            address = "172.30.0.2" if len(services) == 1 else f"172.30.0.{10 + number}"
+            networks = {joined: {"Aliases": [name, service], "IPAddress": address}}
+            if shared:
+                networks = {"none": {}} if shared == "none" else {}
+            wrong = state.get("running_images", {}).get(service)
+            labels = {} if fails("labels") else settings["labels"]
+            state["containers"][name] = {
+                "Id": ids[service],
+                "Name": name,
+                "Image": wrong or state.get("running_image") or find_image(settings["image"])["Id"],
+                "Config": {"Labels": {**own, "com.docker.compose.service": service, **labels}},
+                "HostConfig": {
+                    "NetworkMode": "container:" + ids[shared[8:]] if shared.startswith("service:")
+                    else shared or joined,
+                    "Memory": 1 if settings.get("mem_limit") else 0,
+                    "NanoCpus": 1 if settings.get("cpus") else 0,
+                    "PidsLimit": settings.get("pids_limit"),
+                    "CapAdd": settings.get("cap_add"),
+                    **state.get("host_config", {}),
+                },
+                "Mounts": [
+                    {"Source": m["source"], "Destination": m["target"], "RW": not m.get("read_only")}
+                    for m in settings["mounts"]
+                ] + [{"Type": "volume", "Name": volume, "Destination": "/data"}] * (service == "main"),
+                "State": {"OOMKilled": state["oom"]},
+                "NetworkSettings": {"Networks": {**networks, **state.get("more_networks", {})}},
+            }
         end()
     if verb == "down":
-        item = state["containers"].pop(name, None)
-        if item:
-            state["volumes"].pop("a" * 64, None)
+        for name, item in list(state["containers"].items()):
+            if item["Config"]["Labels"].get("com.docker.compose.project") == project:
+                del state["containers"][name]
+                state["volumes"].pop("a" * 64, None)
         state["networks"].pop(project + "_default", None)
         end()
+    if verb == "exec":
+        record(kind="step", name="collect", service=args[1], left=sorted(state["containers"]))
     item = container(name)
     if verb == "cp":
         record(kind="step", name="tests-arrive")
@@ -302,7 +341,18 @@ end(1, err="unknown command\n")
 
 # The parts of Harbor 0.31.0 that the bridge extends or relies on.
 STUB_AGENT = """
+class Capabilities:
+    skills = mcp_servers = mcp_http_headers = False
+
+    def model_copy(self, update):
+        copy = Capabilities()
+        copy.__dict__.update(update)
+        return copy
+
+
 class BaseAgent:
+    capabilities = Capabilities()
+
     def __init__(self, logs_dir=None, **kwargs):
         pass
 """
@@ -312,15 +362,27 @@ from pathlib import Path
 
 
 class DockerEnvironment:
-    def __init__(self, environment_dir, session_id, trial_paths, image, mounts, restricted=False):
+    def __init__(self, environment_dir, session_id, trial_paths, image=None, mounts=(), restricted=False,
+                 task_env_config=None, network_policy=None, phase_network_policies=None):
+        assert network_policy is None and phase_network_policies is None
+        if task_env_config is not None:
+            image = task_env_config.docker_image
         if restricted:
             self._egress_control_kernel_support()
         self.environment_dir, self.session_id = environment_dir, session_id
         self.trial_paths = trial_paths
         self._base = Path(os.environ["TMPDIR"]) / "base.json"
         self._base.write_text(
-            json.dumps({"services": {"main": {"image": image, "volumes": mounts}}})
+            json.dumps({"services": {"main": {"image": image, "volumes": list(mounts)}}})
         )
+
+    @property
+    def _environment_docker_compose_path(self):
+        return self.environment_dir / "docker-compose.yaml"
+
+    def validate_network_policy_support(self, network_policy=None):
+        if network_policy is not None and network_policy.network_mode.value != "public":
+            raise ValueError("the network policy is not supported")
 
     @property
     def _uses_compose(self):
@@ -328,7 +390,8 @@ class DockerEnvironment:
 
     @property
     def _docker_compose_paths(self):
-        return [self._base]
+        own = self._environment_docker_compose_path
+        return [self._base, own] if own.exists() else [self._base]
 
     async def _run_docker_compose_command(self, command, check=True, timeout_sec=None,
                                           stdin_data=None, on_output=None):
@@ -444,7 +507,60 @@ async def trial():
             (trial_dir / "result.json").write_text(text)
 
 
-asyncio.run(trial())
+class Config:
+    docker_image = None
+
+    def model_copy(self, update):
+        copy = Config()
+        copy.__dict__.update(update)
+        return copy
+
+
+async def separate_trial():
+    # The steps of a trial whose verifier has a container of its own.
+    def make(folder, name, mounts):
+        environment = load(config["environment"]["import_path"])(
+            environment_dir=task / folder, session_id=config["trial_name"] + name,
+            trial_paths=SimpleNamespace(trial_dir=trial_dir), task_env_config=Config(),
+            mounts=mounts, network_policy="Harbor's", phase_network_policies=["Harbor's"],
+        )
+        policy = SimpleNamespace(network_mode=SimpleNamespace(value=behavior["network"]))
+        environment.validate_network_policy_support(policy if folder == "tests" else None)
+        return environment
+
+    environment = make("environment", "__env", config["environment"]["mounts"])
+    agent = load(config["agent"]["import_path"])()
+    assert agent.capabilities.skills and agent.capabilities.mcp_servers
+    verifier = None
+    try:
+        await environment.start()
+        limit = 0.5 if behavior["mode"] == "agent-timeout" else None
+        try:
+            await asyncio.wait_for(agent.run("text", environment, None), limit)
+        except Exception as exc:
+            note(exc)
+            step("agent-phase-failed", error=type(exc).__name__)
+        for service in behavior["collect"]:
+            await environment._run_docker_compose_command(["exec", service, "true"])
+        await environment.stop()
+        verifier = make("tests", "__verifier__trial", [])
+        await verifier.start()
+        step("grade")
+        if behavior["mode"] == "hang-in-grading":
+            await asyncio.sleep(600)
+        result["verifier_result"] = {"rewards": behavior["rewards"]}
+    except Exception as exc:
+        note(exc)
+        print("trial failed:", exc)
+    finally:
+        await environment.stop()
+        if verifier is not None:
+            await verifier.stop()
+        (trial_dir / "result.json").write_text(json.dumps(result))
+
+
+pinned = config["agent"]["import_path"].endswith(":PinnedParentAgent")
+asyncio.run(separate_trial() if pinned else trial())
 """
 
 

@@ -500,14 +500,14 @@ that match their record and pass a new inspection. The rules are in section 6 of
 
 One `container` attempt is one trial of an external Harbor. The agent runs `isolated`, with the
 proxy as its only network; `tests/` arrive after it is stopped and its token revoked, `solution/`
-never. [harbor.py](../src/commandinfer/runners/harbor.py) describes the job row, order, results,
-refusals and cleanup. Tests: [runner](../tests/test_harbor_runner.py),
-[drain](../tests/test_queue_harbor.py), [Docker E2E](../tests/test_queue_harbor_e2e.py). `queue add
---help` names the options. Before the launch, the drain checks the task, Harbor's version, the local
-images and the agent, and ends with exit code 2 if one does not fit; a job added later that does not
-fit stays queued with a warning. A graded wrong answer resets `--max-consecutive-errors`; it counts
-if the agent, pod or proxy failed, and changes nothing if only the agent's time ran out. After a
-kill, the next drain removes what has the attempt's or the old proxy's label.
+never. A Terminal-Bench 4.1 job records the image IDs of its Compose services and its verifier: they
+start in the internal network, unlisted Compose settings are refused, and the verifier grades in its
+own container. [Code](../src/commandinfer/runners/harbor.py), [tests](../tests/test_harbor_runner.py),
+[4.1 tests](../tests/test_harbor.py), [drain tests](../tests/test_queue_harbor.py),
+[Docker E2E](../tests/test_queue_harbor_e2e.py). Before the launch, the drain checks task, Harbor,
+local images and agent, and ends with exit code 2 if one does not fit; a job added later waits with a
+warning. A graded wrong answer resets `--max-consecutive-errors`; a failed agent, pod or proxy counts;
+a mere timeout changes nothing. After a kill, the next drain cleans up by the attempt's and proxy's labels.
 
 ## 11. AttachedContainerRunner: strict and proxy_only (Planned)
 

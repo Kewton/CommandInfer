@@ -107,7 +107,7 @@ from commandinfer.runners.docker_base import (
     reclaim_owned_docker_resources,
     validate_elf_binary,
 )
-from commandinfer.runners.harbor import find_harbor, load_task
+from commandinfer.runners.harbor import find_harbor, load_task, other_task_images
 from commandinfer.runners.local_repo import CONTEXT_BUDGET_ENV_NAME
 from commandinfer import vllm_proxy
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
@@ -2168,6 +2168,19 @@ def run_drain(
                             extra_secret_envs=child_secrets,
                         )
                         pinned_cache[cache_key] = pinned
+                    for digest in other_task_images(job) if job.target_mode == "container" else ():
+                        # The other containers of a Harbor task and its verifier.
+                        other_key = (digest, platform, digest)
+                        if other_key not in pinned_cache:
+                            pinned_cache[other_key] = _docker_symbol(
+                                "inspect_and_pin_image", inspect_and_pin_image
+                            )(
+                                digest,
+                                platform=platform,
+                                docker_bin=effective_config.docker_bin,
+                                expected_digest=digest,
+                                extra_secret_envs=child_secrets,
+                            )
                     _validate_job_agent_binary(job, pinned)
                     return pinned
 

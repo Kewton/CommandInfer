@@ -12,6 +12,12 @@ task's container and grades it, and CommandInfer runs the agent in between.
 ``verify``
     moves the container back to its own network, lets Harbor grade and reads the reward.
 
+A Terminal-Bench 4.1 task whose job records its images (``harbor.images``, Issue #134) is a set of
+containers with a verifier of its own.  Its containers are in the attempt's internal network from
+their start, because a later switch would cut the connections between them.  The agent starts when
+every container is proven to be there; before the grading only the proxy leaves the network.
+Harbor then collects the declared artifacts and grades them in the verifier's own container.
+
 Harbor and the container never receive the token: it goes to the agent's standard input only.
 The part that runs inside Harbor (:mod:`commandinfer.adapters.harbor_bridge`) says when the
 container is ready and waits for the release over a socket in the attempt's private folder.
@@ -20,7 +26,9 @@ container is ready and waits for the release over a socket in the attempt's priv
 **Job row.**  No column is added:
 
 - ``target_container``: the absolute path of the task folder;
-- ``harness_options_json``: ``{"harbor": {"benchmark": ..., "version": ..., "task": ...}}``;
+- ``harness_options_json``: ``{"harbor": {"benchmark": ..., "version": ..., "task": ...}}``; for
+  4.1 also ``"images": {"services": {<Compose service>: <image ID>}, "verifier": <image ID>}``
+  with every service but ``main``, whose image is in the next two columns;
 - ``timeout_seconds``: the agent's time limit; empty means the task's own, at most 1 hour for 4.1;
 - ``docker_image`` and ``image_digest``: the pinned local image, never pulled or built;
 - ``allow_empty_patch``: 1, because the result is a reward and not a patch.
@@ -31,6 +39,13 @@ The prompt is always the task's ``instruction.md``; the job's own prompt is not 
 without ``docker_image``, with a Compose file, several steps, a GPU or TPU, or for Windows.  It also
 refuses a restricted network and a separate verifier environment: Harbor would pull or build other
 images for these.
+
+With recorded images, a Compose file and a separate verifier are required to be, or may be, there.
+The Compose file is not given to Compose: :func:`read_compose` accepts only a list of harmless
+settings, and a new file is written from them.  Everything else is refused, such as published
+ports, namespaces of the host, privileges, devices, capabilities other than ``SYS_PTRACE``,
+variables, and mounts that are writable or lead out of ``environment/``.  The MCP servers and
+skills of a task are not given to the agent, which ``task_tools_not_given`` records.
 
 **Result.**  ``result.json`` keeps its shape.  ``harbor_result.json`` and
 ``runner_metadata_json.harbor`` hold the reward, ``isolated``, the applied and official time limits,
@@ -72,6 +87,9 @@ from importlib import resources
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
+
+import yaml
 
 from commandinfer import vllm_proxy
 from commandinfer.jobqueue.lock import (
@@ -93,8 +111,10 @@ from commandinfer.runners.base import (
 )
 from commandinfer.runners.docker_base import (
     _SENSITIVE_ENV_SUFFIXES,
-    OUT_CONTAINER_DIR,
+    AGENT_BIN_CONTAINER_DIR,
     COMPOSE_PROJECT_LABEL_KEY,
+    CONFIG_CONTAINER_DIR,
+    OUT_CONTAINER_DIR,
     AttemptInterruptedError,
     DockerIsolationConfig,
     _AgentExecResult,
@@ -105,6 +125,7 @@ from commandinfer.runners.docker_base import (
     _read_agent_report,
     _run_docker_text,
     _truncate,
+    harbor_compose_projects,
     inspect_and_pin_image,
     remove_owned_compose_project,
     resolve_agent_assets,
@@ -154,6 +175,12 @@ POLL_SECONDS = 0.2
 MAX_RESULT_BYTES = 16 * 1024 * 1024
 MAX_SOCKET_PATH_BYTES = 100
 MAX_LINKS = 40
+MAX_COMPOSE_BYTES = 1024 * 1024
+# For every container of a task with recorded images; memory and CPUs have defaults only.
+CONTAINER_PIDS_LIMIT = 4096
+# Versions whose jobs may record the images of their tasks.
+PINNED_IMAGE_VERSIONS = frozenset({"4.1"})
+MAIN_SERVICE = "main"
 
 _WORK_DIR = "harbor"
 _TASK_DIR = "task"
@@ -162,6 +189,9 @@ _BRIDGE_MODULE = "harbor_bridge"
 _READY_MESSAGE = b"ready\n"
 _GRADE_MESSAGE = b"grade\n"
 _PID_FILE = f"{OUT_CONTAINER_DIR}/agent.pid"
+_PLAN_NAME = "plan.json"
+_COMPOSE_SERVICE_LABEL_KEY = "com.docker.compose.service"
+_IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _DOCKER_CONNECTION_ENV = ("DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_API_VERSION")
 _CANARY_RE = re.compile(r"(<!--.*canary.*-->|#.*canary.*)", re.IGNORECASE)
 _MIN_SECRET_LENGTH = 6
@@ -217,12 +247,48 @@ exit 0
 
 
 @dataclass(frozen=True)
+class TaskImages:
+    """The local images that a job recorded: IDs, and the name of the main one."""
+
+    main_name: str
+    main: str
+    services: Mapping[str, str]
+    verifier: str
+
+    def by_service(self) -> dict[str, str]:
+        return {MAIN_SERVICE: self.main, **self.services}
+
+    def others(self) -> list[str]:
+        """Return the images besides the main one, which the job row names itself."""
+        return sorted({*self.services.values(), self.verifier})
+
+
+@dataclass(frozen=True)
 class HarborJob:
     """What ``harness_options_json`` says about the task."""
 
     benchmark: str
     version: str
     task: str
+    images: TaskImages | None = None
+
+
+@dataclass(frozen=True)
+class SeparateTask:
+    """What a task has besides one container: more services and a verifier of its own."""
+
+    # Checked settings of every service, ``main`` included, without images and mounts.
+    services: Mapping[str, Mapping[str, Any]]
+    # Mounts of the services; the source of a bind mount is relative to ``environment/``.
+    mounts: Mapping[str, tuple[Mapping[str, Any], ...]]
+    volumes: tuple[str, ...]
+    # Limits that neither task.toml nor the Compose file states.
+    main_unlimited: frozenset[str]
+    verifier_unlimited: frozenset[str]
+    verifier_has_network: bool
+    collect_timeout: float
+    mcp_servers: tuple[str, ...]
+    skills: bool
 
 
 @dataclass(frozen=True)
@@ -236,6 +302,7 @@ class HarborTask:
     agent_timeout: float | None
     verifier_timeout: float
     build_timeout: float
+    separate: SeparateTask | None = None
 
 
 @dataclass
@@ -249,6 +316,9 @@ class _HarborRun:
     trial_name: str
     metadata: dict[str, Any]
     work_dir: Path
+    images: TaskImages | None = None
+    # The container whose address the main one has: itself unless they share a network.
+    address_container: str = ""
     listener: socket.socket | None = None
     connection: socket.socket | None = None
     process: subprocess.Popen[bytes] | None = None
@@ -307,7 +377,34 @@ def harbor_job(job: Any) -> HarborJob:
     if result.version not in EXCLUDED_TASKS:
         raise RunnerUnavailableError(f"benchmark version {result.version!r} is not supported")
     _refuse_excluded(result.task, result.version)
-    return result
+    if raw.get("images") is None:
+        return result
+    if result.version not in PINNED_IMAGE_VERSIONS:
+        raise RunnerUnavailableError(f"version {result.version} has no recorded images")
+    return replace(result, images=_task_images(job, raw["images"]))
+
+
+def _task_images(job: Any, raw: Any) -> TaskImages:
+    services = raw.get("services", {}) if isinstance(raw, Mapping) else None
+    if not isinstance(services, Mapping) or set(raw) - {"services", "verifier"}:
+        raise RunnerExecutionError("harbor.images must have the fields services and verifier")
+    name = getattr(job, "docker_image", None)
+    if not isinstance(name, str) or not name.strip():
+        raise RunnerExecutionError("a job with harbor.images requires docker_image")
+    if MAIN_SERVICE in services:
+        raise RunnerExecutionError("the image of main belongs in docker_image and image_digest")
+    found = {**services, MAIN_SERVICE: getattr(job, "image_digest", None)}
+    found["the verifier"] = raw.get("verifier")
+    for owner, digest in found.items():
+        if not isinstance(digest, str) or not _IMAGE_ID_RE.fullmatch(digest):
+            raise RunnerExecutionError(f"the recorded image of {owner} is not an image ID")
+    return TaskImages(name.strip(), found[MAIN_SERVICE], dict(services), found["the verifier"])
+
+
+def other_task_images(job: Any) -> list[str]:
+    """Return the IDs of the images that a ``container`` job needs besides its main one."""
+    images = harbor_job(job).images
+    return [] if images is None else images.others()
 
 
 def _table(data: Mapping[str, Any], name: str) -> Mapping[str, Any]:
@@ -349,8 +446,385 @@ def _strip_canary(text: str) -> str:
     return "\n".join(lines[start:])
 
 
-def load_task(folder: Path) -> HarborTask:
-    """Read a task folder; raise when this runner cannot run it as Harbor would."""
+# The Compose file of a task
+
+
+_KEPT_TAGS = ("tag:yaml.org,2002:null", "tag:yaml.org,2002:merge")
+
+
+class _ComposeLoader(yaml.SafeLoader):
+    """Reads every scalar but null as text, so that no value changes on its way to Compose."""
+
+    yaml_implicit_resolvers = {
+        first: [item for item in resolvers if item[0] in _KEPT_TAGS]
+        for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
+# What ``$`` starts in Compose: an escaped ``$``, or a variable, which is refused.
+_VARIABLE_RE = re.compile(r"\$(\$|\{|[A-Za-z_])")
+_SERVICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_SIZE_RE = re.compile(r"([0-9]+)(\.[0-9]+)?\s*([bkmg]b?)?", re.IGNORECASE)
+_PORT_RE = re.compile(r"[0-9]+(-[0-9]+)?(/(tcp|udp))?")
+_CONDITIONS = frozenset({"service_started", "service_healthy", "service_completed_successfully"})
+_HEALTHCHECK_TEXTS = frozenset({"interval", "timeout", "start_period", "start_interval"})
+# Folders of the main container that the runner or Harbor fills.
+_RESERVED_TARGETS = (
+    OUT_CONTAINER_DIR,
+    AGENT_BIN_CONTAINER_DIR,
+    CONFIG_CONTAINER_DIR,
+    "/logs",
+    "/tests",
+    "/solution",
+)
+
+
+def _plain(value: Any) -> Any:
+    """Return a value as Compose would see it: ``$$`` is ``$``, and variables are refused."""
+
+    def replaced(match: re.Match[str]) -> str:
+        if match.group(1) != "$":
+            raise ValueError("uses a variable")
+        return "$"
+
+    if isinstance(value, str):
+        return _VARIABLE_RE.sub(replaced, value)
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    if isinstance(value, Mapping):
+        return {_plain(key): _plain(item) for key, item in value.items()}
+    return value
+
+
+def _escaped(value: Any) -> Any:
+    """Undo :func:`_plain` for a file that Compose reads."""
+    if isinstance(value, str):
+        return value.replace("$", "$$")
+    if isinstance(value, (list, tuple)):
+        return [_escaped(item) for item in value]
+    if isinstance(value, Mapping):
+        return {_escaped(key): _escaped(item) for key, item in value.items()}
+    return value
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("must be a text")
+    return value
+
+
+def _texts(value: Any) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("must be a list of texts")
+    return value
+
+
+def _command(value: Any) -> str | list[str]:
+    return value if isinstance(value, str) else _texts(value)
+
+
+def _boolean(value: Any) -> bool:
+    if value not in ("true", "false"):
+        raise ValueError("must be true or false")
+    return value == "true"
+
+
+def _positive_integer(value: Any) -> int:
+    if not isinstance(value, str) or not re.fullmatch("[0-9]+", value) or int(value) <= 0:
+        raise ValueError("must be a positive integer")
+    return int(value)
+
+
+def _positive_number(value: Any) -> float:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)?", value):
+        raise ValueError("must be a positive number")
+    if float(value) <= 0:
+        raise ValueError("must be a positive number")
+    return float(value)
+
+
+def _size(value: Any) -> str:
+    found = _SIZE_RE.fullmatch(value) if isinstance(value, str) else None
+    # Docker takes less than one byte, like 0, as no limit.
+    if found is None or int(found.group(1)) <= 0:
+        raise ValueError("must be a positive size")
+    return value
+
+
+def _environment(value: Any) -> dict[str, str]:
+    if isinstance(value, list):
+        pairs = [item.partition("=") for item in _texts(value)]
+        if not all(name and separator for name, separator, _ in pairs):
+            raise ValueError("must give every variable a value")
+        value = {name: text for name, _, text in pairs}
+    if not isinstance(value, Mapping) or not all(
+        isinstance(name, str) and name and isinstance(text, str) for name, text in value.items()
+    ):
+        # Compose would take a missing value from its own environment.
+        raise ValueError("must give every variable a value")
+    return dict(value)
+
+
+def _ports(value: Any) -> list[str]:
+    if not all(_PORT_RE.fullmatch(item) for item in _texts(value)):
+        raise ValueError("must be a list of ports")
+    return value
+
+
+def _added_capabilities(value: Any) -> list[str]:
+    names = {item.upper().removeprefix("CAP_") for item in _texts(value)}
+    if names - {"SYS_PTRACE"}:
+        raise ValueError("may add no capability but SYS_PTRACE")
+    return sorted(names)
+
+
+def _depends_on(value: Any) -> dict[str, dict[str, str]]:
+    if isinstance(value, list):
+        return {name: {"condition": "service_started"} for name in _texts(value)}
+    if not isinstance(value, Mapping):
+        raise ValueError("must be a list or a table")
+    for options in value.values():
+        if (
+            not isinstance(options, Mapping)
+            or set(options) != {"condition"}
+            or options["condition"] not in _CONDITIONS
+        ):
+            raise ValueError("may only have a known condition for each service")
+    return {name: dict(options) for name, options in value.items()}
+
+
+def _healthcheck(value: Any) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("must be a table")
+    result: dict[str, Any] = {}
+    for name, item in value.items():
+        if name == "test":
+            result[name] = _command(item)
+        elif name == "retries":
+            result[name] = _positive_integer(item)
+        elif name == "disable":
+            result[name] = _boolean(item)
+        elif name in _HEALTHCHECK_TEXTS:
+            result[name] = _text(item)
+        else:
+            raise ValueError(f"has the unsupported setting {name}")
+    return result
+
+
+# Every setting that a service may have, and what checks it.  ``network_mode`` and ``volumes``
+# depend on the rest of the file.
+_SERVICE_SETTINGS: Mapping[str, Callable[[Any], Any]] = {
+    "cap_add": _added_capabilities,
+    "cap_drop": _texts,
+    "command": _command,
+    "cpus": _positive_number,
+    "depends_on": _depends_on,
+    "entrypoint": _command,
+    "environment": _environment,
+    "expose": _ports,
+    "healthcheck": _healthcheck,
+    "init": _boolean,
+    "mem_limit": _size,
+    "pids_limit": _positive_integer,
+    "read_only": _boolean,
+    "shm_size": _size,
+    "stop_grace_period": _text,
+    "stop_signal": _text,
+    "user": _text,
+    "working_dir": _text,
+}
+# The recorded image takes their place.
+_IMAGE_SETTINGS = frozenset({"build", "image", "pull_policy"})
+
+
+def _mount(value: Any, volumes: Iterable[str], root: str) -> dict[str, Any]:
+    """Check one mount; the source of a bind mount becomes relative to ``root``."""
+    if isinstance(value, str):
+        parts = value.split(":")
+        if len(parts) == 1:
+            parts = ["", *parts]
+        if len(parts) > 3 or (len(parts) == 3 and parts[2] not in ("ro", "rw")):
+            raise ValueError("has an unsupported mount")
+        source, target, read_only = parts[0], parts[1], parts[2:] == ["ro"]
+        kind = "bind" if source.startswith((".", "/", "~")) else "volume"
+    elif isinstance(value, Mapping) and not set(value) - {"type", "source", "target", "read_only"}:
+        kind, source, target = (value.get(name, "") for name in ("type", "source", "target"))
+        read_only = _boolean(value.get("read_only", "false"))
+    else:
+        raise ValueError("has an unsupported mount")
+    if not isinstance(source, str) or not isinstance(target, str) or not target.startswith("/"):
+        raise ValueError("has a mount without an absolute target")
+    target = os.path.normpath("/" + target.lstrip("/"))
+    for reserved in _RESERVED_TARGETS:
+        if os.path.commonpath([target, reserved]) in (target, reserved):
+            raise ValueError(f"has a mount over {reserved}")
+    result: dict[str, Any] = {"type": kind, "target": target}
+    if kind == "volume":
+        if source and source not in volumes:
+            raise ValueError("has a mount of an undeclared volume")
+        if source:
+            result["source"] = source
+    elif kind == "bind":
+        if not source or source.startswith(("/", "~")):
+            raise ValueError("has a mount of a folder of the host")
+        if not read_only:
+            raise ValueError("has a writable mount of a file of the task")
+        found = os.path.realpath(os.path.join(root, source))
+        if os.path.commonpath([found, root]) != root or not os.path.exists(found):
+            raise ValueError("has a mount that is not in environment/")
+        result["source"] = os.path.relpath(found, root)
+    else:
+        raise ValueError("has an unsupported mount")
+    if read_only:
+        result["read_only"] = True
+    return result
+
+
+def read_compose(
+    folder: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[dict[str, Any], ...]], tuple[str, ...]]:
+    """Return the services, their mounts and the named volumes of ``environment/``.
+
+    Only settings of the lists above are accepted; without a file there is only ``main``.
+    """
+
+    def refuse(reason: str) -> RunnerUnavailableError:
+        return RunnerUnavailableError(f"task is not supported: its Compose file {reason}")
+
+    path = folder / "environment" / "docker-compose.yaml"
+    if not os.path.lexists(path):
+        return {MAIN_SERVICE: {}}, {}, ()
+    text = _read_task_file(folder, "environment/docker-compose.yaml")
+    if len(text) > MAX_COMPOSE_BYTES:
+        raise refuse("is too large")
+    try:
+        data = _plain(yaml.load(text, Loader=_ComposeLoader))  # noqa: S506  (a safe loader)
+    except (yaml.YAMLError, RecursionError, TypeError):
+        raise refuse("is not valid YAML") from None
+    except ValueError as exc:
+        raise refuse(str(exc)) from None
+    if not isinstance(data, Mapping) or not isinstance(data.get("services"), Mapping):
+        raise refuse("has no services")
+    if unknown := set(data) - {"services", "version", "volumes"}:
+        raise refuse(f"has the unsupported part {sorted(map(str, unknown))[0]}")
+    volumes = data.get("volumes") or {}
+    if not isinstance(volumes, Mapping) or any(volumes.values()):
+        raise refuse("has a volume with settings")
+    if not all(isinstance(name, str) and _SERVICE_RE.fullmatch(name) for name in volumes):
+        raise refuse("has a volume with an unusable name")
+
+    raw = {MAIN_SERVICE: {}, **data["services"]}
+    root = os.path.realpath(folder / "environment")
+    services: dict[str, dict[str, Any]] = {}
+    mounts: dict[str, tuple[dict[str, Any], ...]] = {}
+    for service, settings in raw.items():
+        if not isinstance(service, str) or not _SERVICE_RE.fullmatch(service):
+            raise refuse("has a service with an unusable name")
+        settings = {} if settings is None else settings
+        if not isinstance(settings, Mapping):
+            raise refuse(f"has no table for the service {service}")
+        services[service] = checked = {}
+        for name, value in settings.items():
+            try:
+                if name in _IMAGE_SETTINGS:
+                    continue
+                if name == "network_mode":
+                    other = _text(value).removeprefix("service:")
+                    if other == value or other == service or other not in raw:
+                        raise ValueError("may only be service:<another service>")
+                    if "network_mode" in (raw[other] or {}):
+                        raise ValueError("leads to a service without a network of its own")
+                    checked[name] = value
+                elif name == "volumes":
+                    if not isinstance(value, list):
+                        raise ValueError("must be a list")
+                    mounts[service] = tuple(_mount(item, volumes, root) for item in value)
+                elif name in _SERVICE_SETTINGS:
+                    checked[name] = _SERVICE_SETTINGS[name](value)
+                else:
+                    raise ValueError("is not supported")
+            except ValueError as exc:
+                raise refuse(f"is refused: {name} of the service {service} {exc}") from None
+        if missing := set(checked.get("depends_on", ())) - set(raw):
+            raise refuse(f"depends on the unknown service {sorted(missing)[0]}")
+    return services, mounts, tuple(volumes)
+
+
+def _unlimited(table: Mapping[str, Any], service: Mapping[str, Any]) -> frozenset[str]:
+    """Return which of ``mem_limit`` and ``cpus`` Harbor and Compose would leave open."""
+    names = set()
+    if not (table.get("memory_mb") or table.get("memory") or "mem_limit" in service):
+        names.add("mem_limit")
+    if not (table.get("cpus") or "cpus" in service):
+        names.add("cpus")
+    return frozenset(names)
+
+
+def _load_separate(
+    folder: Path, data: Mapping[str, Any], images: TaskImages, refuse: Callable[[str], None]
+) -> SeparateTask:
+    """Read what a task with recorded images has besides its main container."""
+    environment, verifier = _table(data, "environment"), _table(data, "verifier")
+    # Harbor itself would take the environment of the task for an absent table.
+    own = _table(verifier, "environment") if "environment" in verifier else environment
+    if verifier.get("environment_mode", "separate") != "separate" or (
+        "environment_mode" not in verifier and "environment" not in verifier
+    ):
+        refuse("its verifier has no environment of its own")
+    if own.get("gpus") or own.get("tpu"):
+        refuse("its verifier needs a GPU or TPU")
+    if str(own.get("os", "linux")).lower() != "linux":
+        refuse("its verifier does not run on Linux")
+    if own.get("network_mode") not in (None, "public", "no-network") or (
+        own.get("allowed_hosts") is not None
+    ):
+        refuse("its verifier restricts the network to some hosts")
+    has_network = own.get("network_mode") != "no-network" and own.get("allow_internet") is not False
+    if not has_network and verifier.get("network_mode") is not None:
+        refuse("its verifier changes the network while it runs")
+    for name in ("environment/.env", "tests/.env"):
+        if os.path.lexists(folder / name):
+            refuse(f"it has {name}, which Compose would read")
+    for suffix in ("yaml", "yml"):
+        if os.path.lexists(folder / "tests" / f"docker-compose.{suffix}"):
+            refuse("its verifier uses Docker Compose")
+    if not own.get("docker_image") and not (folder / "tests" / "Dockerfile").is_file():
+        refuse("its verifier has no image of its own")
+
+    services, mounts, volumes = read_compose(folder)
+    if set(images.services) != set(services) - {MAIN_SERVICE}:
+        refuse("the job does not record exactly the images of its Compose services")
+    collect = verifier.get("collect", [])
+    artifacts = data.get("artifacts", [])
+    if not isinstance(collect, list) or not isinstance(artifacts, list):
+        raise RunnerExecutionError("task.toml: collect and artifacts must be lists")
+    collect = [item for item in collect if isinstance(item, Mapping)]
+    for item in (*collect, *artifacts):
+        service = item.get("service") if isinstance(item, Mapping) else None
+        if service is not None and service not in services:
+            refuse("it collects files of a service that it does not have")
+    servers = environment.get("mcp_servers", [])
+    if not isinstance(servers, list) or not all(isinstance(item, Mapping) for item in servers):
+        raise RunnerExecutionError("task.toml: mcp_servers must be a list of tables")
+    return SeparateTask(
+        services=services,
+        mounts=mounts,
+        volumes=volumes,
+        main_unlimited=_unlimited(environment, services[MAIN_SERVICE]),
+        verifier_unlimited=_unlimited(own, {}),
+        verifier_has_network=has_network,
+        collect_timeout=sum(_seconds(item, "timeout_sec", 60.0) or 60.0 for item in collect),
+        mcp_servers=tuple(str(item.get("name")) for item in servers),
+        skills=bool(environment.get("skills_dir")),
+    )
+
+
+def load_task(folder: Path, images: TaskImages | None = None) -> HarborTask:
+    """Read a task folder; raise when this runner cannot run it as Harbor would.
+
+    With the ``images`` that the job records, the task may use Compose, and it must have a
+    separate verifier.
+    """
     try:
         data = tomllib.loads(_read_task_file(folder, "task.toml"))
     except tomllib.TOMLDecodeError:
@@ -367,10 +841,13 @@ def load_task(folder: Path) -> HarborTask:
         refuse("it has several steps")
     if any(
         os.path.lexists(folder / "environment" / f"docker-compose.{suffix}")
-        for suffix in ("yaml", "yml")
+        # Harbor does not read a file with the other ending.
+        for suffix in (("yaml", "yml") if images is None else ("yml",))
     ):
         refuse("it uses Docker Compose")
     image = environment.get("docker_image")
+    if image is None and images is not None:
+        image = images.main_name
     if not isinstance(image, str) or not image.strip():
         refuse("it has no docker_image, and images are never built")
     gpus = environment.get("gpus")
@@ -379,7 +856,9 @@ def load_task(folder: Path) -> HarborTask:
     if str(environment.get("os", "linux")).lower() != "linux":
         refuse("it does not run on Linux")
     # Harbor would run and build further images for these.
-    if verifier.get("environment") is not None or verifier.get("environment_mode") == "separate":
+    if images is None and (
+        verifier.get("environment") is not None or verifier.get("environment_mode") == "separate"
+    ):
         refuse("its verifier has an environment of its own")
     for table in (environment, agent, verifier):
         if (
@@ -397,6 +876,7 @@ def load_task(folder: Path) -> HarborTask:
         isinstance(user, bool) or not isinstance(user, (int, str)) or not str(user).strip()
     ):
         raise RunnerExecutionError("task.toml: user must be a name or a number")
+    separate = None if images is None else _load_separate(folder, data, images, refuse)
     prompt = _strip_canary(_read_task_file(folder, "instruction.md"))
     if not prompt.strip():
         raise RunnerExecutionError("instruction.md of the task is empty")
@@ -408,6 +888,7 @@ def load_task(folder: Path) -> HarborTask:
         agent_timeout=_seconds(agent, "timeout_sec", None),
         verifier_timeout=_seconds(verifier, "timeout_sec", 600.0) or 600.0,
         build_timeout=_seconds(environment, "build_timeout_sec", 600.0) or 600.0,
+        separate=separate,
     )
 
 
@@ -791,6 +1272,70 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             "PATH": f"{path_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
         }
 
+    def _write_plan(self, run: _HarborRun, images: TaskImages, separate: SeparateTask) -> Path:
+        """Write the images and the Compose files that the bridge uses for both projects."""
+        labels = {
+            "managed_by": "commandinfer",
+            "commandinfer.mode": "queue",
+            "commandinfer.ownership": run.state.ownership,
+            "commandinfer.role": "harbor",
+        }
+        defaults = {"mem_limit": self.config.memory, "cpus": self.config.cpus}
+        root = os.path.realpath(run.work_dir / _TASK_DIR / "environment")
+        services: dict[str, dict[str, Any]] = {}
+        for name, digest in images.by_service().items():
+            settings = separate.services[name]
+            unlimited = separate.main_unlimited if name == MAIN_SERVICE else defaults
+            services[name] = {
+                **{key: defaults[key] for key in unlimited},
+                "pids_limit": CONTAINER_PIDS_LIMIT,
+                **settings,
+                "image": digest,
+                "labels": labels,
+            }
+            if name in separate.mounts:
+                services[name]["volumes"] = [
+                    {**mount, "source": os.path.normpath(os.path.join(root, mount["source"]))}
+                    if mount["type"] == "bind"
+                    else dict(mount)
+                    for mount in separate.mounts[name]
+                ]
+        verifier: dict[str, Any] = {
+            **{key: defaults[key] for key in separate.verifier_unlimited},
+            "pids_limit": CONTAINER_PIDS_LIMIT,
+            "image": images.verifier,
+            "labels": labels,
+        }
+        if not separate.verifier_has_network:
+            verifier["network_mode"] = "none"
+        plan = {
+            "agent": {
+                "image": images.main,
+                "images": images.by_service(),
+                "compose": _escaped(
+                    {
+                        "services": services,
+                        "networks": {"default": {"name": run.state.network_name, "external": True}},
+                        "volumes": {name: {"labels": labels} for name in separate.volumes},
+                    }
+                ),
+            },
+            "verifier": {
+                "image": images.verifier,
+                "images": {MAIN_SERVICE: images.verifier},
+                "network": separate.verifier_has_network,
+                "compose": _escaped(
+                    {
+                        "services": {MAIN_SERVICE: verifier},
+                        "networks": {"default": {"labels": labels}},
+                    }
+                ),
+            },
+        }
+        path = run.work_dir / _PLAN_NAME
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        return path
+
     def _start_harbor(self, run: _HarborRun, program: str) -> None:
         work_dir = run.work_dir
         bridge_dir = work_dir / "bridge"
@@ -800,16 +1345,22 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         trials_dir = work_dir / "trials"
         trials_dir.mkdir(mode=0o700)
         limit = run.request.timeout_seconds or self.config.edit_timeout_s
+        plan: dict[str, str] = {}
+        kind = ""
+        if run.images is not None and run.task.separate is not None:
+            path = self._write_plan(run, run.images, run.task.separate)
+            plan = {"COMMANDINFER_HARBOR_PLAN": str(path)}
+            kind = "Pinned"
         config = {
             "task": {"path": str(work_dir / _TASK_DIR)},
             "trial_name": run.trial_name,
             "trials_dir": str(trials_dir),
             "agent": {
-                "import_path": f"{_BRIDGE_MODULE}:ParentAgent",
+                "import_path": f"{_BRIDGE_MODULE}:{kind}ParentAgent",
                 "override_timeout_sec": math.ceil(limit) + AGENT_TIMEOUT_SLACK_SECONDS,
             },
             "environment": {
-                "import_path": f"{_BRIDGE_MODULE}:LocalDockerEnvironment",
+                "import_path": f"{_BRIDGE_MODULE}:{kind or 'Local'}DockerEnvironment",
                 "force_build": False,
                 "delete": True,
                 "mounts": [
@@ -832,6 +1383,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             # Relative to the working folder: an absolute path may be too long.
             "COMMANDINFER_HARBOR_SOCKET": _SOCKET_NAME,
             "COMMANDINFER_HARBOR_OWNERSHIP": run.state.ownership,
+            **plan,
         }
         run.listener = _listen(work_dir / _SOCKET_NAME)
         self._canceller.raise_if_cancelled()
@@ -912,6 +1464,74 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         run.state.edit_container = found[0]
         run.adopted = True
 
+    def _adopt_services(self, run: _HarborRun, images: Mapping[str, str]) -> None:
+        """Prove of every container of the task that it is ours and only in our network."""
+        listed = self._docker(
+            *("ps", "-a", "-q", "--no-trunc"),
+            *("--filter", f"label={COMPOSE_PROJECT_LABEL_KEY}={run.project}"),
+        )
+        if not listed.ok:
+            raise RunnerExecutionError(f"container search failed: {listed.detail()}")
+        services: dict[str, Mapping[str, Any]] = {}
+        for container in listed.stdout.split():
+            data = self._docker_json(
+                "container inspection", "inspect", "--format", "{{json .}}", container
+            )
+            config = data.get("Config") if isinstance(data, Mapping) else None
+            labels = config.get("Labels") if isinstance(config, Mapping) else None
+            if not _labels_match(labels, run.state.ownership):
+                raise RunnerExecutionError("a container does not carry the ownership label")
+            service = str(labels.get(_COMPOSE_SERVICE_LABEL_KEY))
+            if service in services:
+                raise RunnerExecutionError(f"the service {service} has several containers")
+            services[service] = {**data, "Id": container}
+        if set(services) != set(images):
+            raise RunnerExecutionError("the containers are not those of the services of the task")
+        ids = {data["Id"]: service for service, data in services.items()}
+        assert run.task.separate is not None
+        for service, data in services.items():
+            if data.get("Image") != images[service]:
+                raise RunnerExecutionError(f"the service {service} does not run the pinned image")
+            host = data.get("HostConfig")
+            if not isinstance(host, Mapping) or not _is_harmless(host):
+                raise RunnerExecutionError(f"the service {service} has rights it must not have")
+            wanted = run.task.separate.services[service].get("network_mode")
+            networks = (data.get("NetworkSettings") or {}).get("Networks") or {}
+            mode = str(host.get("NetworkMode"))
+            shared = ids.get(mode.removeprefix("container:")) if ":" in mode else None
+            if wanted is None:
+                fits = set(networks) == {run.state.network_name} and ":" not in mode
+            else:
+                fits = not networks and f"service:{shared}" == wanted
+            if not fits:
+                raise RunnerExecutionError(f"the service {service} is not in the expected network")
+            if service == MAIN_SERVICE:
+                owner = data if shared is None else services[shared]
+                run.address_container = str(owner["Id"])
+        run.state.edit_container = str(services[MAIN_SERVICE]["Id"])
+        run.adopted = True
+
+    def _open_task_network(self, run: _HarborRun, images: TaskImages) -> None:
+        """Create the network in which the containers of the task will start."""
+        proxy_name = str(urlsplit(str(self._proxy.proxy_url)).hostname).casefold()
+        if proxy_name in {name.casefold() for name in images.by_service()}:
+            # It would receive the requests of the agent, and the token with them.
+            raise RunnerExecutionError("a service of the task has the name of the proxy")
+        run.state.network_created = True
+        self._create_attempt_network(run.state)
+
+    def _connect_proxy(self, run: _HarborRun) -> None:
+        run.state.proxy_connected = True
+        self._proxy.connect_attempt_network(run.state.network_name)
+
+    def _disconnect_proxy(self, run: _HarborRun) -> None:
+        """Take the proxy, and nothing else, out of the network of the task."""
+        if not self._proxy.disconnect_attempt_network(
+            run.state.network_name, force=True, timeout=self.config.cleanup_timeout_s
+        ):
+            raise RunnerExecutionError("the proxy could not be disconnected before the grading")
+        run.state.proxy_connected = False
+
     def _isolate(self, run: _HarborRun) -> None:
         """Move the container from its own network to the attempt's internal network."""
         state = run.state
@@ -920,8 +1540,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             raise RunnerExecutionError("the container has no network to return to")
         state.network_created = True
         self._create_attempt_network(state)
-        state.proxy_connected = True
-        self._proxy.connect_attempt_network(state.network_name)
+        self._connect_proxy(run)
         self._change_networks(
             state.edit_container, join={state.network_name: ()}, leave=run.task_networks
         )
@@ -993,7 +1612,8 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         record = self.record(request)
         workspace = Path(request.workspace)
         work_dir = workspace / _WORK_DIR
-        task = load_task(work_dir / _TASK_DIR)
+        images = harbor_job(job).images
+        task = load_task(work_dir / _TASK_DIR, images)
         image = inspect_and_pin_image(
             task.docker_image,
             platform=self._container_platform(job),
@@ -1002,6 +1622,14 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             extra_secret_envs=self._extra_secret_envs,
         )
         record.facts["image_id"] = image.digest
+        for digest in () if images is None else images.others():
+            inspect_and_pin_image(
+                digest,
+                platform=self._container_platform(job),
+                docker_bin=self.config.docker_bin,
+                expected_digest=digest,
+                extra_secret_envs=self._extra_secret_envs,
+            )
         assets = resolve_agent_assets(job, request.invocation, image)
         agent_env = self._build_agent_env(request, str(self._proxy.proxy_url))
         out_dir, config_dir, _ = self._create_temp_dirs(workspace, assets, *key)
@@ -1045,6 +1673,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             trial_name=trial_name,
             metadata=record.metadata,
             work_dir=work_dir,
+            images=images,
         )
         with self._lock:
             self._runs[key] = run
@@ -1054,17 +1683,24 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
                 request,
                 {"runner_metadata_json": dict(run.metadata), "container_owned": True},
             )
+            if images is not None:
+                self._open_task_network(run, images)
             self._start_harbor(run, program)
             self._wait_until_ready(run)
-            self._adopt_container(run)
-            self._isolate(run)
+            if images is None:
+                self._adopt_container(run)
+                self._isolate(run)
+            else:
+                self._adopt_services(run, images.by_service())
+                record.facts["isolated"] = True
+                self._connect_proxy(run)
             workdir = str(request.adapter_workdir)
             self._checked(state, ["test", "-d", workdir], "working folder check")
             for relative in assets.config_files:
                 self._place_config_file(state, workdir, relative)
             address = _container_ip(
                 self.config.docker_bin,
-                state.edit_container,
+                run.address_container or state.edit_container,
                 state.network_name,
                 env=self._control_env(),
                 timeout=self.config.cleanup_timeout_s,
@@ -1127,9 +1763,14 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         error: str | None = None
         try:
             self._canceller.raise_if_cancelled()
-            self._change_networks(
-                run.state.edit_container, join=run.task_networks, leave=(run.state.network_name,)
-            )
+            if run.images is None:
+                self._change_networks(
+                    run.state.edit_container,
+                    join=run.task_networks,
+                    leave=(run.state.network_name,),
+                )
+            else:
+                self._disconnect_proxy(run)
             self._grade(run)
             result = self._read_result(run)
             reward, facts["rewards"] = _reward(result)
@@ -1171,6 +1812,9 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             raise RunnerExecutionError(f"the Harbor socket failed: {exc}") from None
         assert run.process is not None
         deadline = time.monotonic() + run.task.verifier_timeout + HARBOR_MARGIN_SECONDS
+        if run.task.separate is not None:
+            # Harbor collects the files and starts another container before it grades.
+            deadline += run.task.separate.collect_timeout + run.task.build_timeout
         while True:
             self._canceller.raise_if_cancelled()
             try:
@@ -1244,15 +1888,22 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             if connection is not None:
                 connection.close()
         if started:
+            separate = run.images is not None
+            projects = harbor_compose_projects(run.project) if separate else (run.project,)
             for final in (False, True):
-                removed = remove_owned_compose_project(
-                    run.project,
-                    run.state.ownership,
-                    docker_bin=self.config.docker_bin,
-                    env=self._control_env(),
-                    timeout=self.config.cleanup_timeout_s,
-                )
-                if final or not killed or run.ready:
+                results = [
+                    remove_owned_compose_project(
+                        project,
+                        run.state.ownership,
+                        docker_bin=self.config.docker_bin,
+                        env=self._control_env(),
+                        timeout=self.config.cleanup_timeout_s,
+                    )
+                    for project in projects
+                ]
+                removed = all(results)
+                # A separate verifier starts after the container was ready.
+                if final or not killed or (run.ready and not separate):
                     break
                 # The daemon may still finish what a killed "compose up" asked for.
                 time.sleep(1.0)
@@ -1273,6 +1924,19 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             run = self._runs.get(self._key(request))
         if run is not None:
             self._release(run)
+
+
+def _is_harmless(host: Mapping[str, Any]) -> bool:
+    """Whether Docker gave a container limits and no rights on the host."""
+    added = {str(name).upper().removeprefix("CAP_") for name in host.get("CapAdd") or ()}
+    modes = [host.get(name) for name in ("NetworkMode", "PidMode", "IpcMode", "UTSMode")]
+    limits = [host.get(name) for name in ("Memory", "NanoCpus", "PidsLimit")]
+    return (
+        not any(host.get(name) for name in ("Privileged", "PortBindings", "Devices"))
+        and not added - {"SYS_PTRACE"}
+        and "host" not in modes
+        and all(isinstance(limit, int) and limit > 0 for limit in limits)
+    )
 
 
 class HarborRunner(ImageRunner):
@@ -1322,7 +1986,7 @@ class HarborRunner(ImageRunner):
         info = harbor_job(job)
         folder = HarborRunner._task_folder(job)
         _refuse_excluded(os.path.basename(os.path.realpath(folder)), info.version)
-        task = load_task(folder)
+        task = load_task(folder, info.images)
         image = getattr(job, "docker_image", None)
         if isinstance(image, str) and image.strip() and image.strip() != task.docker_image:
             raise RunnerExecutionError("docker_image differs between the job and task.toml")
@@ -1341,7 +2005,7 @@ class HarborRunner(ImageRunner):
         self.check_job(job)
         info = harbor_job(job)
         folder = self._task_folder(job)
-        task = load_task(folder)
+        task = load_task(folder, info.images)
         limit = getattr(job, "timeout_seconds", None)
         if limit is None:
             limits = (task.agent_timeout, DEFAULT_AGENT_TIMEOUT_SECONDS.get(info.version))
@@ -1360,6 +2024,16 @@ class HarborRunner(ImageRunner):
             verifier_timeout_seconds=task.verifier_timeout,
             harbor_version=HARBOR_VERSION,
         )
+        if info.images is not None and task.separate is not None:
+            executor.record(request).facts.update(
+                verifier_environment="separate",
+                service_image_ids=info.images.by_service(),
+                verifier_image_id=info.images.verifier,
+                task_tools_not_given={
+                    "mcp_servers": list(task.separate.mcp_servers),
+                    "skills": task.separate.skills,
+                },
+            )
         own_workdir = getattr(job, "workdir_in_container", None)
         workdir = _container_workdir(
             SimpleNamespace(
@@ -1385,7 +2059,7 @@ class HarborRunner(ImageRunner):
             work_dir = prepared.workspace / _WORK_DIR
             work_dir.mkdir(mode=0o700)
             copy_task(folder, work_dir / _TASK_DIR)
-            if load_task(work_dir / _TASK_DIR) != task:
+            if load_task(work_dir / _TASK_DIR, info.images) != task:
                 raise RunnerExecutionError("the task changed while it was copied")
         except BaseException:
             self._remove_workspace(prepared.workspace)
@@ -1494,4 +2168,6 @@ __all__ = [
     "copy_task",
     "find_harbor",
     "load_task",
+    "other_task_images",
+    "read_compose",
 ]

@@ -3673,6 +3673,15 @@ COMPOSE_PROJECT_LABEL_KEY = "com.docker.compose.project"
 _COMPOSE_REMOVAL_ROUNDS = 3
 
 
+def harbor_compose_projects(project: str) -> tuple[str, ...]:
+    """Return the Compose projects of a Harbor trial: the task's and that of its verifier.
+
+    Harbor names both after the trial.  The second exists only while a separate verifier runs.
+    """
+    trial = project.removesuffix("__env")
+    return (project,) if trial == project else (project, f"{trial}__verifier__trial")
+
+
 def remove_owned_compose_project(
     project: str,
     ownership: str,
@@ -3822,7 +3831,8 @@ def reclaim_owned_docker_resources(
     still run.  Returns ``True`` only when no step failed.
 
     An attempt with a ``compose_project`` (see :mod:`commandinfer.runners.harbor`) also
-    has its recorded Harbor process group stopped and everything of the project removed.
+    has its recorded Harbor process group stopped and everything of the project, and of
+    that of its separate verifier, removed.
     """
     meta = _coerce_metadata(metadata)
     if meta is None:
@@ -3843,10 +3853,11 @@ def reclaim_owned_docker_resources(
         process = meta.get("harbor_process")
         if process is not None and not _stop_recorded_process(process, extra_secret_envs):
             failed = True
-        if not remove_owned_compose_project(
-            project.strip(), ownership, docker_bin=docker_bin, env=env, timeout=timeout
-        ):
-            failed = True
+        for name in harbor_compose_projects(project.strip()):
+            if not remove_owned_compose_project(
+                name, ownership, docker_bin=docker_bin, env=env, timeout=timeout
+            ):
+                failed = True
     containers: list[str] = []
     for key in ("edit_container", "verify_container"):
         value = meta.get(key)
@@ -3968,6 +3979,7 @@ __all__ = [
     "inspect_and_pin_image",
     "preflight_strict_isolation",
     "reclaim_owned_docker_resources",
+    "harbor_compose_projects",
     "remove_owned_compose_project",
     "resolve_agent_assets",
     "stop_process_group",
