@@ -650,8 +650,11 @@ class Env:
         return self.runner.run_attempt(self.request(script, **overrides))
 
     def records(self) -> list[dict[str, Any]]:
-        lines = (self.here / "records.jsonl").read_text(encoding="utf-8").splitlines()
-        return [json.loads(line) for line in lines]
+        text = (self.here / "records.jsonl").read_text(encoding="utf-8")
+        # The fake Docker may be writing its last line; only a finished line counts.  A finished
+        # line that is broken still fails.
+        lines = text.split("\n")[:-1]
+        return [json.loads(line) for line in lines if line]
 
     def steps(self) -> list[str]:
         names = []
