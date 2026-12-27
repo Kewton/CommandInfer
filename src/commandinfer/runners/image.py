@@ -11,6 +11,9 @@
 - Git is used only when the job has a ``base_sha``.  Before the agent starts, ``HEAD``
   must equal ``base_sha`` and every object that ``base_sha`` does not lead to is removed
   from ``.git``; when that cannot be proven, the agent is not started;
+- a repository inside the working folder is allowed only as a submodule that ``base_sha``
+  records, at the recorded commit and with its Git folder below ``.git/modules``.  Its
+  history is removed in the same way, and so is everything else below ``.git/modules``;
 - the patch is the difference to ``base_sha``, built with a private Git directory that
   only shares the object store, so that nothing the agent does to Git (commits, index,
   configuration, attributes, exclude rules) changes how it is collected.  Those settings
@@ -23,9 +26,9 @@ selects whether files that are not in ``base_sha`` belong to the patch; when the
 new text files count: files that existed before the agent started and build products are
 left out.
 
-Object stores of submodules (``.git/modules``) are not inspected.  The programs of the
-image (Git itself, a filter that the image configures) and the stored objects are used as
-the agent left them; the patch is the agent's output, and it is always inspected as such.
+The programs of the image (Git itself, a filter that the image configures) and the stored
+objects are used as the agent left them; the patch is the agent's output, and it is always
+inspected as such.
 What the agent adds to ``PATH`` is not used: after the agent, Git runs from the path it had
 before, and every other program, filters included, comes from the system folders.
 """
@@ -39,7 +42,7 @@ import re
 import secrets
 import shutil
 import stat
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -185,7 +188,42 @@ for p; do
 done
 """
 _NESTED_GIT_SCRIPT = """
-cd "$1" && find . -path ./.git -prune -o -name .git -print
+cd "$1" && find . -path ./.git -prune -o -name .git -print0
+"""
+# Check one submodule: working folder, its Git folder, path, recorded commit, Git command.
+# Print the path of the submodule's Git folder below "modules".
+_SUBMODULE_SCRIPT = """
+refuse() { echo "$1" >&2; exit 1; }
+unset CDPATH
+work=$(cd "$1" && pwd -P) && modules=$(cd "$2" && pwd -P)/modules || refuse 'folder not found'
+folder=$work/$3
+commit=$4
+shift 4
+cd "$folder" && [ "$(pwd -P)" = "$folder" ] || refuse 'the path has a symbolic link'
+[ -f .git ] && [ ! -L .git ] || refuse '.git is not a plain file'
+link=$(cat .git) || refuse '.git is not readable'
+case $link in
+  'gitdir: '?*) link=${link#gitdir: } ;;
+  *) refuse '.git does not name a Git folder' ;;
+esac
+store=$(cd -P "$link" && pwd -P) || refuse 'the Git folder is missing'
+case $store in
+  "$modules"/?*) ;;
+  *) refuse 'the Git folder is not below .git/modules' ;;
+esac
+[ "$(cd -L "$link" && pwd -L)" = "$store" ] || refuse 'the Git folder is behind a symbolic link'
+for name in commondir shallow reftable objects/info/alternates objects/info/http-alternates; do
+  [ ! -e "$store/$name" ] && [ ! -L "$store/$name" ] || refuse "the Git folder has $name"
+done
+# Git never removes what is in a pack with one of these marks.
+found=$(find "$store" -type l -o -path '*/objects/pack/*.keep' -o \
+  -path '*/objects/pack/*.promisor') || refuse 'the Git folder is not readable'
+[ -z "$found" ] || refuse 'the Git folder has symbolic links or packs that are kept'
+[ "$("$@" rev-parse --absolute-git-dir)" = "$store" ] || refuse 'Git uses another Git folder'
+[ "$("$@" rev-parse --show-toplevel)" = "$folder" ] || refuse 'Git uses another working folder'
+[ "$("$@" rev-parse --verify 'HEAD^{commit}')" = "$commit" ] ||
+  refuse 'its HEAD is not the commit that base_sha records'
+printf %s "${store#"$modules"/}"
 """
 _REAL_PATHS_SCRIPT = """
 for p; do
@@ -420,6 +458,20 @@ def _read_events(path: Path, limit: int) -> tuple[bytes, bool] | None:
     return data[: data.rfind(b"\n", 0, limit) + 1], True
 
 
+# Runs a command in the container and returns its output; the text says what it is for.
+RunInContainer = Callable[[Sequence[str], str], bytes]
+
+
+@dataclass(frozen=True)
+class Submodule:
+    """A repository in the working folder whose history can be removed."""
+
+    path: str
+    # Of its Git folder, below "modules" in the Git folder of the working folder.
+    name: str
+    commit: str
+
+
 @dataclass(frozen=True)
 class _GitSettings:
     """The Git settings of the image before the agent, kept where it cannot reach them."""
@@ -633,10 +685,21 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         self._image_attempts[state.key] = attempt
         self._checked(state, ["test", "-d", attempt.workdir], "working folder check")
         if request.base_sha:
-            git_dir = self._check_base(state, attempt.workdir, request.base_sha)
-            self._refuse_other_repositories(state, attempt.workdir, git_dir)
+            self._check_base(state, attempt.workdir, request.base_sha)
+            git_dir, submodules = self.inspect_repositories(
+                lambda argv, label: self._checked(
+                    state,
+                    argv,
+                    label,
+                    timeout=HISTORY_TIMEOUT_SECONDS,
+                    max_stdout=MAX_PATH_LIST_BYTES,
+                ),
+                attempt.workdir,
+                request.base_sha,
+            )
             self._remove_future_history(state, attempt.workdir, git_dir, request.base_sha)
             self._clean_config(state, attempt.workdir, git_dir)
+            self._clean_submodules(state, attempt.workdir, git_dir, submodules)
             self._remember_paths(state, attempt, git_dir)
             untracked = self._initial_untracked(
                 state,
@@ -679,29 +742,130 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             "config file copy",
         )
 
-    def _refuse_other_repositories(self, state: _EditState, workdir: str, git_dir: str) -> None:
-        """Their history is not cleaned, so the agent must not find any."""
-        outer = self._checked(
-            state,
-            [*self._git(workdir), "rev-parse", "--show-superproject-working-tree"],
+    @classmethod
+    def inspect_repositories(
+        cls, run: RunInContainer, workdir: str, base_sha: str
+    ) -> tuple[str, tuple[Submodule, ...]]:
+        """Return the Git folder and the submodules; raise when the agent must not start.
+
+        Nothing is changed.  ``queue import-swebench`` asks the same question.
+        """
+        git_dir = cls._git_dir(run, workdir)
+        outer = run(
+            [*cls._git(workdir), "rev-parse", "--show-superproject-working-tree"],
             "outer repository lookup",
         )
         if outer.strip() or "/.git/modules/" in git_dir:
             raise RunnerExecutionError(
                 "the working folder is a submodule of another repository; the agent was not started"
             )
-        nested = self._checked(
-            state,
-            _script(_NESTED_GIT_SCRIPT, workdir),
-            "nested repository search",
-            timeout=HISTORY_TIMEOUT_SECONDS,
-            max_stdout=MAX_PATH_LIST_BYTES,
+        found = _split_nul(run(_script(_NESTED_GIT_SCRIPT, workdir), "nested repository search"))
+        return git_dir, cls._inspect_submodules(
+            run,
+            workdir,
+            git_dir,
+            base_sha,
+            sorted(posixpath.dirname(path).removeprefix("./") for path in found),
         )
-        if nested.strip():
-            first = nested.decode("utf-8", errors="replace").splitlines()[0]
+
+    @classmethod
+    def _inspect_submodules(
+        cls,
+        run: RunInContainer,
+        workdir: str,
+        git_dir: str,
+        base_sha: str,
+        paths: Sequence[str],
+    ) -> tuple[Submodule, ...]:
+        def refusal(path: str, reason: object) -> RunnerExecutionError:
+            return RunnerExecutionError(
+                f"the working folder contains another repository ({_truncate(f'./{path}/.git')}: "
+                f"{reason}); the agent was not started"
+            )
+
+        recorded: dict[str, str] = {}
+        for chunk in _chunks(paths):
+            tree = [*cls._git(workdir, literal=True), "ls-tree", "-z", base_sha, "--", *chunk]
+            for entry in _split_nul(run(tree, "submodule listing")):
+                info, _, path = entry.partition("\t")
+                mode, _kind, commit = info.split(" ")
+                if mode == "160000":
+                    recorded[path] = commit
+        submodules: list[Submodule] = []
+        for path in paths:
+            if any(path.startswith(other + "/") for other in paths):
+                raise refusal(path, "it is inside another one")
+            if path not in recorded:
+                raise refusal(path, "base_sha does not record it as a submodule")
+            git = cls._git(f"{workdir}/{path}")
+            try:
+                output = run(
+                    _script(_SUBMODULE_SCRIPT, workdir, git_dir, path, recorded[path], *git),
+                    "submodule check",
+                )
+            except RunnerExecutionError as exc:
+                raise refusal(path, exc) from None
+            name = os.fsdecode(output)
+            for other in submodules:
+                if f"{name}/".startswith(f"{other.name}/") or other.name.startswith(f"{name}/"):
+                    raise refusal(path, f"it shares its Git folder with ./{other.path}")
+            submodules.append(Submodule(path, name, recorded[path]))
+        return tuple(submodules)
+
+    def _clean_submodules(
+        self, state: _EditState, workdir: str, git_dir: str, submodules: Sequence[Submodule]
+    ) -> None:
+        """Remove the later history of the submodules and every other Git folder of one."""
+        modules = f"{git_dir}/modules"
+        stores = {f"{modules}/{submodule.name}": submodule for submodule in submodules}
+
+        def others() -> list[str]:
+            """Return what is below ``modules`` and neither a store nor a folder above one."""
+            above = {modules}
+            for submodule in submodules:
+                parts = submodule.name.split("/")[:-1]
+                above.update(posixpath.join(modules, *parts[: n + 1]) for n in range(len(parts)))
+            script = (
+                'find "$@" -mindepth 1 -maxdepth 1 -print0'
+                if stores
+                else '[ ! -e "$1" ] && [ ! -L "$1" ] || printf "%s\\0" "$1"'
+            )
+            found = self._checked(
+                state,
+                _script(script, *sorted(above)),
+                "submodule folder listing",
+                max_stdout=MAX_PATH_LIST_BYTES,
+            )
+            return [p for p in _split_nul(found) if p not in stores and p not in above - {modules}]
+
+        for chunk in _chunks(others()):
+            self._checked(state, ["rm", "-rf", "--", *chunk], "submodule folder removal")
+        for store, submodule in stores.items():
+            folder = f"{workdir}/{submodule.path}"
+            git = self._git(folder)
+            self._checked(
+                state,
+                [*git, "update-ref", "--no-deref", "HEAD", submodule.commit],
+                "submodule HEAD detachment",
+            )
+            # The index may name later objects, and submodules of a submodule are not checked.
+            self._checked(
+                state,
+                _script('rm -rf -- "$1"/index "$1"/sharedindex.* "$1"/modules', store),
+                "submodule index removal",
+            )
+            self._checked(state, [*git, "read-tree", submodule.commit], "submodule index reset")
+            self._remove_future_history(state, folder, store, submodule.commit)
+            self._clean_config(state, folder, store)
+            entries = [*self._history_entries(state, store), f"{store}/modules"]
+            if self._present(state, entries):
+                raise RunnerExecutionError(
+                    f"history files of the submodule {submodule.path} could not be removed; "
+                    "the agent was not started"
+                )
+        if others():
             raise RunnerExecutionError(
-                f"the working folder contains another repository ({_truncate(first)}); "
-                "the agent was not started"
+                "Git folders of other submodules could not be removed; the agent was not started"
             )
 
     def _clean_config(self, state: _EditState, workdir: str, git_dir: str) -> None:
@@ -779,11 +943,10 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             rule_files=rule_files,
         )
 
-    def _git_dir(self, state: _EditState, workdir: str) -> str:
-        argv = [*self._git(workdir), "rev-parse", "--absolute-git-dir", "--git-dir"]
-        output = self._checked(
-            state, [*argv, "--git-common-dir", "--show-prefix"], "Git folder lookup"
-        )
+    @classmethod
+    def _git_dir(cls, run: RunInContainer, workdir: str) -> str:
+        argv = [*cls._git(workdir), "rev-parse", "--absolute-git-dir", "--git-dir"]
+        output = run([*argv, "--git-common-dir", "--show-prefix"], "Git folder lookup")
         lines = output.decode("utf-8", errors="surrogateescape").split("\n")
         if len(lines) < 4 or lines[1] != lines[2] or lines[3]:
             raise RunnerExecutionError(
@@ -795,7 +958,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             raise RunnerExecutionError("Git folder lookup returned an unexpected path")
         return git_dir
 
-    def _check_base(self, state: _EditState, workdir: str, base_sha: str) -> str:
+    def _check_base(self, state: _EditState, workdir: str, base_sha: str) -> None:
         head = self._checked(
             state,
             [*self._git(workdir), "rev-parse", "--verify", "HEAD^{commit}"],
@@ -807,7 +970,6 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
                 f"HEAD of the image ({_truncate(found, 64)}) is not base_sha ({base_sha}); "
                 "the agent was not started"
             )
-        return self._git_dir(state, workdir)
 
     def _refs(self, state: _EditState, workdir: str, *extra: str) -> set[str]:
         output = self._checked(
@@ -864,11 +1026,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         }
         return any(name not in reachable for name, _kind in stored)
 
-    def _remove_future_history(
-        self, state: _EditState, workdir: str, git_dir: str, base_sha: str
-    ) -> None:
-        """Remove what ``base_sha`` does not lead to and prove that it is gone."""
-        git = self._git(workdir)
+    def _history_entries(self, state: _EditState, git_dir: str) -> list[str]:
         matched = self._checked(
             state,
             _script(f'cd "$1" && for p in {_GIT_HISTORY_GLOBS}; do echo "$p"; done', git_dir),
@@ -876,7 +1034,22 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
         )
         # A pattern without a match stays as it is and names no file.
         names = [*_GIT_HISTORY_ENTRIES, *os.fsdecode(matched).splitlines()]
-        entries = [f"{git_dir}/{name}" for name in names]
+        return [f"{git_dir}/{name}" for name in names]
+
+    def _present(self, state: _EditState, paths: Sequence[str]) -> bool:
+        output = self._checked(
+            state,
+            ["sh", "-c", 'for p; do [ ! -e "$p" ] || echo found; done', "sh", *paths],
+            "history file listing",
+        )
+        return bool(output.strip())
+
+    def _remove_future_history(
+        self, state: _EditState, workdir: str, git_dir: str, base_sha: str
+    ) -> None:
+        """Remove what ``base_sha`` does not lead to and prove that it is gone."""
+        git = self._git(workdir)
+        entries = self._history_entries(state, git_dir)
         # Neither holds objects, and a repack writes info/refs again (from the kept refs),
         # so they are no reason to repack.
         self._checked(
@@ -884,12 +1057,7 @@ class ImageAttemptExecutor(DockerAttemptExecutor):
             ["rm", "-rf", "--", f"{git_dir}/hooks", f"{git_dir}/info/refs"],
             "hook removal",
         )
-        present = self._checked(
-            state,
-            ["sh", "-c", 'for p; do [ ! -e "$p" ] || echo found; done', "sh", *entries],
-            "history file listing",
-        )
-        removed = bool(present.strip())
+        removed = self._present(state, entries)
         remotes = self._checked(state, [*git, "remote"], "remote listing").decode(
             "utf-8", errors="surrogateescape"
         )

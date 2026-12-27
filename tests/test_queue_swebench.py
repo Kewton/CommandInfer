@@ -56,6 +56,7 @@ from test_drain import (
 )
 from test_drain_concurrency import CallbackRunner, success
 from test_drain_providers import CONFIG, RUNPOD_DESTINATION
+from test_image_runner import SUBMODULE, add_submodule
 
 
 class ImageCallbackRunner(CallbackRunner):
@@ -420,6 +421,31 @@ def test_three_positions_of_head(bench: Bench, capsys: pytest.CaptureFixture[str
     assert f"\n  {ONE}: " not in error and "3 of 5 images" in error
     assert len(bench.jobs()) == 2
     assert bench.containers() == {}
+
+
+def test_images_with_repositories_that_cannot_be_cleaned_are_refused_together(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for instance_id in (ONE, TWO, THREE):
+        bench.add_task(instance_id, above=0)
+        add_submodule(bench.repos[instance_id], bench.tmp_path / "upstream" / instance_id)
+    bench.add_task("org__nested-4")
+    run_git(bench.repos[TWO] / SUBMODULE, "checkout", "-q", "origin/main")
+    (bench.repos[THREE] / ".git/modules" / SUBMODULE / "shallow").touch()
+    init_repo(bench.repos["org__nested-4"] / "lib")
+    before = {name: tree(repo) for name, repo in bench.repos.items()}
+    assert bench.run_import() == 2
+    error = capsys.readouterr().err
+    assert "3 of 4 images" in error and f"\n  {ONE}: " not in error
+    for instance_id in (TWO, THREE, "org__nested-4"):
+        assert f"\n  {instance_id}: the working folder contains another repository" in error
+    assert bench.jobs() == [] and bench.containers() == {}
+    # One container for each image, and nothing in it is changed.
+    assert len([argv for argv in docker_argvs(bench.record_path) if argv[0] == "create"]) == 4
+    assert {name: tree(repo) for name, repo in bench.repos.items()} == before
+
+    assert bench.run_import("--instance-ids", ONE) == 0
+    assert len(bench.jobs()) == 1
 
 
 def test_a_graft_does_not_make_a_commit_fit(bench: Bench) -> None:
