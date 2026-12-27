@@ -188,7 +188,11 @@ def make_env(
 
 def add_future(env: Env) -> list[str]:
     """Put sentinels after the base in every place Git keeps history; return their SHAs."""
-    repo = env.folder
+    return add_future_to(env.folder, env.base_sha)
+
+
+def add_future_to(repo: Path, base: str | None) -> list[str]:
+    git_dir = Path(run_git(repo, "rev-parse", "--absolute-git-dir").stdout.strip())
     names: list[str] = []
 
     def commit(label: str) -> str:
@@ -199,7 +203,6 @@ def add_future(env: Env) -> list[str]:
         names.extend([sha, run_git(repo, "rev-parse", "HEAD:fix.py").stdout.strip()])
         return sha
 
-    base = env.base_sha
     assert base is not None
     run_git(repo, "tag", "old-release", base)
     run_git(repo, "tag", "-a", "old-annotated", "-m", "release", base)
@@ -243,11 +246,11 @@ def add_future(env: Env) -> list[str]:
     for ref in ("refs/notes", "refs/pull/7", "refs/original/refs/heads"):
         run_git(repo, "update-ref", f"{ref}/{SENTINEL}", base)
     for name in ("BISECT_START", "BISECT_NAMES", "NOTES_MERGE_REF"):
-        (repo / ".git" / name).write_text(SENTINEL + "\n", encoding="utf-8")
-    (repo / ".git" / "NOTES_MERGE_WORKTREE").mkdir()
-    (repo / ".git" / "NOTES_MERGE_WORKTREE" / "note").write_text(SENTINEL, encoding="utf-8")
-    (repo / ".git" / "FETCH_HEAD").write_text(f"{remote_sha}\t\t{SENTINEL}\n", encoding="utf-8")
-    hooks = repo / ".git" / "hooks"
+        (git_dir / name).write_text(SENTINEL + "\n", encoding="utf-8")
+    (git_dir / "NOTES_MERGE_WORKTREE").mkdir()
+    (git_dir / "NOTES_MERGE_WORKTREE" / "note").write_text(SENTINEL, encoding="utf-8")
+    (git_dir / "FETCH_HEAD").write_text(f"{remote_sha}\t\t{SENTINEL}\n", encoding="utf-8")
+    hooks = git_dir / "hooks"
     hooks.mkdir(exist_ok=True)
     (hooks / "post-commit").write_text(f"#!/bin/sh\n# {SENTINEL}\n", encoding="utf-8")
     return names
@@ -943,6 +946,268 @@ def test_other_repositories_around_the_folder_are_refused(tmp_path: Path, kind: 
         env.run()
     assert not env.agent_started()
     env.assert_nothing_left()
+
+
+SUBMODULE = "vendor/lib"
+
+
+def add_submodule(repo: Path, upstream: Path) -> tuple[str, str]:
+    """Commit a submodule whose upstream went on; return the new HEAD and its commit."""
+    pinned = init_repo(upstream, extra_files={".gitattributes": "*.x text\n"})
+    (upstream / "fix.py").write_text(f"{SENTINEL} upstream\n", encoding="utf-8")
+    run_git(upstream, "add", "-A")
+    run_git(upstream, "commit", "-q", "--no-verify", "-m", f"{SENTINEL} upstream")
+    allow = ("-c", "protocol.file.allow=always")
+    run_git(repo, *allow, "submodule", "--quiet", "add", str(upstream), SUBMODULE)
+    folder = repo / SUBMODULE
+    run_git(folder, "checkout", "-q", "-B", "main", pinned)
+    for name, value in (("user.name", "Test Author"), ("user.email", "test@example.com")):
+        run_git(folder, "config", name, value)
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "--no-verify", "-m", "submodule")
+    assert (folder / ".git").read_text() == f"gitdir: ../../.git/modules/{SUBMODULE}\n"
+    return run_git(repo, "rev-parse", "HEAD").stdout.strip(), pinned
+
+
+@pytest.fixture(scope="module")
+def submodule_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str, str]:
+    root = tmp_path_factory.mktemp("submodule")
+    init_repo(root / "repo")
+    return root / "repo", *add_submodule(root / "repo", root / "upstream")
+
+
+@pytest.fixture
+def submodule_env(
+    tmp_path: Path, submodule_template: tuple[Path, str, str]
+) -> tuple[Env, Path, Path, str]:
+    """Return the environment, the submodule, its Git folder and its commit."""
+    template, base_sha, pinned = submodule_template
+    env = make_env(tmp_path)
+    shutil.rmtree(env.folder)
+    shutil.copytree(template, env.folder)
+    env.base_sha = base_sha
+    return env, env.folder / SUBMODULE, env.folder / ".git" / "modules" / SUBMODULE, pinned
+
+
+def files_with(folder: Path, names: list[str]) -> list[str]:
+    wanted = [SENTINEL.encode(), *(name.encode() for name in names)]
+    return [
+        str(path.relative_to(folder))
+        for path in folder.rglob("*")
+        if SENTINEL in path.name
+        or (path.is_file() and any(item in path.read_bytes() for item in wanted))
+    ]
+
+
+def test_future_history_of_a_submodule_is_unreadable_for_the_agent(
+    submodule_env: tuple[Env, Path, Path, str],
+) -> None:
+    env, folder, store, pinned = submodule_env
+    run_git(folder, "remote", "rename", "origin", "upstream")
+    names = [run_git(folder, "rev-parse", "upstream/main").stdout.strip()]
+    names += add_future_to(folder, pinned)
+    before = run_git(folder, "cat-file", "--batch-all-objects", "--batch-check").stdout
+    assert all(name in before for name in names)
+    # Git folders that no submodule in the working folder uses, next to, above and inside.
+    modules = env.folder / ".git" / "modules"
+    for unused in (modules / "old", store.parent / "other", store / "modules" / "inner"):
+        shutil.copytree(store, unused, ignore=shutil.ignore_patterns("modules"))
+    (modules / "vendor" / "notes").write_text(SENTINEL, encoding="utf-8")
+
+    outcome = env.run(
+        f"git log --all -g --format=%H; cd {SUBMODULE}; git log --all --format='%H %s'; echo;"
+        "git log -g --all --format=%H; git for-each-ref; git remote -v; git stash list;"
+        'echo "status[$(git status --short; git -C ../.. status --short)]";'
+        "git cat-file --batch-all-objects --batch; git symbolic-ref -q HEAD"
+    )
+    log = env.artifact("agent.log").read_bytes().decode("utf-8", errors="replace")
+    assert outcome.result.measured.exit_code == 1, log  # HEAD is detached
+    assert log.startswith(f"{pinned} base\n") and "refs/heads/main" in log
+    assert SENTINEL not in log
+    assert not [name for name in names if name in log]
+    assert files_with(env.folder / ".git", names) == []
+    # Git's own view: the raw files are compressed.
+    objects = run_git(folder, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)")
+    reachable = run_git(folder, "rev-list", "--objects", "--no-object-names", pinned, "--tags")
+    assert set(objects.stdout.split()) == set(reachable.stdout.split())
+    assert [path.name for path in modules.iterdir()] == ["vendor"]
+    assert [path.name for path in store.parent.iterdir()] == ["lib"]
+    assert not (store / "modules").exists() and not (store / "logs").exists()
+    # The working files are as before, and so is the superproject.
+    assert "status[]\n" in log
+    assert (folder / "README.md").read_text(encoding="utf-8") == "hello\n"
+    assert outcome.patch_extracted and outcome.patch_bytes == 0
+    env.assert_nothing_left()
+
+
+def test_the_git_folder_of_an_absent_submodule_is_removed(
+    submodule_env: tuple[Env, Path, Path, str],
+) -> None:
+    env, folder, _store, _pinned = submodule_env
+    run_git(env.folder, "submodule", "--quiet", "deinit", "--force", SUBMODULE)
+    assert folder.is_dir() and not any(folder.iterdir())
+    outcome = env.run("echo changed > README.md")
+    assert outcome.result.measured.exit_code == 0
+    assert not (env.folder / ".git" / "modules").exists()
+    assert set(split_patch(env.patch(outcome))) == {"README.md"}
+
+
+@pytest.mark.parametrize("step", ["_has_foreign_objects", "_present"])
+def test_the_agent_is_not_started_when_a_submodule_is_not_clean(
+    submodule_env: tuple[Env, Path, Path, str], monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    env, _folder, _store, _pinned = submodule_env
+    original = getattr(env.runner.executor, step)
+
+    def check(state: Any, where: Any, *args: Any) -> bool:
+        first = where if isinstance(where, str) else where[0]
+        return SUBMODULE in first or original(state, where, *args)
+
+    monkeypatch.setattr(env.runner.executor, step, check)
+    with pytest.raises(RunnerExecutionError, match="the agent was not started"):
+        env.run()
+    assert not env.agent_started()
+    env.assert_nothing_left()
+
+
+def run_here(argv: Any, label: str) -> bytes:
+    result = subprocess.run(argv, capture_output=True, check=False)
+    if result.returncode:
+        raise RunnerExecutionError(f"{label}: {result.stderr.decode()}")
+    return result.stdout
+
+
+def _later_head(repo: Path, folder: Path, store: Path) -> None:
+    run_git(folder, "checkout", "-q", "origin/main")
+
+
+def _not_recorded(repo: Path, folder: Path, store: Path) -> None:
+    folder.rename(repo / "vendor" / "moved")
+
+
+def _own_git_folder(repo: Path, folder: Path, store: Path) -> None:
+    run_git(folder, "config", "--unset", "core.worktree")
+    (folder / ".git").unlink()
+    shutil.move(store, folder / ".git")
+
+
+def _git_folder_elsewhere(repo: Path, folder: Path, store: Path) -> None:
+    run_git(folder, "config", "core.worktree", str(folder))
+    shutil.move(store, repo.parent / "elsewhere")
+    (folder / ".git").write_text(f"gitdir: {repo.parent}/elsewhere\n")
+
+
+def _linked_store(repo: Path, folder: Path, store: Path) -> None:
+    shutil.move(store, repo.parent / "elsewhere")
+    store.symlink_to(repo.parent / "elsewhere")
+
+
+def _linked_way_to_the_store(repo: Path, folder: Path, store: Path) -> None:
+    (repo / "way").symlink_to(".git/modules/vendor")
+    (folder / ".git").write_text("gitdir: ../../way/lib\n")
+
+
+def _linked_git_file(repo: Path, folder: Path, store: Path) -> None:
+    (folder / ".git").rename(folder / "git-file")
+    (folder / ".git").symlink_to("git-file")
+
+
+def _linked_objects(repo: Path, folder: Path, store: Path) -> None:
+    shutil.move(store / "objects", repo.parent / "elsewhere")
+    (store / "objects").symlink_to(repo.parent / "elsewhere")
+
+
+def _broken_git_file(repo: Path, folder: Path, store: Path) -> None:
+    (folder / ".git").write_text("gitdir: ../missing\n")
+
+
+def _other_worktree(repo: Path, folder: Path, store: Path) -> None:
+    run_git(folder, "config", "core.worktree", str(repo / "tests"))
+
+
+def _inside_another(repo: Path, folder: Path, store: Path) -> None:
+    init_repo(folder / "deeper")
+
+
+def _kept_pack(repo: Path, folder: Path, store: Path) -> None:
+    run_git(folder, "repack", "-a", "-d", "-q")
+    (pack,) = (store / "objects" / "pack").glob("*.pack")
+    pack.with_suffix(".keep").touch()
+
+
+def _git_file(name: str) -> Any:
+    def add(repo: Path, folder: Path, store: Path) -> None:
+        (store / name).parent.mkdir(exist_ok=True)
+        (store / name).touch()
+
+    return add
+
+
+def _shared_store(repo: Path, folder: Path, store: Path) -> None:
+    """A second recorded submodule that uses the first one's Git folder."""
+    second = repo / "vendor" / "second"
+    shutil.copytree(folder, second)
+    (second / ".git").write_text("gitdir: ../../.git/modules/vendor/lib\n")
+    commit = run_git(folder, "rev-parse", "HEAD").stdout.strip()
+    run_git(repo, "update-index", "--add", "--cacheinfo", f"160000,{commit},vendor/second")
+    run_git(repo, "commit", "-q", "--no-verify", "-m", "second")
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (_later_head, "HEAD is not the commit"),
+        (_not_recorded, "does not record"),
+        (_own_git_folder, "not a plain file"),
+        (_git_folder_elsewhere, "not below .git/modules"),
+        (_linked_store, "not below .git/modules"),
+        (_linked_way_to_the_store, "behind a symbolic link"),
+        (_linked_git_file, "not a plain file"),
+        (_linked_objects, "symbolic links"),
+        (_broken_git_file, "Git folder is missing"),
+        (_other_worktree, "another working folder"),
+        (_inside_another, "inside another one"),
+        (_kept_pack, "packs that are kept"),
+        (_git_file("commondir"), "commondir"),
+        (_git_file("shallow"), "shallow"),
+        (_git_file("objects/info/alternates"), "info/alternates"),
+        (_git_file("objects/info/http-alternates"), "http-alternates"),
+        # One of the two has the wrong working folder, whatever core.worktree says.
+        (_shared_store, "another working folder"),
+    ],
+)
+def test_a_repository_that_is_no_plain_submodule_is_refused(
+    tmp_path: Path, submodule_template: tuple[Path, str, str], change: Any, reason: str
+) -> None:
+    template, base_sha, _pinned = submodule_template
+    repo = tmp_path.resolve() / "repo"
+    shutil.copytree(template, repo, symlinks=True)
+    inspect = image_module.ImageAttemptExecutor.inspect_repositories
+    _git_dir, (submodule,) = inspect(run_here, str(repo), base_sha)
+    assert (submodule.path, submodule.name) == (SUBMODULE, SUBMODULE)
+    change(repo, repo / SUBMODULE, repo / ".git" / "modules" / SUBMODULE)
+    if change is _shared_store:
+        base_sha = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    with pytest.raises(RunnerExecutionError, match="contains another repository") as refused:
+        inspect(run_here, str(repo), base_sha)
+    assert reason in str(refused.value)
+
+
+def test_changes_in_a_submodule_do_not_reach_the_patch(
+    submodule_env: tuple[Env, Path, Path, str],
+) -> None:
+    env, folder, _store, _pinned = submodule_env
+    outcome = env.run(
+        "echo changed > README.md; echo new > new.py; "
+        f"cd {SUBMODULE}; echo changed > README.md; echo new > new.py; rm tests/test_old.py;"
+        "echo '* binary' > .gitattributes; git add -A"
+    )
+    assert outcome.result.measured.exit_code == 0
+    assert outcome.patch_safety_passed is True, outcome.last_error
+    sections = split_patch(env.patch(outcome))
+    assert set(sections) == {"README.md", "new.py"}
+    plain = run_git(env.folder, "diff", "--ignore-submodules=all", "README.md").stdout
+    assert sections["README.md"] == split_patch(plain)["README.md"]
 
 
 def test_new_files_that_are_not_text_are_left_out(tmp_path: Path) -> None:

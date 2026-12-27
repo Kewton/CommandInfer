@@ -66,7 +66,7 @@ RUN_TAG = "swebench:run="
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 # The container that reads HEAD ends by itself, even if this process is killed.
 _HEAD_TIMEOUT_SECONDS = 120.0
-_MAX_COMMIT_BYTES = 1024 * 1024
+_MAX_OUTPUT_BYTES = 1024 * 1024
 
 _ENVIRONMENT_HINT = (
     "- You are running inside the repository's preconfigured test environment "
@@ -313,6 +313,8 @@ def read_image_head(
 ) -> ImageHead:
     """Read ``HEAD`` in a container of the pinned local image and check it against the task.
 
+    The runner's own check of the repositories in the working folder is made as well, so that
+    a job whose agent would never start is refused here.
     The container has the limits of an attempt, no network and no mount, and it is removed on
     every way out.
     """
@@ -331,20 +333,22 @@ def read_image_head(
         platform=platform,
     )
 
-    def git(*args: str) -> bytes:
-        argv = [*ImageAttemptExecutor._git(WORKDIR), *args]
+    def run(argv: Sequence[str], label: str) -> bytes:
         result = _run_streaming(
             [config.docker_bin, "exec", name, *argv],
             env=env,
             timeout=_HEAD_TIMEOUT_SECONDS,
-            max_stdout=_MAX_COMMIT_BYTES,
+            max_stdout=_MAX_OUTPUT_BYTES,
         )
         if result.returncode != 0 or result.timed_out or result.error:
             detail = result.error or result.stderr.decode("utf-8", errors="replace").strip()
-            raise RunnerExecutionError(
-                f"cannot read HEAD of the image: {_truncate(detail or 'no answer', 300)}"
-            )
+            raise RunnerExecutionError(f"{label} failed: {_truncate(detail or 'no answer', 300)}")
+        if len(result.stdout) >= _MAX_OUTPUT_BYTES:
+            raise RunnerExecutionError(f"{label} exceeded the size limit")
         return result.stdout
+
+    def git(*args: str) -> bytes:
+        return run([*ImageAttemptExecutor._git(WORKDIR), *args], "reading HEAD of the image")
 
     try:
         # An interrupt waits until Docker has answered: before that the container may
@@ -362,6 +366,9 @@ def read_image_head(
         if not FULL_SHA_RE.fullmatch(head):
             raise RunnerExecutionError("HEAD of the image is not a commit")
         parents = [] if head == task.base_commit else _parents(git("cat-file", "commit", head))
+        fits = head == task.base_commit or parents == [task.base_commit]
+        if fits:
+            ImageAttemptExecutor.inspect_repositories(run, WORKDIR, head)
     finally:
         with guard.shield():
             removed = _run_docker_text(
@@ -370,7 +377,7 @@ def read_image_head(
             # Inside the shield, so that an interrupt cannot take the place of the name.
             if not removed.ok and not removed.missing("no such container"):
                 raise SwebenchImportError(f"container {name} was not removed: {removed.detail()}")
-    if head != task.base_commit and parents != [task.base_commit]:
+    if not fits:
         raise RunnerExecutionError(
             f"HEAD of the image ({head}) is neither base_commit nor a commit whose only parent "
             "is base_commit"
