@@ -29,6 +29,11 @@ TOKEN_C = "tok-cccccccccc-03"
 REAL_API_KEY = "real-upstream-api-key-secret-98765"
 
 
+class _MockUpstreamServer(ThreadingHTTPServer):
+    # Same listen backlog as the production proxy server (the default is 5).
+    request_queue_size = 128
+
+
 class MockUpstream:
     """Threaded 127.0.0.1 mock upstream with swappable per-request responder."""
 
@@ -81,7 +86,7 @@ class MockUpstream:
             def do_DELETE(self) -> None:
                 self._handle()
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server = _MockUpstreamServer(("127.0.0.1", 0), _Handler)
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(
             target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
@@ -6413,15 +6418,27 @@ def test_valid_token_is_never_503_while_tokens_json_is_replaced(tmp_path: Path) 
     writer.start()
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
-            statuses = list(
-                pool.map(lambda _: _send(proxy_port, token=registered.token)[0], range(200))
+            responses = list(
+                pool.map(lambda _: _send(proxy_port, token=registered.token)[:2], range(200))
             )
     finally:
         stop.set()
         writer.join(timeout=10)
         _stop_proxy(server)
         upstream.close()
-    assert set(statuses) == {200}
+    # Show every non-200 response on failure, with the keys redacted.
+    failures = [
+        (
+            status,
+            body.decode("utf-8", "replace")
+            .replace(registered.token, "[token]")
+            .replace(REAL_API_KEY, "[api-key]"),
+        )
+        for status, body in responses
+        if status != 200
+    ]
+    assert not failures, f"{len(failures)} of {len(responses)} responses were not 200: {failures}"
+    assert len(responses) == 200
     assert len(replaced) > 1
 
 
