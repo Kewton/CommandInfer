@@ -66,7 +66,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib import resources
 from pathlib import Path
@@ -112,6 +112,7 @@ from commandinfer.runners.docker_base import (
 )
 from commandinfer.runners.image import (
     MAX_EVENTS_BYTES,
+    SYSTEM_PATH,
     ImageAttemptExecutor,
     ImageRunner,
     _container_workdir,
@@ -152,6 +153,7 @@ AGENT_TIMEOUT_SLACK_SECONDS = 24 * 3600
 POLL_SECONDS = 0.2
 MAX_RESULT_BYTES = 16 * 1024 * 1024
 MAX_SOCKET_PATH_BYTES = 100
+MAX_LINKS = 40
 
 _WORK_DIR = "harbor"
 _TASK_DIR = "task"
@@ -251,6 +253,8 @@ class _HarborRun:
     connection: socket.socket | None = None
     process: subprocess.Popen[bytes] | None = None
     ready: bool = False
+    adopted: bool = False
+    opened: bool = False
     task_networks: dict[str, tuple[str, ...]] = field(default_factory=dict)
     released: bool | None = None
 
@@ -278,6 +282,16 @@ class _JobView:
 # The task folder
 
 
+def _refuse_excluded(task: str, version: str) -> None:
+    """Raise when the last name of an ID or a path is excluded, however it is spelled."""
+    names = [part.partition("@")[0].strip() for part in re.split(r"[/\\]", task)]
+    names = [name.casefold() for name in names if name not in ("", ".")]
+    if not names or names[-1] == "..":
+        raise RunnerExecutionError(f"{task!r} does not name a task")
+    if names[-1] in EXCLUDED_TASKS[version]:
+        raise RunnerUnavailableError(f"task {task!r} is excluded from version {version}")
+
+
 def harbor_job(job: Any) -> HarborJob:
     """Return the validated ``harbor`` harness option of a job."""
     options = _load_json_object(getattr(job, "harness_options_json", None), "harness_options")
@@ -292,10 +306,7 @@ def harbor_job(job: Any) -> HarborJob:
     result = HarborJob(*(str(value).strip() for value in values))
     if result.version not in EXCLUDED_TASKS:
         raise RunnerUnavailableError(f"benchmark version {result.version!r} is not supported")
-    if result.task.rpartition("/")[2] in EXCLUDED_TASKS[result.version]:
-        raise RunnerUnavailableError(
-            f"task {result.task!r} is excluded from version {result.version}"
-        )
+    _refuse_excluded(result.task, result.version)
     return result
 
 
@@ -404,6 +415,55 @@ def _is_solution(relative: str) -> bool:
     return relative.split("/", 1)[0].casefold() == "solution"
 
 
+def _link_stays_inside(root: str, folder: str, link: str) -> bool:
+    """Follow a link of ``folder`` (relative to ``root``) one name at a time.
+
+    No step may touch anything outside ``root`` or in ``solution/``, not even on the way to a
+    harmless end: the same steps can end elsewhere in a copy of the folder.
+    """
+    if os.path.isabs(link):
+        return False
+    place = [part for part in folder.split("/") if part]
+    pending = link.split("/")[::-1]
+    links = 0
+    while pending:
+        part = pending.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not place:
+                return False
+            place.pop()
+            continue
+        place.append(part)
+        if _is_solution(place[0]):
+            return False
+        path = os.path.join(root, *place)
+        if os.path.islink(path):
+            links += 1
+            target = os.readlink(path)
+            if links > MAX_LINKS or os.path.isabs(target):
+                return False
+            place.pop()
+            pending.extend(target.split("/")[::-1])
+    return True
+
+
+def _check_link(root: str, relative: str) -> str:
+    """Return the target of a link below ``root``; raise when it leads out of there."""
+    link = os.readlink(os.path.join(root, relative))
+    folder = os.path.dirname(relative)
+    # The path must stay inside as it is written, too.
+    written = os.path.normpath(os.path.join(folder, link))
+    if (
+        written.split("/", 1)[0] == ".."
+        or _is_solution(written)
+        or not _link_stays_inside(root, folder, link)
+    ):
+        raise RunnerExecutionError(f"task has a link that leaves its folder: {relative}")
+    return link
+
+
 def copy_task(source: Path, target: Path) -> None:
     """Copy a task folder without ``solution/``; refuse links that lead out of it."""
     root = os.path.realpath(source)
@@ -416,17 +476,7 @@ def copy_task(source: Path, target: Path) -> None:
             if _is_solution(name):
                 continue
             if entry.is_symlink():
-                link = os.readlink(entry.path)
-                # Both the path as written and where it really ends must stay inside.
-                places = (
-                    os.path.normpath(os.path.join(relative, link)),
-                    os.path.relpath(os.path.realpath(entry.path), root),
-                )
-                if os.path.isabs(link) or any(
-                    place.split("/", 1)[0] == ".." or _is_solution(place) for place in places
-                ):
-                    raise RunnerExecutionError(f"task has a link that leaves its folder: {name}")
-                os.symlink(link, target / name)
+                os.symlink(_check_link(root, name), target / name)
             elif entry.is_dir(follow_symlinks=False):
                 copy(name)
             elif entry.is_file(follow_symlinks=False):
@@ -436,8 +486,18 @@ def copy_task(source: Path, target: Path) -> None:
         shutil.copystat(folder, target / relative)
         os.chmod(target / relative, os.stat(target / relative).st_mode | 0o700)
 
+    def fail(exc: OSError) -> None:
+        raise exc
+
     try:
         copy("")
+        # The source may have changed meanwhile, so what counts is where the copy leads.
+        copied = os.path.realpath(target)
+        for folder, folders, files in os.walk(copied, onerror=fail):
+            for name in (*folders, *files):
+                path = os.path.join(folder, name)
+                if os.path.islink(path):
+                    _check_link(copied, os.path.relpath(path, copied))
     except OSError as exc:
         raise RunnerExecutionError(f"failed to copy the task: {exc.strerror or exc}") from None
 
@@ -506,6 +566,29 @@ def _listen(path: Path) -> socket.socket:
     return listener
 
 
+def _open_without_links(root: Path) -> Callable[[str, int], int]:
+    """Return an ``open()`` opener for regular files below ``root`` that follows no link."""
+
+    def opener(path: str, flags: int) -> int:
+        safe = os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        *folders, name = Path(path).relative_to(root).parts
+        folder = os.open(root, os.O_RDONLY | os.O_DIRECTORY | safe)
+        try:
+            for part in folders:
+                inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | safe, dir_fd=folder)
+                os.close(folder)
+                folder = inner
+            found = os.open(name, flags | safe, dir_fd=folder)
+        finally:
+            os.close(folder)
+        if not stat.S_ISREG(os.fstat(found).st_mode):
+            os.close(found)
+            raise OSError("not a regular file")
+        return found
+
+    return opener
+
+
 def _reward(result: Mapping[str, Any]) -> tuple[float | None, dict[str, Any]]:
     """Return the valid reward of a ``result.json`` or ``None``, and all its rewards."""
     verifier = result.get("verifier_result")
@@ -517,7 +600,10 @@ def _reward(result: Mapping[str, Any]) -> tuple[float | None, dict[str, Any]]:
         for name, value in rewards.items()
         if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
     }
-    if "reward" in rewards:
+    if result.get("reward_valid", True) is not True:
+        # Harbor says so when the trial broke in a way that makes the number meaningless.
+        value = None
+    elif "reward" in rewards:
         value = numbers.get("reward")
     else:
         value = next(iter(numbers.values())) if len(rewards) == len(numbers) == 1 else None
@@ -565,6 +651,36 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             if len(value) >= _MIN_SECRET_LENGTH:
                 text = text.replace(value, _REDACTED)
         return text
+
+    def redact_exception(self, request: Any, error: BaseException) -> None:
+        """Redact an exception and what caused it in place, so that its type stays."""
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, str):
+                return self.redact(request, value)
+            if isinstance(value, bytes):
+                text = value.decode("utf-8", errors="surrogateescape")
+                return self.redact(request, text).encode("utf-8", errors="surrogateescape")
+            if type(value) in (list, tuple):
+                return type(value)(clean(item) for item in value)
+            return value
+
+        pending: list[BaseException | None] = [error]
+        seen: set[int] = set()
+        while pending:
+            current = pending.pop()
+            if current is None or id(current) in seen:
+                continue
+            seen.add(id(current))
+            pending.extend((current.__cause__, current.__context__))
+            current.args = clean(current.args)
+            # An OSError shows these instead of its arguments; notes are in vars().
+            names = ("strerror", "filename", "filename2") if isinstance(current, OSError) else ()
+            for name in (*names, *vars(current)):
+                value = getattr(current, name, None)
+                cleaned = clean(value)
+                if cleaned != value:
+                    setattr(current, name, cleaned)
 
     # Docker
 
@@ -794,6 +910,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         if data.get("Image") != run.state.image.digest:
             raise RunnerExecutionError("the container does not run the pinned image")
         run.state.edit_container = found[0]
+        run.adopted = True
 
     def _isolate(self, run: _HarborRun) -> None:
         """Move the container from its own network to the attempt's internal network."""
@@ -827,7 +944,35 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         )
         if result.returncode != 0 or result.timed_out:
             detail = result.error or result.stderr.decode("utf-8", errors="replace")
-            raise RunnerExecutionError(f"the agent could not be stopped: {_truncate(detail)}")
+            detail = _truncate(self.redact(run.request, detail))
+            raise RunnerExecutionError(f"the agent could not be stopped: {detail}")
+
+    def _open_output(self, state: _EditState) -> bool:
+        """Let the host read and delete what the agent wrote, whoever it ran as."""
+        if super()._open_output(state):
+            return True
+        # The user of the image may not own the files of the task's agent user.
+        return self._docker(
+            "exec",
+            "-u",
+            "0",
+            "-e",
+            f"PATH={SYSTEM_PATH}",
+            state.edit_container,
+            *_script('chmod -R a+rwX "$1"', OUT_CONTAINER_DIR),
+        ).ok
+
+    def _revoke_with_proof(self, state: _EditState, registration: Any) -> Mapping[str, int | None]:
+        """Revoke the token and return the final usage; raise when either is not certain."""
+        counters = self._revoke_and_finalize(registration)
+        with self._proxy_token_lock:
+            revoked = state.token_id in self._revoked_generations
+        # The proxy writes final counters only after it has dropped the token.
+        if not revoked or not counters or counters.get("inference_requests") is None:
+            raise RunnerExecutionError(
+                "the revocation of the token and its final usage were not confirmed"
+            )
+        return counters
 
     @staticmethod
     def _require_started(result: _AgentExecResult) -> None:
@@ -936,9 +1081,11 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
                 user=task.agent_user,
                 pid_file=_PID_FILE,
             )
+            result = replace(result, logs=self.redact(request, result.logs))
             self._require_started(result)
             self._stop_agent(run)
-            counters = self._revoke_and_finalize(registration)
+            run.opened = self._open_output(state)
+            counters = self._revoke_with_proof(state, registration)
             for relative in assets.config_files:
                 target = f"{workdir.rstrip('/')}/{relative}"
                 self._checked(state, ["rm", "-f", target], "config file removal")
@@ -948,6 +1095,9 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
                 oom=self._inspect_oom(state.edit_container),
             )
         except BaseException as exc:
+            if state.registration is not None:
+                # For redact(): the registration itself may be what failed.
+                record.token = str(getattr(state.registration, "token", ""))
             if counters is None:
                 self._revoke_after_failure(state)
             confirmed = self._release(run)
@@ -956,7 +1106,6 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             raise
         finally:
             self._forget_active_token(state)
-        result = replace(result, logs=self.redact(request, result.logs))
         return self._agent_execution(
             state, result, counters, _read_agent_report(out_dir), oom=record.facts["oom"]
         )
@@ -1048,9 +1197,9 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             raise RunnerExecutionError("result.json of Harbor is not a JSON object")
         return data
 
-    def _tail(self, path: Path) -> str:
+    def _tail(self, path: Path, *, opener: Any = None) -> str:
         try:
-            with path.open("rb") as handle:
+            with open(path, "rb", opener=opener) as handle:
                 size = handle.seek(0, os.SEEK_END)
                 handle.seek(max(0, size - self.config.max_log_bytes))
                 return handle.read().decode("utf-8", errors="replace")
@@ -1062,13 +1211,15 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         return self.redact(run.request, _truncate(" ".join(lines[-3:])))
 
     def _harbor_logs(self, run: _HarborRun) -> str:
-        parts = []
-        verifier = run.work_dir / "trials" / run.trial_name / "verifier" / "test-stdout.txt"
-        for title, path in (("harbor", run.work_dir / "harbor.log"), ("verifier", verifier)):
-            # The verifier's folder is copied from the container, so no link is followed.
-            if path.is_file() and not path.is_symlink():
-                parts.append(f"[{title}]\n{self._tail(path)}")
-        return self.redact(run.request, "\n".join(parts))
+        trials = run.work_dir / "trials"
+        relative = f"{run.trial_name}/verifier/test-stdout.txt"
+        parts = [
+            ("harbor", self._tail(run.work_dir / "harbor.log")),
+            # What is in there comes from the container.
+            ("verifier", self._tail(trials / relative, opener=_open_without_links(trials))),
+        ]
+        text = "\n".join(f"[{title}]\n{log}" for title, log in parts if log)
+        return self.redact(run.request, text)
 
     # Cleanup
 
@@ -1083,6 +1234,8 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         confirmed = True
         started = run.process is not None
         killed = self._harbor_running(run)
+        if run.adopted and not run.opened:
+            run.opened = self._open_output(run.state)
         if run.process is not None:
             confirmed = stop_process_group(
                 run.process.pid, timeout=self.config.cleanup_timeout_s, leader=run.process
@@ -1166,8 +1319,10 @@ class HarborRunner(ImageRunner):
             raise RunnerUnavailableError(
                 "container jobs require allow_empty_patch: their result is a reward, not a patch"
             )
-        harbor_job(job)
-        task = load_task(HarborRunner._task_folder(job))
+        info = harbor_job(job)
+        folder = HarborRunner._task_folder(job)
+        _refuse_excluded(os.path.basename(os.path.realpath(folder)), info.version)
+        task = load_task(folder)
         image = getattr(job, "docker_image", None)
         if isinstance(image, str) and image.strip() and image.strip() != task.docker_image:
             raise RunnerExecutionError("docker_image differs between the job and task.toml")
@@ -1306,22 +1461,22 @@ class HarborRunner(ImageRunner):
         if facts.get("cleanup"):
             notes.append(facts["cleanup"])
         self._save_facts(prepared.request)
-        return replace(outcome, last_error="; ".join(notes) or None)
+        return replace(outcome, last_error="; ".join(notes) or outcome.last_error)
 
     def run_attempt(self, request: AttemptRequest) -> AttemptOutcome:
         executor = self._harbor_executor()
         try:
             return super().run_attempt(request)
-        except AttemptInterruptedError:
-            raise
-        except Exception as exc:
-            executor.record(request).facts.update(
-                outcome=OUTCOME_FAILED, error=executor.redact(request, str(exc))
-            )
-            try:
-                self._save_facts(request)
-            except Exception:
-                pass  # the failure itself is what the queue records
+        except BaseException as exc:
+            executor.redact_exception(request, exc)
+            if isinstance(exc, Exception) and not isinstance(exc, AttemptInterruptedError):
+                executor.record(request).facts.update(
+                    outcome=OUTCOME_FAILED, error=executor.redact(request, str(exc))
+                )
+                try:
+                    self._save_facts(request)
+                except Exception:
+                    pass  # the failure itself is what the queue records
             raise
         finally:
             executor.forget(request)

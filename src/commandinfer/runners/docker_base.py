@@ -3778,8 +3778,20 @@ def _stop_recorded_process(record: Any, extra_secret_envs: Iterable[str]) -> boo
     pid = record.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
         return False
+    noted = record.get("start_time")
+    if not isinstance(noted, str) or not noted.strip():
+        # Nothing can prove whose process this is, so it is never stopped.
+        for look in (os.kill, os.killpg):
+            try:
+                look(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass
+            return False
+        return True
     current = _process_start_time(pid, extra_secret_envs)
-    if current is not None and current != record.get("start_time"):
+    if current is not None and current != noted:
         return True
     if current is None:
         # Without its leader, nothing proves whose group it is, so it is only looked for.

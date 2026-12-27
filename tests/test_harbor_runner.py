@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +27,12 @@ from commandinfer.contracts.agent_result import AttemptDecision, decide_attempt,
 from commandinfer.jobqueue.lock import RUNNER_METADATA_RECLAIM_KEYS, QueuePaths, resolve_queue_paths
 from commandinfer.runners import default_runner_registry
 from commandinfer.runners import harbor as harbor_module
-from commandinfer.runners.base import AttemptOutcome, RunnerExecutionError, RunnerUnavailableError
+from commandinfer.runners.base import (
+    AttemptOutcome,
+    PatchExtractionError,
+    RunnerExecutionError,
+    RunnerUnavailableError,
+)
 from commandinfer.runners.docker_base import (
     AGENT_BIN_CONTAINER_DIR,
     CONFIG_CONTAINER_DIR,
@@ -270,7 +276,11 @@ if argv[0] == "exec":
         if flag == "-e":
             name, has_value, text = value.partition("=")
             env[name] = host_paths(text, item) if has_value else os.environ[name]
-            agent = True
+            agent = agent or not has_value
+    if any("chmod -R" in arg for arg in args):
+        record(kind="open-output", user=dict(parsed).get("-u"))
+        if fails("open-output") and "-u" not in dict(parsed):
+            end(1, err="Operation not permitted\n")
     if agent:
         record(
             kind="step", name="agent", argv=args, env=env, user=dict(parsed).get("-u"),
@@ -1449,6 +1459,249 @@ def test_the_bridge_refuses_what_would_need_other_images(env: Env, case: str) ->
     }[case]
     assert expected in result.stderr
     assert env.records() == []
+
+
+# Findings of the review of the first version
+
+
+def upward_link_task(parent: Path) -> Path:
+    """A task whose link leaves the folder half way and comes back into it by its name."""
+    source = write_task(parent / "task")
+    (source / "environment/up").symlink_to("..")
+    return source
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "../environment/up/../task/solution/solve.sh",
+        "../environment/up/../task/instruction.md",
+        "../environment/up/../../elsewhere/file",
+        "../environment/up/solution/../instruction.md",
+        "../environment/up/SOLUTION/solve.sh",
+    ],
+)
+def test_a_link_may_not_leave_the_task_even_half_way(tmp_path: Path, target: str) -> None:
+    source = upward_link_task(tmp_path)
+    (source / "tests/link").symlink_to(target)
+    with pytest.raises(RunnerExecutionError, match="leaves its folder"):
+        copy_task(source, tmp_path / "copy")
+
+
+def test_a_link_can_never_reach_the_original_from_the_copy(tmp_path: Path) -> None:
+    """In the copy, the way through the parent folder would end in the original task."""
+    source = upward_link_task(tmp_path)
+    (tmp_path / "work").mkdir()
+    (source / "tests/link").symlink_to("../environment/up/../task/tests/test.sh")
+    with pytest.raises(RunnerExecutionError, match="leaves its folder"):
+        copy_task(source, tmp_path / "copy")
+
+
+def test_links_in_a_circle_are_refused(tmp_path: Path) -> None:
+    source = write_task(tmp_path / "task")
+    (source / "tests/one").symlink_to("two")
+    (source / "tests/two").symlink_to("one")
+    with pytest.raises(RunnerExecutionError, match="leaves its folder"):
+        copy_task(source, tmp_path / "copy")
+
+
+def test_harmless_links_through_other_links_are_kept(tmp_path: Path) -> None:
+    source = upward_link_task(tmp_path)
+    (source / "tests/link").symlink_to("../environment/up/instruction.md")
+    copy_task(source, tmp_path / "copy")
+    text = (tmp_path / "copy/tests/link").read_text(encoding="utf-8")
+    assert "Write the answer file." in text
+
+
+def test_the_links_of_the_finished_copy_are_checked_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = write_task(tmp_path / "task")
+    (source / "tests/link").symlink_to("test.sh")
+    symlink = os.symlink
+    monkeypatch.setattr(
+        harbor_module.os,
+        "symlink",
+        lambda _link, path: symlink(str(source / "solution/solve.sh"), path),
+    )
+    with pytest.raises(RunnerExecutionError, match="leaves its folder"):
+        copy_task(source, tmp_path / "copy")
+
+
+@pytest.mark.parametrize(
+    "task",
+    ["qemu-startup/", "terminal-bench/qemu-startup//", "qemu-startup/.", " qemu-startup / ",
+     "QEMU-Startup", "terminal-bench/qemu-startup@1.0"],
+)  # fmt: skip
+def test_the_spelling_of_the_id_does_not_avoid_the_exclusion(env: Env, task: str) -> None:
+    info = {"benchmark": "terminal-bench", "version": "2.1", "task": task}
+    with pytest.raises(RunnerUnavailableError, match="excluded"):
+        HarborRunner.check_job(env.job(options={"harbor": info}))
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_the_name_of_the_task_folder_is_checked_too(env: Env, tmp_path: Path, linked: bool) -> None:
+    folder = write_task(tmp_path / "tasks" / "qemu-startup")
+    if linked:
+        (tmp_path / "harmless").symlink_to(folder)
+        folder = tmp_path / "harmless"
+    with pytest.raises(RunnerUnavailableError, match="excluded"):
+        HarborRunner.check_job(env.job(target_container=str(folder)))
+    assert env.records() == []
+
+
+@pytest.mark.parametrize("reward", [0, 1])
+@pytest.mark.parametrize(
+    ("fields", "valid"),
+    [({}, True), ({"reward_valid": True}, True), ({"reward_valid": False}, False),
+     ({"reward_valid": None}, False)],
+)  # fmt: skip
+def test_a_reward_that_harbor_calls_invalid_is_not_used(
+    env: Env, fields: dict[str, Any], valid: bool, reward: int
+) -> None:
+    env.set(rewards={"reward": reward})
+    executor = env.runner.executor
+    read = executor._read_result  # type: ignore[union-attr]
+    executor._read_result = lambda run: {**read(run), **fields}  # type: ignore
+    outcome = env.run()
+    expected = ("correct" if reward else "incorrect") if valid else "scoring_failed"
+    assert env.facts()["outcome"] == expected
+    assert ("reward" in env.facts()) is valid
+    assert decide(outcome).status == ("review_ready" if expected == "correct" else "failed")
+    env.assert_nothing_left()
+
+
+def test_the_error_of_the_base_class_is_kept(env: Env) -> None:
+    def broken(request: Any) -> bytes:
+        raise PatchExtractionError("the patch could not be read")
+
+    env.runner.executor.collect_patch = broken  # type: ignore[union-attr,method-assign]
+    outcome = env.run()
+    assert "the patch could not be read" in str(outcome.last_error)
+    assert "grade" not in env.steps()
+    env.assert_nothing_left()
+
+
+@pytest.mark.parametrize("case", ["revoke-fails", "revoke-none", "no-stats", "none"])
+def test_an_unconfirmed_revocation_is_never_graded(env: Env, case: str) -> None:
+    def fail(**_: Any) -> int:
+        raise OSError("the token table cannot be written")
+
+    if case == "revoke-fails":
+        env.session.revoke_token = fail  # type: ignore[method-assign]
+    elif case == "revoke-none":
+        env.session.revoke_token = lambda **_: None  # type: ignore
+    elif case == "no-stats":
+        env.session.stats = None
+    else:
+        env.runner.executor._revoke_and_finalize = lambda _reg: None  # type: ignore
+    with pytest.raises(RunnerExecutionError, match="revo.*not confirmed"):
+        env.run()
+    assert not {"connect-task", "tests-arrive", "grade"} & set(env.steps())
+    assert env.facts()["outcome"] == "failed"
+    state = env.state()
+    assert (state["containers"], state["networks"], state["volumes"]) == ({}, {}, {})
+    assert list(env.paths.workspaces_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("padding", [0, 160])
+def test_the_token_is_not_in_the_error_of_an_agent_that_did_not_run(env: Env, padding: int) -> None:
+    script = f"printf '%{padding}s%s' '' \"$OPENAI_API_KEY\"; exit 126"
+    with pytest.raises(RunnerExecutionError, match="did not run") as caught:
+        env.run(script)
+    # Not even the start of a token that the limit of the message cut.
+    assert RAW_TOKEN[:8] not in str(caught.value)
+    assert "[redacted]" in str(caught.value)
+    assert RAW_TOKEN not in json.dumps(env.facts())
+
+
+@pytest.mark.parametrize("kind", [RunnerExecutionError, AttemptInterruptedError, OSError])
+def test_errors_leave_the_runner_without_the_token(env: Env, kind: type[Exception]) -> None:
+    text = f"broken {RAW_TOKEN} {SECRETS['HF_TOKEN']}"
+    error = OSError(5, text, text) if kind is OSError else kind(text)
+    error.add_note(text)
+
+    def broken(run: Any) -> None:
+        raise error from ValueError(text)
+
+    env.runner.executor._stop_agent = broken  # type: ignore[union-attr,method-assign]
+    with pytest.raises(kind) as caught:
+        env.run()
+    assert type(caught.value) is type(error)
+    shown = "".join(traceback.format_exception(caught.value))
+    assert "broken [redacted]" in str(caught.value)
+    # The traceback shows source lines too, but never a value.
+    assert RAW_TOKEN not in shown and SECRETS["HF_TOKEN"] not in shown
+    env.assert_nothing_left()
+
+
+@pytest.mark.parametrize("case", ["folder", "file", "fifo", "none"])
+def test_logs_of_the_verifier_are_read_without_following_links(
+    env: Env, tmp_path: Path, case: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "test-stdout.txt").write_text("HOST-FILE-SENTINEL", encoding="utf-8")
+    executor = env.runner.executor
+    read = executor._read_result  # type: ignore[union-attr]
+
+    def replace_log(run: Any) -> Any:
+        result = read(run)
+        folder = run.work_dir / "trials" / run.trial_name / "verifier"
+        log = folder / "test-stdout.txt"
+        if case != "none":
+            log.unlink()
+        if case == "folder":
+            folder.rmdir()
+            folder.symlink_to(outside)
+        elif case == "file":
+            log.symlink_to(outside / "test-stdout.txt")
+        elif case == "fifo":
+            os.mkfifo(log)
+        return result
+
+    executor._read_result = replace_log  # type: ignore[union-attr,method-assign]
+    env.run()
+    log = env.artifact("verify.log")
+    assert "[harbor]" in log and "HOST-FILE-SENTINEL" not in log
+    assert ("verifier output" in log) is (case == "none")
+
+
+@pytest.mark.parametrize("start_time", [None, "", "  ", "missing"])
+def test_a_process_without_a_start_time_is_never_stopped(env: Env, start_time: Any) -> None:
+    metadata = leave_behind(env)
+    process = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+        record = {"host": socket.gethostname(), "pid": process.pid, "start_time": start_time}
+        if start_time == "missing":
+            del record["start_time"]
+        metadata["harbor_process"] = record
+        assert reclaim(env, metadata) is False
+        assert process.poll() is None
+    finally:
+        process.kill()
+        process.wait()
+    # The process is known to be gone now.
+    assert reclaim(env, metadata) is True
+
+
+@pytest.mark.parametrize("case", ["success", "failure", "other-user"])
+def test_the_host_can_read_and_remove_what_the_agent_wrote(env: Env, case: str) -> None:
+    script = (
+        "echo '{\"event\": 1}' > /out/events.jsonl; mkdir -p /out/deep/er; touch /out/deep/er/f;"
+        " chmod 000 /out/events.jsonl /out/deep/er /out/deep"
+    )
+    if case == "failure":
+        env.docker(fail=["stop-agent"])
+        with pytest.raises(RunnerExecutionError, match="could not be stopped"):
+            env.run(script)
+    else:
+        env.docker(fail=["open-output"] if case == "other-user" else [])
+        env.run(script)
+        assert '{"event": 1}' in env.artifact("events.jsonl")
+    opened = [entry["user"] for entry in env.records() if entry["kind"] == "open-output"]
+    assert opened == ([None, "0"] if case == "other-user" else [None])
+    env.assert_nothing_left()
 
 
 # The script that stops the agent
