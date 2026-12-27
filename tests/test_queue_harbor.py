@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+import test_harbor
 from commandinfer.contracts.agent_result import (
     RESULT_SCHEMA_VERSION,
     AgentReport,
@@ -275,6 +276,63 @@ def test_what_does_not_fit_stops_the_drain_before_the_paid_start(
     bench.assert_nothing_was_started()
     assert bench.job(good).status == "queued"
     capsys.readouterr()
+
+
+def pinned_job(bench: Bench, folder: Path) -> dict[str, Any]:
+    """The fields of a 4.1 job, whose other images are not the default ones of the fake."""
+    bench.fake.docker(images={**test_harbor.ALL_IMAGES, **bench.fake.state()["images"]})
+    bench.fake.set(network="public", collect=["api"])
+    return {
+        "target_container": str(test_harbor.separate_task(folder)),
+        "docker_image": IMAGE,
+        "image_digest": DIGEST_A,
+        "harness_options_json": {"command": ["true"], **test_harbor.options()},
+    }
+
+
+def test_a_task_with_recorded_images_runs_and_is_graded(bench: Bench, tmp_path: Path) -> None:
+    job_id = bench.add(**pinned_job(bench, tmp_path / "separate"))
+    bench.drain()
+    assert bench.job(job_id).status == "review_ready", bench.job(job_id).last_error
+    metadata = json.loads(bench.store.get_attempt(job_id, 1).runner_metadata_json or "{}")
+    assert metadata["harbor"]["verifier_environment"] == "separate"
+    assert metadata["harbor"]["outcome"] == "correct"
+    assert bench.fake.state()["containers"] == {}
+
+
+@pytest.mark.parametrize("missing", [test_harbor.DB, test_harbor.VERIFIER])
+def test_a_missing_service_or_verifier_image_stops_the_drain_before_the_paid_start(
+    bench: Bench, tmp_path: Path, missing: str
+) -> None:
+    bench.add(**pinned_job(bench, tmp_path / "separate"))
+    images = bench.fake.state()["images"]
+    del images[missing]
+    bench.fake.docker(images=images)
+    with pytest.raises(RunnerUnavailableError, match="no pull is attempted") as refused:
+        bench.drain()
+    assert refused.value.exit_code == 2
+    bench.assert_nothing_was_started()
+
+
+def test_a_late_task_without_its_verifier_image_waits(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bench.add()
+    late: list[int] = []
+
+    def add_late() -> None:
+        fields = pinned_job(bench, tmp_path / "separate")
+        images = bench.fake.state()["images"]
+        del images[test_harbor.VERIFIER]
+        bench.fake.docker(images=images)
+        with SqliteQueueStore(bench.billed.paths.db_path) as store:
+            late.append(bench.add(store, **fields))
+
+    during_first_attempt(monkeypatch, add_late)
+    bench.drain()
+    job = bench.job(late[0])
+    assert (job.status, job.attempt_count) == ("queued", 0)
+    assert any("no pull is attempted" in warning for warning in bench.warnings)
 
 
 def test_the_command_line_ends_with_2_without_harbor(

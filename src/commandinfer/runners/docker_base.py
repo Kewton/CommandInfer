@@ -3671,6 +3671,17 @@ def _labels_match(labels: Any, ownership: str) -> bool:
 _ANONYMOUS_VOLUME_RE = re.compile(r"^[0-9a-f]{64}$")
 COMPOSE_PROJECT_LABEL_KEY = "com.docker.compose.project"
 _COMPOSE_REMOVAL_ROUNDS = 3
+# The Docker daemon may still finish what a killed ``compose up`` asked for.
+KILLED_COMPOSE_WAIT_SECONDS = 1.0
+
+
+def harbor_compose_projects(project: str) -> tuple[str, ...]:
+    """Return the Compose projects of a Harbor trial: the task's and that of its verifier.
+
+    Harbor names both after the trial.  The second exists only while a separate verifier runs.
+    """
+    trial = project.removesuffix("__env")
+    return (project,) if trial == project else (project, f"{trial}__verifier__trial")
 
 
 def remove_owned_compose_project(
@@ -3771,13 +3782,16 @@ def stop_process_group(
         time.sleep(0.05)
 
 
-def _stop_recorded_process(record: Any, extra_secret_envs: Iterable[str]) -> bool:
-    """Stop the process group an earlier drain noted, unless the id has a new owner."""
+def _stop_recorded_process(record: Any, extra_secret_envs: Iterable[str]) -> tuple[bool, bool]:
+    """Stop the process group an earlier drain noted, unless the id has a new owner.
+
+    Return whether nothing of it is left, and whether it was still running.
+    """
     if not isinstance(record, Mapping) or record.get("host") != socket.gethostname():
-        return False
+        return False, False
     pid = record.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
-        return False
+        return False, False
     noted = record.get("start_time")
     if not isinstance(noted, str) or not noted.strip():
         # Nothing can prove whose process this is, so it is never stopped.
@@ -3788,21 +3802,21 @@ def _stop_recorded_process(record: Any, extra_secret_envs: Iterable[str]) -> boo
                 continue
             except OSError:
                 pass
-            return False
-        return True
+            return False, False
+        return True, False
     current = _process_start_time(pid, extra_secret_envs)
     if current is not None and current != noted:
-        return True
+        return True, False
     if current is None:
         # Without its leader, nothing proves whose group it is, so it is only looked for.
         try:
             os.killpg(pid, 0)
         except ProcessLookupError:
-            return True
+            return True, False
         except OSError:
             pass
-        return False
-    return stop_process_group(pid)
+        return False, False
+    return stop_process_group(pid), True
 
 
 def reclaim_owned_docker_resources(
@@ -3822,7 +3836,8 @@ def reclaim_owned_docker_resources(
     still run.  Returns ``True`` only when no step failed.
 
     An attempt with a ``compose_project`` (see :mod:`commandinfer.runners.harbor`) also
-    has its recorded Harbor process group stopped and everything of the project removed.
+    has its recorded Harbor process group stopped and everything of the project, and of
+    that of its separate verifier, removed.
     """
     meta = _coerce_metadata(metadata)
     if meta is None:
@@ -3841,11 +3856,21 @@ def reclaim_owned_docker_resources(
         # What current Docker versions say about a network that does not exist.
         network_missing = ("no such", "not found")
         process = meta.get("harbor_process")
-        if process is not None and not _stop_recorded_process(process, extra_secret_envs):
-            failed = True
-        if not remove_owned_compose_project(
-            project.strip(), ownership, docker_bin=docker_bin, env=env, timeout=timeout
-        ):
+        killed = False
+        if process is not None:
+            gone, killed = _stop_recorded_process(process, extra_secret_envs)
+            failed = not gone
+        for final in (False, True):
+            removed = [
+                remove_owned_compose_project(
+                    name, ownership, docker_bin=docker_bin, env=env, timeout=timeout
+                )
+                for name in harbor_compose_projects(project.strip())
+            ]
+            if final or not killed:
+                break
+            time.sleep(KILLED_COMPOSE_WAIT_SECONDS)
+        if not all(removed):
             failed = True
     containers: list[str] = []
     for key in ("edit_container", "verify_container"):
@@ -3954,6 +3979,7 @@ __all__ = [
     "CONFIG_CONTAINER_DIR",
     "DEFAULT_PROBE_IMAGE",
     "EXCLUDED_DIR_NAMES",
+    "KILLED_COMPOSE_WAIT_SECONDS",
     "OUT_CONTAINER_DIR",
     "PREFLIGHT_LISTENER_PORT",
     "TOKEN_ENV_NAMES",
@@ -3968,6 +3994,7 @@ __all__ = [
     "inspect_and_pin_image",
     "preflight_strict_isolation",
     "reclaim_owned_docker_resources",
+    "harbor_compose_projects",
     "remove_owned_compose_project",
     "resolve_agent_assets",
     "stop_process_group",

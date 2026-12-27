@@ -1,4 +1,4 @@
-"""Opt-in Docker E2E for Harbor tasks in ``queue drain`` (Issue #135).
+"""Opt-in Docker E2E for Harbor tasks in ``queue drain`` (Issues #134 and #135).
 
 Run explicitly by the maintainer, with Harbor 0.31.0 on ``PATH`` or in
 ``COMMANDINFER_HARBOR_BIN``:
@@ -102,6 +102,7 @@ print("REACHED=" + json.dumps({
     "name": resolves("example.com"),
     "host": reaches("host.docker.internal", UPSTREAM_PORT),
 }))
+print("SERVICE=" + json.dumps(resolves("api") and reaches("api", 8000)))
 request = urllib.request.Request(
     os.environ["OPENAI_BASE_URL"] + "/chat/completions",
     data=json.dumps({"model": "mock-model", "messages": []}).encode(),
@@ -137,6 +138,47 @@ if [ "$(cat /work/answer.txt)" = "EXPECTED" ]; then
   echo 1 > /logs/verifier/reward.txt
 else
   echo 0 > /logs/verifier/reward.txt
+fi
+"""
+
+# A task with a service and a verifier of its own.  The service notes who connects to it.
+SERVICE_SCRIPT = """
+import pathlib, socket
+server = socket.create_server(("0.0.0.0", 8000))
+pathlib.Path("/srv/ready").touch()
+while True:
+    server.accept()[0].close()
+    pathlib.Path("/srv/visits.log").write_text("visited")
+"""
+COMPOSE = {
+    "services": {
+        "main": {"build": ".", "depends_on": {"api": {"condition": "service_healthy"}}},
+        "api": {
+            "build": ".",
+            "entrypoint": ["python3", "-c", SERVICE_SCRIPT],
+            "command": [],
+            "expose": ["8000"],
+            "healthcheck": {
+                "test": ["CMD-SHELL", "test -e /srv/ready"],
+                "interval": "1s",
+                "retries": 60,
+            },
+        },
+    }
+}
+SEPARATE_TOML = (
+    'artifacts = ["/work/answer.txt", { source = "/srv/visits.log", service = "api" }]\n'
+    + TASK_TOML.replace('docker_image = "IMAGE"\n', "").replace(
+        "[verifier]", '[verifier]\nenvironment_mode = "separate"'
+    )
+)
+SEPARATE_TEST_SCRIPT = f"""#!/bin/bash
+# {TESTS}
+mkdir -p /logs/verifier
+echo 0 > /logs/verifier/reward.txt
+# Nothing but the declared files came here.
+if [ "$(cat /srv/visits.log)" = visited ] && [ ! -e /srv/ready ]; then
+  if [ "$(cat /work/answer.txt)" = done ]; then echo 1 > /logs/verifier/reward.txt; fi
 fi
 """
 
@@ -270,6 +312,62 @@ class Bench:
         )
         assert not code
 
+    def build_verifier(self) -> str:
+        """Commit the tests to a second throwaway image, as ``tests/Dockerfile`` would."""
+        name, container = f"{self.image}-verifier", f"ci-e2e-build-{secrets.token_hex(6)}"
+        setup = "mkdir -p /tests && printf '%s' \"$SCRIPT\" > /tests/test.sh && chmod 755 /tests/*"
+        try:
+            _docker(
+                *("run", "--pull=never", "--network", "none", "--name", container),
+                *("--label", "managed_by=commandinfer", "--entrypoint", "/bin/sh"),
+                *("--env", f"SCRIPT={SEPARATE_TEST_SCRIPT}", self.image, "-c", setup),
+            )
+            changes = ('ENTRYPOINT ["/usr/bin/env"]', 'CMD ["sh"]', "ENV SCRIPT=")
+            options = [part for change in changes for part in ("--change", change)]
+            _docker("commit", *options, "--change", "LABEL managed_by=", container, name)
+        finally:
+            subprocess.run(
+                ["docker", "rm", "-f", "-v", container], capture_output=True, check=False
+            )
+        return name
+
+    def add_separate_task(self, name: str, *, shared: bool = False, **fields: Any) -> None:
+        """Add a 4.1 job with its images, as the import of these tasks will record them."""
+        compose = json.loads(json.dumps(COMPOSE))
+        if shared:
+            compose["services"]["main"]["network_mode"] = "service:api"
+        folder = self.tmp_path / "tasks" / name
+        files = {
+            "task.toml": SEPARATE_TOML,
+            "instruction.md": f"Write the answer of {name}.\n",
+            "solution/solve.sh": f"#!/bin/bash\n# {SOLUTION}\n",
+            "tests/test.sh": SEPARATE_TEST_SCRIPT,
+            "tests/Dockerfile": "FROM scratch\n",
+            "environment/Dockerfile": "FROM scratch\n",
+            "environment/docker-compose.yaml": json.dumps(compose),
+        }
+        for relative, text in files.items():
+            (folder / relative).parent.mkdir(parents=True, exist_ok=True)
+            (folder / relative).write_text(text, encoding="utf-8")
+        main, verifier = (
+            _docker("image", "inspect", "--format", "{{.Id}}", image).strip()
+            for image in (self.image, f"{self.image}-verifier")
+        )
+        images = {"services": {"api": main}, "verifier": verifier}
+        info = {"benchmark": "terminal-bench", "version": "4.1", "task": name, "images": images}
+        code = cli.main(
+            ["queue", "add", "--db", str(self.paths.db_path), "--container", str(folder)]
+            + ["--prompt", "not used", "--allow-empty-patch", "--harness", "commandagent"]
+            + ["--harness-option", f"harbor={json.dumps(info)}"]
+            + ["--agent-bin-mode", "mount"]
+            + ["--agent-bin-host-path", str(self.tmp_path / "commandagent")]
+            + ["--docker-platform", self.platform]
+        )
+        assert not code
+        with SqliteQueueStore(self.paths.db_path) as store:
+            job_id = store.list_jobs()[-1].id
+            store.update_job(job_id, docker_image=self.image, image_digest=main, **fields)
+
     def drain_argv(self, concurrency: int) -> list[str]:
         return (
             ["queue", "drain", "--db", str(self.paths.db_path), "--provider", "endpoint"]
@@ -328,6 +426,8 @@ def bench(
     try:
         yield result
     finally:
+        verifier = f"{result.image}-verifier"
+        subprocess.run(["docker", "image", "rm", verifier], capture_output=True, check=False)
         subprocess.run(["docker", "image", "rm", result.image], capture_output=True, check=False)
 
 
@@ -448,3 +548,85 @@ def test_the_next_drain_collects_what_a_killed_drain_left(
     assert SENTINEL not in captured
     # The guard asserts that no container and no network of either drain is left.
     bench.assert_nothing_leaked_or_left(volumes)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_task_with_a_service_is_graded_in_another_container(
+    bench: Bench,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    shared: bool,
+) -> None:
+    volumes: set[str] = set()
+    networks: list[dict[str, Any]] = []
+    original = HarborAttemptExecutor._connect_proxy
+
+    def connect(self: HarborAttemptExecutor, run: Any) -> None:
+        """Look at the containers before the agent starts."""
+        volumes.update(volumes_of(run.state.edit_container))
+        network = json.loads(_docker("network", "inspect", run.state.network_name))[0]
+        networks.append({"internal": network["Internal"], "members": len(network["Containers"])})
+        original(self, run)
+
+    monkeypatch.setattr(HarborAttemptExecutor, "_connect_proxy", connect)
+    with FakeModel(lambda: None) as model:
+        bench.serve(model)
+        bench.build_verifier()
+        bench.add_separate_task("separate", shared=shared)
+        code = cli.main(bench.drain_argv(1))
+    output = "".join(capfd.readouterr())
+    facts = bench.metadata(1)["harbor"]
+    assert (code, facts["outcome"], facts["isolated"]) == (0, "correct", True), output
+    assert facts["cleanup_confirmed"] is True and facts["verifier_environment"] == "separate"
+    # Sharing the network of the service leaves one member.
+    assert networks == [{"internal": True, "members": 1 if shared else 2}]
+    assert "SERVICE=true" in bench.agent_log(1)
+    bench.assert_isolated(1)
+    assert SENTINEL not in output and "must-not-leak" not in output
+    bench.assert_nothing_leaked_or_left(volumes)
+
+
+def test_a_timed_out_task_with_a_service_is_graded(
+    bench: Bench, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+    volumes: set[str] = set()
+    running: list[str] = []
+    original = HarborAttemptExecutor._grade
+
+    def grade(self: HarborAttemptExecutor, run: Any) -> None:
+        volumes.update(volumes_of(run.state.edit_container))
+        listed = _docker(
+            *("ps", "--filter", f"label=com.docker.compose.project={run.project}"),
+            *("--format", '{{.Label "com.docker.compose.service"}}'),
+        )
+        running.extend(sorted(listed.split()))
+        original(self, run)
+
+    monkeypatch.setattr(HarborAttemptExecutor, "_grade", grade)
+    with FakeModel(lambda: release.wait(WAIT_SECONDS)) as model:
+        bench.serve(model)
+        bench.build_verifier()
+        bench.add_separate_task("late", timeout_seconds=30, max_attempts=1)
+        try:
+            cli.main(bench.drain_argv(1))
+        finally:
+            release.set()
+    output = "".join(capfd.readouterr())
+    facts = bench.metadata(1)["harbor"]
+    # The answer was never written, and that is what the verifier found.
+    assert (facts["agent_timed_out"], facts["outcome"]) == (True, "incorrect"), output
+    assert running == ["api", "main"]
+    assert facts["cleanup_confirmed"] is True
+    bench.assert_nothing_leaked_or_left(volumes)
+
+
+def test_the_next_drain_collects_the_services_of_a_killed_drain(
+    bench: Bench, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def add(name: str, _expected: str) -> None:
+        bench.build_verifier()
+        bench.add_separate_task(name)
+
+    monkeypatch.setattr(bench, "add_task", add)
+    test_the_next_drain_collects_what_a_killed_drain_left(bench, capfd)
