@@ -26,8 +26,8 @@ from commandinfer.contracts.agent_result import (
 )
 from commandinfer.jobqueue.apply import PatchInspectionError, inspect_patch_bytes
 from commandinfer.jobqueue.lock import QueuePaths, sanitized_child_environment
-from commandinfer.jobqueue.policy import kev_enabled_from_env
-from commandinfer.jobqueue.store import AttemptRecord, JobRecord
+from commandinfer.jobqueue.policy import check_job_agent_network, kev_enabled_from_env
+from commandinfer.jobqueue.store import AttemptRecord, JobRecord, PolicyViolationError
 from commandinfer.providers.registry import child_secret_env_names
 from commandinfer.runners.base import (
     AUDIT_COUNTER_FIELDS,
@@ -377,6 +377,14 @@ def _resolve_audit_counters(edit: AgentExecution) -> dict[str, int | None]:
     return resolved
 
 
+def _refuse_agent_network(job: Any) -> None:
+    """Raise when a job without a Harbor task asks for another network for its agent."""
+    try:
+        check_job_agent_network(job)
+    except PolicyViolationError as exc:
+        raise RunnerUnavailableError(str(exc)) from None
+
+
 class _PendingDockerProxy:
     """Placeholder proxy used before a drain attaches its Docker proxy session."""
 
@@ -437,6 +445,7 @@ class LocalRepoRunner:
         )
         self._docker_config = docker_config
         self._proxy_session = proxy_session
+        self._package_session: Any = None
         self._task_image = task_image.strip() if isinstance(task_image, str) else None
         self._on_runtime_update = on_runtime_update
         self._pending_docker = False
@@ -496,6 +505,7 @@ class LocalRepoRunner:
         docker_config: Any = None,
         task_image: str | None = None,
         on_runtime_update: Callable[[ExecutionRequest, Mapping[str, Any]], None] | None = None,
+        package_session: Any = None,
     ) -> LocalRepoRunner:
         """Attach a drain's proxy session and build the default Docker executor."""
         if not self._requires_docker:
@@ -515,6 +525,8 @@ class LocalRepoRunner:
         if on_runtime_update is not None:
             self._on_runtime_update = on_runtime_update
         self._proxy_session = proxy_session
+        # Only HarborRunner uses it; a drain without a job that needs it has none.
+        self._package_session = package_session
         self._build_docker_executor()
         return self
 
@@ -681,6 +693,7 @@ class LocalRepoRunner:
             raise RunnerExecutionError("repo job is missing repo_path")
         if not isinstance(job.base_sha, str) or not FULL_SHA_RE.fullmatch(job.base_sha):
             raise RunnerExecutionError("repo job base_sha must be a full 40-character SHA")
+        _refuse_agent_network(job)
 
         workspace = request.paths.workspaces_dir / f"{job.id}-a{attempt.attempt_no}"
         if os.path.lexists(workspace):

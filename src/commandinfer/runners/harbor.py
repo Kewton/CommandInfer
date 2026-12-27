@@ -29,6 +29,8 @@ container is ready and waits for the release over a socket in the attempt's priv
 - ``harness_options_json``: ``{"harbor": {"benchmark": ..., "version": ..., "task": ...}}``; for
   4.1 also ``"images": {"services": {<Compose service>: <image ID>}, "verifier": <image ID>}``
   with every service but ``main``, whose image is in the next two columns;
+  With ``"agent_network": {"policy": "package-registries", "list_version": 1}`` and the tag that
+  says the same, the agent also reaches Debian, Ubuntu and PyPI (see below);
 - ``timeout_seconds``: the agent's time limit; empty means the task's own, at most 1 hour for 4.1;
 - ``docker_image`` and ``image_digest``: the pinned local image, never pulled or built;
 - ``allow_empty_patch``: 1, because the result is a reward and not a patch.
@@ -60,6 +62,13 @@ whether the agent timed out, the Harbor version and the ``outcome``:
 
 The agent has no network, unlike in the official setting, so the rewards are not comparable to the
 public leaderboard.
+
+**Package registries (Issue #147).**  A second relay without any key joins the network of the
+attempt (:mod:`commandinfer.package_proxy`); it knows the agent by its address.  After the agent has
+stopped, its address is revoked, the relay confirms that no connection is left, and both proxies
+leave the network, before Harbor may grade.  What is not confirmed is never graded.  This happens
+on every way out while the containers still have the address, since another attempt could get it.
+``isolated`` is false, ``agent_network`` has the counts, and ``package_requests.jsonl`` the requests.
 
 **Cleanup.**  All that Compose creates carries the attempt's ownership label, which is recorded
 before Harbor starts.  Every way out ends Harbor's process group, revokes the token and removes only
@@ -96,7 +105,9 @@ from commandinfer.jobqueue.lock import (
     RUNNER_METADATA_COMPOSE_PROJECT,
     RUNNER_METADATA_HARBOR_PROCESS,
 )
-from commandinfer.jobqueue.store import JobRecord
+from commandinfer.jobqueue.policy import check_job_agent_network, package_registries_setting
+from commandinfer.jobqueue.store import JobRecord, PolicyViolationError
+from commandinfer.package_proxy import DEFAULT_PACKAGE_PROXY_ALIAS
 from commandinfer.providers.registry import child_secret_env_names
 from commandinfer.runners.base import (
     AgentExecution,
@@ -116,6 +127,7 @@ from commandinfer.runners.docker_base import (
     CONFIG_CONTAINER_DIR,
     KILLED_COMPOSE_WAIT_SECONDS,
     OUT_CONTAINER_DIR,
+    RUNNER_METADATA_PACKAGE_PROXY,
     AttemptInterruptedError,
     DockerIsolationConfig,
     _AgentExecResult,
@@ -153,6 +165,12 @@ HARBOR_VERSION = "0.31.0"
 HARBOR_BIN_ENV = "COMMANDINFER_HARBOR_BIN"
 HARBOR_OPTION = "harbor"
 ARTIFACT_HARBOR_RESULT_FILENAME = "harbor_result.json"
+ARTIFACT_PACKAGE_LOG_FILENAME = "package_requests.jsonl"
+# The final counts of the package-registry relay that harbor_result.json keeps.
+PACKAGE_COUNTS = (
+    *("requests", "allowed", "refused", "failed", "cut", "reasons", "bytes_down"),
+    *("log_truncated", "log_write_errors"),
+)
 
 # Tasks that never run here: the first two need an emulated machine, the others a GPU.
 EXCLUDED_TASKS: Mapping[str, frozenset[str]] = {
@@ -275,6 +293,8 @@ class HarborJob:
     version: str
     task: str
     images: TaskImages | None = None
+    # Whether the agent reaches the package registries besides the inference proxy.
+    package_registries: bool = False
 
 
 @dataclass(frozen=True)
@@ -313,6 +333,18 @@ class HarborTask:
 
 
 @dataclass
+class _PackageAccess:
+    """How far the access of one attempt to the package-registry relay has come."""
+
+    session: Any
+    connected: bool = False
+    # Set before the registration, which may have happened even when it failed.
+    address: str | None = None
+    closed: bool = False
+    agent_may_run: bool = False
+
+
+@dataclass
 class _HarborRun:
     """What one running trial holds."""
 
@@ -326,8 +358,9 @@ class _HarborRun:
     images: TaskImages | None = None
     # The container whose address the main one has: itself unless they share a network.
     address_container: str = ""
-    # The IDs of all containers of a task with recorded images.
+    # The IDs of all containers of a task with recorded images, or whose agent has the relay.
     containers: frozenset[str] = frozenset()
+    package: _PackageAccess | None = None
     listener: socket.socket | None = None
     connection: socket.socket | None = None
     process: subprocess.Popen[bytes] | None = None
@@ -345,6 +378,8 @@ class _Record:
     metadata: dict[str, Any] = field(default_factory=dict)
     facts: dict[str, Any] = field(default_factory=dict)
     token: str = field(default="", repr=False)
+    # The redacted request log of the package-registry relay.
+    package_log: bytes | None = None
 
 
 class _JobView:
@@ -386,6 +421,10 @@ def harbor_job(job: Any) -> HarborJob:
     if result.version not in EXCLUDED_TASKS:
         raise RunnerUnavailableError(f"benchmark version {result.version!r} is not supported")
     _refuse_excluded(result.task, result.version)
+    try:
+        result = replace(result, package_registries=check_job_agent_network(job))
+    except PolicyViolationError as exc:
+        raise RunnerUnavailableError(str(exc)) from None
     if raw.get("images") is None:
         return result
     if result.version not in PINNED_IMAGE_VERSIONS:
@@ -1186,8 +1225,9 @@ def _reward(result: Mapping[str, Any]) -> tuple[float | None, dict[str, Any]]:
 class HarborAttemptExecutor(ImageAttemptExecutor):
     """Run the agent in the container of a Harbor trial, and let Harbor grade it."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, package_session: Any = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._package = package_session
         self._runs: dict[tuple[int, int], _HarborRun] = {}
         self._records: dict[tuple[int, int], _Record] = {}
 
@@ -1607,8 +1647,10 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
 
     def _open_task_network(self, run: _HarborRun, images: TaskImages) -> None:
         """Create the network in which the containers of the task will start."""
-        proxy_name = str(urlsplit(str(self._proxy.proxy_url)).hostname).casefold()
-        if proxy_name in {name.casefold() for name in images.by_service()}:
+        proxy_names = {str(urlsplit(str(self._proxy.proxy_url)).hostname).casefold()}
+        if run.package is not None:
+            proxy_names.add(DEFAULT_PACKAGE_PROXY_ALIAS)
+        if proxy_names & {name.casefold() for name in images.by_service()}:
             # It would receive the requests of the agent, and the token with them.
             raise RunnerExecutionError("a service of the task has the name of the proxy")
         run.state.network_created = True
@@ -1617,13 +1659,22 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
     def _connect_proxy(self, run: _HarborRun) -> None:
         run.state.proxy_connected = True
         self._proxy.connect_attempt_network(run.state.network_name)
+        if run.package is not None:
+            run.package.connected = True
+            run.package.session.connect_attempt_network(run.state.network_name)
 
     def _disconnect_proxy(self, run: _HarborRun) -> None:
-        """Take the proxy, and nothing else, out of the network of the task."""
+        """Take the proxies, and nothing else, out of the network of the task."""
+        # The one is disconnected even when the other cannot be.
+        package_gone = self._disconnect_package(run)
         if not self._proxy.disconnect_attempt_network(
             run.state.network_name, force=True, timeout=self.config.cleanup_timeout_s
         ):
             raise RunnerExecutionError("the proxy could not be disconnected before the grading")
+        if not package_gone:
+            raise RunnerExecutionError(
+                "the package proxy could not be disconnected before the grading"
+            )
         left = self._docker_json(
             "network inspection",
             *("network", "inspect", "--format", "{{json .Containers}}", run.state.network_name),
@@ -1632,6 +1683,92 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         if not isinstance(left, Mapping) or not set(left) <= run.containers:
             raise RunnerExecutionError("the network of the task is not free of the proxy")
         run.state.proxy_connected = False
+
+    # The package-registry relay (Issue #147)
+
+    def _disconnect_package(self, run: _HarborRun) -> bool:
+        access, network = getattr(run, "package", None), run.state.network_name
+        if access is None or not access.connected:
+            return True
+        try:
+            gone = bool(access.session.disconnect_attempt_network(network))
+        except Exception:
+            gone = False
+        if gone:
+            access.connected = False
+        else:
+            # Docker cannot remove it before the relay is gone.
+            access.session.keep_network(network)
+        return gone
+
+    def _open_package(self, run: _HarborRun, address: str) -> None:
+        """Let the address of the agent use the relay."""
+        assert run.package is not None
+        run.package.address = address
+        run.package.session.register_attempt(
+            job_id=run.state.key[0],
+            attempt_no=run.state.key[1],
+            container_ip=address,
+            network_name=run.state.network_name,
+        )
+
+    def _close_package(self, run: _HarborRun) -> None:
+        """Revoke the address and record what was fetched; raise when that is not certain."""
+        access = run.package
+        if access is None or access.address is None or access.closed:
+            return
+        row = access.session.close_attempt(
+            job_id=run.state.key[0],
+            attempt_no=run.state.key[1],
+            container_ip=access.address,
+            network_name=run.state.network_name,
+        )
+        access.closed = True
+        if row is None:
+            return  # the registration failed, so the agent never started
+        record = self.record(run.request)
+        text = access.session.read_log(row).decode("utf-8", errors="replace")
+        record.package_log = self.redact(run.request, text).encode("utf-8")
+        record.facts["agent_network"] = {
+            **record.facts.get("agent_network", {}),
+            **{name: row[name] for name in PACKAGE_COUNTS},
+        }
+
+    def _stop_agent_quietly(self, run: _HarborRun) -> None:
+        """Stop an agent that a failure left running, before its address is revoked."""
+        if run.package is None or not run.package.agent_may_run:
+            return
+        self._docker(
+            *("exec", "-u", "0", run.state.edit_container),
+            *_script(STOP_AGENT_SCRIPT, _PID_FILE),
+        )
+        run.package.agent_may_run = False
+
+    def _release_proxies(self, run: _HarborRun) -> bool:
+        """Revoke, then disconnect both proxies, while the containers still have the address.
+
+        Every step is tried.  Does nothing for a task without the relay.
+        """
+        if run.package is None:
+            return True
+        clean = True
+        try:
+            self._close_package(run)
+        except Exception:
+            clean = False
+        clean = self._disconnect_package(run) and clean
+        if run.state.proxy_connected:
+            try:
+                gone = bool(
+                    self._proxy.disconnect_attempt_network(
+                        run.state.network_name, force=True, timeout=self.config.cleanup_timeout_s
+                    )
+                )
+            except Exception:
+                gone = False
+            run.state.proxy_connected = not gone
+            clean = clean and gone
+        return clean
 
     def _isolate(self, run: _HarborRun) -> None:
         """Move the container from its own network to the attempt's internal network."""
@@ -1645,7 +1782,8 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         self._change_networks(
             state.edit_container, join={state.network_name: ()}, leave=run.task_networks
         )
-        self.record(run.request).facts["isolated"] = True
+        run.containers = frozenset({state.edit_container})
+        self.record(run.request).facts["isolated"] = run.package is None
 
     def _stop_agent(self, run: _HarborRun) -> None:
         """Stop the agent and what it is running; servers it left behind are kept."""
@@ -1713,7 +1851,13 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         record = self.record(request)
         workspace = Path(request.workspace)
         work_dir = workspace / _WORK_DIR
-        images = harbor_job(job).images
+        info = harbor_job(job)
+        images = info.images
+        package = None
+        if info.package_registries:
+            if self._package is None:
+                raise RunnerUnavailableError("this drain has no package proxy")
+            package = _PackageAccess(self._package)
         task = load_task(work_dir / _TASK_DIR, images)
         image = inspect_and_pin_image(
             task.docker_image,
@@ -1733,6 +1877,9 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             )
         assets = resolve_agent_assets(job, request.invocation, image)
         agent_env = self._build_agent_env(request, str(self._proxy.proxy_url))
+        if package is not None:
+            # Last, over the values of the user; "docker exec -e" puts them over the image's.
+            agent_env.update(package.session.environment(str(self._proxy.proxy_url)))
         out_dir, config_dir, _ = self._create_temp_dirs(workspace, assets, *key)
 
         suffix = secrets.token_hex(8)
@@ -1766,6 +1913,8 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             RUNNER_METADATA_COMPOSE_PROJECT: project,
             "workspaces": [str(workspace.resolve())],
         }
+        if package is not None:
+            record.metadata[RUNNER_METADATA_PACKAGE_PROXY] = package.session.proxy_container_name
         run = _HarborRun(
             state=state,
             request=request,
@@ -1775,6 +1924,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             metadata=record.metadata,
             work_dir=work_dir,
             images=images,
+            package=package,
         )
         with self._lock:
             self._runs[key] = run
@@ -1793,7 +1943,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
                 self._isolate(run)
             else:
                 self._adopt_services(run, images.by_service())
-                record.facts["isolated"] = True
+                record.facts["isolated"] = package is None
                 self._connect_proxy(run)
             workdir = str(request.adapter_workdir)
             self._checked(state, ["test", "-d", workdir], "working folder check")
@@ -1810,6 +1960,9 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
                 raise RunnerExecutionError("the container did not receive an IP address")
             registration = self._register_attempt_token(state, request, address)
             record.token = str(getattr(registration, "token", ""))
+            if package is not None:
+                self._open_package(run, address)
+                package.agent_may_run = True
             result = self._exec_agent(
                 state,
                 request,
@@ -1821,8 +1974,11 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             result = replace(result, logs=self.redact(request, result.logs))
             self._require_started(result)
             self._stop_agent(run)
+            if package is not None:
+                package.agent_may_run = False
             run.opened = self._open_output(state)
             counters = self._revoke_with_proof(state, registration)
+            self._close_package(run)
             for relative in assets.config_files:
                 target = f"{workdir.rstrip('/')}/{relative}"
                 self._checked(state, ["rm", "-f", target], "config file removal")
@@ -1835,6 +1991,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
             if state.registration is not None:
                 # For redact(): the registration itself may be what failed.
                 record.token = str(getattr(state.registration, "token", ""))
+            self._stop_agent_quietly(run)
             if counters is None:
                 self._revoke_after_failure(state)
             confirmed = self._release(run)
@@ -1864,6 +2021,8 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         error: str | None = None
         try:
             self._canceller.raise_if_cancelled()
+            if run.package is not None and run.images is None:
+                self._disconnect_proxy(run)
             if run.images is None:
                 self._change_networks(
                     run.state.edit_container,
@@ -1982,10 +2141,13 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         killed = self._harbor_running(run)
         if run.adopted and not run.opened:
             run.opened = self._open_output(run.state)
+        # Before the containers go: another attempt may get their address.
+        confirmed = self._release_proxies(run)
         if run.process is not None:
-            confirmed = stop_process_group(
+            stopped = stop_process_group(
                 run.process.pid, timeout=self.config.cleanup_timeout_s, leader=run.process
             )
+            confirmed = stopped and confirmed
         for connection in (run.connection, run.listener):
             if connection is not None:
                 connection.close()
@@ -2009,6 +2171,9 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
                     break
                 time.sleep(KILLED_COMPOSE_WAIT_SECONDS)
             confirmed = removed and confirmed
+        if run.package is not None and run.package.session.keeps_network(run.state.network_name):
+            # The relay may still know the address: the network goes after the relay.
+            run.state.network_created = confirmed = False
         self._cleanup_edit_state(run.state)
         if run.state.network_created:
             # Without the network, the proxy cannot be connected to it any more either.
@@ -2077,6 +2242,7 @@ class HarborRunner(ImageRunner):
             config=config,
             extra_secret_envs=self._extra_secret_envs,
             on_runtime_update=self._on_runtime_update,
+            package_session=self._package_session,
         )
         self._pending_docker = False
         return self._executor
@@ -2144,6 +2310,8 @@ class HarborRunner(ImageRunner):
             verifier_timeout_seconds=task.verifier_timeout,
             harbor_version=HARBOR_VERSION,
         )
+        if info.package_registries:
+            executor.record(request).facts["agent_network"] = package_registries_setting()
         if info.images is not None and task.separate is not None:
             executor.record(request).facts.update(
                 verifier_environment="separate",
@@ -2221,12 +2389,16 @@ class HarborRunner(ImageRunner):
         executor = self._harbor_executor()
         facts = executor.record(request).facts
         facts.setdefault("isolated", False)
-        # The agent had no network, so the reward says nothing about the public ranking.
+        # The agent had no network, or only the package registries, so the reward says nothing
+        # about the public ranking.
         facts["comparable_to_official_leaderboard"] = False
         data = json.dumps({"schema_version": 1, **facts}, sort_keys=True, indent=2) + "\n"
         attempt_dir = self._attempt_dir(request.paths, request.job, request.attempt)
         try:
             _prepare_attempt_dir(attempt_dir)
+            log = executor.record(request).package_log
+            if log is not None:
+                _write_private_file(attempt_dir / ARTIFACT_PACKAGE_LOG_FILENAME, log)
             _write_private_file(attempt_dir / ARTIFACT_HARBOR_RESULT_FILENAME, data.encode("utf-8"))
         except OSError as exc:
             raise RunnerExecutionError(f"failed to write attempt artifacts: {exc}") from exc
@@ -2278,6 +2450,7 @@ class HarborRunner(ImageRunner):
 
 __all__ = [
     "ARTIFACT_HARBOR_RESULT_FILENAME",
+    "ARTIFACT_PACKAGE_LOG_FILENAME",
     "DEFAULT_AGENT_TIMEOUT_SECONDS",
     "EXCLUDED_TASKS",
     "HARBOR_BIN_ENV",
@@ -2286,6 +2459,7 @@ __all__ = [
     "HarborAttemptExecutor",
     "HarborRunner",
     "MAIN_SERVICE",
+    "PACKAGE_COUNTS",
     "PINNED_IMAGE_VERSIONS",
     "SeparateTask",
     "TaskImages",

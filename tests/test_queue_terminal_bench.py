@@ -19,7 +19,9 @@ import pytest
 from commandinfer.jobqueue import export_swebench, import_terminal_bench, prepare_terminal_bench
 from commandinfer.jobqueue.cli import cmd_queue
 from commandinfer.jobqueue.store import PROCESS_STOPPED, SqliteQueueStore
+from commandinfer.package_proxy import RelayLimits
 from commandinfer.runners.harbor import EXCLUDED_TASKS, HARBOR_VERSION, HarborRunner
+from commandinfer.runners.image import MAX_EVENTS_BYTES
 from test_docker_runner import DIGEST_A, make_elf, run_git
 from test_drain_providers import _signals  # noqa: F401  (autouse)
 from test_drain_providers import env as billed  # noqa: F401  (fixture)
@@ -1027,3 +1029,157 @@ def test_2_1_rows_and_summary_keep_their_keys(run: Bench) -> None:
         assert name not in summary
     job = run.store.list_jobs()[0]
     assert not any("official-agent-timeout" in tag for tag in json.loads(job.tags_json))
+
+
+# --- the package registries (Issue #147) -----------------------------------------------------
+
+NETWORK = ("--agent-network", "package-registries")
+NETWORK_TAG = "terminal-bench:agent-network=package-registries@1"
+SETTING = {"policy": "package-registries", "list_version": 1}
+
+
+def request_line(outcome: str = "allowed", reason: str | None = None) -> dict[str, Any]:
+    return {
+        "time": "2027-01-01T00:00:01Z",
+        "method": "GET",
+        "url": "http://name:pw@deb.debian.org/debian/pool/x.deb?token=1",
+        "redirects": ["http://deb.debian.org/debian/y.deb#token=2"],
+        "status": 200,
+        "bytes": 10,
+        "sha256": "0" * 64,
+        "outcome": outcome,
+        "reason": reason,
+        "client_note": GRADING_SENTINEL,
+    }
+
+
+def fetched(
+    bench: Bench, drain_id: int, job_id: int, outcome: str = "correct", **counts: Any
+) -> Path:
+    """Record an attempt with one allowed and one refused request."""
+    network = {
+        **SETTING,
+        **{"requests": 2, "allowed": 1, "refused": 1, "failed": 0, "cut": 0},
+        **{"reasons": {"host": 1}, "bytes_down": 10, "log_truncated": False, "log_write_errors": 0},
+        **counts,
+    }
+    changes = {"isolated": False, "agent_network": network}
+    folder = bench.attempt(drain_id, job_id, outcome, changes=changes)
+    lines = [request_line(), request_line("refused", "host")]
+    (folder / "package_requests.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    return folder
+
+
+def test_the_agent_network_is_recorded_in_the_row_and_a_tag(three: Bench) -> None:
+    assert three.run_import(*NETWORK) == 0
+    for job in three.store.list_jobs():
+        assert json.loads(job.harness_options_json)["harbor"]["agent_network"] == SETTING
+        assert json.loads(job.tags_json)[-1] == NETWORK_TAG
+        HarborRunner.check_job(job)
+
+
+@pytest.mark.parametrize("extra", ["--extra-arg=--offline", "--extra-arg=--offline=true"])
+def test_the_agent_network_needs_the_cloud_policy_and_no_offline(
+    three: Bench, capsys: pytest.CaptureFixture[str], extra: str
+) -> None:
+    assert "--offline" in refused(three, capsys, *NETWORK, extra)
+    required = ["--run-name", RUN, "--commandagent-bin", str(three.binary)]
+    assert three.command(*required, *NETWORK) == 2
+    assert "cloud_allowed" in capsys.readouterr().err
+    assert three.store.list_jobs() == []
+
+
+@pytest.mark.parametrize("first", [(), NETWORK])
+def test_one_run_has_one_agent_network(
+    three: Bench, capsys: pytest.CaptureFixture[str], first: tuple[str, ...]
+) -> None:
+    second = () if first else NETWORK
+    assert three.run_import("--task-ids", "alpha", *first) == 0
+    assert "another --agent-network" in refused(three, capsys, "--task-ids", "beta", *second)
+    assert three.run_import("--task-ids", "beta", *first) == 0
+    assert three.run_import("--task-ids", "beta", *second, run="other") == 0
+
+
+def test_the_export_has_the_counts_and_a_redacted_list(three: Bench) -> None:
+    assert three.run_import(*NETWORK) == 0
+    drain_id = three.start_drain()
+    fetched(three, drain_id, 1)
+    # The attempt broke before the relay gave its counts.
+    changes = {"isolated": False, "agent_network": SETTING}
+    three.attempt(drain_id, 2, "failed", changes=changes)
+    three.finish_drain(drain_id)
+    assert three.run_export() == 0
+    rows, summary = three.exported()
+    assert rows["alpha"]["isolated"] is False
+    assert rows["alpha"]["agent_network"]["refused"] == 1
+    assert {row["agent_network"]["list_version"] for row in rows.values()} == {1}
+    assert rows["beta"]["agent_network"]["requests"] is None
+    network = summary["agent_network"]
+    assert {name: network[name] for name in SETTING} == SETTING
+    assert (network["requests"], network["allowed"], network["reasons"]) == (2, 1, {"host": 1})
+    assert network["tasks_with_requests"] == 1
+    assert network["tasks_without_counts"] == ["beta"]
+    assert summary["comparable_to_default_agent_network"] is False
+    (path,) = three.out.rglob("package_requests.jsonl")
+    assert (path.parent.name, path.parent.parent.name) == ("alpha", "runs")
+    text = path.read_text(encoding="utf-8")
+    assert [json.loads(line)["outcome"] for line in text.splitlines()] == ["allowed", "refused"]
+    assert "deb.debian.org/debian/pool/x.deb" in text
+    for hidden in ("token", "name", "w@", GRADING_SENTINEL):
+        assert hidden not in text
+    assert (path.parent / "events.jsonl").read_text(encoding="utf-8") == EVENTS
+
+
+def test_an_export_refuses_counts_that_the_records_do_not_show(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    names = [f"case-{number}" for number in range(1, 10)]
+    bench.write(*names)
+    bench.commit()
+    assert bench.run_import(*NETWORK) == 0
+    drain_id = bench.start_drain()
+    fetched(bench, drain_id, 1, requests=3, allowed=2)
+    fetched(bench, drain_id, 2, reasons={"other": 1})
+    _remove(fetched(bench, drain_id, 3) / "package_requests.jsonl")
+    fetched(bench, drain_id, 4, list_version=2)
+    bench.attempt(drain_id, 5, "correct")  # says that the agent was isolated
+    changes = {"isolated": False, "agent_network": SETTING}
+    bench.attempt(drain_id, 6, "correct", changes=changes)  # graded without counts
+    _edit(isolated=True)(fetched(bench, drain_id, 7) / "harbor_result.json")
+    fetched(bench, drain_id, 8, list_version=True)
+    fetched(bench, drain_id, 9, list_version=1.0)
+    bench.finish_drain(drain_id)
+    assert list(refused_export(bench, capsys)) == names
+
+
+def test_an_export_refuses_two_agent_networks_in_one_run(
+    three: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert three.run_import() == 0
+    job = three.store.get_job(1)
+    options = json.loads(job.harness_options_json)
+    options["harbor"]["agent_network"] = SETTING
+    tags = [*json.loads(job.tags_json), NETWORK_TAG]
+    three.store.update_job(1, tags_json=tags)
+    assert three.run_export() == 2
+    assert "in one way" in capsys.readouterr().err
+    three.store.update_job(1, harness_options_json=options)
+    assert three.run_export() == 2
+    assert "exactly one network" in capsys.readouterr().err
+    assert not three.out.exists()
+
+
+def test_a_full_request_list_can_be_exported() -> None:
+    # The shortest secret has 6 characters and becomes "[redacted]", which has 10.
+    assert RelayLimits().max_log_bytes * 10 / 6 < MAX_EVENTS_BYTES
+
+
+def test_an_export_without_the_registries_has_nothing_of_them(run: Bench) -> None:
+    drain_id = run.start_drain()
+    run.attempt(drain_id, 1, "correct")
+    run.finish_drain(drain_id)
+    assert run.run_export() == 0
+    rows, summary = run.exported()
+    assert "agent_network" not in {*rows["task-1"], *summary}
+    assert "comparable_to_default_agent_network" not in summary
+    assert not list(run.out.rglob("package_requests.jsonl"))

@@ -13,6 +13,10 @@ row in the database.  If one does not, nothing is written.
 
 For 4.1 (Issue #144) the rows and the summary also say which tasks ran with a shorter limit than
 their own, and which settings of a task (MCP servers, skills) the agent was not given.
+
+For a run with ``--agent-network package-registries`` (Issue #147) they also have
+``agent_network``, and ``runs/<task id>/package_requests.jsonl`` lists what the agent asked the
+relay for.  Without it nothing of this exists.
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ from commandinfer.jobqueue.export_swebench import (
     _refuse_used_folder,
     _row,
     _Run,
+    _stop_if_asked,
     _summary,
     _Task,
     _total,
@@ -62,18 +67,30 @@ from commandinfer.jobqueue.import_terminal_bench import (
     pinned_images,
 )
 from commandinfer.jobqueue.lock import QueuePaths
+from commandinfer.jobqueue.policy import (
+    AGENT_NETWORK_OPTION,
+    AGENT_NETWORK_TAG,
+    PACKAGE_REGISTRIES,
+)
 from commandinfer.jobqueue.provider_session import SignalGuard
-from commandinfer.jobqueue.store import AttemptRecord, SqliteQueueStore
+from commandinfer.jobqueue.store import AttemptRecord, JobRecord, SqliteQueueStore
+from commandinfer.package_proxy import _loggable_url
 from commandinfer.runners.harbor import (
     ARTIFACT_HARBOR_RESULT_FILENAME,
+    ARTIFACT_PACKAGE_LOG_FILENAME,
     DEFAULT_AGENT_TIMEOUT_SECONDS,
     EXCLUDED_TASKS,
+    HARBOR_OPTION,
     OUTCOME_CORRECT,
     OUTCOME_FAILED,
     OUTCOME_INCORRECT,
     OUTCOME_SCORING_FAILED,
+    PACKAGE_COUNTS,
 )
-from commandinfer.runners.local_repo import ARTIFACT_AGENT_LOG_FILENAME
+from commandinfer.runners.local_repo import (
+    ARTIFACT_AGENT_LOG_FILENAME,
+    ARTIFACT_EVENTS_FILENAME,
+)
 
 OUTCOME_ABORTED = "aborted"  # the drain stopped or crashed before the attempt ended
 _OUTCOMES = (
@@ -88,6 +105,12 @@ _FACTS = (
 )
 # Read besides for a version whose images were made and whose limit may be shortened.
 _PINNED_FACTS = ("agent_timeout_shortened", "task_tools_not_given")
+# How a request to the package relay can end, and what the list of the requests shows of one.
+_PACKAGE_OUTCOMES = ("allowed", "refused", "failed", "cut")
+_PACKAGE_FIELDS = (
+    *("time", "method", "url", "redirects", "status", "bytes", "sha256"),
+    *("range", "content_range", "outcome", "reason"),
+)
 _TURN_EVENT = "provider_turn_duration"
 # The note that the runner puts at the end of agent.log when it cut events.jsonl.
 _CUT_NOTE = b"\n[events.jsonl truncated to "
@@ -104,6 +127,12 @@ class _Identity:
     version: str
     commit: str
     scope: str
+    # The version of the registry list; None when the agents had only the inference proxy.
+    package_list: int | None = None
+
+    @property
+    def agent_network(self) -> dict[str, Any]:
+        return {"policy": PACKAGE_REGISTRIES, "list_version": self.package_list}
 
 
 @dataclass(frozen=True)
@@ -126,6 +155,31 @@ class _Collected:
     events: dict[str, tuple[AttemptRecord, str]] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
     recorded: dict[str, _Recorded] = field(default_factory=dict)
+    # The digest of the request list of each attempt that has one.
+    package_logs: dict[str, tuple[AttemptRecord, str]] = field(default_factory=dict)
+
+
+def _same_network(value: Any, version: int | None) -> bool:
+    # A comparison alone would take true and 1.0 for the version 1.
+    wanted = {"policy": PACKAGE_REGISTRIES, "list_version": version}
+    return value == wanted and type(value["list_version"]) is int
+
+
+def _package_list(job: JobRecord) -> int | None:
+    """Return the version of the registry list that the job states in its tag and its options."""
+    tag = tag_value(job, AGENT_NETWORK_TAG)
+    options = json.loads(job.harness_options_json) if job.harness_options_json else {}
+    harbor = options.get(HARBOR_OPTION) if isinstance(options, dict) else None
+    setting = harbor.get(AGENT_NETWORK_OPTION) if isinstance(harbor, dict) else None
+    if tag is None and setting is None:
+        return None
+    match = re.fullmatch(rf"{re.escape(PACKAGE_REGISTRIES)}@([1-9][0-9]*)", tag or "")
+    version = int(match[1]) if match else None
+    if version is None or not _same_network(setting, version):
+        raise TerminalBenchExportError(
+            f"job {job.id} does not state the network of its agent in one way"
+        )
+    return version
 
 
 def _identity(run: _Run, run_name: str) -> _Identity:
@@ -139,6 +193,11 @@ def _identity(run: _Run, run_name: str) -> _Identity:
     version = common(VERSION_TAG, "version")
     if version not in TOTAL_TASKS:
         raise TerminalBenchExportError(f"version {version!r} is not supported")
+    package_lists = {_package_list(task.job) for task in run.tasks}
+    if len(package_lists) != 1:
+        raise TerminalBenchExportError(
+            f"run {run_name!r} does not have exactly one network of the agents"
+        )
     # The tag alone does not count: the run must really hold every task that is not excluded.
     complete = len(run.tasks) == TOTAL_TASKS[version] - len(EXCLUDED_TASKS[version])
     full = complete and {tag_value(task.job, SCOPE_TAG) for task in run.tasks} == {SCOPE_FULL}
@@ -146,6 +205,7 @@ def _identity(run: _Run, run_name: str) -> _Identity:
         version=version,
         commit=common(COMMIT_TAG, "commit"),
         scope=SCOPE_FULL if full else SCOPE_PARTIAL,
+        package_list=package_lists.pop(),
     )
 
 
@@ -185,7 +245,13 @@ def _read_facts(
     if data.get("schema_version") != 1:
         raise PatchInspectionError(f"{ARTIFACT_HARBOR_RESULT_FILENAME} has an unknown version")
     pinned = pinned_images(identity.version)
-    facts = {name: data.get(name) for name in (*_FACTS, *(_PINNED_FACTS * pinned))}
+    package = identity.package_list is not None
+    if not package and AGENT_NETWORK_OPTION in data:
+        raise PatchInspectionError(
+            f"{ARTIFACT_HARBOR_RESULT_FILENAME} has another network of the agent than the job"
+        )
+    names = (*_FACTS, *(_PINNED_FACTS * pinned), *((AGENT_NETWORK_OPTION,) * package))
+    facts = {name: data.get(name) for name in names}
     outcome = facts["outcome"]
     finished = outcome != OUTCOME_FAILED
     recorded = metadata.get("harbor")
@@ -213,6 +279,9 @@ def _read_facts(
     known("task_id", lambda value: value == task.instance_id)
     known("harbor_version", lambda value: isinstance(value, str))
     known("isolated", lambda value: isinstance(value, bool))
+    if package:
+        known("isolated", lambda value: value is False)
+        known(AGENT_NETWORK_OPTION, lambda value: _agent_network(value, identity, finished))
     known("agent_timed_out", lambda value: isinstance(value, bool))
     known("agent_exit_code", lambda value: type(value) is int)
     limit = task.job.timeout_seconds
@@ -248,6 +317,62 @@ def _read_facts(
     if outcome in (OUTCOME_INCORRECT, OUTCOME_SCORING_FAILED):
         require(facts["agent_timed_out"] == timed_out, "agent_timed_out")
     return facts
+
+
+def _agent_network(value: Any, identity: _Identity, finished: bool) -> bool:
+    """Whether an attempt recorded the network of the run, and valid counts of its requests."""
+    if not isinstance(value, dict):
+        return False
+    counts = {name: item for name, item in value.items() if name not in identity.agent_network}
+    stated = {name: value.get(name) for name in identity.agent_network}
+    if not _same_network(stated, identity.package_list):
+        return False
+    if not counts:
+        return not finished  # it failed before the relay gave the counts
+    if set(counts) != set(PACKAGE_COUNTS):
+        return False
+    reasons, truncated = counts.pop("reasons"), counts.pop("log_truncated")
+    return (
+        isinstance(truncated, bool)
+        and isinstance(reasons, dict)
+        and all(type(item) is int and item >= 0 for item in (*counts.values(), *reasons.values()))
+        and counts["requests"] == sum(counts[name] for name in _PACKAGE_OUTCOMES)
+    )
+
+
+def _package_requests(data: bytes) -> list[dict[str, Any]]:
+    """Return the requests in the log of the relay, without user names and queries of URLs."""
+    requests = []
+    for line in data.splitlines():
+        entry = _object(line, f"a line of {ARTIFACT_PACKAGE_LOG_FILENAME}")
+        shown = {name: entry.get(name) for name in _PACKAGE_FIELDS}
+        redirects = shown["redirects"]
+        shown["url"] = None if shown["url"] is None else _loggable_url(str(shown["url"]))
+        shown["redirects"] = [
+            _loggable_url(str(url)) for url in (redirects if isinstance(redirects, list) else ())
+        ]
+        requests.append(shown)
+    return requests
+
+
+def _check_package_log(data: bytes, counts: Mapping[str, Any]) -> None:
+    """Raise when the list of the requests is not what the counts say."""
+    requests = _package_requests(data)
+    found = {name: sum(item["outcome"] == name for item in requests) for name in _PACKAGE_OUTCOMES}
+    reasons: dict[str, int] = {}
+    for item in requests:
+        if item["reason"] is not None:
+            reasons[str(item["reason"])] = reasons.get(str(item["reason"]), 0) + 1
+    if counts["log_truncated"] or counts["log_write_errors"]:
+        # The relay counted on after the list was full.
+        fits = all(found[name] <= counts[name] for name in _PACKAGE_OUTCOMES)
+    else:
+        fits = len(requests) == counts["requests"] and reasons == counts["reasons"]
+        fits = fits and all(found[name] == counts[name] for name in _PACKAGE_OUTCOMES)
+    if not fits:
+        raise PatchInspectionError(
+            f"{ARTIFACT_PACKAGE_LOG_FILENAME} is not what the attempt recorded"
+        )
 
 
 def _recorded(task: _Task, identity: _Identity) -> _Recorded:
@@ -352,6 +477,13 @@ def _collect(paths: QueuePaths, run: _Run, identity: _Identity) -> _Collected:
                 result.events[task.instance_id] = (attempt, found.sha256)
                 if _events_complete(paths, attempt):
                     tokens = _reported_tokens(found.data)
+            network = facts.get(AGENT_NETWORK_OPTION)
+            if network is not None and "requests" in network:
+                log = _read_events(paths, attempt, ARTIFACT_PACKAGE_LOG_FILENAME)
+                if log is None:
+                    raise PatchInspectionError(f"{ARTIFACT_PACKAGE_LOG_FILENAME} is missing")
+                _check_package_log(log.data, network)
+                result.package_logs[task.instance_id] = (attempt, log.sha256)
         except PatchInspectionError as exc:
             result.problems.append(f"{task.instance_id} (job {task.job.id}): {exc}")
             continue
@@ -388,6 +520,20 @@ def _collect(paths: QueuePaths, run: _Run, identity: _Identity) -> _Collected:
                     }
                     if pinned_images(identity.version)
                     else {}
+                ),
+                **(
+                    {}
+                    if identity.package_list is None
+                    # Without counts when the attempt did not come to them.
+                    else {
+                        AGENT_NETWORK_OPTION: {
+                            **identity.agent_network,
+                            **{
+                                name: (facts.get(AGENT_NETWORK_OPTION) or {}).get(name)
+                                for name in PACKAGE_COUNTS
+                            },
+                        }
+                    }
                 ),
             }
         )
@@ -434,6 +580,31 @@ def _bench_summary(
             for name in ("prompt", "completion")
         },
         **(_pinned_summary(identity, recorded) if pinned_images(identity.version) else {}),
+        **({} if identity.package_list is None else _package_summary(identity, rows)),
+    }
+
+
+def _package_summary(identity: _Identity, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the agents fetched, summed over the attempts that have counts."""
+    counted = [row for row in rows if row[AGENT_NETWORK_OPTION]["requests"] is not None]
+    networks = [row[AGENT_NETWORK_OPTION] for row in counted]
+    reasons: dict[str, int] = {}
+    for network in networks:
+        for reason, count in network["reasons"].items():
+            reasons[reason] = reasons.get(reason, 0) + count
+    sums = ("requests", *_PACKAGE_OUTCOMES, "bytes_down", "log_write_errors")
+    return {
+        AGENT_NETWORK_OPTION: {
+            **identity.agent_network,
+            **{name: sum(network[name] for network in networks) for name in sums},
+            "reasons": dict(sorted(reasons.items())),
+            "tasks_with_requests": sum(network["requests"] > 0 for network in networks),
+            "tasks_without_counts": sorted(row["id"] for row in rows if row not in counted),
+            "tasks_with_truncated_log": sorted(
+                row["id"] for row in counted if row[AGENT_NETWORK_OPTION]["log_truncated"]
+            ),
+        },
+        "comparable_to_default_agent_network": False,
     }
 
 
@@ -456,6 +627,39 @@ def _pinned_summary(identity: _Identity, recorded: Mapping[str, _Recorded]) -> d
         # By task: the MCP servers and skills of the task that the agent was not given.
         "task_tools_not_given": dict(sorted(not_given.items())),
     }
+
+
+def _write_package_runs(
+    root: _Folder, guard: SignalGuard, paths: QueuePaths, collected: _Collected
+) -> None:
+    """Write ``runs/`` as :func:`_write_runs` does, and the requests to the package relay."""
+    with root.folder("runs") as runs:
+        for task_id in sorted({*collected.events, *collected.package_logs}):
+            with runs.folder(task_id) as folder:
+                for name, source in (
+                    (ARTIFACT_EVENTS_FILENAME, collected.events),
+                    (ARTIFACT_PACKAGE_LOG_FILENAME, collected.package_logs),
+                ):
+                    if task_id not in source:
+                        continue
+                    _stop_if_asked(guard)
+                    attempt, sha256 = source[task_id]
+                    # Read again: all of them together may not fit in memory.
+                    try:
+                        again = _read_events(paths, attempt, name)
+                    except PatchInspectionError as exc:
+                        raise TerminalBenchExportError(
+                            f"nothing was written: {task_id}: {exc}"
+                        ) from exc
+                    if again is None or again.sha256 != sha256:
+                        raise TerminalBenchExportError(
+                            f"nothing was written: {name} of {task_id} changed during the export"
+                        )
+                    data = again.data
+                    if name == ARTIFACT_PACKAGE_LOG_FILENAME:
+                        lines = (json.dumps(item) + "\n" for item in _package_requests(data))
+                        data = "".join(lines).encode("utf-8")
+                    folder.write(name, data)
 
 
 def export_run(
@@ -482,7 +686,10 @@ def export_run(
     _warn_about_run(run, warn)
 
     def fill(root: _Folder, guard: SignalGuard) -> None:
-        _write_runs(root, guard, paths, collected.events)
+        if identity.package_list is None:
+            _write_runs(root, guard, paths, collected.events)
+        else:
+            _write_package_runs(root, guard, paths, collected)
         _write_batch(root, rows, summary)
 
     _refuse_used_folder(out)

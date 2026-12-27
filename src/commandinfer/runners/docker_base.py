@@ -56,8 +56,9 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
 
-from commandinfer import vllm_proxy
+from commandinfer import package_proxy, vllm_proxy
 from commandinfer.adapters.base import Invocation
 from commandinfer.jobqueue.apply import (
     MAX_PATCH_BYTES,
@@ -1405,6 +1406,277 @@ class DrainProxySession:
 
     def __exit__(self, *_exc_info: object) -> None:
         self.stop()
+
+
+PACKAGE_PROXY_ROLE = "package-proxy"
+# Names the relay in the record of an attempt that uses it.
+RUNNER_METADATA_PACKAGE_PROXY = "package_proxy_container"
+_PACKAGE_CTRL_DIR = "/run/ci-package-ctrl"
+_PACKAGE_STATUS_DIR = "/run/ci-package-status"
+_PACKAGE_STOP_SECONDS = 5
+
+
+def _package_proxy_files() -> dict[str, Path]:
+    """Return the files of the relay by their names in ``/app``."""
+    return {
+        "package_proxy.py": Path(str(package_proxy.__file__)).resolve(),
+        "vllm_proxy.py": Path(str(vllm_proxy.__file__)).resolve(),
+    }
+
+
+@dataclass
+class PackageProxySession:
+    """One drain's package-registry relay (Issue #147), a container beside the inference proxy.
+
+    It holds no key: neither its environment, nor its folders, nor its command line has a
+    provider key, the endpoint's key or the token of an attempt.  An attempt is known by its
+    address alone, so a network whose address may still be registered is kept until the relay
+    is gone: another attempt could get the same address.
+    """
+
+    proxy_image: str
+    batch_id: str | None = None
+    tag: str = "queue"
+    max_attempts: int = package_proxy.DEFAULT_MAX_ATTEMPTS
+    config: DockerIsolationConfig = field(default_factory=DockerIsolationConfig)
+    ready_timeout: float = 30.0
+    extra_secret_envs: Iterable[str] = ()
+    _name: str = field(default="", init=False, repr=False)
+    _base: Path | None = field(default=None, init=False, repr=False)
+    _started: bool = field(default=False, init=False, repr=False)
+    _kept_networks: set[str] = field(default_factory=set, init=False, repr=False)
+    _lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _network_lock: Any = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+
+    @property
+    def network_lock(self) -> Any:
+        return self._network_lock
+
+    @property
+    def proxy_container_name(self) -> str:
+        return self._name
+
+    @property
+    def alias(self) -> str:
+        return package_proxy.DEFAULT_PACKAGE_PROXY_ALIAS
+
+    @property
+    def control_dir(self) -> Path:
+        return self._folder("ctrl")
+
+    @property
+    def status_dir(self) -> Path:
+        return self._folder("status")
+
+    def _folder(self, name: str) -> Path:
+        if self._base is None:
+            raise RunnerExecutionError("the package proxy is not started")
+        return self._base / name
+
+    def _docker(self, *args: str, timeout: float | None = None) -> _DockerResult:
+        return _run_docker_text(
+            [self.config.docker_bin, *args],
+            env=_safe_child_env(self.extra_secret_envs),
+            timeout=self.config.cleanup_timeout_s if timeout is None else timeout,
+        )
+
+    def add_extra_secret_envs(self, names: Iterable[str]) -> None:
+        self.extra_secret_envs = _sanitize_extra_secret_names([*self.extra_secret_envs, *names])
+
+    def _create_arguments(self) -> list[str]:
+        """Return the hardening of the inference proxy, without any key and without a port."""
+        labels = [
+            vllm_proxy.MANAGED_BY_LABEL,
+            vllm_proxy.build_docker_mode_label("queue"),
+            f"{ROLE_LABEL_KEY}={PACKAGE_PROXY_ROLE}",
+        ]
+        if self.batch_id:
+            labels.append(f"{vllm_proxy.DOCKER_BATCH_LABEL}={self.batch_id}")
+        limits = package_proxy.container_limits(self.max_attempts)
+        owner = vllm_proxy._resolve_mount_owner([self.control_dir, self.status_dir])
+        assert owner is not None
+        command = ["create", "--pull=never", "--name", self._name, "--network", "bridge"]
+        for label in labels:
+            command += ["--label", label]
+        command += ["--cap-drop=ALL", "--read-only", "--security-opt", "no-new-privileges:true"]
+        command += ["--memory", f"{limits['memory_mb']}m"]
+        command += ["--pids-limit", str(limits["pids_limit"]), "--user", f"{owner[0]}:{owner[1]}"]
+        command += ["-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONUNBUFFERED=1"]
+        command += ["-v", f"{self.control_dir.resolve()}:{_PACKAGE_CTRL_DIR}:ro"]
+        command += ["-v", f"{self.status_dir.resolve()}:{_PACKAGE_STATUS_DIR}:rw"]
+        for name, path in _package_proxy_files().items():
+            command += ["-v", f"{path}:/app/{name}:ro"]
+        command += [self.proxy_image, "python3", "-B", "-u", "/app/package_proxy.py"]
+        command += ["--ctrl-dir", _PACKAGE_CTRL_DIR, "--status-dir", _PACKAGE_STATUS_DIR]
+        command += ["--allowed-hosts", self.alias, "--max-attempts", str(self.max_attempts)]
+        return command
+
+    def start(self) -> None:
+        """Start the relay from a local image; a failure leaves the rest to :meth:`stop`."""
+        if self._name:
+            raise RuntimeError("PackageProxySession is already started")
+        self._base = Path(tempfile.mkdtemp(prefix="commandinfer-package-proxy-"))
+        package_proxy.initialize_control_dir(self.control_dir)
+        vllm_proxy.ensure_proxy_stats_dir(self.status_dir)
+        # Known before the container is, so that stop() finds one whose creation was cut.
+        self._name = vllm_proxy.build_proxy_container_name(f"pkg-{self.tag}")
+        for step, arguments in (
+            ("create", self._create_arguments()),
+            ("start", ["start", self._name]),
+        ):
+            result = self._docker(*arguments, timeout=60.0)
+            if not result.ok:
+                raise RunnerUnavailableError(
+                    f"failed to {step} the package proxy: {result.detail()}"
+                )
+        try:
+            vllm_proxy._wait_for_proxy_ready(
+                self._name,
+                listen_port=package_proxy.DEFAULT_PACKAGE_PROXY_PORT,
+                docker_bin=self.config.docker_bin,
+                timeout=self.ready_timeout,
+                env=_safe_child_env(self.extra_secret_envs),
+            )
+        except Exception as exc:
+            raise RunnerUnavailableError(f"the package proxy did not start: {exc}") from None
+        self._started = True
+
+    def environment(self, inference_url: str) -> dict[str, str]:
+        """Return the variables of an agent; its inference requests never come here."""
+        host = urlsplit(inference_url).hostname
+        return package_proxy.build_attempt_environment(
+            proxy_host=self.alias, no_proxy_hosts=[host] if host else []
+        )
+
+    def connect_attempt_network(self, network_name: str) -> None:
+        if not self._started:
+            raise RunnerExecutionError("the package proxy is not started")
+        with self._network_lock:
+            result = self._docker(
+                "network", "connect", "--alias", self.alias, network_name, self._name
+            )
+        if not result.ok:
+            raise RunnerExecutionError(
+                f"failed to connect the package proxy to the attempt network: {result.detail()}"
+            )
+
+    def disconnect_attempt_network(self, network_name: str) -> bool:
+        if not self._name:
+            return True
+        with self._network_lock:
+            result = self._docker("network", "disconnect", "-f", network_name, self._name)
+        return result.ok or result.missing(
+            "is not connected", "no such network", "no such container"
+        )
+
+    def register_attempt(
+        self, *, job_id: int, attempt_no: int, container_ip: str, network_name: str
+    ) -> None:
+        """Allow the address and wait until the relay serves it."""
+        who = {"job_id": str(job_id), "attempt": attempt_no, "container_ip": container_ip}
+        self.keep_network(network_name)
+        try:
+            generation = package_proxy.register_package_attempt(self.control_dir, **who)
+            package_proxy.wait_for_attempt_registered(
+                self.status_dir,
+                generation=generation,
+                timeout=self.config.register_timeout_s,
+                **who,
+            )
+        except (OSError, ValueError) as exc:  # TimeoutError is an OSError
+            raise RunnerExecutionError(
+                f"the package proxy did not confirm the registration: {exc}"
+            ) from None
+
+    def close_attempt(
+        self, *, job_id: int, attempt_no: int, container_ip: str, network_name: str
+    ) -> Mapping[str, Any] | None:
+        """Revoke the address and wait until none of its connections is left.
+
+        Returns the final counts, None when the relay never saw the attempt.  Raises when it
+        is not certain: the attempt must not be graded then.
+        """
+        who = {"job_id": str(job_id), "attempt": attempt_no, "container_ip": container_ip}
+        try:
+            generation = package_proxy.revoke_package_attempt(self.control_dir, **who)
+            row = package_proxy.wait_for_attempt_disconnected(
+                self.status_dir,
+                generation=generation,
+                timeout=self.config.stats_timeout_s,
+                **who,
+            )
+        except (OSError, ValueError) as exc:
+            raise RunnerExecutionError(
+                f"the package proxy did not confirm the revocation: {exc}"
+            ) from None
+        with self._lock:
+            self._kept_networks.discard(network_name)
+        return row
+
+    def read_log(self, row: Mapping[str, Any]) -> bytes:
+        """Return the request log that belongs to the final counts of an attempt."""
+        path = self.status_dir / str(row["log_file"])
+        whole = not row["log_truncated"] and not row["log_write_errors"]
+        deadline = time.monotonic() + 2.0
+        while True:
+            vllm_proxy._refresh_directory_entry(path)
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                data = b""  # an attempt without a request may have no file
+            except OSError as exc:
+                raise RunnerExecutionError(
+                    f"the log of the package proxy cannot be read: {exc.strerror}"
+                ) from None
+            if not whole or data.count(b"\n") == row["requests"]:
+                return data
+            if time.monotonic() >= deadline:
+                raise RunnerExecutionError("the log of the package proxy is not complete")
+            time.sleep(0.05)
+
+    def keep_network(self, network_name: str) -> None:
+        """Keep a network until the relay is gone."""
+        with self._lock:
+            self._kept_networks.add(network_name)
+
+    def keeps_network(self, network_name: str) -> bool:
+        with self._lock:
+            return network_name in self._kept_networks
+
+    def stop(self) -> dict[str, bool]:
+        """Remove the relay, then the networks that waited for it.  May be called again."""
+        removed = True
+        if self._name:
+            if self._started:
+                seconds = str(_PACKAGE_STOP_SECONDS)
+                self._docker("stop", "--time", seconds, self._name, timeout=15.0)
+            result = self._docker("rm", "-f", self._name)
+            removed = result.ok or result.missing("no such container")
+        networks_removed = removed
+        if removed:
+            self._name = ""
+            self._started = False
+            with self._lock:
+                kept = sorted(self._kept_networks)
+            for network in kept:
+                gone = self._docker("network", "rm", network)
+                if gone.ok or gone.missing("no such network", "not found"):
+                    with self._lock:
+                        self._kept_networks.discard(network)
+                else:
+                    networks_removed = False
+        folders = self._base is None or _remove_path_with_timeout(
+            self._base, self.config.cleanup_timeout_s
+        )
+        if folders:
+            self._base = None
+        return {
+            "container_removed": removed,
+            "networks_removed": networks_removed,
+            "dirs_removed": folders,
+        }
 
 
 def _looks_like_unsupported_gateway_option(result: _DockerResult) -> bool:
@@ -3990,6 +4262,7 @@ __all__ = [
     "DockerIsolationConfig",
     "DrainProxySession",
     "IsolationPreflight",
+    "PackageProxySession",
     "PinnedImage",
     "inspect_and_pin_image",
     "preflight_strict_isolation",

@@ -17,7 +17,7 @@ Terminal-Bench 2.1 の課題をジョブキューに取り込み、CommandInfer 
 | `solution/`（模範解答） | 取り込みも書き出しも開かない。実行時もコピーしない |
 | `tests/`（採点のテスト） | 取り込みも書き出しも開かない。エージェントが止まり、一時的な鍵が失効した後に、Harbor がコンテナに入れる |
 | `task.toml` の採点の欄 | キューのデータベース・画面・エラー文・書き出しに出さない |
-| エージェントの通信 | 推論の proxy だけ。採点の段階だけ、課題の公式の設定に戻す |
+| エージェントの通信 | 推論の proxy だけ。`--agent-network package-registries` で取り込んだ計測では、パッケージの配布元への中継も加わる（[7 章](#7-作業中にパッケージの配布元を使う)）。採点の段階だけ、課題の公式の設定に戻す |
 | `RUNPOD_API_KEY`・`HF_TOKEN`・送り先の鍵 | Harbor・コンテナ・エージェント・verifier のどれにも渡さない |
 
 採点の出力（`verify.log`）と試行のエラー文は、採点の内容を含むことがあるため書き出しません。手元で見るときは `commandinfer queue show <job_id> --verify-log` を使います。見た内容を、課題の選び方・プロンプト・エージェントの設定に反映しないでください。
@@ -84,12 +84,13 @@ commandinfer queue import-terminal-bench --db "$QUEUE_DB" \
 - **課題の選択**: `--task-ids a,b` か `--task-ids-file`（1 行に 1 つ、`#` 以降はコメント）で選びます。`--limit N` は、除外した後の課題を ID 順に数えます。結果を見てから課題を入れ替えないよう、推論の前に決めてください。
 - **全体か一部か**: フォルダに 89 課題があり、除外の 2 課題を除く 87 課題を 1 回で取り込んだときだけ「全体」（`full`）です。それ以外は「一部」（`partial`）と記録し、全課題を分母にした成績は出ません。
 - **1 課題でも合わなければ、何も登録しません。** イメージの不足や platform の違い、動かせない課題（GPU・Compose など）、フォルダ名と `[task] name` の違い、同じ計測名への再登録などがあると、該当する ID と理由をすべて示して終了コード 2 で止まります。
-- 1 つの計測名に入るのは、1 つの版の 1 つのコミットだけです。やり直すときは計測名を変えます。
+- 1 つの計測名に入るのは、1 つの版の 1 つのコミットと、1 つの通信の条件（`--agent-network`）だけです。やり直すときは計測名を変えます。
 - **制限時間**: エージェントの制限時間は、課題ごとの公式の値です（秒未満は切り上げ）。変える引数はありません。
 - **プロンプト**: 課題の `instruction.md` をそのまま使います。そのため `import-swebench` の `--prompt-style`・`--network-notice`・`--task-timeout` はありません。
 - `--context-budget`・`--num-predict`・`--max-iterations`・`--chat-timeout-secs`・`--execution-mode`・`--extra-arg` などの意味と既定値は `import-swebench` と同じです。`--max-iterations` の既定は 40 で、制限時間より先に効くことがあります。
 - `--agent-env NAME=VALUE` で、CommandAgent の設定を環境変数として渡せます（例: `--agent-env COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE=once`）。使える名前と意味は [swebench-evaluation.md](swebench-evaluation.md) の 6.3 節と同じです。端末の環境変数は渡りません。
 - 既定は 1 課題 1 回です（`--max-attempts`）。
+- `--agent-network package-registries` を付けると、エージェントが作業中に Debian・Ubuntu・PyPI のパッケージを取得できます。付けないときの動きとジョブの記録は今までと同じです。使う前に [7 章](#7-作業中にパッケージの配布元を使う) を読んでください。
 
 ## 4. 推論と採点（GPU 課金対象）
 
@@ -153,7 +154,7 @@ commandinfer queue export-terminal-bench --db "$QUEUE_DB" \
 | `score_all_tasks` | 除外を含む全課題数の 89。除外の課題は不正解と同じ扱い。一部の取り込みでは `null` |
 
 - 採点の失敗・中断・未実行も、どちらの成績でも「正解でない」と数えます。その件数が `ungraded` です。**`ungraded` が 0 でない成績は、途中の値です。**
-- **公式の順位表の値と並べないでください。** エージェントは作業中に推論以外の通信ができず、公式の条件と違います。`comparable_to_official_leaderboard` は常に `false` です。
+- **公式の順位表の値と並べないでください。** エージェントは作業中に推論以外の通信ができず（7 章の計測でも、決まった配布元だけ）、公式の条件と違います。`comparable_to_official_leaderboard` は常に `false` です。
 - `isolated` は、書き出したすべての試行で隔離を確認できたときだけ `true` です。隔離の前に失敗した試行や、中断した試行があると `false` になります。課題ごとの値は各行にあります。
 - 計測どうしを比べるときは、`benchmark_commit`・`scope`・`excluded_tasks`・`harbor_version`・`concurrency`・エージェントの設定が同じことを確かめます。
 - `--agent-env` を使った計測では、`agent_env` に設定の名前と値が残ります。`null` は、課題によって設定が違うことを示し、書き出しのときに警告も出ます。使わなかった計測には、このキーはありません。
@@ -163,7 +164,7 @@ commandinfer queue export-terminal-bench --db "$QUEUE_DB" \
 次のどれかがあると、該当する課題をすべて示し、何も書かずに終了コード 2 で止まります。
 
 - 実行中の試行がある、または同じ課題のジョブが 2 つある。
-- 1 つの計測名に、2 つのコミットまたは版がある。
+- 1 つの計測名に、2 つのコミット・版・通信の条件がある。
 - `harbor_result.json` がない・壊れている・試行の記録と矛盾する。公式の制限時間が取り込みのときと違う場合（課題のフォルダを途中で変えた場合）も含みます。中断した試行と、準備の前に失敗した試行には、このファイルがなくても構いません。
 
 ## 6. Terminal-Bench 4.1
@@ -233,3 +234,54 @@ commandinfer queue import-terminal-bench --db "$QUEUE_DB" --version 4.1 \
 - `score_without_excluded` の分母は取り込んだ課題数（全体なら 63）、`score_all_tasks` の分母は除外を含む 66 です。
 - 制限時間を短縮し、MCP・skills を渡していないので、公式の条件とはさらに違います。公式の順位表の値と並べないでください。
 - 公式の制限時間が取り込みのときと違う試行、短縮や渡していない設定の記録がジョブと合わない試行、取り込みの記録（公式の制限時間・渡していない設定）が欠けている・壊れている・制限時間と合わないジョブがあると、何も書かずに終了コード 2 で止まります。
+
+## 7. 作業中にパッケージの配布元を使う
+
+公式の条件では、エージェントは作業中にインターネットを使えます。既定の計測では推論以外の通信をすべて遮断するため、`apt` や `pip` が要る課題は、モデルの力と関係なく不正解になることがあります。`--agent-network package-registries` は、この差の一部だけを埋める条件です。2.1 と 4.1 のどちらでも使えます。
+
+```bash
+commandinfer queue import-terminal-bench --db "$QUEUE_DB" \
+  --tasks-dir "$TASKS" --run-name tb21_registries \
+  --commandagent-bin "$EVAL_ROOT/bin/commandagent" \
+  --data-policy cloud_allowed \
+  --agent-network package-registries
+```
+
+- `--data-policy cloud_allowed` が必要です。取得する URL が外に出るためです。
+- `--extra-arg=--offline` とは一緒に使えません（矛盾するため、取り込みを断ります）。
+- `queue drain`・`queue export-terminal-bench` の引数は変わりません。`queue drain` は、選んだジョブが開始時の候補にあるときだけ、中継のコンテナを 1 つ起動します。イメージは推論の proxy と同じものを使い、取得はしません。
+- 候補に選んだジョブがない `queue drain` の実行中に、選んだジョブを足しても、その drain では動きません。警告を 1 回出し、ジョブは待ちのまま次の drain で動きます。
+
+### 7.1 使える配布元と、使えないもの
+
+エージェントのコンテナは今までどおり外へ直接は出られず、名前も引けません。つながるのは推論の proxy と中継だけです。中継が許すのは、次の読み取り（`GET`・`HEAD`）だけです（一覧の版 1）。
+
+| 配布元 | 使い方 |
+| :--- | :--- |
+| Debian・Ubuntu のパッケージの公式ミラー（`http://`） | `http_proxy` を読む `apt` など |
+| PyPI の索引とファイル | `pip` と `uv`。索引の URL を環境変数で中継に向けます |
+
+| 動かないもの | 理由 |
+| :--- | :--- |
+| `https://` の URL への直接の接続（`curl https://...`、`git clone`、npm、Hugging Face など） | 中継は `CONNECT` を断り、暗号化された通信の中身を見ずに通すことをしません |
+| `uv.lock` などに書かれたファイルの URL からの取得 | `files.pythonhosted.org` への `https://` の直接の接続になるため |
+| `https://` の apt の取得元（PPA や他社のリポジトリを含む） | 同じ理由 |
+| `uv` による Python 本体の取得 | 配布元が一覧になく、止めています |
+| 環境変数を消して動かすコマンド（`sudo` の既定の設定、`env -i` など） | 中継の場所を環境変数だけで伝えるため。`sudo -E` なら動くことがあります |
+
+**CommandAgent の制限（大事な点）**: 中継の場所は、環境変数（`http_proxy`・`PIP_INDEX_URL`・`UV_DEFAULT_INDEX` など）で CommandAgent のプロセスに渡します。ところが CommandAgent（v0.1.27 のソースで確認）は、Bash の道具で起動するコマンドに、`PATH`・`HOME` など決まった名前の環境変数しか渡しません。そのため、**CommandAgent の側がこれらの変数を渡すようになるまで、モデルが Bash で実行する `apt`・`pip`・`uv` は、そのままでは中継を使いません**（モデルが URL を自分で指定したときを除きます）。CommandInfer は課題のコンテナに設定ファイルを置いて補うことはしません。少ない課題で動かし、`summary.json` の `agent_network.requests` が 0 でないことを確かめてから、全体を計測してください。
+
+### 7.2 記録と読み方
+
+| 場所 | キー・ファイル | 内容 |
+| :--- | :--- | :--- |
+| 各行・`summary.json` | `agent_network` | 条件（`policy`）、一覧の版（`list_version`）、要求の数（`requests` = `allowed` + `refused` + `failed` + `cut`）、断った理由と件数（`reasons`）、受け取ったバイト数（`bytes_down`）。中継が数を出す前に失敗した試行では、数が `null` です |
+| `summary.json` | `agent_network.tasks_with_requests` など | 要求のあった課題の数、数のない課題、記録が上限で切れた課題 |
+| `summary.json` | `comparable_to_default_agent_network` | 常に `false` |
+| `runs/<課題 ID>/package_requests.jsonl` | — | 取得の一覧（時刻・URL・状態・大きさ・SHA-256・断った理由）。URL の利用者名・パスワード・クエリ・フラグメントは消してあります |
+
+- `isolated` は `false` になります。「推論以外の通信がない」という意味を変えないためです。
+- **この条件の成績は、公式の順位表とも、既定の条件の計測とも並べないでください。** 比べるときは、`agent_network` の条件と一覧の版が同じ計測どうしにします。1 つの計測名に、違う条件や違う版は混ざりません（取り込みと書き出しで断ります）。
+- **パッケージの版は日付で固定していません。** 配布元の中身は日々変わるので、比べる計測は近い時期に行い、取得の一覧の SHA-256 で差を確かめてください。
+- 中継の接続が残っていないことを確かめられなかった試行は、採点せずに失敗にします。
+- 配布元を足すときは、断った記録（`refused` の URL と理由）を根拠にし、一覧の版を上げます。版を上げると、前の版で取り込んだ待ちのジョブは断られるので、取り込み直します。

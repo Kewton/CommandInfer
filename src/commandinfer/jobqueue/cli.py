@@ -64,6 +64,8 @@ from commandinfer.jobqueue.lock import (
 )
 from commandinfer.jobqueue.policy import (
     DATA_POLICIES,
+    PACKAGE_REGISTRIES,
+    check_agent_network,
     load_destination_registry,
     resolve_import_policy,
 )
@@ -461,6 +463,17 @@ def _add_terminal_bench_parsers(subparsers: Any) -> None:
             "Only print the images of the selected tasks that must still be pulled, one per line. "
             "Needs neither --run-name nor --commandagent-bin. Not for 4.1: use "
             "prepare-terminal-bench --list-only."
+        ),
+    )
+    parser.add_argument(
+        "--agent-network",
+        choices=[PACKAGE_REGISTRIES],
+        default=None,
+        help=(
+            "Let the agent also fetch packages from Debian, Ubuntu and PyPI through a recording "
+            "relay; everything else stays blocked. Needs --data-policy cloud_allowed. The scores "
+            "are comparable neither to the default nor to the official setting. Default: only "
+            "the inference proxy."
         ),
     )
     _add_benchmark_job_arguments(parser, AgentSettings())
@@ -997,6 +1010,15 @@ def _build_job_fields(
                 raise QueueCliError("tags must be non-empty strings")
             tag_list.append(tag.strip())
         normalized_tags = tag_list or None
+    try:
+        check_agent_network(
+            target_mode=target_mode,
+            data_policy=data_policy,
+            harness_options=normalized_options,
+            tags=normalized_tags,
+        )
+    except PolicyViolationError as exc:
+        raise QueueCliError(str(exc)) from None
     return {
         "target_mode": target_mode,
         "data_policy": data_policy,
@@ -1341,6 +1363,8 @@ def _cmd_import_terminal_bench(args: argparse.Namespace, db: str | None) -> int:
             run_name=run_name,
             agent_bin=agent_bin,
             platform=args.docker_platform,
+            package_registries=args.agent_network == PACKAGE_REGISTRIES,
+            data_policy=args.data_policy,
         )
     ]
     paths = resolve_queue_paths(db)

@@ -498,16 +498,15 @@ that match their record and pass a new inspection. The rules are in section 6 of
 
 ### 10.2 HarborRunner: Harbor tasks such as Terminal-Bench (Implemented)
 
-One `container` attempt is one trial of an external Harbor. The agent runs `isolated`, with the
-proxy as its only network; `tests/` arrive after it is stopped and its token revoked, `solution/`
-never. A Terminal-Bench 4.1 job records the image IDs of its Compose services and its verifier: they
-start in the internal network, unlisted Compose settings are refused, and the verifier grades in its
-own container. [Code](../src/commandinfer/runners/harbor.py), [tests](../tests/test_harbor_runner.py),
-[4.1 tests](../tests/test_harbor.py), [drain tests](../tests/test_queue_harbor.py), [Docker E2E](../tests/test_queue_harbor_e2e.py). Before the launch, the drain checks task, Harbor,
-local images and agent, and ends with exit code 2 if one does not fit; a job added later waits with a
-warning. A graded wrong answer resets `--max-consecutive-errors`; a failed agent, pod or proxy counts;
-a mere timeout changes nothing. After a kill, the next drain cleans up by the attempt's and proxy's labels.
+One `container` attempt is one trial of an external Harbor. The agent runs `isolated`, with the proxy as its only network; `tests/` arrive after it is stopped and its token revoked, `solution/` never. A Terminal-Bench 4.1 job records the image IDs of its Compose services and its verifier: they start in the internal network, unlisted Compose settings are refused, and the verifier grades in its own container.
+[Code](../src/commandinfer/runners/harbor.py), [tests](../tests/test_harbor_runner.py), [4.1 tests](../tests/test_harbor.py), [drain tests](../tests/test_queue_harbor.py), [Docker E2E](../tests/test_queue_harbor_e2e.py). Before the launch, the drain checks task, Harbor, local images and agent, and ends with exit code 2 if one does not fit; a job added later waits with a warning.
+A graded wrong answer resets `--max-consecutive-errors`; a failed agent, pod or proxy counts; a mere timeout changes nothing. After a kill, the next drain cleans up by the attempt's and proxy's labels.
 Only `queue prepare-terminal-bench` (#144, [tests](../tests/test_prepare_terminal_bench.py)) builds or pulls 4.1 images: under names of task, commit and role, outside images by digest, never rebuilt or removed; `tests/` only as the verifier's build context.
+
+**Package registries (#147, opt-in; [guide](terminal-bench-evaluation.md), [tests](../tests/test_queue_package_proxy.py)).** With `harbor.agent_network` = `{"policy": "package-registries", "list_version": 1}` and the tag that says the same, the agent also reaches [the relay](../src/commandinfer/package_proxy.py) of #146: `GET`/`HEAD` to the Debian, Ubuntu and PyPI hosts of a versioned list, no `CONNECT`. Only container jobs with `cloud_allowed` and without `--offline` may say so; add, import and every runner check it. `isolated` is then false, the attempt keeps the counts and the request list, and one run never has two conditions.
+- *Separation.* The relay has no provider key, endpoint key or token and knows an attempt by its source address. It has the image and hardening of the inference proxy. A drain starts it only for a job that is a candidate at the start; a later job waits for the next drain.
+- *Order.* Join both proxies, register the address, wait for the confirmation, start the agent; stop it, revoke, wait until no connection is left, take both proxies out, check that only the task's containers are in the network, grade. What is not confirmed is not graded. An address may be reused, so every way out revokes before the containers go, and a network whose address is not confirmed as revoked is kept until the relay has stopped.
+- *Billing and kills.* The pod ends first, then the inference proxy, then the relay, each also after a failure or Ctrl-C in the step before. The next drain removes both proxies before it reclaims attempts; if one is left, it still collects the pod of the earlier drain and then starts no task.
 
 ## 11. AttachedContainerRunner: strict and proxy_only (Planned)
 
