@@ -15,6 +15,7 @@ import tomllib
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from commandinfer.adapters.commandagent import CONFIG_TOML_OPTION, DEFAULT_PRESET
@@ -28,7 +29,12 @@ from commandinfer.jobqueue.concurrency import (
     lookup_concurrency,
     memory_warning,
 )
-from commandinfer.jobqueue.lock import QueueLock, QueuePaths, default_process_probe
+from commandinfer.jobqueue.lock import (
+    RUNNER_METADATA_COMPOSE_PROJECT,
+    QueueLock,
+    QueuePaths,
+    default_process_probe,
+)
 from commandinfer.jobqueue.policy import (
     DYNAMIC_DESTINATION_PORT,
     ConnectionCheckResult,
@@ -65,6 +71,7 @@ from commandinfer.jobqueue.store import (
     AttemptRecord,
     JobRecord,
     PolicyViolationError,
+    QueueStoreError,
     SqliteQueueStore,
     utc_now,
 )
@@ -85,6 +92,7 @@ from commandinfer.runners import (
     DEFAULT_TASK_IMAGE,
     AttemptOutcome,
     AttemptRequest,
+    HarborRunner,
     ImageRunner,
     JobRunner,
     RunnerError,
@@ -104,6 +112,7 @@ from commandinfer.runners.docker_base import (
     reclaim_owned_docker_resources,
     validate_elf_binary,
 )
+from commandinfer.runners.harbor import find_harbor, load_task
 from commandinfer.runners.local_repo import CONTEXT_BUDGET_ENV_NAME
 from commandinfer import vllm_proxy
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
@@ -607,11 +616,20 @@ def preflight_runners(
 ) -> dict[str, JobRunner]:
     """Resolve and verify runners before the drain lock or any claim."""
     modes: set[str] = set()
-    for job in store.list_jobs():
+    jobs = store.list_jobs()
+    for job in jobs:
         if job.status in ("queued", "retry_pending") and job.attempt_count < job.max_attempts:
             modes.add(job.target_mode)
     if not modes:
         modes.add("repo")
+    # A killed drain left this job; after the reconciliation it waits again.
+    if any(
+        job.target_mode == "container"
+        and job.status == "running"
+        and job.attempt_count < job.max_attempts
+        for job in jobs
+    ):
+        modes.add("container")
     secrets = tuple(extra_secret_envs)
     runners: dict[str, JobRunner] = {}
     for mode in sorted(modes):
@@ -789,12 +807,23 @@ def _job_context_budget(job: JobRecord) -> int | None:
     return max((value for value in stated if type(value) is int), default=None)
 
 
-def _image_job_refusal(job: JobRecord, context_length: int | None) -> str | None:
-    """Say why this drain must not claim the ``image`` job; None for every other job."""
-    if job.target_mode != "image":
+# Runners that can say, without Docker and before a claim, that they never execute a job.
+_JOB_CHECKS: Mapping[str, Callable[[JobRecord], None]] = {
+    "image": ImageRunner.check_job,
+    "container": HarborRunner.check_job,
+}
+
+
+def _job_refusal(job: JobRecord, context_length: int | None) -> str | None:
+    """Say why this drain must not claim the ``image`` or ``container`` job, or None.
+
+    Always None for a ``repo`` job.
+    """
+    check = _JOB_CHECKS.get(job.target_mode)
+    if check is None:
         return None
     try:
-        ImageRunner.check_job(job)
+        check(job)
     except RunnerError as exc:
         return str(exc)
     budget = _job_context_budget(job)
@@ -806,21 +835,109 @@ def _image_job_refusal(job: JobRecord, context_length: int | None) -> str | None
     return None
 
 
-def _late_image_job_refusal(job: JobRecord, runner_modes: Collection[str]) -> str | None:
-    """Say what the start of this drain did not prepare for the ``image`` job, or None."""
-    if job.target_mode != "image":
+def _job_image(job: JobRecord) -> str | None:
+    """Return the image that the job names; a Harbor task names it in its ``task.toml``."""
+    image = job.docker_image
+    if isinstance(image, str) and image.strip():
+        return image.strip()
+    if job.target_mode != "container":
+        return None
+    try:
+        return load_task(Path(job.target_container)).docker_image
+    except RunnerError as exc:
+        raise RunnerUnavailableError(str(exc)) from None
+
+
+class _ContainerJobGate:
+    """Checks each ``container`` job once, before this drain may claim it.
+
+    A job that was added after the start gets the checks of the start: the task, Harbor,
+    the local image and the agent binary.  They start other programs, so they run between
+    the claims and not inside the transaction of a claim.  A refused job stays queued.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: SqliteQueueStore,
+        policy_checker: Callable[[JobRecord], tuple[bool, tuple[str, ...]]],
+        context_length: int | None,
+        harbor_checked: bool,
+        accepted: Iterable[int],
+    ) -> None:
+        self._store = store
+        self._policy_checker = policy_checker
+        self._context_length = context_length
+        self._harbor_checked = harbor_checked
+        self._harbor_error: str | None = None
+        self._answers: dict[int, str | None] = {job_id: None for job_id in accepted}
+        # Set when the drain pins images: checks the image and the binary of a job.
+        self.pin: Callable[[JobRecord], PinnedImage] | None = None
+
+    def check_new_jobs(self) -> None:
+        for job in self._store.list_jobs():
+            if (
+                job.target_mode == "container"
+                and job.status in ("queued", "retry_pending")
+                and job.attempt_count < job.max_attempts
+                and int(job.id) not in self._answers
+                and self._policy_checker(job)[0]
+            ):
+                self._answers[int(job.id)] = self._check(job)
+
+    def answer(self, job: JobRecord) -> tuple[bool, str | None]:
+        """Return whether the job was checked, and why it is refused."""
+        job_id = int(job.id)
+        return job_id in self._answers, self._answers.get(job_id)
+
+    def _check(self, job: JobRecord) -> str | None:
+        reason = _job_refusal(job, self._context_length) or self._check_harbor()
+        if reason is not None:
+            return reason
+        digest = job.image_digest
+        if self.pin is not None:
+            try:
+                digest = self.pin(job).digest
+            except RunnerError as exc:
+                return str(exc)
+        if digest is None:
+            return "its image_digest is not recorded; it waits for the next drain"
+        if job.image_digest is None:
+            try:
+                self._store.update_job(int(job.id), image_digest=digest)
+            except QueueStoreError as exc:
+                return str(exc)
+        return None
+
+    def _check_harbor(self) -> str | None:
+        if not self._harbor_checked:
+            self._harbor_checked = True
+            try:
+                find_harbor()
+            except RunnerError as exc:
+                self._harbor_error = str(exc)
+        return self._harbor_error
+
+
+def _late_job_refusal(job: JobRecord, runner_modes: Collection[str]) -> str | None:
+    """Say what the start of this drain did not prepare for the job, or None."""
+    if job.target_mode not in _JOB_CHECKS:
         return None
     if job.target_mode not in runner_modes:
-        return "this drain started without a runner for image jobs; it waits for the next drain"
+        return (
+            f"this drain started without a runner for {job.target_mode} jobs; "
+            "it waits for the next drain"
+        )
     if job.image_digest is None:
         return "its image_digest is not recorded; it waits for the next drain"
     return None
 
 
-def _skip_refused_image_jobs(
+def _skip_refused_jobs(
     policy_checker: Callable[[JobRecord], tuple[bool, tuple[str, ...]]],
     context_length: int | None,
     runner_modes: Collection[str],
+    gate: _ContainerJobGate | None,
     warn: Callable[[str], None],
 ) -> Callable[[JobRecord], tuple[bool, tuple[str, ...]]]:
     """Check jobs that were added after the drain started, before they are claimed.
@@ -833,9 +950,13 @@ def _skip_refused_image_jobs(
         allowed, destination_ids = policy_checker(job)
         if not allowed:
             return allowed, destination_ids
-        reason = _image_job_refusal(job, context_length) or _late_image_job_refusal(
-            job, runner_modes
-        )
+        if job.target_mode == "container" and gate is not None:
+            checked, reason = gate.answer(job)
+            if not checked:
+                return _deny()  # added since the last check; the next one sees it
+        else:
+            reason = _job_refusal(job, context_length)
+        reason = reason or _late_job_refusal(job, runner_modes)
         if reason is None:
             return allowed, destination_ids
         if int(job.id) not in warned:
@@ -844,6 +965,77 @@ def _skip_refused_image_jobs(
         return _deny()
 
     return checker
+
+
+def _is_wrong_answer(job: JobRecord, outcome: AttemptOutcome) -> bool:
+    """Say whether a Harbor attempt ran to its end and only the answer was wrong.
+
+    Then the pod, the proxy, Harbor and the grading all worked, so it is no error for
+    ``--max-consecutive-errors``.  A refused, failed or timed-out answer of the inference
+    server may be why the task was not solved, so such an attempt is still an error.
+    """
+    measured = outcome.result.measured
+    return (
+        job.target_mode == "container"
+        and measured.verify_executed is True
+        and measured.verify_passed is False
+        and not measured.interrupted
+        and not measured.config_error
+        and measured.security_passed
+        and measured.patch_extracted
+        and bool(measured.inference_requests)
+        and (outcome.upstream_error, outcome.upstream_timeout, outcome.rejected_redirect)
+        == (0, 0, 0)
+    )
+
+
+def _proxy_mark(paths: QueuePaths) -> str:
+    """Return the label value of the proxies that drains of this database start."""
+    return "queue-" + hashlib.sha256(paths.identity_path.read_bytes()).hexdigest()[:32]
+
+
+def _remove_marked_proxies(
+    mark: str, *, docker_bin: str, env: Mapping[str, str], timeout: float
+) -> bool:
+    """Remove the proxies, and their networks, that killed drains of this database left.
+
+    Call it with the drain lock held and before this drain starts its own proxy: then every
+    proxy with the mark belongs to a drain that is gone.  Returns whether none is left.
+    """
+
+    def run(*args: str) -> Any:
+        return _docker_base._run_docker_text([docker_bin, *args], env=env, timeout=timeout)
+
+    managed_name, _, managed_value = vllm_proxy.MANAGED_BY_LABEL.partition("=")
+    clean = True
+    for listing, inspect, remove in (
+        (
+            ("ps", "-a", "-q", "--no-trunc"),
+            ("inspect", "--format", "{{json .Config.Labels}}"),
+            ("rm", "-f", "-v"),
+        ),
+        (
+            ("network", "ls", "-q", "--no-trunc"),
+            ("network", "inspect", "--format", "{{json .Labels}}"),
+            ("network", "rm"),
+        ),
+    ):
+        listing = (*listing, "--filter", f"label={vllm_proxy.DOCKER_BATCH_LABEL}={mark}")
+        found = run(*listing)
+        for name in found.stdout.split() if found.ok else ():
+            try:
+                labels = json.loads(run(*inspect, name).stdout)
+            except ValueError:
+                continue
+            if (
+                isinstance(labels, Mapping)
+                and labels.get(managed_name) == managed_value
+                and labels.get(vllm_proxy.DOCKER_BATCH_LABEL) == mark
+            ):
+                run(*remove, name)
+        left = run(*listing) if found.ok and found.stdout.split() else found
+        clean = clean and left.ok and not left.stdout.split()
+    return clean
 
 
 def _attempt_status(result: AgentResult, decision: AttemptDecision) -> str:
@@ -1070,6 +1262,7 @@ class _AttemptScheduler:
         reclaim: Callable[[Mapping[str, Any]], bool],
         model_name: str | None = None,
         managed: ManagedSession | None = None,
+        before_claim: Callable[[], None] | None = None,
     ) -> None:
         self._store = store
         self._paths = paths
@@ -1081,6 +1274,7 @@ class _AttemptScheduler:
         self._model_name = model_name
         # A billed instance has limits, so the waits end and the claims are checked.
         self._managed = managed
+        self._before_claim = before_claim
         self._wake = WakeSignal() if managed is None else managed.wake
         self._stopping = threading.Event()
         self._finished_before_stop: frozenset[tuple[int, int]] | None = None
@@ -1098,6 +1292,8 @@ class _AttemptScheduler:
         """Run until no job can be claimed and every worker has finished."""
         while True:
             while len(self._running) < self._limit:
+                if self._before_claim is not None:
+                    self._before_claim()
                 if self._managed is not None:
                     self._managed.check()
                 attempt = self._store.claim_next_job(
@@ -1205,7 +1401,10 @@ class _AttemptScheduler:
             **_attempt_completion_fields(outcome),
         )
         self._settle(entry, failed=decision.status == "failed")
-        self._note_result(succeeded=decision.status not in ("failed", "retry_pending"))
+        self._note_result(
+            succeeded=decision.status not in ("failed", "retry_pending")
+            or _is_wrong_answer(job, outcome)
+        )
 
     def signal_stop(self) -> None:
         """Stop claiming and interrupt the running attempts, without waiting."""
@@ -1386,11 +1585,16 @@ def run_drain(
 
     ``context_budget`` is the model's context length minus the reserve for the
     output, or None when the length is unknown.  ``context_length`` is the length
-    before that.  An ``image`` job whose own context budget is larger, or that
-    ``ImageRunner`` never executes, ends the drain before anything is started or
-    claimed; when it is added later, it is only not claimed.  The same holds for an
-    ``image`` job that is added later without an ``image_digest``, or while the drain
-    has no runner for ``image`` jobs: the next drain can run it.
+    before that.  An ``image`` or ``container`` job whose own context budget is larger,
+    or that its runner never executes, ends the drain before anything is started or
+    claimed; when it is added later, it is only not claimed.  The same holds for a job
+    that is added later while the drain has no runner for its mode, and for an ``image``
+    job that is added later without an ``image_digest``: the next drain can run it.
+
+    ``container`` jobs also need the pinned Harbor, their local image and their agent
+    binary.  The start checks them for the jobs that wait then, and the loop for a job
+    that is added later (:class:`_ContainerJobGate`).  Without such a job, Harbor is not
+    looked for.
 
     With Kev enabled, one drain uses exactly one Kev destination.  Jobs are
     scanned in ``priority DESC, id ASC`` order; the first host-verified Kev
@@ -1492,6 +1696,14 @@ def run_drain(
         release_error: DrainExecutionError | None = None
         # Extended with the provider's own names once the provider exists.
         child_secrets: tuple[str, ...] = secrets
+
+        harbor_reclaimed = False
+
+        def reconcile_hook(metadata: Mapping[str, Any]) -> bool:
+            nonlocal harbor_reclaimed
+            if metadata.get(RUNNER_METADATA_COMPOSE_PROJECT):
+                harbor_reclaimed = True
+            return reclaim_hook(metadata)
 
         def reclaim_hook(metadata: Mapping[str, Any]) -> bool:
             network_name = metadata.get("network_name")
@@ -1686,7 +1898,7 @@ def run_drain(
                 store,
                 process_probe=process_probe,
                 reconcile_policy=reconcile_policy,
-                reclaim_hook=reclaim_hook,
+                reclaim_hook=reconcile_hook,
             )
             if launch is not None:
                 if reconcile_terminate_orphans and reconciled.unreclaimed_resources:
@@ -1725,6 +1937,15 @@ def run_drain(
                     "reconcile left unconfirmed work; refusing to claim new jobs "
                     f"(unreclaimed drains: [{resources}], unconfirmed jobs: [{orphan_jobs}])"
                 )
+            if "container" in runners or harbor_reclaimed:
+                # A killed drain leaves its proxy too, which holds the inference key.
+                if not _remove_marked_proxies(
+                    _proxy_mark(paths),
+                    docker_bin=base_docker_config.docker_bin,
+                    env=_docker_base._safe_child_env(child_secrets),
+                    timeout=base_docker_config.cleanup_timeout_s,
+                ):
+                    warn("it is not confirmed that the proxy of an earlier drain is gone")
             if launch is not None:
                 plan = plan_launch(launch)
             try:
@@ -1850,12 +2071,24 @@ def run_drain(
             refusals = [
                 f"job {job.id}: {reason}"
                 for job in candidate_jobs
-                if (reason := _image_job_refusal(job, context_length)) is not None
+                if (reason := _job_refusal(job, context_length)) is not None
             ]
             if refusals:
                 raise DrainConfigError("no job was claimed; " + "; ".join(refusals))
-            policy_checker = _skip_refused_image_jobs(
-                policy_checker, context_length, frozenset(runners), warn
+            harbor_jobs = [int(job.id) for job in candidate_jobs if job.target_mode == "container"]
+            if harbor_jobs:
+                find_harbor()
+            gate: _ContainerJobGate | None = None
+            if "container" in runners:
+                gate = _ContainerJobGate(
+                    store=store,
+                    policy_checker=policy_checker,
+                    context_length=context_length,
+                    harbor_checked=bool(harbor_jobs),
+                    accepted=harbor_jobs,
+                )
+            policy_checker = _skip_refused_jobs(
+                policy_checker, context_length, frozenset(runners), gate, warn
             )
 
             docker_runners = {
@@ -1876,17 +2109,25 @@ def run_drain(
                     effective_config = DockerIsolationConfig()
                 effective_config = replace(effective_config)
                 docker_jobs = [job for job in candidate_jobs if job.target_mode in docker_runners]
+                requested_proxy_image = (proxy_image or DEFAULT_PROXY_IMAGE).strip()
+                # The default image serves repo jobs and the isolation probe, which needs
+                # Python: the image of a Harbor task may have none, that of the proxy has it.
+                default_jobs = [job for job in docker_jobs if job.target_mode != "container"]
                 if task_image is not None:
                     effective_config = replace(
                         effective_config, default_task_image=task_image.strip()
                     )
                 elif effective_config.default_task_image is None:
                     job_images: list[str] = []
-                    for job in docker_jobs:
+                    for job in default_jobs:
                         raw_image = getattr(job, "docker_image", None)
                         if isinstance(raw_image, str) and raw_image.strip():
                             job_images.append(raw_image.strip())
-                    if docker_jobs and len(job_images) == len(docker_jobs):
+                    if docker_jobs and not default_jobs:
+                        effective_config = replace(
+                            effective_config, default_task_image=requested_proxy_image
+                        )
+                    elif default_jobs and len(job_images) == len(default_jobs):
                         effective_config = replace(
                             effective_config, default_task_image=job_images[0]
                         )
@@ -1895,13 +2136,10 @@ def run_drain(
                             effective_config, default_task_image=DEFAULT_TASK_IMAGE
                         )
                 pinned_cache: dict[tuple[Any, ...], PinnedImage] = {}
-                for job in docker_jobs:
-                    raw_image = getattr(job, "docker_image", None)
-                    image_ref = (
-                        raw_image.strip()
-                        if isinstance(raw_image, str) and raw_image.strip()
-                        else effective_config.default_task_image
-                    )
+
+                def pin_job_image(job: JobRecord) -> PinnedImage:
+                    """Pin the job's local image and check its agent binary against it."""
+                    image_ref = _job_image(job) or effective_config.default_task_image
                     if not isinstance(image_ref, str) or not image_ref.strip():
                         raise RunnerUnavailableError(
                             "a local task image is required for repo jobs (job image or "
@@ -1917,13 +2155,17 @@ def run_drain(
                             platform=platform,
                             docker_bin=effective_config.docker_bin,
                             expected_digest=expected_digest,
-                            extra_secret_envs=secrets,
+                            extra_secret_envs=child_secrets,
                         )
                         pinned_cache[cache_key] = pinned
-                    pinned_by_job[int(job.id)] = pinned
                     _validate_job_agent_binary(job, pinned)
+                    return pinned
 
-                requested_proxy_image = (proxy_image or DEFAULT_PROXY_IMAGE).strip()
+                for job in docker_jobs:
+                    pinned_by_job[int(job.id)] = pin_job_image(job)
+                if gate is not None and "container" in docker_runners:
+                    gate.pin = pin_job_image
+
                 pinned_proxy = _docker_symbol("inspect_and_pin_image", inspect_and_pin_image)(
                     requested_proxy_image,
                     docker_bin=effective_config.docker_bin,
@@ -1950,6 +2192,7 @@ def run_drain(
                             api_key=upstream_api_key or "",
                             drain_id=None,
                             tag="queue",
+                            batch_id=_proxy_mark(paths) if "container" in runners else None,
                             proxy_image=pinned_proxy.digest,
                             config=effective_config,
                             approved_upstream_addrs=targets.approved_upstream_addrs,
@@ -2193,6 +2436,7 @@ def run_drain(
                 reclaim=reclaim_hook,
                 model_name=model_name,
                 managed=managed,
+                before_claim=None if gate is None else gate.check_new_jobs,
             )
             processed = failed = claimed = 0
             interrupted = False
