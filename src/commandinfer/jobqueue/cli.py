@@ -20,6 +20,7 @@ from commandinfer.config import load_model_config
 from commandinfer.contracts.agent_result import parse_result_json
 from commandinfer.jobqueue import export_terminal_bench
 from commandinfer.jobqueue import import_terminal_bench as terminal_bench
+from commandinfer.jobqueue import prepare_terminal_bench
 from commandinfer.jobqueue.apply import (
     ApplyAfterWriteError,
     ApplyDeniedError,
@@ -115,6 +116,7 @@ _QUEUE_SUBCOMMANDS = (
     "import",
     "import-swebench",
     "export-swebench",
+    "prepare-terminal-bench",
     "import-terminal-bench",
     "export-terminal-bench",
     "status",
@@ -378,15 +380,62 @@ def _add_benchmark_job_arguments(
     )
 
 
+def _add_task_selection(parser: argparse.ArgumentParser) -> None:
+    ids = parser.add_mutually_exclusive_group()
+    ids.add_argument("--task-ids", default=None, help="Comma-separated task ids.")
+    ids.add_argument(
+        "--task-ids-file",
+        type=Path,
+        default=None,
+        help="File with one task id per line (# starts a comment).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=None,
+        help="Only the first N selected tasks in the order of their ids, excluded ones not counted.",
+    )
+
+
 def _add_terminal_bench_parsers(subparsers: Any) -> None:
+    parser = subparsers.add_parser(
+        "prepare-terminal-bench",
+        help="Build or pull the local images of Terminal-Bench 4.1 tasks.",
+        description=(
+            "Build the images of the selected Terminal-Bench 4.1 tasks from an unchanged local "
+            "checkout, and pull the outside images that they name by digest. The local names "
+            "hold the task, the commit and the role. Images that are there are kept as they are; "
+            "nothing is removed. A failed task does not stop the others; the exit code is 1 then."
+        ),
+    )
+    parser.add_argument(
+        "--tasks-dir", required=True, type=Path, help="The folder that holds the task folders."
+    )
+    parser.add_argument(
+        "--version",
+        default=prepare_terminal_bench.VERSION,
+        help=f"Terminal-Bench version of the folder (only {prepare_terminal_bench.VERSION}).",
+    )
+    _add_task_selection(parser)
+    parser.add_argument("--docker-platform", default=DEFAULT_PLATFORM)
+    parser.add_argument(
+        "--list-only",
+        action="store_true",
+        help=(
+            "Only print each image of the selected tasks and whether it would be built, pulled or "
+            "is present (task, role, action, name, source; tab-separated). Builds and pulls nothing."
+        ),
+    )
+
     parser = subparsers.add_parser(
         "import-terminal-bench",
         help="Import Terminal-Bench tasks as container jobs that Harbor grades.",
         description=(
             "Import the tasks of a local Terminal-Bench checkout. Its commit is recorded, so the "
-            "tasks folder must be unchanged. Every image must be local (nothing is pulled). If one "
-            "task does not fit, nothing is imported. The prompt and the agent's time limit are "
-            "those of the task; excluded tasks are left out."
+            "tasks folder must be unchanged. Every image must be local (nothing is pulled or built; "
+            "for 4.1 run prepare-terminal-bench first). If one task does not fit, nothing is "
+            "imported. The prompt and the agent's time limit are those of the task (for 4.1 at "
+            "most 1 hour); excluded tasks are left out."
         ),
     )
     _add_common_db(parser)
@@ -404,26 +453,14 @@ def _add_terminal_bench_parsers(subparsers: Any) -> None:
         type=Path,
         help="CommandAgent ELF binary for --docker-platform (static musl build recommended).",
     )
-    ids = parser.add_mutually_exclusive_group()
-    ids.add_argument("--task-ids", default=None, help="Comma-separated task ids.")
-    ids.add_argument(
-        "--task-ids-file",
-        type=Path,
-        default=None,
-        help="File with one task id per line (# starts a comment).",
-    )
-    parser.add_argument(
-        "--limit",
-        type=_positive_int,
-        default=None,
-        help="Only the first N selected tasks in the order of their ids, excluded ones not counted.",
-    )
+    _add_task_selection(parser)
     parser.add_argument(
         "--list-missing-images",
         action="store_true",
         help=(
             "Only print the images of the selected tasks that must still be pulled, one per line. "
-            "Needs neither --run-name nor --commandagent-bin."
+            "Needs neither --run-name nor --commandagent-bin. Not for 4.1: use "
+            "prepare-terminal-bench --list-only."
         ),
     )
     _add_benchmark_job_arguments(parser, AgentSettings())
@@ -1316,8 +1353,53 @@ def _cmd_import_terminal_bench(args: argparse.Namespace, db: str | None) -> int:
     return 0
 
 
+def _cmd_prepare_terminal_bench(args: argparse.Namespace) -> int:
+    command = "prepare-terminal-bench"
+    version = terminal_bench.check_version(args.version)
+    if not terminal_bench.pinned_images(version):
+        raise QueueCliError(
+            f"version {version} needs no prepared images; its images are pulled "
+            "(import-terminal-bench --list-missing-images)"
+        )
+    selection = _select_terminal_bench_tasks(args, version, command=command)
+    commit = terminal_bench.read_commit(selection.tasks_dir)
+    plans, problems = terminal_bench.load_plans(selection, commit)
+    if terminal_bench.read_commit(selection.tasks_dir) != commit:
+        raise QueueCliError("--tasks-dir changed its commit")
+    if args.list_only:
+        listed = prepare_terminal_bench.list_images(plans)
+        for spec, action in listed:
+            print(prepare_terminal_bench.describe(spec, action, selection.tasks_dir))
+        for problem in problems:
+            _warning(command, problem)
+        counts = prepare_terminal_bench.count(
+            {spec.name: action for spec, action in listed}.values()
+        )
+        print(
+            f"[queue {command}] {len(plans)} tasks: {counts['build']} to build, "
+            f"{counts['pull']} to pull, {counts['present']} present"
+            + (f"; {len(problems)} tasks cannot be prepared" if problems else ""),
+            file=sys.stderr,
+        )
+        return 0
+    report = prepare_terminal_bench.prepare_images(
+        plans,
+        platform=args.docker_platform,
+        progress=lambda message: print(f"[queue {command}] {message}", file=sys.stderr),
+    )
+    failed = prepare_terminal_bench.failures(report, problems)
+    for line in failed:
+        _error(command, line)
+    print(
+        f"Prepared Terminal-Bench {version} images of commit {commit}: "
+        f"{len(report.built)} built, {len(report.pulled)} pulled, "
+        f"{len(report.present)} present; {len(failed)} tasks failed"
+    )
+    return 1 if failed else 0
+
+
 def _select_terminal_bench_tasks(
-    args: argparse.Namespace, version: str
+    args: argparse.Namespace, version: str, *, command: str = "import-terminal-bench"
 ) -> terminal_bench.Selection:
     task_ids: list[str] | None = None
     if args.task_ids is not None:
@@ -1329,14 +1411,18 @@ def _select_terminal_bench_tasks(
     )
     if task_ids is None and selection.excluded:
         print(
-            f"[queue import-terminal-bench] excluded from version {version}: "
-            f"{', '.join(selection.excluded)}",
+            f"[queue {command}] excluded from version {version}: {', '.join(selection.excluded)}",
             file=sys.stderr,
         )
     return selection
 
 
 def _list_missing_images(args: argparse.Namespace, version: str) -> int:
+    if terminal_bench.pinned_images(version):
+        raise QueueCliError(
+            f"the images of version {version} are made, not pulled: "
+            "use queue prepare-terminal-bench --list-only"
+        )
     tasks, problems = terminal_bench.load_tasks(_select_terminal_bench_tasks(args, version))
     if problems:
         raise QueueCliError("the images are not known:\n  " + "\n  ".join(problems))
@@ -2043,6 +2129,8 @@ def cmd_queue(
             return _cmd_import_swebench(args, db)
         if command == "export-swebench":
             return _cmd_export_swebench(args, db)
+        if command == "prepare-terminal-bench":
+            return _cmd_prepare_terminal_bench(args)
         if command == "import-terminal-bench":
             return _cmd_import_terminal_bench(args, db)
         if command == "export-terminal-bench":

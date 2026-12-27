@@ -293,6 +293,16 @@ class SeparateTask:
     collect_timeout: float
     mcp_servers: tuple[str, ...]
     skills: bool
+    # The memory that each service and the verifier states (Docker sizes); None for none.
+    service_memory: Mapping[str, str | None] = field(default_factory=dict)
+    verifier_memory: str | None = None
+
+    def memory_limits(self) -> tuple[str | None, ...]:
+        """Return the stated memory of every container of the task, the verifier last."""
+        return (
+            *(self.service_memory[name] for name in sorted(self.service_memory)),
+            self.verifier_memory,
+        )
 
 
 @dataclass(frozen=True)
@@ -794,6 +804,37 @@ def _unlimited(table: Mapping[str, Any], service: Mapping[str, Any]) -> frozense
     return frozenset(names)
 
 
+def _stated_memory(table: Mapping[str, Any], service: Mapping[str, Any]) -> str | None:
+    """Return the memory that the Compose service or the table of task.toml states."""
+    if "mem_limit" in service:
+        return str(service["mem_limit"])
+    size = table.get("memory_mb")
+    if isinstance(size, (int, float)) and not isinstance(size, bool) and 0 < size < math.inf:
+        return f"{math.ceil(size)}m"
+    size = table.get("memory")
+    return size.strip() if isinstance(size, str) and size.strip() else None
+
+
+def compose_image_sources(folder: Path) -> dict[str, dict[str, Any]]:
+    """Return ``build`` and ``image`` of each service of ``environment/docker-compose.yaml``.
+
+    :func:`read_compose` leaves them out; the file must pass it first.  Without a file there is
+    only ``main``, with nothing stated.
+    """
+    services, _, _ = read_compose(folder)
+    path = folder / "environment" / "docker-compose.yaml"
+    raw: Any = {}
+    if os.path.lexists(path):
+        raw = _plain(_load_yaml(_read_task_file(folder, "environment/docker-compose.yaml")))
+        raw = raw["services"]
+    return {
+        name: {
+            key: value for key, value in (raw.get(name) or {}).items() if key in ("build", "image")
+        }
+        for name in services
+    }
+
+
 def _is_folder(path: Path) -> bool:
     """Whether ``path`` is a folder and not a link to one."""
     try:
@@ -869,6 +910,11 @@ def _load_separate(
         collect_timeout=sum(_seconds(item, "timeout_sec", 60.0) or 60.0 for item in collect),
         mcp_servers=tuple(str(item.get("name")) for item in servers),
         skills=bool(environment.get("skills_dir")),
+        service_memory={
+            name: _stated_memory(environment if name == MAIN_SERVICE else {}, settings)
+            for name, settings in services.items()
+        },
+        verifier_memory=_stated_memory(own, {}),
     )
 
 
@@ -2246,6 +2292,11 @@ __all__ = [
     "HARBOR_VERSION",
     "HarborAttemptExecutor",
     "HarborRunner",
+    "MAIN_SERVICE",
+    "PINNED_IMAGE_VERSIONS",
+    "SeparateTask",
+    "TaskImages",
+    "compose_image_sources",
     "copy_task",
     "find_harbor",
     "load_task",

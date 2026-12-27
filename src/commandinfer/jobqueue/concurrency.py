@@ -7,7 +7,7 @@ the approval version and invalidates jobs that were already approved.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -288,6 +288,28 @@ def memory_warning(limit: int, container_memory: str, docker_memory: int | None)
     )
 
 
+def task_memory_warning(
+    limit: int, task_memory: Sequence[int], docker_memory: int | None
+) -> str | None:
+    """Warn when the ``limit`` largest tasks together may use more memory than Docker has.
+
+    ``task_memory`` holds, for each task with several containers, what all its containers may
+    use together; one-container tasks are left to :func:`memory_warning`.
+    """
+    if docker_memory is None or not task_memory:
+        return None
+    largest = sorted(task_memory, reverse=True)[:limit]
+    total = sum(largest)
+    if total <= docker_memory:
+        return None
+    gib = 1024**3
+    return (
+        f"{len(largest)} tasks at once may need {total / gib:.1f} GiB with all their containers "
+        f"(the largest task {largest[0] / gib:.1f} GiB), but Docker has "
+        f"{docker_memory / gib:.1f} GiB; lower the concurrency or give Docker more memory"
+    )
+
+
 __all__ = [
     "CONCURRENCY_FILENAME",
     "ConcurrencyConfig",
@@ -300,4 +322,5 @@ __all__ = [
     "memory_warning",
     "model_config_name",
     "parse_memory_bytes",
+    "task_memory_warning",
 ]

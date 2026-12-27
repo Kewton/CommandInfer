@@ -10,6 +10,9 @@ texts of an attempt stay in the queue: they may quote the grading.
 
 A result is taken only from an attempt whose ``harbor_result.json`` agrees with the attempt's
 row in the database.  If one does not, nothing is written.
+
+For 4.1 (Issue #144) the rows and the summary also say which tasks ran with a shorter limit than
+their own, and which settings of a task (MCP servers, skills) the agent was not given.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ from commandinfer.jobqueue.import_swebench import tag_value
 from commandinfer.jobqueue.import_terminal_bench import (
     BENCHMARK,
     COMMIT_TAG,
+    OFFICIAL_TIMEOUT_TAG,
     RUN_TAG,
     SCOPE_FULL,
     SCOPE_PARTIAL,
@@ -53,12 +57,14 @@ from commandinfer.jobqueue.import_terminal_bench import (
     TASK_TAG,
     TOTAL_TASKS,
     VERSION_TAG,
+    pinned_images,
 )
 from commandinfer.jobqueue.lock import QueuePaths
 from commandinfer.jobqueue.provider_session import SignalGuard
 from commandinfer.jobqueue.store import AttemptRecord, SqliteQueueStore
 from commandinfer.runners.harbor import (
     ARTIFACT_HARBOR_RESULT_FILENAME,
+    DEFAULT_AGENT_TIMEOUT_SECONDS,
     EXCLUDED_TASKS,
     OUTCOME_CORRECT,
     OUTCOME_FAILED,
@@ -78,6 +84,8 @@ _FACTS = (
     *("outcome", "reward", "isolated", "agent_timed_out", "agent_exit_code"),
     *("agent_timeout_seconds", "official_agent_timeout_seconds"),
 )
+# Read besides for a version whose images were made and whose limit may be shortened.
+_PINNED_FACTS = ("agent_timeout_shortened", "task_tools_not_given")
 _TURN_EVENT = "provider_turn_duration"
 # The note that the runner puts at the end of agent.log when it cut events.jsonl.
 _CUT_NOTE = b"\n[events.jsonl truncated to "
@@ -155,7 +163,8 @@ def _read_facts(
     data = _object(artifact.data, ARTIFACT_HARBOR_RESULT_FILENAME)
     if data.get("schema_version") != 1:
         raise PatchInspectionError(f"{ARTIFACT_HARBOR_RESULT_FILENAME} has an unknown version")
-    facts = {name: data.get(name) for name in _FACTS}
+    pinned = pinned_images(identity.version)
+    facts = {name: data.get(name) for name in (*_FACTS, *(_PINNED_FACTS * pinned))}
     outcome = facts["outcome"]
     finished = outcome != OUTCOME_FAILED
     recorded = metadata.get("harbor")
@@ -187,11 +196,15 @@ def _read_facts(
     known("agent_exit_code", lambda value: type(value) is int)
     limit = task.job.timeout_seconds
     known("agent_timeout_seconds", lambda value: value == limit)
+    official = _official_limit(task)
     # The import rounds the official limit up; another value means that the task has changed.
     known(
         "official_agent_timeout_seconds",
-        lambda value: _number(value) and math.ceil(value) == limit,
+        lambda value: _number(value) and math.ceil(value) == official,
     )
+    if pinned:
+        known("agent_timeout_shortened", lambda value: value == (limit < official))
+        known("task_tools_not_given", _tools_not_given)
 
     reward, timed_out = facts["reward"], attempt.status == "timed_out"
     if outcome == OUTCOME_CORRECT:
@@ -211,6 +224,27 @@ def _read_facts(
     if outcome in (OUTCOME_INCORRECT, OUTCOME_SCORING_FAILED):
         require(facts["agent_timed_out"] == timed_out, "agent_timed_out")
     return facts
+
+
+def _official_limit(task: _Task) -> int:
+    """Return the task's own limit as the import rounded it; the applied one if not recorded."""
+    raw = tag_value(task.job, OFFICIAL_TIMEOUT_TAG)
+    if raw is None:
+        return task.job.timeout_seconds
+    try:
+        return int(raw)
+    except ValueError:
+        raise PatchInspectionError("the official time limit of the job is not a number") from None
+
+
+def _tools_not_given(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == {"mcp_servers", "skills"}
+        and isinstance(value["mcp_servers"], list)
+        and all(isinstance(name, str) for name in value["mcp_servers"])
+        and isinstance(value["skills"], bool)
+    )
 
 
 def _reported_tokens(events: bytes | None) -> tuple[int | None, int | None]:
@@ -303,6 +337,14 @@ def _collect(paths: QueuePaths, run: _Run, identity: _Identity) -> _Collected:
                 "completion_tokens": attempt.completion_tokens,
                 "agent_reported_prompt_tokens": tokens[0],
                 "agent_reported_completion_tokens": tokens[1],
+                **(
+                    {
+                        "agent_timeout_shortened": task.job.timeout_seconds < _official_limit(task),
+                        "task_tools_not_given": facts.get("task_tools_not_given"),
+                    }
+                    if pinned_images(identity.version)
+                    else {}
+                ),
             }
         )
     return result
@@ -345,6 +387,30 @@ def _bench_summary(run: _Run, identity: _Identity, rows: list[dict[str, Any]]) -
             name: _total((row[f"agent_reported_{name}_tokens"] for row in rows), 0)
             for name in ("prompt", "completion")
         },
+        **(_pinned_summary(run, identity, rows) if pinned_images(identity.version) else {}),
+    }
+
+
+def _pinned_summary(run: _Run, identity: _Identity, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The time limits and the settings that were not given, for a version with made images."""
+    officials = [_official_limit(task) for task in run.tasks]
+    shortened = [
+        task.instance_id for task in run.tasks if task.job.timeout_seconds < _official_limit(task)
+    ]
+    not_given = {
+        row["id"]: row["task_tools_not_given"]
+        for row in rows
+        if row["task_tools_not_given"]
+        and (row["task_tools_not_given"]["mcp_servers"] or row["task_tools_not_given"]["skills"])
+    }
+    return {
+        # The shorter of the task's own limit and the cap.
+        "agent_timeout_policy": "official_capped",
+        "agent_timeout_cap_seconds": DEFAULT_AGENT_TIMEOUT_SECONDS[identity.version],
+        "official_agent_timeout_seconds": {"min": min(officials), "max": max(officials)},
+        "agent_timeout_shortened_tasks": sorted(shortened),
+        # By task, from the attempts that came so far; MCP servers and skills of the task.
+        "task_tools_not_given": dict(sorted(not_given.items())),
     }
 
 

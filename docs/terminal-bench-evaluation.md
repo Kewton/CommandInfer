@@ -1,4 +1,4 @@
-# Terminal-Bench 2.1 評価手順
+# Terminal-Bench 2.1・4.1 評価手順
 
 Terminal-Bench 2.1 の課題をジョブキューに取り込み、CommandInfer で起動したモデルと CommandAgent で解かせ、公式の Harbor で採点して結果を書き出す手順です。
 
@@ -7,8 +7,8 @@ Terminal-Bench 2.1 の課題をジョブキューに取り込み、CommandInfer 
 ```
 
 - 1 課題の実行は、Harbor の 1 回の試行（trial）です。Harbor がコンテナの起動と採点を行い、その間に CommandInfer がエージェントを動かします。仕組みは [design-zero-trust-queue.md](design-zero-trust-queue.md) の 10.2 節を参照してください。
-- 対応しているのは 2.1 だけです。`--version 4.1` は終了コード 2 で断ります。
-- **GPU の課金が起きるのは `queue drain` だけです。** 取り込みと書き出しは、何も取得せず、何も起動しません。
+- 対応しているのは 2.1 と 4.1 です。1〜5 章は 2.1 の手順で、4.1 で違うところは [6 章](#6-terminal-bench-41) にまとめています。
+- **GPU の課金が起きるのは `queue drain` だけです。** 取り込みと書き出しは、何も取得せず、何も起動しません。4.1 のイメージを作る `queue prepare-terminal-bench` も、Docker だけを使い、Pod を起動しません。
 
 ## 1. 守られること
 
@@ -165,3 +165,68 @@ commandinfer queue export-terminal-bench --db "$QUEUE_DB" \
 - 実行中の試行がある、または同じ課題のジョブが 2 つある。
 - 1 つの計測名に、2 つのコミットまたは版がある。
 - `harbor_result.json` がない・壊れている・試行の記録と矛盾する。公式の制限時間が取り込みのときと違う場合（課題のフォルダを途中で変えた場合）も含みます。中断した試行と、準備の前に失敗した試行には、このファイルがなくても構いません。
+
+## 6. Terminal-Bench 4.1
+
+4.1（v4.1.0、66 課題）の課題には `docker_image` がありません。環境・Compose のほかのサービス・verifier のイメージを、取り込みの前に `queue prepare-terminal-bench` で手元に作ります。
+
+```
+課題の取得 → queue prepare-terminal-bench --list-only → queue prepare-terminal-bench → queue import-terminal-bench --version 4.1 → queue drain → queue export-terminal-bench
+```
+
+2.1 との違いだけを書きます。書いていないこと（Harbor・エージェント・proxy のイメージ・送り先・書き出しのキー）は 2.1 と同じです。
+
+### 6.1 イメージの準備（GPU 課金 `$0`）
+
+```bash
+TASKS41="$EVAL_ROOT/terminal-bench-4-1/tasks"
+commandinfer queue prepare-terminal-bench --tasks-dir "$TASKS41" --list-only > "$EVAL_ROOT/images41.tsv"
+commandinfer queue prepare-terminal-bench --tasks-dir "$TASKS41"
+```
+
+- **イメージを作り、取得するのはこのコマンドだけです。** `queue import-terminal-bench` と `queue drain` は、今までどおり何も作らず、何も取得しません。
+- `--list-only` は、作る前に対象を確かめる引数です。1 行に 1 つ、課題・役割・すること（`build`・`pull`・`present`）・名前・作る元を、タブ区切りで標準出力に出します。何も作らず、何も取得しません。必要なディスクの目安は、`build` と `pull` の行の数から見積もってください。
+- 作ったイメージの名前は `commandinfer-terminal-bench/<課題 ID>:<コミット>-<役割>` です。役割は `main`（エージェントが動く環境）・`service-<サービス名>`・`verifier` です。
+- Compose のサービスが外部のイメージを直接使うとき（`image:`）は、digest を書いた参照（`name@sha256:...`）だけを、その参照で取得します。digest のないものは、その課題の失敗になります。
+- **すでにあるイメージは作り直しません。何も消しません。** やり直すときは同じコマンドを実行すると、足りないものだけを作ります。作り直したいイメージは、利用者が `docker image rm` で消してから実行してください。
+- 1 つの課題が失敗しても、残りの課題を続けます。最後に、失敗した課題と理由をすべて示し、終了コード 1 で終わります。verifier の作成の失敗は、出力に採点のテストが含まれることがあるため、終了コードだけを示します。
+- イメージの名前にコミットが入るため、`tasks` フォルダに変更・未追跡・無視のファイルがあると断ります（2.1 の取り込みと同じ）。Docker が応答しないときは、終了コード 2 で止まります。
+- 作成は Docker Hub から元のイメージを取得することがあります。取得回数の上限は 2.3 節と同じです。
+- `solution/` は開かず、Docker にも渡しません。`tests/` は verifier のイメージを作るために Docker に渡すだけで、中身を読みません。Docker には、`RUNPOD_API_KEY`・`HF_TOKEN`・そのほかの鍵を渡しません（渡すのは Docker・proxy・言語の設定の環境変数だけです）。
+- GPU の 3 課題は作りません（6.2 節）。`--task-ids`・`--task-ids-file`・`--limit` は取り込みと同じです。
+
+### 6.2 取り込み
+
+```bash
+commandinfer queue import-terminal-bench --db "$QUEUE_DB" --version 4.1 \
+  --tasks-dir "$TASKS41" --run-name tb41_full \
+  --commandagent-bin "$EVAL_ROOT/bin/commandagent" --data-policy cloud_allowed
+```
+
+- **除外**: GPU が要る 3 課題（`fp8-rmsnorm-gemm`・`jax-speedrun-gpu`・`math-eval-grader`）を、固定の一覧で実行しません。
+- **全体か一部か**: フォルダに 66 課題があり、除外の 3 課題を除く 63 課題を 1 回で取り込んだときだけ「全体」（`full`）です。
+- **イメージ**: 全サービスと verifier のイメージを、6.1 節の名前でローカルから調べ、それぞれの digest をジョブに記録します。1 つでも足りない・platform が違うものがあれば、1 件も登録せず、課題と役割をすべて示して終了コード 2 で止まります。`--list-missing-images` は 4.1 では使えません（6.1 節の `--list-only` を使います）。
+- **制限時間**: エージェントの制限時間は、課題ごとの公式の値（秒未満は切り上げ）と 1 時間の短い方です。公式の値は最大 8 時間なので、多くの課題で短縮になります。変える引数はありません。
+- **渡さない設定**: MCP サーバー・skills を使う課題（`medical-claims-processing`・`cumulative-layout-shift`）も除外しません。エージェントにはその設定を渡さず、渡していないことを結果に書きます。
+
+### 6.3 推論と採点
+
+- 1 課題が複数のコンテナ（サービスと verifier）を使います。並列度と、課題のすべてのコンテナのメモリの合計（メモリを書いていないコンテナは `--memory` の値）が Docker のメモリを超えそうなときは、`queue drain` が警告します（止まりません）。並列度を下げるか、Docker のメモリを増やしてください。
+
+### 6.4 書き出し
+
+5 章のキーに加えて、4.1 では次を書きます。
+
+| 場所 | キー | 内容 |
+| :--- | :--- | :--- |
+| 各行 | `agent_timeout_shortened` | 公式の値より短い制限時間で動かしたか |
+| 各行 | `task_tools_not_given` | 渡していない課題の設定（`mcp_servers` の名前と `skills`）。採点の前に失敗した試行では `null` |
+| `summary.json` | `agent_timeout_policy` | `official_capped`（公式の値と上限の短い方）。2.1 は `official` |
+| `summary.json` | `agent_timeout_cap_seconds` | 上限の 3600 |
+| `summary.json` | `official_agent_timeout_seconds` | 公式の値の最小と最大 |
+| `summary.json` | `agent_timeout_shortened_tasks` | 短縮した課題の ID |
+| `summary.json` | `task_tools_not_given` | 設定を渡さなかった課題ごとの、渡さなかった設定 |
+
+- `score_without_excluded` の分母は取り込んだ課題数（全体なら 63）、`score_all_tasks` の分母は除外を含む 66 です。
+- 制限時間を短縮し、MCP・skills を渡していないので、公式の条件とはさらに違います。公式の順位表の値と並べないでください。
+- 公式の制限時間が取り込みのときと違う試行、短縮の記録がジョブと合わない試行があると、何も書かずに終了コード 2 で止まります。

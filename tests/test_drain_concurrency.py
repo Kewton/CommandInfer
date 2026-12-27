@@ -941,3 +941,44 @@ def test_second_ctrl_c_does_not_leave_the_proxy(
     with SqliteQueueStore(docker_queue.paths.db_path) as store:
         (record,) = store.list_drain_runs()
         assert record.status == ("interrupted" if first_ctrl_c else "failed")
+
+
+@pytest.mark.parametrize(("concurrency", "warned"), [(1, False), (2, True)])
+def test_the_memory_of_parallel_tasks_is_warned_about(
+    queue: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, concurrency: int, warned: bool
+) -> None:
+    """The drain adds up the largest tasks for its concurrency (Issue #144)."""
+    _, store = queue
+    docker_bin, _, _ = install_fake_docker(
+        tmp_path, probe={"rc": 0, "stdout": json.dumps(PASS_PROBE) + "\n", "stderr": ""}
+    )
+    monkeypatch.setenv("PATH", f"{Path(docker_bin).parent}:{os.environ.get('PATH', '')}")
+    configure_recording_session(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        RecordingDrainSession,
+        "start",
+        lambda session: SimpleNamespace(container_name=session.proxy_container_name),
+    )
+    gib = 1024**3
+    monkeypatch.setattr(drain_module, "_docker_total_memory", lambda config, secrets: 10 * gib)
+    ids = add_jobs(store, 3, docker_image="test-image:tag")
+    sizes = dict(zip(ids, (6 * gib, 5 * gib, 1 * gib), strict=True))
+    monkeypatch.setattr(drain_module, "_task_memory", lambda job, default: sizes[int(job.id)])
+    seen: list[str] = []
+    run_drain(
+        paths=queue[0],
+        store=store,
+        provider_key="endpoint",
+        provider_name="endpoint",
+        build_provider=RecordingProvider,
+        endpoint_url=DEST_URL,
+        proxy_image="test-image:tag",
+        concurrency=concurrency,
+        on_warning=seen.append,
+    )
+    found = [message for message in seen if "tasks at once" in message]
+    if not warned:
+        assert found == []
+    else:
+        (message,) = found
+        assert "2 tasks at once may need 11.0 GiB" in message and "Docker has 10.0 GiB" in message

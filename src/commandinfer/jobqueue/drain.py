@@ -28,6 +28,8 @@ from commandinfer.jobqueue.concurrency import (
     load_concurrency_config,
     lookup_concurrency,
     memory_warning,
+    parse_memory_bytes,
+    task_memory_warning,
 )
 from commandinfer.jobqueue.lock import QueueLock, QueuePaths, default_process_probe
 from commandinfer.jobqueue.policy import (
@@ -107,7 +109,7 @@ from commandinfer.runners.docker_base import (
     reclaim_owned_docker_resources,
     validate_elf_binary,
 )
-from commandinfer.runners.harbor import find_harbor, load_task, other_task_images
+from commandinfer.runners.harbor import find_harbor, harbor_job, load_task, other_task_images
 from commandinfer.runners.local_repo import CONTEXT_BUDGET_ENV_NAME
 from commandinfer import vllm_proxy
 from commandinfer.vllm_proxy import DEFAULT_PROXY_IMAGE
@@ -1213,6 +1215,29 @@ def _docker_total_memory(config: DockerIsolationConfig, secrets: Iterable[str]) 
     except (KeyError, TypeError, ValueError):
         return None
     return total if type(total) is int and total > 0 else None
+
+
+def _task_memory(job: JobRecord, default_memory: str) -> int | None:
+    """Return what all containers of a Harbor task with recorded images may use together.
+
+    A container that states no memory gets ``default_memory``, as the runner gives it.  None for
+    other jobs, and for a task that cannot be read: the gate refuses that one.
+    """
+    if job.target_mode != "container":
+        return None
+    try:
+        images = harbor_job(job).images
+        if images is None:
+            return None
+        separate = load_task(Path(job.target_container), images).separate
+    except Exception:
+        return None
+    if separate is None:
+        return None
+    sizes = [parse_memory_bytes(size or default_memory) for size in separate.memory_limits()]
+    if any(size is None for size in sizes):
+        return None
+    return sum(size for size in sizes if size is not None)
 
 
 def _served_model_name(instance: Any) -> str | None:
@@ -2380,6 +2405,14 @@ def run_drain(
                     limit_decision = decide_limit(model_name)
                 limit = limit_decision.limit
                 memory_message = memory_warning(limit, effective_config.memory, docker_memory)
+                if memory_message is not None:
+                    warn(memory_message)
+                task_memory = [
+                    size
+                    for size in (_task_memory(job, effective_config.memory) for job in docker_jobs)
+                    if size is not None
+                ]
+                memory_message = task_memory_warning(limit, task_memory, docker_memory)
                 if memory_message is not None:
                     warn(memory_message)
                 if model_name is not None or context_budget is not None:

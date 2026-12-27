@@ -1007,3 +1007,22 @@ def test_settings_that_agree_are_accepted(env: Env, internet: str, mode: str) ->
     text = f'[verifier.environment]\nallow_internet = {internet}\nnetwork_mode = "{mode}"\n'
     separate_task(env.task, toml=SEPARATE_TOML + text)
     HarborRunner.check_job(env.job())
+
+
+def test_the_memory_of_all_containers_of_a_task(env: Env) -> None:
+    """What the drain adds up for its warning (Issue #144)."""
+    from commandinfer.jobqueue.drain import _task_memory
+
+    gib = 1024**3
+    # main, api, db and the verifier state nothing: each gets the default.
+    assert _task_memory(env.job(), "4g") == 16 * gib
+    compose = COMPOSE.replace("    cpus: 1.5\n", "    cpus: 1.5\n    mem_limit: 1g\n")
+    toml = SEPARATE_TOML.replace('workdir = "/work"', 'workdir = "/work"\nmemory_mb = 2048')
+    separate_task(env.task, compose=compose, toml=toml)
+    # main and the verifier (which has the task's environment) 2 GiB, api 1 GiB, db the default.
+    assert _task_memory(env.job(), "4g") == 9 * gib
+    assert _task_memory(env.job(), "lots") is None
+    assert (
+        _task_memory(env.job(options={"harbor": {**options()["harbor"], "images": None}}), "4g")
+        is None
+    )

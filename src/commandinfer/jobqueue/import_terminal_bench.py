@@ -3,6 +3,12 @@
 The tasks are the folders of a local, unchanged Git checkout.  Nothing is fetched: a missing
 image is reported, never pulled.  Either every chosen task fits and is registered, or none is.
 
+Version 4.1 (Issue #144): the images of a task are those that ``queue prepare-terminal-bench``
+made, found by their local names.  The digest of each, the services' and the verifier's
+included, goes into the job.  The agent's time limit is the shorter of the task's own and
+:data:`~commandinfer.runners.harbor.DEFAULT_AGENT_TIMEOUT_SECONDS`; the task's own is kept in a
+tag, so that the export can say which tasks were shortened.
+
 Zero leakage: ``solution/`` and ``tests/`` are never opened here.  Of ``task.toml`` only the
 fields that :func:`commandinfer.runners.harbor.load_task` returns and ``[task] name`` are used,
 and no message quotes the file, so its grading fields reach neither the database nor the output.
@@ -39,11 +45,15 @@ from commandinfer.runners.docker_base import (
     _safe_child_env,
     inspect_and_pin_image,
 )
+from commandinfer.jobqueue.prepare_terminal_bench import TaskPlan, plan_task
 from commandinfer.runners.harbor import (
+    DEFAULT_AGENT_TIMEOUT_SECONDS,
     EXCLUDED_TASKS,
     HARBOR_OPTION,
+    PINNED_IMAGE_VERSIONS,
     HarborRunner,
     HarborTask,
+    TaskImages,
     _read_task_file,
     load_task,
 )
@@ -52,13 +62,15 @@ from commandinfer.runners.local_repo import FULL_SHA_RE, _run_git
 BENCHMARK = "terminal-bench"
 DEFAULT_VERSION = "2.1"
 # All tasks of a version, the excluded ones included.
-TOTAL_TASKS: Mapping[str, int] = {"2.1": 89}
+TOTAL_TASKS: Mapping[str, int] = {"2.1": 89, "4.1": 66}
 
 TASK_TAG = "terminal-bench:task="
 VERSION_TAG = "terminal-bench:version="
 COMMIT_TAG = "terminal-bench:commit="
 RUN_TAG = "terminal-bench:run="
 SCOPE_TAG = "terminal-bench:scope="
+# Only for versions whose limit may be shortened: the task's own limit, rounded up.
+OFFICIAL_TIMEOUT_TAG = "terminal-bench:official-agent-timeout="
 SCOPE_FULL = "full"
 SCOPE_PARTIAL = "partial"
 
@@ -148,20 +160,32 @@ def select_tasks(
     )
 
 
-def _load_one(selection: Selection, task_id: str) -> HarborTask:
+def pinned_images(version: str) -> bool:
+    """Whether the tasks of ``version`` run from images that prepare-terminal-bench made."""
+    return version in PINNED_IMAGE_VERSIONS
+
+
+def _load_one(selection: Selection, task_id: str, commit: str | None = None) -> TaskPlan:
     if not valid_name(task_id):
         raise TerminalBenchImportError("the folder name is not a usable ID")
     folder = selection.tasks_dir / task_id
     if folder.is_symlink():
         raise TerminalBenchImportError("the folder is a link")
-    task = load_task(folder)
+    if commit is None:
+        plan = TaskPlan(task=load_task(folder), specs=(), services=())
+    else:
+        try:
+            plan = plan_task(folder, task_id, commit)
+        except ValueError as exc:
+            raise TerminalBenchImportError(str(exc)) from None
+    task = plan.task
     # load_task() has parsed the same file, so it is valid TOML.
     table = tomllib.loads(_read_task_file(folder, "task.toml")).get("task")
     if not isinstance(table, Mapping) or table.get("name") != f"{BENCHMARK}/{task_id}":
         raise TerminalBenchImportError(f"[task] name is not '{BENCHMARK}/{task_id}'")
     if task.agent_timeout is None:
         raise TerminalBenchImportError("[agent] timeout_sec is missing")
-    return task
+    return plan
 
 
 def load_tasks(selection: Selection) -> tuple[dict[str, HarborTask], list[str]]:
@@ -170,10 +194,22 @@ def load_tasks(selection: Selection) -> tuple[dict[str, HarborTask], list[str]]:
     problems: list[str] = []
     for task_id in selection.task_ids:
         try:
-            tasks[task_id] = _load_one(selection, task_id)
+            tasks[task_id] = _load_one(selection, task_id).task
         except (RunnerError, TerminalBenchImportError) as exc:
             problems.append(f"{task_id}: {exc}")
     return tasks, problems
+
+
+def load_plans(selection: Selection, commit: str) -> tuple[dict[str, TaskPlan], list[str]]:
+    """Read the chosen tasks of a version with made images, and how each image is made."""
+    plans: dict[str, TaskPlan] = {}
+    problems: list[str] = []
+    for task_id in selection.task_ids:
+        try:
+            plans[task_id] = _load_one(selection, task_id, commit)
+        except (RunnerError, TerminalBenchImportError) as exc:
+            problems.append(f"{task_id}: {exc}")
+    return plans, problems
 
 
 def read_commit(tasks_dir: Path) -> str:
@@ -242,6 +278,42 @@ def pin_images(
     return {image: digest for image, (digest, _) in answers.items() if digest}, problems
 
 
+def pin_task_images(
+    plans: Mapping[str, TaskPlan], *, platform: str, docker_bin: str = "docker"
+) -> tuple[dict[str, TaskImages], list[str]]:
+    """Return the images of each task whose images are all there, and every one that is not."""
+    answers: dict[str, tuple[str | None, str]] = {}
+    images: dict[str, TaskImages] = {}
+    problems: list[str] = []
+    for task_id, plan in plans.items():
+        complete = True
+        for spec in plan.specs:
+            if spec.name not in answers:
+                try:
+                    pinned = inspect_and_pin_image(
+                        spec.name, platform=platform, docker_bin=docker_bin
+                    )
+                    answers[spec.name] = (pinned.digest, "")
+                except RunnerError as exc:
+                    answers[spec.name] = (None, str(exc))
+            digest, reason = answers[spec.name]
+            if digest is None:
+                complete = False
+                problems.append(f"{task_id}: the image of {spec.role} does not fit: {reason}")
+        if complete:
+            digests = {name: digest for name, (digest, _) in answers.items() if digest}
+            images[task_id] = plan.images(digests)
+    return images, problems
+
+
+def agent_timeout(task: HarborTask, version: str) -> int:
+    """Return the agent's limit of a job: the task's own, at most the version's default."""
+    assert task.agent_timeout is not None
+    limit = math.ceil(task.agent_timeout)
+    cap = DEFAULT_AGENT_TIMEOUT_SECONDS.get(version)
+    return limit if cap is None else min(limit, cap)
+
+
 def missing_images(
     tasks: Iterable[HarborTask], *, platform: str, docker_bin: str = "docker"
 ) -> dict[str, str]:
@@ -276,10 +348,26 @@ def build_job_fields(
     run_name: str,
     agent_bin: Path,
     platform: str,
+    images: TaskImages | None = None,
 ) -> dict[str, Any]:
     """Return the fields of one job; the caller adds policy, priority and attempts."""
     assert task.agent_timeout is not None
     env = dict(settings.agent_env)
+    harbor: dict[str, Any] = {
+        "benchmark": BENCHMARK,
+        "version": selection.version,
+        "task": task_id,
+    }
+    tags = [
+        TASK_TAG + task_id,
+        VERSION_TAG + selection.version,
+        COMMIT_TAG + commit,
+        RUN_TAG + run_name,
+        SCOPE_TAG + selection.scope,
+    ]
+    if images is not None:
+        harbor["images"] = {"services": dict(images.services), "verifier": images.verifier}
+        tags.append(OFFICIAL_TIMEOUT_TAG + str(math.ceil(task.agent_timeout)))
     if settings.reasoning_effort:
         env[REASONING_EFFORT_ENV] = settings.reasoning_effort
     return {
@@ -297,11 +385,7 @@ def build_job_fields(
         "agent_bin_host_path": str(agent_bin),
         "agent_config_mode": "inject",
         "harness_options_json": {
-            HARBOR_OPTION: {
-                "benchmark": BENCHMARK,
-                "version": selection.version,
-                "task": task_id,
-            },
+            HARBOR_OPTION: harbor,
             "execution_mode": settings.execution_mode,
             "preset": PRESET,
             "chat_timeout_secs": settings.chat_timeout_secs,
@@ -309,15 +393,9 @@ def build_job_fields(
             **({"extra_args": list(settings.extra_args)} if settings.extra_args else {}),
         },
         "extra_env_json": env or None,
-        "tags_json": [
-            TASK_TAG + task_id,
-            VERSION_TAG + selection.version,
-            COMMIT_TAG + commit,
-            RUN_TAG + run_name,
-            SCOPE_TAG + selection.scope,
-        ],
+        "tags_json": tags,
         "max_iterations": settings.max_iterations,
-        "timeout_seconds": math.ceil(task.agent_timeout),
+        "timeout_seconds": agent_timeout(task, selection.version),
     }
 
 
@@ -331,6 +409,15 @@ def prepare_jobs(
     docker_bin: str = "docker",
 ) -> list[dict[str, Any]]:
     """Check every chosen task and its image; name all that do not fit in one error."""
+    if pinned_images(selection.version):
+        return _prepare_pinned_jobs(
+            selection,
+            settings,
+            run_name=run_name,
+            agent_bin=agent_bin,
+            platform=platform,
+            docker_bin=docker_bin,
+        )
     tasks, problems = load_tasks(selection)
     # After the tasks were read, so that what was read is what the commit holds.
     commit = read_commit(selection.tasks_dir)
@@ -349,13 +436,58 @@ def prepare_jobs(
             agent_bin=agent_bin,
             platform=platform,
         )
-        try:
-            options = json.dumps(fields["harness_options_json"])
-            HarborRunner.check_job(SimpleNamespace(**{**fields, "harness_options_json": options}))
-        except RunnerError as exc:
-            problems.append(f"{task_id}: {exc}")
+        _check(task_id, fields, problems)
         jobs.append(fields)
     _refuse(sorted(problems))
+    return jobs
+
+
+def _check(task_id: str, fields: Mapping[str, Any], problems: list[str]) -> None:
+    try:
+        options = json.dumps(fields["harness_options_json"])
+        HarborRunner.check_job(SimpleNamespace(**{**fields, "harness_options_json": options}))
+    except RunnerError as exc:
+        problems.append(f"{task_id}: {exc}")
+
+
+def _prepare_pinned_jobs(
+    selection: Selection,
+    settings: AgentSettings,
+    *,
+    run_name: str,
+    agent_bin: Path,
+    platform: str,
+    docker_bin: str,
+) -> list[dict[str, Any]]:
+    """The jobs of a version whose images prepare-terminal-bench made, named by the commit."""
+    commit = read_commit(selection.tasks_dir)
+    plans, problems = load_plans(selection, commit)
+    # The names hold the commit, and what was read must be what the commit holds.
+    if read_commit(selection.tasks_dir) != commit:
+        raise TerminalBenchImportError("nothing was imported: --tasks-dir changed its commit")
+    images, image_problems = pin_task_images(plans, platform=platform, docker_bin=docker_bin)
+    problems += image_problems
+    jobs: list[dict[str, Any]] = []
+    for task_id, plan in plans.items():
+        found = images.get(task_id)
+        if found is None:
+            continue
+        fields = build_job_fields(
+            task_id,
+            plan.task,
+            settings,
+            selection,
+            digest=found.main,
+            commit=commit,
+            run_name=run_name,
+            agent_bin=agent_bin,
+            platform=platform,
+            images=found,
+        )
+        _check(task_id, fields, problems)
+        jobs.append(fields)
+    hint = ["make the missing images with queue prepare-terminal-bench"] * bool(image_problems)
+    _refuse([*sorted(problems), *hint])
     return jobs
 
 
@@ -382,6 +514,7 @@ __all__ = [
     "BENCHMARK",
     "COMMIT_TAG",
     "DEFAULT_VERSION",
+    "OFFICIAL_TIMEOUT_TAG",
     "RUN_TAG",
     "SCOPE_FULL",
     "SCOPE_PARTIAL",
@@ -391,11 +524,15 @@ __all__ = [
     "VERSION_TAG",
     "Selection",
     "TerminalBenchImportError",
+    "agent_timeout",
     "build_job_fields",
     "check_version",
+    "load_plans",
     "load_tasks",
     "missing_images",
     "pin_images",
+    "pin_task_images",
+    "pinned_images",
     "prepare_jobs",
     "read_commit",
     "register_run",
