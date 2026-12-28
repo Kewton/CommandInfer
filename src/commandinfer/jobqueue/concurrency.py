@@ -299,16 +299,20 @@ def task_memory_warning(
     """
     if docker_memory is None or not task_memory:
         return None
-    largest = sorted(task_memory, reverse=True)[:limit]
-    total = sum(largest)
-    if total <= docker_memory:
+    try:
+        largest = sorted(task_memory, reverse=True)[:limit]
+        total = sum(largest)
+        if total <= docker_memory:
+            return None
+        gib = 1024**3
+        return (
+            f"{len(largest)} tasks at once may need {total / gib:.1f} GiB "
+            f"(the largest task {largest[0] / gib:.1f} GiB), but Docker has "
+            f"{docker_memory / gib:.1f} GiB; lower the concurrency or give Docker more memory"
+        )
+    except (ArithmeticError, ValueError):
+        # A number too large to show leaves the warning out; the drain goes on.
         return None
-    gib = 1024**3
-    return (
-        f"{len(largest)} tasks at once may need {total / gib:.1f} GiB "
-        f"(the largest task {largest[0] / gib:.1f} GiB), but Docker has "
-        f"{docker_memory / gib:.1f} GiB; lower the concurrency or give Docker more memory"
-    )
 
 
 __all__ = [

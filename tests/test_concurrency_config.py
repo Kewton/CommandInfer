@@ -501,3 +501,9 @@ def test_task_memory_warning() -> None:
     assert task_memory_warning(3, tasks, 13 * GIB) is None
     assert task_memory_warning(5, tasks, None) is None
     assert task_memory_warning(5, [], 1) is None
+
+
+def test_task_memory_warning_skips_a_value_too_large_to_show() -> None:
+    from commandinfer.jobqueue.concurrency import task_memory_warning
+
+    assert task_memory_warning(2, [10**400 * GIB, GIB], 10 * GIB) is None

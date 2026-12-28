@@ -174,7 +174,12 @@ def _package_list(job: JobRecord) -> int | None:
     if tag is None and setting is None:
         return None
     match = re.fullmatch(rf"{re.escape(PACKAGE_REGISTRIES)}@([1-9][0-9]*)", tag or "")
-    version = int(match[1]) if match else None
+    version = None
+    if match:
+        try:
+            version = int(match[1])
+        except ValueError:
+            version = None
     if version is None or not _same_network(setting, version):
         raise TerminalBenchExportError(
             f"job {job.id} does not state the network of its agent in one way"
@@ -223,6 +228,21 @@ def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _same_json_value(left: Any, right: Any) -> bool:
+    """Compare two JSON values without taking true and 1 or false and 0 for each other."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_json_value(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same_json_value(item, other) for item, other in zip(left, right, strict=True)
+        )
+    return left == right
+
+
 def _read_facts(
     paths: QueuePaths,
     task: _Task,
@@ -259,7 +279,14 @@ def _read_facts(
     if finished or recorded is not None:
         if not isinstance(recorded, Mapping):
             raise PatchInspectionError("the attempt did not record its result")
-        if any(recorded.get(name) != value for name, value in facts.items()):
+        if any(
+            not (
+                _same_json_value(recorded.get(name), value)
+                if name == "task_tools_not_given"
+                else recorded.get(name) == value
+            )
+            for name, value in facts.items()
+        ):
             raise PatchInspectionError(
                 f"{ARTIFACT_HARBOR_RESULT_FILENAME} is not what the attempt recorded"
             )
@@ -297,7 +324,7 @@ def _read_facts(
             "agent_timeout_shortened",
             lambda value: isinstance(value, bool) and value == tags.shortened,
         )
-        known("task_tools_not_given", lambda value: value == tags.tools)
+        known("task_tools_not_given", lambda value: _same_json_value(value, tags.tools))
 
     reward, timed_out = facts["reward"], attempt.status == "timed_out"
     if outcome == OUTCOME_CORRECT:
@@ -387,7 +414,11 @@ def _recorded(task: _Task, identity: _Identity) -> _Recorded:
         raise PatchInspectionError(str(exc)) from None
     if raw is None or not re.fullmatch(r"[1-9][0-9]*", raw):
         raise PatchInspectionError("the job does not record a valid official time limit")
-    official, cap = int(raw), DEFAULT_AGENT_TIMEOUT_SECONDS[identity.version]
+    try:
+        official = int(raw)
+    except ValueError:
+        raise PatchInspectionError("the job does not record a valid official time limit") from None
+    cap = DEFAULT_AGENT_TIMEOUT_SECONDS[identity.version]
     if limit != min(official, cap):
         raise PatchInspectionError(
             f"the time limit of the job is not the shorter of its official one and {cap}"

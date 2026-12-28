@@ -731,3 +731,448 @@ def test_a_stopped_group_does_not_wait_without_a_limit_for_its_output(
         assert events == ["initial"]
     else:
         assert events == ["initial", "after-stop"]
+
+
+# --- review leftovers (Issue #151) -----------------------------------------------------------
+
+
+def send_to_main_thread(number: int) -> None:
+    ident = threading.main_thread().ident
+    assert ident is not None
+    signal.pthread_kill(ident, number)
+
+
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        (signal.SIGINT,),
+        (signal.SIGTERM,),
+        (signal.SIGINT, signal.SIGTERM),
+    ],
+)
+def test_ignored_signals_are_not_replaced_or_restored(ignored: tuple[signal.Signals, ...]) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def int_handler(signum: int, frame: Any) -> None:
+        return None
+
+    def term_handler(signum: int, frame: Any) -> None:
+        return None
+
+    starting: dict[signal.Signals, Any] = {
+        signal.SIGINT: int_handler,
+        signal.SIGTERM: term_handler,
+    }
+    for number in ignored:
+        starting[number] = signal.SIG_IGN
+    signal.signal(signal.SIGINT, starting[signal.SIGINT])
+    signal.signal(signal.SIGTERM, starting[signal.SIGTERM])
+    interrupted = False
+    try:
+        try:
+            with prepare._sigterm_interrupts():
+                for number in ignored:
+                    assert signal.getsignal(number) is signal.SIG_IGN
+                for number in (signal.SIGINT, signal.SIGTERM):
+                    if number not in ignored:
+                        assert signal.getsignal(number) is not starting[number]
+                for number in ignored:
+                    send_to_main_thread(number)
+                time.sleep(0.02)
+        except KeyboardInterrupt:
+            interrupted = True
+        assert not interrupted
+        assert signal.getsignal(signal.SIGINT) is starting[signal.SIGINT]
+        assert signal.getsignal(signal.SIGTERM) is starting[signal.SIGTERM]
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "raised"),
+    [
+        (signal.SIGINT, signal.SIGINT, KeyboardInterrupt),
+        (signal.SIGINT, signal.SIGTERM, KeyboardInterrupt),
+        (signal.SIGTERM, signal.SIGINT, prepare.PrepareTerminated),
+        (signal.SIGTERM, signal.SIGTERM, prepare.PrepareTerminated),
+    ],
+)
+def test_the_first_signal_interrupts_and_later_signals_do_nothing(
+    first: signal.Signals, second: signal.Signals, raised: type[BaseException]
+) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def int_handler(signum: int, frame: Any) -> None:
+        raise AssertionError("the old SIGINT handler ran")
+
+    def term_handler(signum: int, frame: Any) -> None:
+        raise AssertionError("the old SIGTERM handler ran")
+
+    signal.signal(signal.SIGINT, int_handler)
+    signal.signal(signal.SIGTERM, term_handler)
+    try:
+        with prepare._sigterm_interrupts():
+            caught: BaseException | None = None
+            try:
+                send_to_main_thread(first)
+                time.sleep(0.02)
+            except BaseException as exc:
+                caught = exc
+            assert type(caught) is raised
+            send_to_main_thread(second)
+            time.sleep(0.02)
+        assert signal.getsignal(signal.SIGINT) is int_handler
+        assert signal.getsignal(signal.SIGTERM) is term_handler
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+@pytest.mark.parametrize("outcome", ["normal", "failure"])
+def test_handlers_return_after_normal_or_failed_work(outcome: str) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def int_handler(signum: int, frame: Any) -> None:
+        return None
+
+    def term_handler(signum: int, frame: Any) -> None:
+        return None
+
+    signal.signal(signal.SIGINT, int_handler)
+    signal.signal(signal.SIGTERM, term_handler)
+    try:
+        if outcome == "normal":
+            with prepare._sigterm_interrupts():
+                assert signal.getsignal(signal.SIGINT) is not int_handler
+                assert signal.getsignal(signal.SIGTERM) is not term_handler
+        else:
+            with pytest.raises(RuntimeError, match="boom"):
+                with prepare._sigterm_interrupts():
+                    assert signal.getsignal(signal.SIGINT) is not int_handler
+                    assert signal.getsignal(signal.SIGTERM) is not term_handler
+                    raise RuntimeError("boom")
+        assert signal.getsignal(signal.SIGINT) is int_handler
+        assert signal.getsignal(signal.SIGTERM) is term_handler
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+@pytest.mark.parametrize("first", [signal.SIGINT, signal.SIGTERM])
+def test_signals_during_the_stop_after_an_interruption_do_not_cut_it(
+    docker: FakeDocker,
+    checkout: Checkout,
+    hang: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    first: signal.Signals,
+) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def term_handler(signum: int, frame: Any) -> None:
+        raise prepare.PrepareTerminated
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, term_handler)
+    real_stop = prepare.stop_process_group
+    calls: list[int] = []
+
+    def stopping(pid: int, *, timeout: float = 5.0, leader: Any = None) -> bool:
+        calls.append(pid)
+        if len(calls) == 1:
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGTERM, signal.SIGINT):
+                send_to_main_thread(number)
+                time.sleep(0.02)
+        return real_stop(pid, timeout=timeout, leader=leader)
+
+    monkeypatch.setattr(prepare, "stop_process_group", stopping)
+    try:
+        write_41(checkout.tasks / "alpha")
+        write_41(checkout.tasks / "beta")
+        commit = checkout.commit()
+        docker.set(hang=[f"alpha:{commit}-service-api"])
+        found: list[list[int]] = []
+
+        def send() -> None:
+            found.append(hang())
+            send_to_main_thread(first)
+
+        thread = threading.Thread(target=send)
+        thread.start()
+        assert run(checkout) == 130
+        thread.join()
+        assert calls
+        assert gone(found[0])
+        assert not any("beta" in name for name in builds(docker))
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert signal.getsignal(signal.SIGTERM) is term_handler
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_during_a_timeout_stop_still_ends_the_group_and_interrupts(
+    docker: FakeDocker,
+    checkout: Checkout,
+    hang: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    number: signal.Signals,
+) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def term_handler(signum: int, frame: Any) -> None:
+        raise prepare.PrepareTerminated
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, term_handler)
+    real_stop = prepare.stop_process_group
+    calls: list[int] = []
+
+    def stopping(pid: int, *, timeout: float = 5.0, leader: Any = None) -> bool:
+        calls.append(pid)
+        if len(calls) == 1:
+            send_to_main_thread(number)
+            time.sleep(0.05)
+        return real_stop(pid, timeout=timeout, leader=leader)
+
+    monkeypatch.setattr(prepare, "stop_process_group", stopping)
+    try:
+        quick = TOML_41.replace('workdir = "/work"', 'workdir = "/work"\nbuild_timeout_sec = 0.1')
+        write_41(checkout.tasks / "alpha", toml=quick)
+        write_41(checkout.tasks / "beta", toml=quick)
+        commit = checkout.commit()
+        docker.set(hang=[f"alpha:{commit}-service-api"])
+        assert run(checkout) == 130
+        assert len(calls) >= 2
+        assert gone(hang())
+        assert not any("beta" in name for name in builds(docker))
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert signal.getsignal(signal.SIGTERM) is term_handler
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+def test_a_failed_stop_after_a_signal_closes_the_pipe_and_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def term_handler(signum: int, frame: Any) -> None:
+        raise prepare.PrepareTerminated
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, term_handler)
+
+    class Pipe:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class Process:
+        pid = 4242
+        stdin = stderr = None
+        stdout = Pipe()
+
+        def communicate(self, timeout: float | None = None) -> Any:
+            raise subprocess.TimeoutExpired(["docker"], timeout or 0.01)
+
+    process = Process()
+    calls: list[int] = []
+
+    def stopping(pid: int, *, timeout: float = 5.0, leader: Any = None) -> bool:
+        calls.append(pid)
+        if len(calls) == 1:
+            send_to_main_thread(signal.SIGINT)
+            time.sleep(0.05)
+        return False
+
+    monkeypatch.setattr(prepare.subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(prepare, "stop_process_group", stopping)
+    try:
+        with pytest.raises(
+            prepare.TerminalBenchPrepareError, match="timed out and could not be ended"
+        ):
+            with prepare._sigterm_interrupts():
+                prepare._run_group(["docker", "build"], timeout=0.01)
+        assert len(calls) >= 2
+        assert process.stdout.closed
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert signal.getsignal(signal.SIGTERM) is term_handler
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+def test_a_folder_change_keeps_the_failure_of_the_same_task(
+    docker: FakeDocker, checkout: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_41(checkout.tasks / "alpha")
+    commit = checkout.commit()
+    target = checkout.tasks / "alpha" / "task.toml"
+    docker.set(
+        transient={f"alpha:{commit}-main": str(target)},
+        fail={f"alpha:{commit}-service-api": "boom"},
+    )
+    assert run(checkout) == 1
+    err = capsys.readouterr().err
+    assert "alpha: service-api: docker build exited 1" in err
+    assert "the task folder changed while it was built" in err
+
+
+def _plan_for_folder(tmp_path: Path, name: str = "alpha") -> tuple[Path, prepare.TaskPlan, str]:
+    task = write_41(tmp_path / name)
+    commit = "a" * 40
+    return task, prepare.plan_task(task, name, commit), commit
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, RuntimeError])
+def test_a_folder_change_announces_built_images_before_reraising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: type[BaseException]
+) -> None:
+    task, plan, commit = _plan_for_folder(tmp_path)
+    target = task / "task.toml"
+    messages: list[str] = []
+    error = error_type("stop")
+
+    def fake_make(spec: prepare.ImageSpec, *, platform: str, docker_bin: str) -> str | None:
+        if spec.role == prepare.ROLE_MAIN:
+            target.write_text(
+                target.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8"
+            )
+            return None
+        raise error
+
+    monkeypatch.setattr(prepare, "image_state", lambda *args, **kwargs: False)
+    monkeypatch.setattr(prepare, "_make", fake_make)
+    monkeypatch.setattr(prepare, "_pin", lambda *args, **kwargs: None)
+    with pytest.raises(error_type) as raised:
+        prepare.prepare_images(
+            {"alpha": plan},
+            platform="linux/amd64",
+            commit=commit,
+            read_commit=lambda: commit,
+            progress=messages.append,
+        )
+    assert raised.value is error
+    changed = [
+        message for message in messages if "the task folder changed while it was built" in message
+    ]
+    assert len(changed) == 1
+    main_name = prepare.local_image_name("alpha", commit, "main")
+    assert main_name in changed[0]
+    assert prepare.local_image_name("alpha", commit, "service-api") not in changed[0]
+
+
+def test_a_folder_change_on_the_normal_path_is_only_in_the_final_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, plan, commit = _plan_for_folder(tmp_path)
+    target = task / "task.toml"
+    messages: list[str] = []
+
+    def fake_make(spec: prepare.ImageSpec, *, platform: str, docker_bin: str) -> str | None:
+        if spec.role == prepare.ROLE_MAIN:
+            target.write_text(
+                target.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8"
+            )
+        return None
+
+    monkeypatch.setattr(prepare, "image_state", lambda *args, **kwargs: False)
+    monkeypatch.setattr(prepare, "_make", fake_make)
+    monkeypatch.setattr(prepare, "_pin", lambda *args, **kwargs: None)
+    report = prepare.prepare_images(
+        {"alpha": plan},
+        platform="linux/amd64",
+        commit=commit,
+        read_commit=lambda: commit,
+        progress=messages.append,
+    )
+    assert not any("the task folder changed while it was built" in message for message in messages)
+    assert report.failed == {"alpha": "the task folder changed while it was built"}
+    assert report.stopped is not None
+    for role in ("main", "service-api", "verifier"):
+        name = prepare.local_image_name("alpha", commit, role)
+        assert report.stopped.count(name) == 1
+
+
+def test_a_commit_change_keeps_the_failure_of_the_same_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, plan, commit = _plan_for_folder(tmp_path)
+    later = "b" * 40
+    commits = iter((commit, later))
+
+    def fake_prepare(
+        task_id: str,
+        plan: prepare.TaskPlan,
+        report: prepare.PrepareReport,
+        done: set[str],
+        platform: str,
+        docker_bin: str,
+        progress: Any,
+    ) -> list[str]:
+        report.failed[task_id] = "service-api: docker build exited 1"
+        return []
+
+    monkeypatch.setattr(prepare, "_prepare_task", fake_prepare)
+    report = prepare.prepare_images(
+        {"alpha": plan},
+        platform="linux/amd64",
+        commit=commit,
+        read_commit=lambda: next(commits),
+        progress=lambda message: None,
+    )
+    reason = report.failed["alpha"]
+    assert "service-api: docker build exited 1" in reason
+    assert "the commit of --tasks-dir changed while it was built" in reason
+    assert report.stopped is not None and commit in report.stopped
+
+
+def test_the_folder_fingerprint_does_not_follow_links_or_read_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = tmp_path / "alpha"
+    (task / "tests").mkdir(parents=True)
+    test_file = task / "tests" / "test.sh"
+    test_file.write_text("secret tests\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "data.txt"
+    outside_file.write_text("one\n", encoding="utf-8")
+    (task / "link").symlink_to(outside, target_is_directory=True)
+    (task / "tests-link").symlink_to(task / "tests", target_is_directory=True)
+    (task / "solution").mkdir()
+    (task / "solution" / "solve.sh").write_text("gold\n", encoding="utf-8")
+    test_file.chmod(0)
+    reads: list[str] = []
+    real_open = open
+
+    def opened(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(file, (str, bytes, os.PathLike)):
+            target = Path(os.fsdecode(file))
+            if target.is_relative_to(task / "tests"):
+                reads.append(str(target))
+                raise AssertionError("tests/ content was read")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", opened)
+    try:
+        before = prepare._folder_fingerprint(task)
+        names = {entry[0] for entry in before}
+        assert "link" in names and "tests-link" in names
+        assert "tests/test.sh" in names
+        assert not any(name.startswith(("link/", "tests-link/", "solution")) for name in names)
+        outside_file.write_text("two\n", encoding="utf-8")
+        assert prepare._folder_fingerprint(task) == before
+        assert reads == []
+    finally:
+        test_file.chmod(0o600)
