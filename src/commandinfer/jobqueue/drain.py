@@ -2519,10 +2519,7 @@ def run_drain(
                     for size in (_task_memory(job, effective_config.memory) for job in docker_jobs)
                     if size is not None
                 ]
-                try:
-                    memory_message = task_memory_warning(limit, task_memory, docker_memory)
-                except (ArithmeticError, ValueError):
-                    memory_message = None  # a number too large to show; the drain goes on
+                memory_message = task_memory_warning(limit, task_memory, docker_memory)
                 if memory_message is not None:
                     warn(memory_message)
                 if model_name is not None or context_budget is not None:

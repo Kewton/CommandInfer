@@ -930,10 +930,7 @@ class RelayRegistry:
 
     def admit(self, sock: socket.socket, client_ip: str) -> _Connection | None:
         """Track a new connection; ``None`` means that it must be closed unanswered."""
-        with self._lock:
-            current = client_ip in self._by_ip and self._table_error is None
-        if not current:
-            self.reload()  # the table may be newer than the last poll
+        self.reload()  # the table may be newer than the last poll, also for a known IP
         with self._lock:
             # The grace is for the connections that are open; a new one needs a good table.
             usable = self._usable_locked() and self._table_error is None
@@ -1193,13 +1190,15 @@ def _loggable_url(url: str) -> str:
     start, rest = match[0], url[match.end() :]
     end = re.search(r"[/?#]", rest)
     if end is not None and end[0] != "/" and "@" in rest:
-        return start[:MAX_LOGGED_URL] + "<redacted>"
-    userinfo, at, _host = (rest if end is None else rest[: end.start()]).rpartition("@")
-    if at:
-        rest = "<redacted>@" + rest[len(userinfo) + 1 :]
-    kept = re.split(r"[?#]", rest, maxsplit=1)[0]
-    mark = rest[len(kept) : len(kept) + 1]
-    return (start + kept)[:MAX_LOGGED_URL] + (f"{mark}<redacted>" if mark else "")
+        redacted = start + "<redacted>"
+    else:
+        userinfo, at, _host = (rest if end is None else rest[: end.start()]).rpartition("@")
+        if at:
+            rest = "<redacted>@" + rest[len(userinfo) + 1 :]
+        kept = re.split(r"[?#]", rest, maxsplit=1)[0]
+        mark = rest[len(kept) : len(kept) + 1]
+        redacted = start + kept + (f"{mark}<redacted>" if mark else "")
+    return redacted[:MAX_LOGGED_URL]
 
 
 class _ClientHandler:

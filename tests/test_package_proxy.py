@@ -1308,3 +1308,45 @@ def test_logged_urls_have_no_secret(url: str, shown: str) -> None:
     assert pp._loggable_url(url) == shown
     # The export applies it once more.
     assert pp._loggable_url(shown) == shown
+
+
+# --- review leftovers (Issue #151) -----------------------------------------------------------
+
+
+def test_a_new_connection_reads_the_control_table_before_it_is_admitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pp, "POLL_SECONDS", 60.0)
+    ctrl, status_dir = tmp_path / "ctrl", tmp_path / "status"
+    pp.initialize_control_dir(ctrl)
+    pp.register_package_attempt(ctrl, **JOB)
+    registry = pp.RelayRegistry(ctrl_dir=ctrl, status_dir=status_dir, limits=pp.RelayLimits())
+    left, right = socket.socketpair()
+    try:
+        first = registry.admit(left, JOB["container_ip"])
+        assert first is not None and first.record is not None and first.refusal is None
+        registry.release(first)
+        assert pp.revoke_package_attempt(ctrl, **JOB) == 2
+        second = registry.admit(right, JOB["container_ip"])
+        assert second is not None
+        assert second.record is None
+        assert second.refusal == ("not_registered", 403)
+        registry.release(second)
+    finally:
+        left.close()
+        right.close()
+        registry.close()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "a" * (pp.MAX_LOGGED_URL + 50) + "//?user@SECRET",
+        "http://user:SECRET@" + "h" * (pp.MAX_LOGGED_URL + 20) + "/?token=SECRET",
+    ],
+)
+def test_logged_urls_are_redacted_before_they_are_cut(url: str) -> None:
+    shown = pp._loggable_url(url)
+    assert "SECRET" not in shown
+    assert len(shown) <= pp.MAX_LOGGED_URL
+    assert pp._loggable_url(shown) == shown

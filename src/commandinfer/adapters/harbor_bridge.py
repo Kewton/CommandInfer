@@ -163,13 +163,16 @@ class PinnedDockerEnvironment(LocalDockerEnvironment):
         found = {}
         for container in containers:
             data = json.loads(await self._docker("inspect", "--format", "{{json .}}", container))
-            labels, host = data["Config"]["Labels"], data["HostConfig"]
-            found[labels["com.docker.compose.service"]] = data["Image"]
+            labels, host = data["Config"]["Labels"] or {}, data["HostConfig"]
             if (
                 labels.get("managed_by") != "commandinfer"
                 or labels.get("commandinfer.ownership") != os.environ[OWNERSHIP_ENV]
             ):
                 raise RuntimeError("a container does not carry the ownership label")
+            service = labels.get("com.docker.compose.service")
+            if not isinstance(service, str) or not service:
+                raise RuntimeError("a container has no service label")
+            found[service] = data["Image"]
             limits = [host.get(name) for name in ("Memory", "NanoCpus", "PidsLimit")]
             if not all(isinstance(limit, int) and limit > 0 for limit in limits):
                 raise RuntimeError("a container has no limit of memory, CPUs or processes")

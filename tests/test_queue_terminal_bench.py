@@ -1183,3 +1183,78 @@ def test_an_export_without_the_registries_has_nothing_of_them(run: Bench) -> Non
     assert "agent_network" not in {*rows["task-1"], *summary}
     assert "comparable_to_default_agent_network" not in summary
     assert not list(run.out.rglob("package_requests.jsonl"))
+
+
+# --- review leftovers (Issue #151) -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("toml", "skills"),
+    [(TOML_41, 0), (TOML_41_TOOLS, 1)],
+)
+def test_41_export_refuses_tools_whose_skills_is_an_int(
+    bench: Bench, capsys: pytest.CaptureFixture[str], toml: str, skills: int
+) -> None:
+    write_41_tasks(bench, "alpha", toml=toml)
+    commit = bench.commit()
+    bench.fake.docker(images=images_of("alpha", commit))
+    assert bench.run_import("--version", "4.1") == 0
+    drain_id = bench.start_drain()
+    tools = {"mcp_servers": ["claims-db"] if skills else [], "skills": skills}
+    bench.attempt(drain_id, 1, "correct", changes=facts_41(task_tools_not_given=tools))
+    bench.finish_drain(drain_id)
+    reasons = refused_export(bench, capsys)
+    assert list(reasons) == ["alpha"]
+    assert "task_tools_not_given" in reasons["alpha"]
+
+
+@pytest.mark.parametrize(
+    ("toml", "skills"),
+    [(TOML_41, 0), (TOML_41_TOOLS, 1)],
+)
+def test_41_export_compares_the_tools_of_the_record_and_the_result_by_type(
+    bench: Bench, capsys: pytest.CaptureFixture[str], toml: str, skills: int
+) -> None:
+    write_41_tasks(bench, "alpha", toml=toml)
+    commit = bench.commit()
+    bench.fake.docker(images=images_of("alpha", commit))
+    assert bench.run_import("--version", "4.1") == 0
+    drain_id = bench.start_drain()
+    recorded_tools = TOOLS if skills else NO_TOOLS
+    folder = bench.attempt(
+        drain_id, 1, "correct", changes=facts_41(task_tools_not_given=recorded_tools)
+    )
+    tools = {"mcp_servers": ["claims-db"] if skills else [], "skills": skills}
+    _edit(task_tools_not_given=tools)(folder / "harbor_result.json")
+    bench.finish_drain(drain_id)
+    reasons = refused_export(bench, capsys)
+    assert list(reasons) == ["alpha"]
+    assert "not what the attempt recorded" in reasons["alpha"]
+
+
+def test_41_export_reports_too_many_digits_in_the_official_time_limit(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_41_tasks(bench, "alpha")
+    commit = bench.commit()
+    bench.fake.docker(images=images_of("alpha", commit))
+    assert bench.run_import("--version", "4.1") == 0
+    retag(bench, 1, import_terminal_bench.OFFICIAL_TIMEOUT_TAG, "9" * 5000)
+    drain_id = bench.start_drain()
+    bench.attempt(drain_id, 1, "correct", changes=facts_41())
+    bench.finish_drain(drain_id)
+    reasons = refused_export(bench, capsys)
+    assert list(reasons) == ["alpha"]
+    assert "does not record a valid official time limit" in reasons["alpha"]
+
+
+def test_export_reports_too_many_digits_in_the_package_list_version(
+    three: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert three.run_import(*NETWORK) == 0
+    retag(three, 1, "terminal-bench:agent-network=", "package-registries@" + "9" * 5000)
+    capsys.readouterr()
+    assert three.run_export() == 2
+    err = capsys.readouterr().err
+    assert "does not state the network of its agent in one way" in err
+    assert not three.out.exists()

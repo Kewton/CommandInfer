@@ -1056,3 +1056,35 @@ def test_the_memory_of_all_containers_of_a_task(env: Env) -> None:
     huge = COMPOSE.replace("    cpus: 1.5\n", "    cpus: 1.5\n    mem_limit: " + "9" * 400 + "g\n")
     separate_task(env.task, compose=huge, toml=toml)
     assert _task_memory(env.job(), "4g") is None
+
+
+# --- review leftovers (Issue #151) -----------------------------------------------------------
+
+
+def test_the_bridge_refuses_a_container_without_a_service_label(pinned: Any) -> None:
+    owned = {"managed_by": "commandinfer", "commandinfer.ownership": "mine"}
+    data = {
+        "Image": VERIFIER,
+        "Config": {"Labels": owned},
+        "HostConfig": USUAL_HOST_CONFIG,
+    }
+    environment = pinned("ci-1__verifier__trial")
+
+    async def docker(*args: str) -> str:
+        return "the-container\n" if args[0] == "ps" else json.dumps(data)
+
+    environment._docker = docker
+    with pytest.raises(RuntimeError, match="service label"):
+        asyncio.run(environment._check_images())
+
+
+def test_the_bridge_checks_ownership_before_the_service_label(pinned: Any) -> None:
+    data = {"Image": VERIFIER, "Config": {"Labels": {}}, "HostConfig": USUAL_HOST_CONFIG}
+    environment = pinned("ci-1__verifier__trial")
+
+    async def docker(*args: str) -> str:
+        return "the-container\n" if args[0] == "ps" else json.dumps(data)
+
+    environment._docker = docker
+    with pytest.raises(RuntimeError, match="ownership label"):
+        asyncio.run(environment._check_images())

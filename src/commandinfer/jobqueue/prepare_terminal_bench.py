@@ -375,9 +375,32 @@ class _Ran:
     error: str | None = None
 
 
+def _take_pending_signals(numbers: Sequence[int], received: list[int]) -> bool:
+    """Move blocked pending signals for ``numbers`` into ``received``; say if supported."""
+    pending = getattr(signal, "sigpending", None)
+    sigwait = getattr(signal, "sigwait", None)
+    if pending is None or sigwait is None:
+        return False
+    wanted = set(numbers)
+    while True:
+        waiting = [int(number) for number in pending() if int(number) in wanted]
+        if not waiting:
+            return True
+        for number in waiting:
+            try:
+                sigwait({number})
+            except (OSError, ValueError):
+                return True
+            received.append(number)
+
+
 @contextmanager
 def _defer_interrupts() -> Iterator[list[int]]:
-    """Hold SIGINT and SIGTERM until the block ends, then restore both handlers."""
+    """Hold SIGINT and SIGTERM until the block ends, then restore both handlers.
+
+    Signals are blocked while the handlers are swapped and restored, so a signal that
+    arrives at either moment is not lost and does not cut the block short.
+    """
     received: list[int] = []
     if threading.current_thread() is not threading.main_thread():
         yield received
@@ -386,14 +409,42 @@ def _defer_interrupts() -> Iterator[list[int]]:
     def hold(signum: int, frame: Any) -> None:
         received.append(signum)
 
-    previous = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
-    for number in previous:
-        signal.signal(number, hold)
+    numbers = (signal.SIGINT, signal.SIGTERM)
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
+    previous: dict[int, Any] = {}
+    restored = False
     try:
-        yield received
+        for number in numbers:
+            handler = signal.getsignal(number)
+            if handler == signal.SIG_IGN:
+                continue
+            previous[number] = handler
+            signal.signal(number, hold)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        try:
+            yield received
+        finally:
+            signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
+            installed = tuple(previous)
+            if not _take_pending_signals(installed, received):
+                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+                signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+            restored = True
+            _take_pending_signals(installed, received)
     finally:
-        for number, handler in previous.items():
-            signal.signal(number, handler)
+        if not restored:
+            signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+            _take_pending_signals(tuple(previous), received)
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        except PrepareTerminated:
+            received.append(signal.SIGTERM)
+        except KeyboardInterrupt:
+            received.append(signal.SIGINT)
 
 
 def _interruption_for(number: int) -> KeyboardInterrupt:
@@ -508,12 +559,23 @@ def _sigterm_interrupts() -> Iterator[None]:
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    previous = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, interrupt)
+    numbers = (signal.SIGINT, signal.SIGTERM)
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
+    previous: Any = None
     try:
+        handler = signal.getsignal(signal.SIGTERM)
+        if handler != signal.SIG_IGN:
+            previous = handler
+            signal.signal(signal.SIGTERM, interrupt)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
+        try:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def _folder_fingerprint(folder: Path) -> tuple[tuple[str, int, int, int, int, int, int], ...]:
@@ -557,13 +619,34 @@ def _folder_fingerprint(folder: Path) -> tuple[tuple[str, int, int, int, int, in
     return tuple(entries)
 
 
-def _note_folder_change(report: PrepareReport, task_id: str, made: Sequence[str]) -> None:
-    report.failed[task_id] = "the task folder changed while it was built"
+def _folder_changed(
+    folder: Path | None, before: tuple[tuple[str, int, int, int, int, int, int], ...] | None
+) -> bool:
+    return folder is not None and before is not None and _folder_fingerprint(folder) != before
+
+
+def _note_folder_change(
+    report: PrepareReport,
+    task_id: str,
+    made: Sequence[str],
+    progress: Callable[[str], None] | None = None,
+) -> None:
+    change = "the task folder changed while it was built"
+    earlier = report.failed.get(task_id)
+    report.failed[task_id] = change if earlier is None else f"{earlier}; {change}"
     listed = ", ".join(made) or "none"
     report.stopped = (
         "--tasks-dir changed while it was built; these images may hold another "
         f"content and should be removed (docker image rm): {listed}"
     )
+    if progress is not None:
+        try:
+            progress(
+                f"{task_id}: {change}; these images may hold another content and should be "
+                f"removed (docker image rm): {listed}"
+            )
+        except Exception:
+            pass
 
 
 def prepare_images(
@@ -590,7 +673,13 @@ def prepare_images(
                 return report
             folder = plan.folder
             before = _folder_fingerprint(folder) if folder is not None else None
-            made = _prepare_task(task_id, plan, report, done, platform, docker_bin, progress)
+            built_before = len(report.built)
+            try:
+                made = _prepare_task(task_id, plan, report, done, platform, docker_bin, progress)
+            except BaseException:
+                if _folder_changed(folder, before):
+                    _note_folder_change(report, task_id, report.built[built_before:], progress)
+                raise
             if read_commit() != commit:
                 report.failed[task_id] = "the commit of --tasks-dir changed while it was built"
                 listed = ", ".join(made) or "none"
@@ -599,10 +688,9 @@ def prepare_images(
                     f"content and should be removed (docker image rm): {listed}"
                 )
                 return report
-            if before is not None and folder is not None:
-                if _folder_fingerprint(folder) != before:
-                    _note_folder_change(report, task_id, made)
-                    return report
+            if _folder_changed(folder, before):
+                _note_folder_change(report, task_id, made, progress)
+                return report
     return report
 
 
@@ -616,35 +704,28 @@ def _prepare_task(
     progress: Callable[[str], None],
 ) -> list[str]:
     """Make the images of one task; return the names of those it built."""
-    folder = plan.folder
-    before = _folder_fingerprint(folder) if folder is not None else None
     made: list[str] = []
-    try:
-        for spec in plan.specs:
-            if spec.name not in done:
-                if image_state(spec.name, docker_bin=docker_bin):
-                    report.present.append(spec.name)
-                else:
-                    progress(f"{task_id}: {spec.action} {spec.role} as {spec.name}")
-                    reason = _make(spec, platform=platform, docker_bin=docker_bin)
-                    if reason is not None:
-                        report.failed[task_id] = f"{spec.role}: {reason}"
-                        return made
-                    (report.pulled if spec.pull else report.built).append(spec.name)
-                    if spec.pull is None:
-                        made.append(spec.name)
-                done.add(spec.name)
-            try:
-                _pin(spec.name, platform, docker_bin)
-            except RunnerError as exc:
-                # It is left as it is: nothing is removed or made again.
-                report.failed[task_id] = f"{spec.role}: {exc}"
-                return made
-        return made
-    finally:
-        if before is not None and folder is not None:
-            if _folder_fingerprint(folder) != before:
-                _note_folder_change(report, task_id, made)
+    for spec in plan.specs:
+        if spec.name not in done:
+            if image_state(spec.name, docker_bin=docker_bin):
+                report.present.append(spec.name)
+            else:
+                progress(f"{task_id}: {spec.action} {spec.role} as {spec.name}")
+                reason = _make(spec, platform=platform, docker_bin=docker_bin)
+                if reason is not None:
+                    report.failed[task_id] = f"{spec.role}: {reason}"
+                    return made
+                (report.pulled if spec.pull else report.built).append(spec.name)
+                if spec.pull is None:
+                    made.append(spec.name)
+            done.add(spec.name)
+        try:
+            _pin(spec.name, platform, docker_bin)
+        except RunnerError as exc:
+            # It is left as it is: nothing is removed or made again.
+            report.failed[task_id] = f"{spec.role}: {exc}"
+            return made
+    return made
 
 
 def _pin(name: str, platform: str, docker_bin: str) -> None:
