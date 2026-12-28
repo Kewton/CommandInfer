@@ -742,152 +742,234 @@ def send_to_main_thread(number: int) -> None:
     signal.pthread_kill(ident, number)
 
 
-@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
-def test_deferred_signals_that_are_ignored_stay_ignored(number: signal.Signals) -> None:
-    previous = signal.getsignal(number)
-    signal.signal(number, signal.SIG_IGN)
-    try:
-        with prepare._defer_interrupts() as received:
-            send_to_main_thread(number)
-            time.sleep(0.02)
-            assert signal.getsignal(number) == signal.SIG_IGN
-        assert list(received) == []
-        assert signal.getsignal(number) == signal.SIG_IGN
-    finally:
-        signal.signal(number, previous)
-
-
-def test_an_ignored_sigterm_stays_ignored() -> None:
-    previous = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    interrupted = False
-    ignored = False
-    try:
-        try:
-            with prepare._sigterm_interrupts():
-                send_to_main_thread(signal.SIGTERM)
-                time.sleep(0.02)
-                ignored = signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
-        except KeyboardInterrupt:
-            interrupted = True
-        assert not interrupted
-        assert ignored
-        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
-def test_a_signal_while_handlers_are_restored_is_kept_and_handlers_return(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        (signal.SIGINT,),
+        (signal.SIGTERM,),
+        (signal.SIGINT, signal.SIGTERM),
+    ],
+)
+def test_ignored_signals_are_not_replaced_or_restored(ignored: tuple[signal.Signals, ...]) -> None:
     previous_int = signal.getsignal(signal.SIGINT)
     previous_term = signal.getsignal(signal.SIGTERM)
-    real_signal = signal.signal
+
+    def int_handler(signum: int, frame: Any) -> None:
+        return None
 
     def term_handler(signum: int, frame: Any) -> None:
         return None
 
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-    signal.signal(signal.SIGTERM, term_handler)
-    calls = 0
-
-    def racing_signal(signum: int, handler: Any) -> Any:
-        nonlocal calls
-        result = real_signal(signum, handler)
-        calls += 1
-        if calls == 3:
-            send_to_main_thread(signal.SIGINT)
-            time.sleep(0.01)
-        return result
-
-    monkeypatch.setattr(prepare.signal, "signal", racing_signal)
+    starting: dict[signal.Signals, Any] = {
+        signal.SIGINT: int_handler,
+        signal.SIGTERM: term_handler,
+    }
+    for number in ignored:
+        starting[number] = signal.SIG_IGN
+    signal.signal(signal.SIGINT, starting[signal.SIGINT])
+    signal.signal(signal.SIGTERM, starting[signal.SIGTERM])
     interrupted = False
-    received: list[int] = []
     try:
         try:
-            with prepare._defer_interrupts() as received:
-                pass
+            with prepare._sigterm_interrupts():
+                for number in ignored:
+                    assert signal.getsignal(number) is signal.SIG_IGN
+                for number in (signal.SIGINT, signal.SIGTERM):
+                    if number not in ignored:
+                        assert signal.getsignal(number) is not starting[number]
+                for number in ignored:
+                    send_to_main_thread(number)
+                time.sleep(0.02)
         except KeyboardInterrupt:
             interrupted = True
         assert not interrupted
-        assert list(received) == [signal.SIGINT]
-        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
-        assert signal.getsignal(signal.SIGTERM) is term_handler
-    finally:
-        real_signal(signal.SIGINT, previous_int)
-        real_signal(signal.SIGTERM, previous_term)
-
-
-@pytest.mark.parametrize(
-    ("number", "raised"),
-    [(signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, prepare.PrepareTerminated)],
-)
-def test_a_signal_received_while_a_timed_out_group_is_stopped_is_not_lost(
-    monkeypatch: pytest.MonkeyPatch,
-    number: signal.Signals,
-    raised: type[BaseException],
-) -> None:
-    previous_int = signal.getsignal(signal.SIGINT)
-    previous_term = signal.getsignal(signal.SIGTERM)
-
-    def term_handler(signum: int, frame: Any) -> None:
-        raise prepare.PrepareTerminated
-
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-    signal.signal(signal.SIGTERM, term_handler)
-
-    class Process:
-        pid = 4242
-        stdin = stderr = stdout = None
-
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def communicate(self, timeout: float | None = None) -> Any:
-            self.calls += 1
-            if self.calls == 1:
-                raise subprocess.TimeoutExpired(["docker"], timeout or 0.01)
-            return b"", None
-
-    process = Process()
-
-    def stopping(pid: int, *, timeout: float = 5.0, leader: Any = None) -> bool:
-        send_to_main_thread(number)
-        time.sleep(0.01)
-        return True
-
-    monkeypatch.setattr(prepare.subprocess, "Popen", lambda *args, **kwargs: process)
-    monkeypatch.setattr(prepare, "stop_process_group", stopping)
-    try:
-        with pytest.raises(raised):
-            prepare._run_group(["docker", "build"], timeout=0.01)
+        assert signal.getsignal(signal.SIGINT) is starting[signal.SIGINT]
+        assert signal.getsignal(signal.SIGTERM) is starting[signal.SIGTERM]
     finally:
         signal.signal(signal.SIGINT, previous_int)
         signal.signal(signal.SIGTERM, previous_term)
 
 
-def test_a_signal_while_restoring_does_not_skip_the_failed_stop_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("first", "second", "raised"),
+    [
+        (signal.SIGINT, signal.SIGINT, KeyboardInterrupt),
+        (signal.SIGINT, signal.SIGTERM, KeyboardInterrupt),
+        (signal.SIGTERM, signal.SIGINT, prepare.PrepareTerminated),
+        (signal.SIGTERM, signal.SIGTERM, prepare.PrepareTerminated),
+    ],
+)
+def test_the_first_signal_interrupts_and_later_signals_do_nothing(
+    first: signal.Signals, second: signal.Signals, raised: type[BaseException]
 ) -> None:
     previous_int = signal.getsignal(signal.SIGINT)
     previous_term = signal.getsignal(signal.SIGTERM)
-    real_signal = signal.signal
+
+    def int_handler(signum: int, frame: Any) -> None:
+        raise AssertionError("the old SIGINT handler ran")
+
+    def term_handler(signum: int, frame: Any) -> None:
+        raise AssertionError("the old SIGTERM handler ran")
+
+    signal.signal(signal.SIGINT, int_handler)
+    signal.signal(signal.SIGTERM, term_handler)
+    try:
+        with prepare._sigterm_interrupts():
+            caught: BaseException | None = None
+            try:
+                send_to_main_thread(first)
+                time.sleep(0.02)
+            except BaseException as exc:
+                caught = exc
+            assert type(caught) is raised
+            send_to_main_thread(second)
+            time.sleep(0.02)
+        assert signal.getsignal(signal.SIGINT) is int_handler
+        assert signal.getsignal(signal.SIGTERM) is term_handler
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+@pytest.mark.parametrize("outcome", ["normal", "failure"])
+def test_handlers_return_after_normal_or_failed_work(outcome: str) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def int_handler(signum: int, frame: Any) -> None:
+        return None
+
+    def term_handler(signum: int, frame: Any) -> None:
+        return None
+
+    signal.signal(signal.SIGINT, int_handler)
+    signal.signal(signal.SIGTERM, term_handler)
+    try:
+        if outcome == "normal":
+            with prepare._sigterm_interrupts():
+                assert signal.getsignal(signal.SIGINT) is not int_handler
+                assert signal.getsignal(signal.SIGTERM) is not term_handler
+        else:
+            with pytest.raises(RuntimeError, match="boom"):
+                with prepare._sigterm_interrupts():
+                    assert signal.getsignal(signal.SIGINT) is not int_handler
+                    assert signal.getsignal(signal.SIGTERM) is not term_handler
+                    raise RuntimeError("boom")
+        assert signal.getsignal(signal.SIGINT) is int_handler
+        assert signal.getsignal(signal.SIGTERM) is term_handler
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+@pytest.mark.parametrize("first", [signal.SIGINT, signal.SIGTERM])
+def test_signals_during_the_stop_after_an_interruption_do_not_cut_it(
+    docker: FakeDocker,
+    checkout: Checkout,
+    hang: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    first: signal.Signals,
+) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
 
     def term_handler(signum: int, frame: Any) -> None:
         raise prepare.PrepareTerminated
 
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, term_handler)
-    calls = 0
+    real_stop = prepare.stop_process_group
+    calls: list[int] = []
 
-    def racing_signal(signum: int, handler: Any) -> Any:
-        nonlocal calls
-        result = real_signal(signum, handler)
-        calls += 1
-        if calls == 3:
-            send_to_main_thread(signal.SIGINT)
-            time.sleep(0.01)
-        return result
+    def stopping(pid: int, *, timeout: float = 5.0, leader: Any = None) -> bool:
+        calls.append(pid)
+        if len(calls) == 1:
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGTERM, signal.SIGINT):
+                send_to_main_thread(number)
+                time.sleep(0.02)
+        return real_stop(pid, timeout=timeout, leader=leader)
+
+    monkeypatch.setattr(prepare, "stop_process_group", stopping)
+    try:
+        write_41(checkout.tasks / "alpha")
+        write_41(checkout.tasks / "beta")
+        commit = checkout.commit()
+        docker.set(hang=[f"alpha:{commit}-service-api"])
+        found: list[list[int]] = []
+
+        def send() -> None:
+            found.append(hang())
+            send_to_main_thread(first)
+
+        thread = threading.Thread(target=send)
+        thread.start()
+        assert run(checkout) == 130
+        thread.join()
+        assert calls
+        assert gone(found[0])
+        assert not any("beta" in name for name in builds(docker))
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert signal.getsignal(signal.SIGTERM) is term_handler
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_during_a_timeout_stop_still_ends_the_group_and_interrupts(
+    docker: FakeDocker,
+    checkout: Checkout,
+    hang: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    number: signal.Signals,
+) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def term_handler(signum: int, frame: Any) -> None:
+        raise prepare.PrepareTerminated
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, term_handler)
+    real_stop = prepare.stop_process_group
+    calls: list[int] = []
+
+    def stopping(pid: int, *, timeout: float = 5.0, leader: Any = None) -> bool:
+        calls.append(pid)
+        if len(calls) == 1:
+            send_to_main_thread(number)
+            time.sleep(0.05)
+        return real_stop(pid, timeout=timeout, leader=leader)
+
+    monkeypatch.setattr(prepare, "stop_process_group", stopping)
+    try:
+        quick = TOML_41.replace('workdir = "/work"', 'workdir = "/work"\nbuild_timeout_sec = 0.1')
+        write_41(checkout.tasks / "alpha", toml=quick)
+        write_41(checkout.tasks / "beta", toml=quick)
+        commit = checkout.commit()
+        docker.set(hang=[f"alpha:{commit}-service-api"])
+        assert run(checkout) == 130
+        assert len(calls) >= 2
+        assert gone(hang())
+        assert not any("beta" in name for name in builds(docker))
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert signal.getsignal(signal.SIGTERM) is term_handler
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+def test_a_failed_stop_after_a_signal_closes_the_pipe_and_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def term_handler(signum: int, frame: Any) -> None:
+        raise prepare.PrepareTerminated
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, term_handler)
 
     class Pipe:
         closed = False
@@ -900,35 +982,34 @@ def test_a_signal_while_restoring_does_not_skip_the_failed_stop_cleanup(
         stdin = stderr = None
         stdout = Pipe()
 
-        def __init__(self) -> None:
-            self.calls = 0
-
         def communicate(self, timeout: float | None = None) -> Any:
-            self.calls += 1
             raise subprocess.TimeoutExpired(["docker"], timeout or 0.01)
 
     process = Process()
+    calls: list[int] = []
+
+    def stopping(pid: int, *, timeout: float = 5.0, leader: Any = None) -> bool:
+        calls.append(pid)
+        if len(calls) == 1:
+            send_to_main_thread(signal.SIGINT)
+            time.sleep(0.05)
+        return False
+
     monkeypatch.setattr(prepare.subprocess, "Popen", lambda *args, **kwargs: process)
-    monkeypatch.setattr(prepare, "stop_process_group", lambda *args, **kwargs: False)
-    monkeypatch.setattr(prepare.signal, "signal", racing_signal)
-    error: BaseException | None = None
-    interrupted = False
+    monkeypatch.setattr(prepare, "stop_process_group", stopping)
     try:
-        try:
-            prepare._run_group(["docker", "build"], timeout=0.01)
-        except prepare.TerminalBenchPrepareError as exc:
-            error = exc
-        except KeyboardInterrupt:
-            interrupted = True
-        assert not interrupted
-        assert isinstance(error, prepare.TerminalBenchPrepareError)
-        assert "timed out and could not be ended" in str(error)
+        with pytest.raises(
+            prepare.TerminalBenchPrepareError, match="timed out and could not be ended"
+        ):
+            with prepare._sigterm_interrupts():
+                prepare._run_group(["docker", "build"], timeout=0.01)
+        assert len(calls) >= 2
         assert process.stdout.closed
         assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
         assert signal.getsignal(signal.SIGTERM) is term_handler
     finally:
-        real_signal(signal.SIGINT, previous_int)
-        real_signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
 
 
 def test_a_folder_change_keeps_the_failure_of_the_same_task(
@@ -991,7 +1072,7 @@ def test_a_folder_change_announces_built_images_before_reraising(
     assert prepare.local_image_name("alpha", commit, "service-api") not in changed[0]
 
 
-def test_a_folder_change_is_announced_once_on_the_normal_path(
+def test_a_folder_change_on_the_normal_path_is_only_in_the_final_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task, plan, commit = _plan_for_folder(tmp_path)
@@ -1015,14 +1096,45 @@ def test_a_folder_change_is_announced_once_on_the_normal_path(
         read_commit=lambda: commit,
         progress=messages.append,
     )
-    changed = [
-        message for message in messages if "the task folder changed while it was built" in message
-    ]
-    assert len(changed) == 1
-    for role in ("main", "service-api", "verifier"):
-        assert prepare.local_image_name("alpha", commit, role) in changed[0]
+    assert not any("the task folder changed while it was built" in message for message in messages)
     assert report.failed == {"alpha": "the task folder changed while it was built"}
     assert report.stopped is not None
+    for role in ("main", "service-api", "verifier"):
+        name = prepare.local_image_name("alpha", commit, role)
+        assert report.stopped.count(name) == 1
+
+
+def test_a_commit_change_keeps_the_failure_of_the_same_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, plan, commit = _plan_for_folder(tmp_path)
+    later = "b" * 40
+    commits = iter((commit, later))
+
+    def fake_prepare(
+        task_id: str,
+        plan: prepare.TaskPlan,
+        report: prepare.PrepareReport,
+        done: set[str],
+        platform: str,
+        docker_bin: str,
+        progress: Any,
+    ) -> list[str]:
+        report.failed[task_id] = "service-api: docker build exited 1"
+        return []
+
+    monkeypatch.setattr(prepare, "_prepare_task", fake_prepare)
+    report = prepare.prepare_images(
+        {"alpha": plan},
+        platform="linux/amd64",
+        commit=commit,
+        read_commit=lambda: next(commits),
+        progress=lambda message: None,
+    )
+    reason = report.failed["alpha"]
+    assert "service-api: docker build exited 1" in reason
+    assert "the commit of --tasks-dir changed while it was built" in reason
+    assert report.stopped is not None and commit in report.stopped
 
 
 def test_the_folder_fingerprint_does_not_follow_links_or_read_tests(

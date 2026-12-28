@@ -375,82 +375,6 @@ class _Ran:
     error: str | None = None
 
 
-def _take_pending_signals(numbers: Sequence[int], received: list[int]) -> bool:
-    """Move blocked pending signals for ``numbers`` into ``received``; say if supported."""
-    pending = getattr(signal, "sigpending", None)
-    sigwait = getattr(signal, "sigwait", None)
-    if pending is None or sigwait is None:
-        return False
-    wanted = set(numbers)
-    while True:
-        waiting = [int(number) for number in pending() if int(number) in wanted]
-        if not waiting:
-            return True
-        for number in waiting:
-            try:
-                sigwait({number})
-            except (OSError, ValueError):
-                return True
-            received.append(number)
-
-
-@contextmanager
-def _defer_interrupts() -> Iterator[list[int]]:
-    """Hold SIGINT and SIGTERM until the block ends, then restore both handlers.
-
-    Signals are blocked while the handlers are swapped and restored, so a signal that
-    arrives at either moment is not lost and does not cut the block short.
-    """
-    received: list[int] = []
-    if threading.current_thread() is not threading.main_thread():
-        yield received
-        return
-
-    def hold(signum: int, frame: Any) -> None:
-        received.append(signum)
-
-    numbers = (signal.SIGINT, signal.SIGTERM)
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
-    previous: dict[int, Any] = {}
-    restored = False
-    try:
-        for number in numbers:
-            handler = signal.getsignal(number)
-            if handler == signal.SIG_IGN:
-                continue
-            previous[number] = handler
-            signal.signal(number, hold)
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-        try:
-            yield received
-        finally:
-            signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
-            installed = tuple(previous)
-            if not _take_pending_signals(installed, received):
-                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-                signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
-            for number, handler in previous.items():
-                signal.signal(number, handler)
-            restored = True
-            _take_pending_signals(installed, received)
-    finally:
-        if not restored:
-            signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
-            for number, handler in previous.items():
-                signal.signal(number, handler)
-            _take_pending_signals(tuple(previous), received)
-        try:
-            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-        except PrepareTerminated:
-            received.append(signal.SIGTERM)
-        except KeyboardInterrupt:
-            received.append(signal.SIGINT)
-
-
-def _interruption_for(number: int) -> KeyboardInterrupt:
-    return PrepareTerminated() if number == signal.SIGTERM else KeyboardInterrupt()
-
-
 def _close_output(process: subprocess.Popen[bytes]) -> None:
     for stream in (process.stdin, process.stdout, process.stderr):
         if stream is not None:
@@ -460,19 +384,16 @@ def _close_output(process: subprocess.Popen[bytes]) -> None:
                 pass
 
 
-def _stop_and_collect(
-    process: subprocess.Popen[bytes],
-) -> tuple[bytes, bool, list[int]]:
-    """Stop the process group without being cut, then wait for its output only briefly."""
+def _stop_and_collect(process: subprocess.Popen[bytes]) -> tuple[bytes, bool]:
+    """Stop the process group, then wait for its output only briefly."""
     output = b""
-    with _defer_interrupts() as received:
-        gone = stop_process_group(process.pid, timeout=_STOP_TIMEOUT_SECONDS, leader=process)
-        if gone:
-            try:
-                output, _ = process.communicate(timeout=_STOP_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                gone = False
-    return output, gone, received
+    gone = stop_process_group(process.pid, timeout=_STOP_TIMEOUT_SECONDS, leader=process)
+    if gone:
+        try:
+            output, _ = process.communicate(timeout=_STOP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            gone = False
+    return output, gone
 
 
 def _run_group(args: Sequence[str], *, timeout: float) -> _Ran:
@@ -481,6 +402,7 @@ def _run_group(args: Sequence[str], *, timeout: float) -> _Ran:
     At a timeout the group is ended and the result says so; at Ctrl-C or SIGTERM it is ended and
     the interruption goes on, once nothing of the group is left.
     """
+    timed_out = False
     try:
         process = subprocess.Popen(
             list(args),
@@ -493,28 +415,27 @@ def _run_group(args: Sequence[str], *, timeout: float) -> _Ran:
     except OSError as exc:
         return _Ran(None, error=str(exc))
     try:
-        output, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        output, gone, received = _stop_and_collect(process)
-        if not gone:
-            _close_output(process)
-            raise TerminalBenchPrepareError(
-                f"docker (process group {process.pid}) timed out and could not be ended"
-            ) from None
-        if received:
-            raise _interruption_for(received[-1])
-        return _Ran(None, output.decode("utf-8", "replace"), timed_out=True)
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            output, gone = _stop_and_collect(process)
+            if not gone:
+                _close_output(process)
+                raise TerminalBenchPrepareError(
+                    f"docker (process group {process.pid}) timed out and could not be ended"
+                ) from None
+            return _Ran(None, output.decode("utf-8", "replace"), timed_out=True)
+        return _Ran(process.returncode, output.decode("utf-8", "replace"))
     except BaseException:
-        _, gone, received = _stop_and_collect(process)
+        gone = stop_process_group(process.pid, timeout=_STOP_TIMEOUT_SECONDS, leader=process)
         if not gone:
             _close_output(process)
+            reason = "timed out" if timed_out else "was interrupted"
             raise TerminalBenchPrepareError(
-                f"docker (process group {process.pid}) was interrupted and could not be ended"
+                f"docker (process group {process.pid}) {reason} and could not be ended"
             ) from None
-        if received:
-            raise _interruption_for(received[-1])
         raise
-    return _Ran(process.returncode, output.decode("utf-8", "replace"))
 
 
 def _command(spec: ImageSpec, platform: str, docker_bin: str) -> list[str]:
@@ -551,31 +472,32 @@ def _make(spec: ImageSpec, *, platform: str, docker_bin: str) -> str | None:
 
 @contextmanager
 def _sigterm_interrupts() -> Iterator[None]:
-    """Let SIGTERM interrupt like Ctrl-C while images are made."""
-
-    def interrupt(signum: int, frame: Any) -> None:
-        raise PrepareTerminated
-
+    """Let SIGINT and SIGTERM interrupt once like Ctrl-C while images are made."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    numbers = (signal.SIGINT, signal.SIGTERM)
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
-    previous: Any = None
+    received: list[int] = []
+
+    def interrupt(signum: int, frame: Any) -> None:
+        if received:
+            return
+        received.append(signum)
+        if signum == signal.SIGTERM:
+            raise PrepareTerminated
+        raise KeyboardInterrupt
+
+    previous: dict[int, Any] = {}
     try:
-        handler = signal.getsignal(signal.SIGTERM)
-        if handler != signal.SIG_IGN:
-            previous = handler
-            signal.signal(signal.SIGTERM, interrupt)
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        for number in (signal.SIGINT, signal.SIGTERM):
+            handler = signal.getsignal(number)
+            if handler == signal.SIG_IGN:
+                continue
+            previous[number] = handler
+            signal.signal(number, interrupt)
         yield
     finally:
-        signal.pthread_sigmask(signal.SIG_BLOCK, numbers)
-        try:
-            if previous is not None:
-                signal.signal(signal.SIGTERM, previous)
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def _folder_fingerprint(folder: Path) -> tuple[tuple[str, int, int, int, int, int, int], ...]:
@@ -625,6 +547,11 @@ def _folder_changed(
     return folder is not None and before is not None and _folder_fingerprint(folder) != before
 
 
+def _record_failure(report: PrepareReport, task_id: str, reason: str) -> None:
+    earlier = report.failed.get(task_id)
+    report.failed[task_id] = reason if earlier is None else f"{earlier}; {reason}"
+
+
 def _note_folder_change(
     report: PrepareReport,
     task_id: str,
@@ -632,8 +559,7 @@ def _note_folder_change(
     progress: Callable[[str], None] | None = None,
 ) -> None:
     change = "the task folder changed while it was built"
-    earlier = report.failed.get(task_id)
-    report.failed[task_id] = change if earlier is None else f"{earlier}; {change}"
+    _record_failure(report, task_id, change)
     listed = ", ".join(made) or "none"
     report.stopped = (
         "--tasks-dir changed while it was built; these images may hold another "
@@ -669,7 +595,7 @@ def prepare_images(
         for task_id, plan in plans.items():
             if read_commit() != commit:
                 report.stopped = f"--tasks-dir is no longer at commit {commit}; nothing was built"
-                report.failed[task_id] = "the commit of --tasks-dir changed"
+                _record_failure(report, task_id, "the commit of --tasks-dir changed")
                 return report
             folder = plan.folder
             before = _folder_fingerprint(folder) if folder is not None else None
@@ -681,7 +607,9 @@ def prepare_images(
                     _note_folder_change(report, task_id, report.built[built_before:], progress)
                 raise
             if read_commit() != commit:
-                report.failed[task_id] = "the commit of --tasks-dir changed while it was built"
+                _record_failure(
+                    report, task_id, "the commit of --tasks-dir changed while it was built"
+                )
                 listed = ", ".join(made) or "none"
                 report.stopped = (
                     f"--tasks-dir is no longer at commit {commit}; these images may hold another "
@@ -689,7 +617,7 @@ def prepare_images(
                 )
                 return report
             if _folder_changed(folder, before):
-                _note_folder_change(report, task_id, made, progress)
+                _note_folder_change(report, task_id, made)
                 return report
     return report
 
