@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -84,6 +85,17 @@ if argv[0] in ("build", "pull"):
     for marker, path in state.get("touch", {}).items():
         if marker in name:
             Path(path).write_text("changed while built\n")
+    for marker, path in state.get("transient", {}).items():
+        if marker in name:
+            import time
+            target = Path(path)
+            original = target.read_bytes() if target.exists() else None
+            target.write_text("changed while built\n")
+            time.sleep(0.01)
+            if original is None:
+                target.unlink()
+            else:
+                target.write_bytes(original)
     if any(marker in name for marker in state.get("hang", [])):
         import subprocess, time
         # Like buildx: a child of docker, in its process group.
@@ -487,6 +499,36 @@ def test_a_commit_that_changes_during_a_build_stops_the_run(
     assert not any(r["argv"][0] == "rmi" for r in docker.records())
 
 
+@pytest.mark.parametrize("changed", ["task.toml", "tests/test.sh"])
+def test_a_task_folder_that_changes_and_returns_during_a_build_stops_the_run(
+    docker: FakeDocker, checkout: Checkout, capsys: pytest.CaptureFixture[str], changed: str
+) -> None:
+    for name in ("alpha", "beta"):
+        write_41(checkout.tasks / name)
+    commit = checkout.commit()
+    target = checkout.tasks / "alpha" / changed
+    docker.set(transient={f"alpha:{commit}-main": str(target)})
+    assert run(checkout) == 1
+    err = capsys.readouterr().err
+    assert "alpha: the task folder changed while it was built" in err
+    stopped = next(line for line in err.splitlines() if "stopped before the remaining" in line)
+    assert f"commandinfer-terminal-bench/alpha:{commit}-main" in stopped
+    assert f"commandinfer-terminal-bench/alpha:{commit}-service-api" in stopped
+    assert f"commandinfer-terminal-bench/alpha:{commit}-verifier" in stopped
+    assert not any("beta" in name for name in builds(docker))
+    assert not any(r["argv"][0] == "rmi" for r in docker.records())
+
+
+def test_a_change_inside_solution_does_not_stop_the_run(
+    docker: FakeDocker, checkout: Checkout
+) -> None:
+    write_41(checkout.tasks / "alpha")
+    commit = checkout.commit()
+    target = checkout.tasks / "alpha" / "solution" / "solve.sh"
+    docker.set(transient={f"alpha:{commit}-main": str(target)})
+    assert run(checkout) == 0
+
+
 def test_docker_gets_only_listed_variables(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("DOCKER_HOST", "DOCKER_CONFIG", "BUILDKIT_PROGRESS", "XDG_RUNTIME_DIR"):
         monkeypatch.setenv(name, "kept")
@@ -597,3 +639,95 @@ def test_an_interruption_ends_the_build_with_its_children_and_the_run(
         assert signal.getsignal(signal.SIGTERM) == sigterm
     finally:
         signal.signal(signal.SIGINT, previous)
+
+
+# --- repeated interruption while stopping and output after it (Issue #151) --------------------
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_repeated_signals_do_not_cut_the_stop_of_the_group(
+    docker: FakeDocker,
+    checkout: Checkout,
+    hang: Any,
+    number: signal.Signals,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+    real_stop = prepare.stop_process_group
+    calls: list[int] = []
+
+    def stopping(pid: int, *, timeout: float = 5.0, leader: Any = None) -> bool:
+        calls.append(pid)
+        if len(calls) == 1:
+            os.kill(os.getpid(), number)
+            time.sleep(0.05)
+            os.kill(os.getpid(), number)
+        return real_stop(pid, timeout=timeout, leader=leader)
+
+    monkeypatch.setattr(prepare, "stop_process_group", stopping)
+    try:
+        write_41(checkout.tasks / "alpha")
+        write_41(checkout.tasks / "beta")
+        commit = checkout.commit()
+        docker.set(hang=[f"alpha:{commit}-service-api"])
+        found: list[list[int]] = []
+
+        def send() -> None:
+            found.append(hang())
+            os.kill(os.getpid(), number)
+
+        thread = threading.Thread(target=send)
+        thread.start()
+        assert run(checkout) == 130
+        thread.join()
+        assert calls
+        assert gone(found[0])
+        assert not any("beta" in name for name in builds(docker))
+        assert signal.getsignal(signal.SIGINT) == previous_int
+        assert signal.getsignal(signal.SIGTERM) == previous_term
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_stopped_group_does_not_wait_without_a_limit_for_its_output(
+    monkeypatch: pytest.MonkeyPatch, gone: bool
+) -> None:
+    events: list[str] = []
+
+    class Pipe:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class Process:
+        pid = 4242
+        stdin = stderr = None
+        stdout = Pipe()
+
+        def communicate(self, timeout: float | None = None) -> Any:
+            if timeout is None:
+                events.append("unbounded")
+                raise AssertionError("communicate without a limit")
+            if not events:
+                events.append("initial")
+                raise subprocess.TimeoutExpired(["docker"], timeout)
+            events.append("after-stop")
+            if gone:
+                raise subprocess.TimeoutExpired(["docker"], timeout)
+            return b"", None
+
+    process = Process()
+    monkeypatch.setattr(prepare.subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(prepare, "stop_process_group", lambda *args, **kwargs: gone)
+    with pytest.raises(prepare.TerminalBenchPrepareError, match="timed out and could not be ended"):
+        prepare._run_group(["docker", "build"], timeout=0.1)
+    assert "unbounded" not in events
+    assert process.stdout.closed
+    if not gone:
+        assert events == ["initial"]
+    else:
+        assert events == ["initial", "after-stop"]

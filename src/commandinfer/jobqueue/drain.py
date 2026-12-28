@@ -1872,6 +1872,16 @@ def run_drain(
                 cut = _retry_on_interrupt(release_provider)
             except DrainExecutionError:
                 pass  # kept in release_error
+            except KeyboardInterrupt as exc:
+                # The retry limit was reached.  Try the pod once more, and never leave
+                # either proxy running because of the interrupt.
+                cut = exc
+                try:
+                    release_provider()
+                except DrainExecutionError:
+                    pass  # kept in release_error
+                except KeyboardInterrupt as again:
+                    cut = again
             try:
                 if managed is not None:
                     interrupted_finish = _retry_on_interrupt(finish_managed)
