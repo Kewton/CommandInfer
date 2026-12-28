@@ -457,6 +457,25 @@ def test_a_stop_request_removes_both_projects(env: Env, during: str) -> None:
     assert_nothing_left(env)
 
 
+def test_a_cleanup_keeps_the_anonymous_volume_found_in_the_first_round(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(harbor_module, "KILLED_COMPOSE_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(harbor_module, "HARBOR_MARGIN_SECONDS", 0.0)
+    separate_task(
+        env.task,
+        toml=SEPARATE_TOML.replace("timeout_sec = 77.0", "timeout_sec = 1.0").replace(
+            'workdir = "/work"', 'workdir = "/work"\nbuild_timeout_sec = 0.5'
+        ),
+    )
+    env.docker(keep_volume=True)
+    env.set(mode="hang-in-grading")
+    outcome = env.run()
+    assert outcome.result.measured.verify_start_failed
+    assert env.facts()["cleanup_confirmed"] is False
+    assert "a" * 64 in env.state()["volumes"]
+
+
 def test_reclaim_removes_the_project_of_the_verifier(env: Env) -> None:
     metadata = leave_behind(env)
     state = env.state()

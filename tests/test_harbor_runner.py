@@ -25,7 +25,7 @@ import pytest
 
 from commandinfer.contracts.agent_result import AttemptDecision, decide_attempt, parse_result_json
 from commandinfer.jobqueue.lock import RUNNER_METADATA_RECLAIM_KEYS, QueuePaths, resolve_queue_paths
-from commandinfer.runners import default_runner_registry
+from commandinfer.runners import default_runner_registry, docker_base
 from commandinfer.runners import harbor as harbor_module
 from commandinfer.runners.base import (
     AttemptOutcome,
@@ -299,7 +299,7 @@ if argv[0] == "rm":
         end(1, err="daemon refused\n")
     item = container(argv[-1])
     del state["containers"][item["Name"]]
-    if "-v" in argv:
+    if "-v" in argv and not state.get("keep_volume"):
         state["volumes"].pop("a" * 64, None)
     end()
 if argv[0] == "exec":
@@ -1343,6 +1343,28 @@ def test_reclaim_keeps_a_process_with_a_reused_id(env: Env) -> None:
     finally:
         process.kill()
         process.wait()
+
+
+def test_reclaim_keeps_the_anonymous_volume_found_in_the_first_round(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(docker_base, "KILLED_COMPOSE_WAIT_SECONDS", 0.0)
+    metadata = leave_behind(env)
+    env.docker(keep_volume=True)
+    process = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    threading.Thread(target=process.wait, daemon=True).start()
+    try:
+        metadata["harbor_process"] = {
+            "host": socket.gethostname(),
+            "pid": process.pid,
+            "start_time": _process_start_time(process.pid),
+        }
+        assert reclaim(env, metadata) is False
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+    assert "a" * 64 in env.state()["volumes"]
 
 
 @pytest.mark.parametrize("case", ["owner", "rm", "process"])

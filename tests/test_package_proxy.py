@@ -1292,6 +1292,8 @@ def test_many_gzip_parts_are_read_in_small_pieces(monkeypatch: pytest.MonkeyPatc
         ("http://u:SEC?RET@h/a", "http://<redacted>"),
         ("http://u:SEC#RET@h/a#x@SECRET", "http://<redacted>"),
         ("http://h.example/a#secret", "http://h.example/a#<redacted>"),
+        ("http://h.example/a?x=u@SECRET", "http://h.example/a?<redacted>"),
+        ("http://h.example/a#x=u@SECRET", "http://h.example/a#<redacted>"),
         ("http://h.example/a?x=secret#secret", "http://h.example/a?<redacted>"),
         ("http://user:secret@h.example/a", "http://<redacted>@h.example/a"),
         ("http://user:se?cret@h.example/a", "http://<redacted>"),

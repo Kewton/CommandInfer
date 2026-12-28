@@ -2154,6 +2154,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
         if started:
             separate = run.images is not None
             projects = harbor_compose_projects(run.project) if separate else (run.project,)
+            anonymous_by_project: dict[str, set[str]] = {name: set() for name in projects}
             for final in (False, True):
                 results = [
                     remove_owned_compose_project(
@@ -2162,6 +2163,7 @@ class HarborAttemptExecutor(ImageAttemptExecutor):
                         docker_bin=self.config.docker_bin,
                         env=self._control_env(),
                         timeout=self.config.cleanup_timeout_s,
+                        anonymous_volumes=anonymous_by_project[project],
                     )
                     for project in projects
                 ]

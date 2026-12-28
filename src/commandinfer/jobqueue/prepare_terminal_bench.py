@@ -36,6 +36,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import stat
 import subprocess
 import threading
 import tomllib
@@ -140,6 +141,8 @@ class TaskPlan:
     specs: tuple[ImageSpec, ...]
     # Every Compose service besides main.
     services: tuple[str, ...]
+    # The task folder whose changes must not slip by while an image is built.
+    folder: Path | None = None
 
     def names(self) -> dict[str, str]:
         return {spec.role: spec.name for spec in self.specs}
@@ -326,7 +329,7 @@ def plan_task(folder: Path, task_id: str, commit: str) -> TaskPlan:
                 task_id, ROLE_VERIFIER, names[ROLE_VERIFIER], tests, dockerfile, timeout=timeout
             )
         )
-    return TaskPlan(task=task, specs=tuple(specs), services=services)
+    return TaskPlan(task=task, specs=tuple(specs), services=services, folder=Path(folder))
 
 
 def docker_env() -> dict[str, str]:
@@ -372,6 +375,55 @@ class _Ran:
     error: str | None = None
 
 
+@contextmanager
+def _defer_interrupts() -> Iterator[list[int]]:
+    """Hold SIGINT and SIGTERM until the block ends, then restore both handlers."""
+    received: list[int] = []
+    if threading.current_thread() is not threading.main_thread():
+        yield received
+        return
+
+    def hold(signum: int, frame: Any) -> None:
+        received.append(signum)
+
+    previous = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+    for number in previous:
+        signal.signal(number, hold)
+    try:
+        yield received
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def _interruption_for(number: int) -> KeyboardInterrupt:
+    return PrepareTerminated() if number == signal.SIGTERM else KeyboardInterrupt()
+
+
+def _close_output(process: subprocess.Popen[bytes]) -> None:
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _stop_and_collect(
+    process: subprocess.Popen[bytes],
+) -> tuple[bytes, bool, list[int]]:
+    """Stop the process group without being cut, then wait for its output only briefly."""
+    output = b""
+    with _defer_interrupts() as received:
+        gone = stop_process_group(process.pid, timeout=_STOP_TIMEOUT_SECONDS, leader=process)
+        if gone:
+            try:
+                output, _ = process.communicate(timeout=_STOP_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                gone = False
+    return output, gone, received
+
+
 def _run_group(args: Sequence[str], *, timeout: float) -> _Ran:
     """Run ``docker`` in a process group of its own; end the whole group when it must stop.
 
@@ -392,19 +444,24 @@ def _run_group(args: Sequence[str], *, timeout: float) -> _Ran:
     try:
         output, _ = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        gone = stop_process_group(process.pid, timeout=_STOP_TIMEOUT_SECONDS, leader=process)
-        output, _ = process.communicate()
+        output, gone, received = _stop_and_collect(process)
         if not gone:
+            _close_output(process)
             raise TerminalBenchPrepareError(
                 f"docker (process group {process.pid}) timed out and could not be ended"
             ) from None
+        if received:
+            raise _interruption_for(received[-1])
         return _Ran(None, output.decode("utf-8", "replace"), timed_out=True)
     except BaseException:
-        if not stop_process_group(process.pid, timeout=_STOP_TIMEOUT_SECONDS, leader=process):
+        _, gone, received = _stop_and_collect(process)
+        if not gone:
+            _close_output(process)
             raise TerminalBenchPrepareError(
                 f"docker (process group {process.pid}) was interrupted and could not be ended"
             ) from None
-        process.communicate()
+        if received:
+            raise _interruption_for(received[-1])
         raise
     return _Ran(process.returncode, output.decode("utf-8", "replace"))
 
@@ -459,6 +516,56 @@ def _sigterm_interrupts() -> Iterator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
+def _folder_fingerprint(folder: Path) -> tuple[tuple[str, int, int, int, int, int, int], ...]:
+    """Return the metadata of every entry of a task folder, without reading any content.
+
+    No link is followed and the task's ``solution/`` folder is not entered.  A change that is
+    undone before the build returns still changes at least one entry's time.
+    """
+    entries: list[tuple[str, int, int, int, int, int, int]] = []
+
+    def visit(path: Path, relative: str) -> None:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return
+        entries.append(
+            (
+                relative,
+                stat.S_IFMT(info.st_mode),
+                stat.S_IMODE(info.st_mode),
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            )
+        )
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        try:
+            with os.scandir(path) as children:
+                names = sorted(child.name for child in children)
+        except OSError:
+            return
+        for name in names:
+            if relative == "" and name.casefold() == "solution":
+                continue
+            visit(path / name, name if relative == "" else f"{relative}/{name}")
+
+    visit(folder, "")
+    entries.sort(key=lambda entry: entry[0])
+    return tuple(entries)
+
+
+def _note_folder_change(report: PrepareReport, task_id: str, made: Sequence[str]) -> None:
+    report.failed[task_id] = "the task folder changed while it was built"
+    listed = ", ".join(made) or "none"
+    report.stopped = (
+        "--tasks-dir changed while it was built; these images may hold another "
+        f"content and should be removed (docker image rm): {listed}"
+    )
+
+
 def prepare_images(
     plans: Mapping[str, TaskPlan],
     *,
@@ -481,6 +588,8 @@ def prepare_images(
                 report.stopped = f"--tasks-dir is no longer at commit {commit}; nothing was built"
                 report.failed[task_id] = "the commit of --tasks-dir changed"
                 return report
+            folder = plan.folder
+            before = _folder_fingerprint(folder) if folder is not None else None
             made = _prepare_task(task_id, plan, report, done, platform, docker_bin, progress)
             if read_commit() != commit:
                 report.failed[task_id] = "the commit of --tasks-dir changed while it was built"
@@ -490,6 +599,10 @@ def prepare_images(
                     f"content and should be removed (docker image rm): {listed}"
                 )
                 return report
+            if before is not None and folder is not None:
+                if _folder_fingerprint(folder) != before:
+                    _note_folder_change(report, task_id, made)
+                    return report
     return report
 
 
@@ -503,28 +616,35 @@ def _prepare_task(
     progress: Callable[[str], None],
 ) -> list[str]:
     """Make the images of one task; return the names of those it built."""
+    folder = plan.folder
+    before = _folder_fingerprint(folder) if folder is not None else None
     made: list[str] = []
-    for spec in plan.specs:
-        if spec.name not in done:
-            if image_state(spec.name, docker_bin=docker_bin):
-                report.present.append(spec.name)
-            else:
-                progress(f"{task_id}: {spec.action} {spec.role} as {spec.name}")
-                reason = _make(spec, platform=platform, docker_bin=docker_bin)
-                if reason is not None:
-                    report.failed[task_id] = f"{spec.role}: {reason}"
-                    return made
-                (report.pulled if spec.pull else report.built).append(spec.name)
-                if spec.pull is None:
-                    made.append(spec.name)
-            done.add(spec.name)
-        try:
-            _pin(spec.name, platform, docker_bin)
-        except RunnerError as exc:
-            # It is left as it is: nothing is removed or made again.
-            report.failed[task_id] = f"{spec.role}: {exc}"
-            return made
-    return made
+    try:
+        for spec in plan.specs:
+            if spec.name not in done:
+                if image_state(spec.name, docker_bin=docker_bin):
+                    report.present.append(spec.name)
+                else:
+                    progress(f"{task_id}: {spec.action} {spec.role} as {spec.name}")
+                    reason = _make(spec, platform=platform, docker_bin=docker_bin)
+                    if reason is not None:
+                        report.failed[task_id] = f"{spec.role}: {reason}"
+                        return made
+                    (report.pulled if spec.pull else report.built).append(spec.name)
+                    if spec.pull is None:
+                        made.append(spec.name)
+                done.add(spec.name)
+            try:
+                _pin(spec.name, platform, docker_bin)
+            except RunnerError as exc:
+                # It is left as it is: nothing is removed or made again.
+                report.failed[task_id] = f"{spec.role}: {exc}"
+                return made
+        return made
+    finally:
+        if before is not None and folder is not None:
+            if _folder_fingerprint(folder) != before:
+                _note_folder_change(report, task_id, made)
 
 
 def _pin(name: str, platform: str, docker_bin: str) -> None:

@@ -3963,12 +3963,15 @@ def remove_owned_compose_project(
     docker_bin: str = "docker",
     env: Mapping[str, str],
     timeout: float,
+    anonymous_volumes: set[str] | None = None,
 ) -> bool:
     """Remove the containers, networks and volumes of one attempt's Compose project.
 
     Only resources with the attempt's ownership label are removed, and images never.
     Volumes without a name cannot carry a label; they go with the container that owns
-    them.  Returns ``True`` only when a last look finds nothing of the project.
+    them.  ``anonymous_volumes`` carries the names found by an earlier call for the same
+    project, so a later call still has to see them gone.  Returns ``True`` only when a
+    last look finds nothing of the project.
     """
 
     def run(*args: str) -> _DockerResult:
@@ -3998,7 +4001,7 @@ def remove_owned_compose_project(
         holder = data.get("Config") if kind == "container" else data
         return isinstance(holder, Mapping) and _labels_match(holder.get("Labels"), ownership)
 
-    anonymous: set[str] = set()
+    anonymous: set[str] = set() if anonymous_volumes is None else anonymous_volumes
     for _ in range(_COMPOSE_REMOVAL_ROUNDS):
         left = 0
         for kind in ("container", "network", "volume"):
@@ -4132,12 +4135,19 @@ def reclaim_owned_docker_resources(
         if process is not None:
             gone, killed = _stop_recorded_process(process, extra_secret_envs)
             failed = not gone
+        projects = harbor_compose_projects(project.strip())
+        anonymous_by_project: dict[str, set[str]] = {name: set() for name in projects}
         for final in (False, True):
             removed = [
                 remove_owned_compose_project(
-                    name, ownership, docker_bin=docker_bin, env=env, timeout=timeout
+                    name,
+                    ownership,
+                    docker_bin=docker_bin,
+                    env=env,
+                    timeout=timeout,
+                    anonymous_volumes=anonymous_by_project[name],
                 )
-                for name in harbor_compose_projects(project.strip())
+                for name in projects
             ]
             if final or not killed:
                 break

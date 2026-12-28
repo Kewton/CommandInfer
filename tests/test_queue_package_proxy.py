@@ -21,7 +21,7 @@ import pytest
 import test_harbor
 from commandinfer import package_proxy as pp
 from commandinfer.jobqueue import drain as drain_module
-from commandinfer.jobqueue import policy
+from commandinfer.jobqueue import policy, provider_session
 from commandinfer.jobqueue.cli import cmd_queue
 from commandinfer.jobqueue.drain import DrainExecutionError
 from commandinfer.jobqueue.store import PolicyViolationError, SqliteQueueStore, utc_now
@@ -649,6 +649,49 @@ def test_the_relay_stops_although_a_ctrl_c_cuts_the_stop_of_the_inference_proxy(
     (session,) = LocalSession.created
     assert session.relay is None and session._base is None
     assert queue.bench.billed.pods.alive == set()
+
+
+def test_both_proxies_stop_after_the_pod_when_the_provider_release_hits_the_limit(
+    queue: Queue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    queue.bench.billed.pods.on_terminate = lambda: events.append("pod")
+
+    def cut(self: HarborRunner, request: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(HarborRunner, "run_attempt", cut)
+    proxy_stop = RecordingDrainSession.stop
+
+    def stop_proxy(self: Any) -> Any:
+        events.append("proxy")
+        return proxy_stop(self)
+
+    monkeypatch.setattr(RecordingDrainSession, "stop", stop_proxy)
+    relay_stop = LocalSession.stop
+
+    def stop_relay(self: LocalSession) -> Any:
+        events.append("relay")
+        return relay_stop(self)
+
+    monkeypatch.setattr(LocalSession, "stop", stop_relay)
+    limit = 3
+    monkeypatch.setattr(drain_module, "MAX_INTERRUPTED_STEP_RUNS", limit)
+    real_close = provider_session.ManagedSession.close
+    calls = 0
+
+    def close(self: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls <= limit + 1:
+            raise KeyboardInterrupt
+        real_close(self)
+
+    monkeypatch.setattr(provider_session.ManagedSession, "close", close)
+    queue.add()
+    with pytest.raises(KeyboardInterrupt):
+        queue.bench.drain()
+    assert events == ["pod", "proxy", "relay"]
 
 
 @pytest.mark.parametrize(
