@@ -94,6 +94,9 @@ def test_plist_is_valid_and_safe() -> None:
 
     assert not payload.get("RunAtLoad", False)
     assert not payload.get("KeepAlive", False)
+    exit_timeout = payload["ExitTimeOut"]
+    assert isinstance(exit_timeout, int) and not isinstance(exit_timeout, bool)
+    assert exit_timeout == 180
 
     calendar = payload["StartCalendarInterval"]
     if isinstance(calendar, list):
@@ -354,6 +357,14 @@ def _validate_document_commands(name: str, text: str) -> list[tuple[list[str], A
                     assert getattr(parsed, attribute) is None, (
                         f"{name}: endpoint drain uses billed option {option}: {' '.join(tokens)}"
                     )
+                for option in ("--config", "--reconcile-terminate-orphans"):
+                    assert option not in tokens, (
+                        f"{name}: endpoint drain uses {option}: {' '.join(tokens)}"
+                    )
+                if "--db" in tokens:
+                    assert "--endpoint-url" in tokens, (
+                        f"{name}: endpoint drain needs --endpoint-url: {' '.join(tokens)}"
+                    )
         if tokens[0] == "apply":
             count = _target_selection_count(parsed.create_branch, parsed.worktree, parsed.in_place)
             assert count == 1, f"{name}: apply needs exactly one target: {' '.join(tokens)}"
@@ -375,7 +386,7 @@ def test_documented_queue_commands_parse_with_provider_parsers() -> None:
     assert {"endpoint", "runpod"} <= drain_providers
 
     cron_text = (ROOT / "examples" / "cron" / "README.md").read_text(encoding="utf-8")
-    assert "__COMMANDINFER_BIN__ queue drain" in cron_text
+    assert '"__COMMANDINFER_BIN__" queue drain' in cron_text
     cron_drains = [
         tokens
         for tokens, parsed in _validate_document_commands("examples/cron/README.md", cron_text)
@@ -431,6 +442,20 @@ def test_document_validation_rejects_bad_examples() -> None:
             "--endpoint-url http://127.0.0.1:8000/v1 --served-model-name m "
             "--max-runtime 60\n```\n"
         ),
+        "endpoint_config": (
+            "```bash\ncommandinfer queue drain --provider endpoint --db x "
+            "--endpoint-url http://127.0.0.1:8000/v1 --served-model-name m "
+            "--config model\n```\n"
+        ),
+        "endpoint_reconcile": (
+            "```bash\ncommandinfer queue drain --provider endpoint --db x "
+            "--endpoint-url http://127.0.0.1:8000/v1 --served-model-name m "
+            "--reconcile-terminate-orphans\n```\n"
+        ),
+        "endpoint_missing_url": (
+            "```bash\ncommandinfer queue drain --provider endpoint --db x "
+            "--served-model-name m\n```\n"
+        ),
         "missing_provider": (
             "```bash\ncommandinfer queue drain --db x "
             "--endpoint-url http://127.0.0.1:8000/v1 --served-model-name m\n```\n"
@@ -480,8 +505,10 @@ def test_example_readmes_have_no_local_paths_or_secrets(relative: str) -> None:
     text = (ROOT / relative).read_text(encoding="utf-8")
     for marker in ("/Users/", "/home/", "/Volumes/"):
         assert marker not in text
-    for pattern in ("RUNPOD_API_KEY=", "HF_TOKEN=", "-----BEGIN", "sk-"):
+    for pattern in ("RUNPOD_API_KEY=", "HF_TOKEN=", "-----BEGIN"):
         assert pattern not in text
+    # An OpenAI-style key starts at a word boundary; "task-" and similar names are fine.
+    assert re.search(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}", text) is None
 
 
 def test_documented_destinations_yaml_loads(tmp_path: Path) -> None:

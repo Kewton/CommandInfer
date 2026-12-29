@@ -65,7 +65,7 @@ chmod 600 "$LOG_DIR/queue-drain.out.log" "$LOG_DIR/queue-drain.err.log"
 ```text
 PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 COMMANDINFER_CONFIG_DIR=__CONFIG_DIR__
-15 2 * * * umask 077; __COMMANDINFER_BIN__ queue drain --provider endpoint --db "__QUEUE_DB__" --endpoint-url "__ENDPOINT_URL__" --destination-id "__DESTINATION_ID__" --served-model-name "__SERVED_MODEL_NAME__" --context-length "__CONTEXT_LENGTH__" >> "__LOG_DIR__/queue-drain.out.log" 2>> "__LOG_DIR__/queue-drain.err.log"
+15 2 * * * umask 077; "__COMMANDINFER_BIN__" queue drain --provider endpoint --db "__QUEUE_DB__" --endpoint-url "__ENDPOINT_URL__" --destination-id "__DESTINATION_ID__" --served-model-name "__SERVED_MODEL_NAME__" --context-length "__CONTEXT_LENGTH__" >> "__LOG_DIR__/queue-drain.out.log" 2>> "__LOG_DIR__/queue-drain.err.log"
 ```
 
 - 1 行のコマンドに `%` を書かないでください。書く必要があれば `\%` にします。
@@ -73,9 +73,18 @@ COMMANDINFER_CONFIG_DIR=__CONFIG_DIR__
 - `crontab -l` で登録内容を確認し、`launchd` の事前準備と同じように手動実行とログで
   動作を確かめてから、予定を有効にします。
 - 予定を止めるときは `crontab -e` でその行を削除します。実行中の drain を止めるときは
-  SIGTERM ではなく SIGINT を送り、終わるのを待ちます（[examples/launchd/README.md](../launchd/README.md)
-  の「止め方・解除・強制終了後の回収」を参照）。cron が起動した drain のプロセス番号を
-  確かめて `kill -INT <PID>` を送ります。
+  cron が起動した drain のプロセス番号を確かめて `kill -TERM <PID>` を送り、終わるのを
+  待ちます。SIGTERM で試行・コンテナ・プロキシ・ネットワークを片付けて終了コード 143 で
+  終わり、drain の記録は `status=interrupted`・`stop_reason=sigterm` になります。中断した
+  試行は、回数が残り片付けを確認でき、既定の `--reconcile-policy requeue` なら
+  `retry_pending` に戻り、次の drain が自動でやり直します（それ以外は `failed`）。
+  Ctrl-C に当たる `kill -INT <PID>` は終了コード 130 で、中断した試行のジョブは `failed`
+  になります（[examples/launchd/README.md](../launchd/README.md) の
+  「止め方・解除・強制終了後の回収」を参照）。
+- シャットダウン・電源断などで片付けの途中に SIGKILL されたときは、次の同じ DB の drain が
+  前回の試行と、DB の identity から作った `commandinfer.batch_id=queue-...` 印の古い推論
+  プロキシ・ネットワークを回収します。直す前の版が残した印のないプロキシは自動では消えない
+  ので、[examples/launchd/README.md](../launchd/README.md) の手順で人が確かめます。
 
 ## ログの切り替え
 
@@ -103,7 +112,9 @@ __LOG_DIR__/queue-drain.out.log __LOG_DIR__/queue-drain.err.log {
 
 終了コードの表は [examples/launchd/README.md](../launchd/README.md) の「終了コードの表」を
 参照してください。特に、同じ DB で別の drain が実行中の終了コード 3 は重複した起動なので、
-すぐに再試行しません。cron 側で自動再試行の設定も入れません。
+すぐに再試行しません。cron 側で自動再試行の設定も入れません。SIGTERM で止めたときは
+終了コード 143 で、試行・コンテナ・プロキシ・ネットワークを片付けてから終わります。
+片付けの途中で SIGKILL されたときは、次の同じ DB の drain が回収します。
 
 RunPod は定期実行のひな形を作らず、手動の節
 （[examples/launchd/README.md](../launchd/README.md) の「ローカル（$0）と RunPod の

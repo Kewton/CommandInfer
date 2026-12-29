@@ -822,7 +822,24 @@ def test_a_proxy_that_cannot_be_removed_is_reported(bench: Bench) -> None:
 def test_a_drain_without_tasks_marks_and_looks_for_no_proxy(
     bench: Bench, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(drain_module, "_remove_marked_proxies", lambda *a, **k: pytest.fail("ran"))
+    events: list[str] = []
+    marks: list[str] = []
+    real_remove = drain_module._remove_marked_proxies
+
+    def remove(mark: str, **kwargs: Any) -> bool:
+        assert RecordingDrainSession.created == []
+        events.append("remove")
+        marks.append(mark)
+        return real_remove(mark, **kwargs)
+
+    monkeypatch.setattr(drain_module, "_remove_marked_proxies", remove)
+    start = RecordingDrainSession.start
+
+    def record_start(session: RecordingDrainSession) -> Any:
+        events.append("start")
+        return start(session)
+
+    monkeypatch.setattr(RecordingDrainSession, "start", record_start)
     fields = {"target_mode": "image", "docker_image": IMAGE, "workdir_in_container": "/work"}
     bench.add(target_container=None, data_policy="local_only", **fields)
     destinations = bench.billed.config_dir / "destinations.yaml"
@@ -838,4 +855,6 @@ def test_a_drain_without_tasks_marks_and_looks_for_no_proxy(
         proxy_image=PROXY_IMAGE,
         docker_config=DockerIsolationConfig(docker_bin=str(bench.fake.here / "fake-docker")),
     )
-    assert RecordingDrainSession.created[-1].init_kwargs["batch_id"] is None
+    assert events == ["remove", "start"]
+    assert marks == [drain_module._proxy_mark(bench.billed.paths)]
+    assert RecordingDrainSession.created[-1].init_kwargs["batch_id"] == marks[0]

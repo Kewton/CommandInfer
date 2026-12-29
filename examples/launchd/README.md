@@ -108,7 +108,9 @@ commandinfer queue drain --provider endpoint \
 `ProgramArguments` には `--db`・`--endpoint-url`・`--destination-id`・
 `--served-model-name`・`--context-length` を 1 引数 1 要素で書いてあります。
 `--db` を省くと、作業フォルダに空の DB を作り、何もしないで 0 で終わるので注意して
-ください。`RunAtLoad` と `KeepAlive` は無効（`false`）にしてあります。
+ください。`RunAtLoad` と `KeepAlive` は無効（`false`）にしてあります。`ExitTimeOut` は
+180 秒で、SIGTERM を受け取ったときの片付け（試行を待つ最大 60 秒と、その後のコンテナの
+削除）に使う時間です。0 にはしません。
 
 ### 検査と登録
 
@@ -139,27 +141,38 @@ launchctl kickstart gui/$(id -u)/com.commandinfer.drain
 
 ### 実行中の drain を止める
 
-`endpoint` の drain は SIGTERM を受け取る処理を持たず、片付けをせずにすぐ終わります。
-ログアウト・シャットダウン・`launchctl bootout` でも同じことが起こります。
+`endpoint` と `runpod` の drain はどちらも SIGTERM を受け取ると、新しいジョブを取るのを
+やめ、実行中の試行を止めて、試行のコンテナ・推論プロキシ・ネットワークを片付けてから
+終了コード 143 で終わります。ログアウト・シャットダウン・`launchctl bootout` は
+SIGTERM を送ります。plist の `ExitTimeOut` は 180 秒にしてあり、試行を待つ最大 60 秒と
+その後のコンテナの削除の時間を含みます。
 
-- きれいに止めたいときは SIGTERM ではなく **SIGINT** を送り、終わるのを待ちます
-  （端末なら Ctrl-C、launchd 経由なら次のコマンド）。実行中の試行とプロキシの片付けは
-  SIGINT の経路で行われます。
+- 実行中の drain に SIGTERM を送り、終わるのを待ちます（端末なら `kill -TERM <PID>`、
+  launchd 経由なら次のコマンド）。
 
 ```bash
-launchctl kill SIGINT gui/$(id -u)/com.commandinfer.drain
+launchctl kill SIGTERM gui/$(id -u)/com.commandinfer.drain
 ```
 
+- SIGTERM で止まると、実行中の drain の記録と `summary.json` は `status=interrupted`、
+  `stop_reason=sigterm` になります。中断した試行は `interrupted` と記録され、使った試行
+  回数に数えられます。回数が残っていてコンテナなどの片付けを確認でき、`--reconcile-policy`
+  が既定の `requeue` なら、ジョブは `retry_pending` に戻り、次の drain が自動でやり直します。
+  回数が残っていない、片付けを確認できない、`--reconcile-policy fail` のときは `failed`
+  になります。
+- Ctrl-C（SIGINT）は今までどおり終了コード 130 で、中断した試行のジョブは `failed` に
+  なります。やり直すときは `queue retry <job_id>` を使います。
 - 実行を待ってから予定を止めるときは、drain が終わっているのを確認してから
-  `launchctl bootout` します。実行中に `launchctl bootout` すると SIGTERM で即座に
-  終わるため、下の強制終了後の確認が必要になります。
+  `launchctl bootout` します。実行中に `launchctl bootout` しても SIGTERM で片付けてから
+  終わりますが、シャットダウンや電源断では片付けの途中で SIGKILL されることがあり、その
+  ときは次の同じ DB の drain が回収します（下の「強制終了の後に何が残るか」）。
 - 予定の登録を解除するときは、`launchctl bootout gui/$(id -u)/com.commandinfer.drain`
   を実行し、`~/Library/LaunchAgents/com.commandinfer.drain.plist` を削除します。
 
 ### 強制終了の後に何が残るか
 
-強制終了（SIGTERM・SIGKILL・電源断など）の後は、次の同じ DB の drain が起動時に
-前回の実行を照合します。
+SIGTERM の片付けの途中で SIGKILL されたとき（シャットダウン・電源断など）や、SIGKILL で
+強制終了したときは、次の同じ DB の drain が起動時に前回の実行を照合して回収します。
 
 - **次の drain が片付けるもの**: 実行中だったジョブの試行記録（ホスト・PID・開始時刻）を
   確かめ、プロセスが止まっていれば、試行に紐づく編集・検証コンテナ、試行用の内部
@@ -167,13 +180,17 @@ launchctl kill SIGINT gui/$(id -u)/com.commandinfer.drain
   `commandinfer.ownership=<その試行のトークン>` のラベルが一致するものに限られます。
   回収できなかったときはジョブを未確認のまま残し、新しいジョブを取らずに終了コード 1 で
   止まります。
-- **人が確かめるもの**: 推論用プロキシのコンテナとネットワークは、試行の ownership
-  ラベルではなく `managed_by=commandinfer`・`commandinfer.mode=queue`・
-  `commandinfer.role=vllm-proxy`（コンテナ）で作られるため、強制終了の後は残ることが
-  あります。`container` 対象（Harbor）のジョブを含む drain では、プロキシとパッケージ
-  中継に `commandinfer.batch_id=queue-...` ラベルが付くことがあり、次の drain が条件を
-  満たすときにそのラベルで回収します。repo / image だけの drain の推論プロキシはこの
-  ラベルを持たないので、残っていないかを人が確かめます。
+- **推論プロキシとネットワーク**: `repo`・`image`・`container` のどの drain でも、推論用
+  プロキシとパッケージ中継には DB の identity（DB のパスと inode）から作った
+  `commandinfer.batch_id=queue-...` ラベルが付きます。次の同じ DB の drain は、Docker を
+  使う runner のジョブが 1 件でもあるとき、自分のプロキシを作る前に、同じ印の古いプロキシ
+  とネットワークだけを消します。別の DB の印や印のないものは消しません（DB を複製すると
+  identity が変わり、別の印になります）。消えたことを確認できないとき、`repo` と `image`
+  のジョブは警告して続け、`container` のジョブは `OLD_PROXY_LEFT` で止まります。消せな
+  かったプロキシは上の片付けの対象として残ります。
+- **直す前の版が残したプロキシ**: 印が付いていないので自動では消えません。下のラベルで
+  探して人が確かめます。また、片付けの途中で SIGKILL されたときは、次の drain が動くまで
+  コンテナとネットワークが残ります。
 
 ラベルで探すときは、次のように確認してから削除します（他の用途のコンテナを消さないため、
 必ずラベルと名前を見ます）。
@@ -192,9 +209,13 @@ docker network ls \
 
 `commandinfer.role=vllm-proxy` のコンテナ（名前は `ci-proxy-queue-...`）と、`--internal` の
 ネットワーク（名前は `ci-net-queue-...`）が残っていれば、ラベルを確かめたうえで
-`docker rm -f <コンテナ>`、`docker network rm <ネットワーク>` で削除します。削除する前に、
-別の DB の drain が動いていないことを確かめてください（プロキシには DB を見分けるラベルが
-ないため。`ps` などで `queue drain` のプロセスを確認します）。
+`docker rm -f <コンテナ>`、`docker network rm <ネットワーク>` で削除します。
+`commandinfer.batch_id=queue-...` があれば同じ DB の drain の印です（DB のパスと inode から
+作られ、コピーした DB では別の値になります）。直す前の版が残したプロキシにはこのラベルが
+ないので、`managed_by`・`commandinfer.mode`・`commandinfer.role` と名前を確かめて削除します。
+削除する前に、同じ DB の別の `queue drain` が動いていないことを `ps` などで確かめて
+ください。印の付いたものを消すときは、その印が今動いていない drain のものであることも
+確かめます。
 `commandinfer.role=package-proxy` の中継が残っている場合も同じようにラベルを確かめて
 削除します。次の drain を動かさないときは、試行のコンテナとネットワークも残るので、
 必要なら同じくラベルを確かめて片付けます。確かめられないものは消さずにログとラベルを
@@ -241,9 +262,12 @@ terminated` の警告・エラーが出たら、次の順で照合します。
    まず、クラウド向けの実行待ちのジョブがないかを確かめます。
 
    ```bash
-   commandinfer queue list --db "$QUEUE_DB" --status queued
-   commandinfer queue list --db "$QUEUE_DB" --status retry_pending
+   commandinfer queue list --db "$QUEUE_DB" --status queued --json
+   commandinfer queue list --db "$QUEUE_DB" --status retry_pending --json
    ```
+
+   `--json` の `data_policy`（`cloud_allowed` など）と `approved_destination_ids` を見て、
+   クラウド向けのジョブが実行待ちに残っていないか確かめます。
 
    **注意: `queue drain --provider runpod --reconcile-terminate-orphans` は、残った Pod を
    回収した後に普通の drain として続くので、クラウド向けの実行待ちのジョブがあると
@@ -346,13 +370,13 @@ commandinfer queue apply <job_id> --db "$QUEUE_DB" --create-branch <branch-name>
 | ---: | :--- | :--- |
 | 0 | 対象のジョブがない、または全ジョブ成功 | 対象のジョブがないときはサーバーと Docker を確かめずに終わります。 |
 | 1 | サーバーが起動していない・接続失敗、ジョブの失敗、未回収の記録が残っている等 | ログと `queue status` を確認します。未回収の記録は上の手順で照合します。 |
-| 2 | 設定・引数エラー（`--served-model-name` / `--config` がない、Docker が PATH にない、Docker が起動していない（ジョブがあるとき）、課金専用オプションを付けた、`destinations.yaml` と合わない等） | 設定を直します。同じ内容で自動再試行しても直りません。 |
+| 2 | 設定・引数エラー（`--served-model-name` / `--config` がない、Docker が PATH にない（ジョブがあるとき）、Docker が起動していない（ジョブがあるとき）、課金専用オプションを付けた、`destinations.yaml` と合わない等） | 設定を直します。同じ内容で自動再試行しても直りません。 |
 | 3 | 同じ DB で別の drain が実行中（ロック競合） | 重複した起動なので、すぐに再試行しません。次の定時実行に任せます。 |
-| 130 | Ctrl-C（SIGINT）で中断 | 実行中の試行は中断として記録されます。必要なら `queue retry <job_id>` でやり直します。 |
-| 143 | RunPod の drain が SIGTERM を受けた | 終了処理の猶予の範囲で止まり、Pod を終了して確認したうえで終了コード 143 で終わります。 |
+| 130 | Ctrl-C（SIGINT）で中断 | 実行中の試行は `interrupted` として記録され、ジョブは `failed` になります。必要なら `queue retry <job_id>` でやり直します。 |
+| 143 | `endpoint` または RunPod の drain が SIGTERM を受けた | 新しいジョブの取得をやめ、実行中の試行・コンテナ・プロキシ・ネットワークを片付けてから 143 で終わります。drain の記録は `status=interrupted`・`stop_reason=sigterm` です。中断した試行は、回数が残り片付けを確認でき、既定の `--reconcile-policy requeue` なら `retry_pending` に戻って次の drain が自動でやり直します（それ以外は `failed`）。RunPod では Pod も終了して確認します。 |
 
-- Docker が PATH にない場合は終了コード 2 です。plist の `PATH` に `docker` と `git` が
-  見つかる場所が入っているか確認します。
+- Docker が PATH にない場合は、ジョブがあるときだけ終了コード 2 です。plist の `PATH` に
+  `docker` と `git` が見つかる場所が入っているか確認します。
 - Docker のデーモンが起動していない（`docker info` が失敗する）場合も、ジョブがあるときは
   終了コード 2 です（strict 隔離の事前確認が `RunnerUnavailableError` になります）。
   対象のジョブがないときは 0 で終わり、サーバーと Docker には接続しません。

@@ -495,21 +495,27 @@ class BillingDeadline:
 class SignalGuard:
     """SIGTERM only leaves a mark; SIGINT raises, but not inside :meth:`shield`."""
 
-    def __init__(self, wake: WakeSignal) -> None:
+    def __init__(self, wake: WakeSignal, *, sigint: bool = True) -> None:
         self._wake = wake
+        self._watch_sigint = sigint
         self._depth = 0
         self._pending = False
         self._previous: dict[int, Any] = {}
         self.sigint = False
         self.sigterm = False
 
+    @property
+    def wake(self) -> WakeSignal:
+        return self._wake
+
     def install(self) -> None:
         if threading.current_thread() is not threading.main_thread():
             return
-        for number, handler in (
-            (signal.SIGINT, self._on_sigint),
-            (signal.SIGTERM, self._on_sigterm),
-        ):
+        handlers: list[tuple[int, Any]] = []
+        if self._watch_sigint:
+            handlers.append((signal.SIGINT, self._on_sigint))
+        handlers.append((signal.SIGTERM, self._on_sigterm))
+        for number, handler in handlers:
             previous = signal.getsignal(number)
             if previous is signal.SIG_IGN:
                 continue  # e.g. a background job: the shell asked to ignore it
