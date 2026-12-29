@@ -2612,6 +2612,42 @@ def test_reclaim_owned_docker_resources_matches_labels_and_continues(tmp_path: P
     assert "ci-edit-2" in read_state(state_path)["containers"]
 
 
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Error response from daemon: network ci-net-1 not found\n", True),
+        ("Error response from daemon: No such network: ci-net-1\n", True),
+        ('Error response from daemon: context "other" not found\n', False),
+        (
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+            "Is the docker daemon running?\n",
+            False,
+        ),
+        ("Error response from daemon: network other-net not found\n", False),
+    ],
+)
+def test_reclaim_treats_only_the_own_network_not_found_as_gone(
+    monkeypatch: pytest.MonkeyPatch, message: str, expected: bool
+) -> None:
+    calls: list[list[str]] = []
+
+    def run(args: Any, *, env: Any, timeout: Any) -> Any:
+        del env, timeout
+        calls.append(list(args))
+        return docker_base._DockerResult(1, "", message)
+
+    monkeypatch.setattr(docker_base, "_run_docker_text", run)
+    assert (
+        reclaim_owned_docker_resources(
+            {"ownership": "owner-1", "network_name": "ci-net-1"},
+            docker_bin="docker",
+            cleanup_timeout_s=1.0,
+        )
+        is expected
+    )
+    assert calls[0][:3] == ["docker", "network", "inspect"]
+
+
 def test_executor_network_ipv6_requires_gateway_isolated_or_fails(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     base_sha = init_repo(repo)

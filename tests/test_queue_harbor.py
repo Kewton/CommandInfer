@@ -819,7 +819,7 @@ def test_a_proxy_that_cannot_be_removed_is_reported(bench: Bench) -> None:
     assert "proxy of an earlier drain" in warning
 
 
-def test_a_drain_without_tasks_marks_and_looks_for_no_proxy(
+def test_an_image_drain_marks_and_removes_old_marked_proxies_before_start(
     bench: Bench, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events: list[str] = []

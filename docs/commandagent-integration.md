@@ -362,11 +362,13 @@ commandinfer queue drain --db "$QUEUE_DB" \
 - ジョブがないときはサーバーと Docker を確かめずに終了コード 0、別の drain が同じ DB を
   使っているときは終了コード 3 です。SIGTERM を受けると新しいジョブを取るのをやめ、
   実行中の試行・コンテナ・プロキシ・ネットワークを片付けてから終了コード 143 で終わります。
-  中断した試行は `interrupted` と記録され、回数が残り片付けを確認でき、既定の
-  `--reconcile-policy requeue` ならジョブは `retry_pending` に戻って次の drain が自動で
-  やり直します（それ以外は `failed`）。Ctrl-C（SIGINT）は終了コード 130 のままで、
-  中断した試行のジョブは `failed` になります。シャットダウンなどで片付けの途中に SIGKILL
-  されたときは、次の同じ DB の drain が試行と印の付いた古いプロキシを回収します。
+  中断した試行は `interrupted` と記録されます。`endpoint` では、回数が残り片付けを確認
+  でき、既定の `--reconcile-policy requeue` ならジョブは `retry_pending` に戻って次の
+  drain が自動でやり直します（それ以外は `failed`）。RunPod の drain では中断した試行の
+  ジョブは `failed` になり、自動ではやり直しません。Ctrl-C（SIGINT）は終了コード 130 の
+  ままで、中断した試行のジョブは `failed` になります。シャットダウンなどで片付けの途中に
+  SIGKILL されたときは、次に実際にジョブを動かす同じ DB の drain が試行と印の付いた古い
+  プロキシを回収します（動かすジョブがない drain では消しません）。
   終了コードと、RunPod を手動で使うときの `--max-runtime` / `--max-budget-usd` の違いは
   [examples/launchd/README.md](../examples/launchd/README.md) の表を参照してください。
 - 実行後は `commandinfer queue status --db "$QUEUE_DB"`・`queue list`・`queue show` で

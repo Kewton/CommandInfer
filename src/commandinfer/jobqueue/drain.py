@@ -880,7 +880,7 @@ class _ContainerJobGate:
         harbor_checked: bool,
         accepted: Iterable[int],
         package_proxy: bool = False,
-        old_proxies_gone: bool = True,
+        old_proxies_gone: bool | None = True,
     ) -> None:
         self._store = store
         self._policy_checker = policy_checker
@@ -889,7 +889,7 @@ class _ContainerJobGate:
         self._harbor_error: str | None = None
         # Whether this drain has the package-registry relay, which only its start can make.
         self._package_proxy = package_proxy
-        self._old_proxies_gone = old_proxies_gone
+        self._old_proxies_gone = True if old_proxies_gone is None else old_proxies_gone
         self._answers: dict[int, str | None] = {job_id: None for job_id in accepted}
         # Set when the drain pins images: checks the image and the binary of a job.
         self.pin: Callable[[JobRecord], PinnedImage] | None = None
@@ -1584,8 +1584,11 @@ class _AttemptScheduler:
         last_error = "interrupted"
         if self._managed is not None and self._managed.stop_reason is not None:
             last_error = f"interrupted: {self._managed.stop_reason}"
+        worker_stopped = not entry.started or entry.done.is_set()
+        if not worker_stopped:
+            last_error = f"{last_error}; the worker did not stop before the deadline"
         metadata = self._runner_metadata(entry.key)
-        cleanup_confirmed = True
+        cleanup_confirmed = worker_stopped
         if metadata is not None and not self._reclaim_quietly(metadata):
             cleanup_confirmed = False
             last_error = (

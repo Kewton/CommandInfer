@@ -1157,13 +1157,24 @@ def _attempt_is_running(db: Path, job_id: int) -> bool:
         return False
     finally:
         connection.close()
-    return bool(
-        row
-        and row[0] == "running"
-        and row[1] == "running"
-        and isinstance(row[2], str)
-        and "edit_container" in row[2]
+    if not (row and row[0] == "running" and row[1] == "running" and isinstance(row[2], str)):
+        return False
+    try:
+        metadata = json.loads(row[2])
+    except ValueError:
+        return False
+    if not isinstance(metadata, dict):
+        return False
+    edit_container = metadata.get("edit_container")
+    if not isinstance(edit_container, str) or not edit_container.strip():
+        return False
+    inspected = subprocess.run(
+        ["docker", "inspect", "--format", "{{.State.Running}}", edit_container.strip()],
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    return inspected.returncode == 0 and inspected.stdout.strip() == "true"
 
 
 def _wait_for_running_attempt(db: Path, job_id: int, timeout: float = 180.0) -> None:
@@ -1203,7 +1214,6 @@ def test_queue_isolation_e2e_endpoint_drain_sigterm_stops_without_leftovers(
         process = _start_drain_process(db, endpoint_url, task_image, log_path)
         try:
             _wait_for_running_attempt(db, job_id)
-            time.sleep(0.5)
             process.send_signal(signal.SIGTERM)
             returncode = process.wait(timeout=180)
         finally:
@@ -1243,6 +1253,24 @@ def test_queue_isolation_e2e_sigkill_leaves_old_proxy_for_the_next_drain(
             "e2e-sigkill-preflight",
         )
         preflight_session.stop()
+        fast_script = r"""
+import json, os, urllib.request
+from pathlib import Path
+body = json.dumps({"model": "mock-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+req = urllib.request.Request(
+    os.environ["OPENAI_BASE_URL"] + "/chat/completions",
+    data=body,
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + os.environ["OPENAI_API_KEY"],
+    },
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=30) as resp:
+    assert resp.status == 200
+    resp.read()
+Path("/workspace/README.md").write_text("next drain\n")
+"""
         with SqliteQueueStore(paths.db_path) as store:
             killed_job = _add_sleeping_job(
                 store, repo, base_sha, "import time; time.sleep(120)", "sigkill e2e"
@@ -1251,7 +1279,7 @@ def test_queue_isolation_e2e_sigkill_leaves_old_proxy_for_the_next_drain(
                 store,
                 repo,
                 base_sha,
-                "from pathlib import Path; Path('README.md').write_text('next drain\\n')",
+                fast_script,
                 "next drain e2e",
             )
         before = _managed_resources()
@@ -1259,7 +1287,6 @@ def test_queue_isolation_e2e_sigkill_leaves_old_proxy_for_the_next_drain(
         process = _start_drain_process(db, endpoint_url, task_image, first_log)
         try:
             _wait_for_running_attempt(db, killed_job)
-            time.sleep(0.5)
             process.kill()
             process.wait(timeout=30)
         finally:
@@ -1286,4 +1313,7 @@ def test_queue_isolation_e2e_sigkill_leaves_old_proxy_for_the_next_drain(
         with SqliteQueueStore(paths.db_path) as store:
             assert store.get_job(killed_job).status == "failed"
             assert store.get_job(fast_job).status == "review_ready"
+            attempt = store.get_attempt(fast_job, 1)
+            assert attempt.inference_requests is not None
+            assert attempt.inference_requests >= 1
     # The autouse guard also asserts that no managed container or network is left.

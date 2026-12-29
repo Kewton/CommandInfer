@@ -75,16 +75,19 @@ COMMANDINFER_CONFIG_DIR=__CONFIG_DIR__
 - 予定を止めるときは `crontab -e` でその行を削除します。実行中の drain を止めるときは
   cron が起動した drain のプロセス番号を確かめて `kill -TERM <PID>` を送り、終わるのを
   待ちます。SIGTERM で試行・コンテナ・プロキシ・ネットワークを片付けて終了コード 143 で
-  終わり、drain の記録は `status=interrupted`・`stop_reason=sigterm` になります。中断した
-  試行は、回数が残り片付けを確認でき、既定の `--reconcile-policy requeue` なら
-  `retry_pending` に戻り、次の drain が自動でやり直します（それ以外は `failed`）。
-  Ctrl-C に当たる `kill -INT <PID>` は終了コード 130 で、中断した試行のジョブは `failed`
-  になります（[examples/launchd/README.md](../launchd/README.md) の
-  「止め方・解除・強制終了後の回収」を参照）。
-- シャットダウン・電源断などで片付けの途中に SIGKILL されたときは、次の同じ DB の drain が
-  前回の試行と、DB の identity から作った `commandinfer.batch_id=queue-...` 印の古い推論
-  プロキシ・ネットワークを回収します。直す前の版が残した印のないプロキシは自動では消えない
-  ので、[examples/launchd/README.md](../launchd/README.md) の手順で人が確かめます。
+  終わり、drain の記録は `status=interrupted`・`stop_reason=sigterm` になります。
+  `endpoint` では、中断した試行は `interrupted` と記録され、回数が残り片付けを確認でき、
+  既定の `--reconcile-policy requeue` なら `retry_pending` に戻って次の drain が自動で
+  やり直します（それ以外は `failed`）。RunPod の drain では中断した試行のジョブは `failed`
+  になり、自動ではやり直しません。Ctrl-C に当たる `kill -INT <PID>` は終了コード 130 で、
+  中断した試行のジョブは `failed` になります（[examples/launchd/README.md](../launchd/README.md)
+  の「止め方・解除・強制終了後の回収」を参照）。
+- シャットダウン・電源断などで片付けの途中に SIGKILL されたときは、次に実際にジョブを
+  動かす同じ DB の drain が、前回の試行と、DB の identity から作った
+  `commandinfer.batch_id=queue-...` 印の古い推論プロキシ・ネットワークを回収します
+  （動かすジョブがない drain や、ジョブを断って何も動かさない drain では消しません）。
+  直す前の版が残した印のないプロキシは自動では消えないので、
+  [examples/launchd/README.md](../launchd/README.md) の手順で人が確かめます。
 
 ## ログの切り替え
 
@@ -114,7 +117,7 @@ __LOG_DIR__/queue-drain.out.log __LOG_DIR__/queue-drain.err.log {
 参照してください。特に、同じ DB で別の drain が実行中の終了コード 3 は重複した起動なので、
 すぐに再試行しません。cron 側で自動再試行の設定も入れません。SIGTERM で止めたときは
 終了コード 143 で、試行・コンテナ・プロキシ・ネットワークを片付けてから終わります。
-片付けの途中で SIGKILL されたときは、次の同じ DB の drain が回収します。
+片付けの途中で SIGKILL されたときは、次に実際にジョブを動かす同じ DB の drain が回収します。
 
 RunPod は定期実行のひな形を作らず、手動の節
 （[examples/launchd/README.md](../launchd/README.md) の「ローカル（$0）と RunPod の

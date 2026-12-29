@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1960,9 +1961,19 @@ def test_endpoint_ctrl_c_still_fails_and_keeps_sigint(
         with SqliteQueueStore(paths.db_path) as store:
             job_id = create_job(store, max_attempts=2)
             runner = SignalRunner(lambda request: success(request))
-            _stopped_after_signal(runner, signal.SIGINT)
+            during: list[Any] = []
+
+            def body(request: AttemptRequest) -> AttemptOutcome:
+                during.append(signal.getsignal(signal.SIGINT))
+                os.kill(os.getpid(), signal.SIGINT)
+                if not runner.stop_requested.wait(2.0):
+                    raise AssertionError("the drain did not stop the attempt")
+                raise AttemptInterruptedError("cut")
+
+            runner.body = body
             with pytest.raises(KeyboardInterrupt):
                 run_endpoint(paths, store, runner)
+            assert during == [signal.default_int_handler]
             job = store.get_job(job_id)
             assert (job.status, job.attempt_count) == ("failed", 1)
             assert store.get_attempt(job_id, 1).status == "interrupted"
@@ -1980,12 +1991,14 @@ def test_endpoint_sigterm_just_before_waiting_is_not_missed(
 ) -> None:
     _, sentinel = sigterm_sentinel
     monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 1.0)
-    fired: list[bool] = []
+    sent: list[bool] = []
+    wait_calls: list[bool] = []
     real_wait = WakeSignal.wait
 
     def wait(self: WakeSignal, timeout: float | None = None) -> bool:
-        if not fired:
-            fired.append(True)
+        wait_calls.append(True)
+        if not sent:
+            sent.append(True)
             signal.raise_signal(signal.SIGTERM)
         return real_wait(self, timeout)
 
@@ -1994,12 +2007,137 @@ def test_endpoint_sigterm_just_before_waiting_is_not_missed(
     with SqliteQueueStore(paths.db_path) as store:
         job_id = create_job(store, max_attempts=2)
         runner = SignalRunner(lambda request: success(request))
-        _stopped_after_signal(runner, signal.SIGTERM)
+
+        def body(request: AttemptRequest) -> AttemptOutcome:
+            if not runner.stop_requested.wait(2.0):
+                raise AssertionError("the drain did not stop the attempt")
+            raise AttemptInterruptedError("cut")
+
+        runner.body = body
         outcome = run_endpoint(paths, store, runner)
-        assert fired == [True]
+        assert sent == [True] and wait_calls == [True]
         assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
         assert store.get_job(job_id).status == "retry_pending"
         assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_sigterm_fails_a_worker_that_does_not_stop_before_the_deadline(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 0.1)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store, max_attempts=2)
+        release = threading.Event()
+        finished = threading.Event()
+        runner = SignalRunner(lambda request: success(request))
+
+        def body(request: AttemptRequest) -> AttemptOutcome:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                release.wait(5.0)
+                raise AttemptInterruptedError("late")
+            finally:
+                finished.set()
+
+        runner.body = body
+        try:
+            outcome = run_endpoint(paths, store, runner)
+        finally:
+            release.set()
+        assert finished.wait(2.0)
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        job = store.get_job(job_id)
+        assert (job.status, job.attempt_count) == ("failed", 1)
+        assert "did not stop" in (job.last_error or "")
+        assert store.get_attempt(job_id, 1).status == "interrupted"
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_sigterm_fails_when_ctrl_c_cuts_the_stop_deadline(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    previous_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 30.0)
+    in_finish_stop = threading.Event()
+    real_finish = drain_module._AttemptScheduler.finish_stop
+
+    def finish_stop(self: Any, timeout: float) -> None:
+        in_finish_stop.set()
+        real_finish(self, timeout)
+
+    monkeypatch.setattr(drain_module._AttemptScheduler, "finish_stop", finish_stop)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    try:
+        with SqliteQueueStore(paths.db_path) as store:
+            job_id = create_job(store, max_attempts=2)
+            release = threading.Event()
+            finished = threading.Event()
+            runner = SignalRunner(lambda request: success(request))
+
+            def body(request: AttemptRequest) -> AttemptOutcome:
+                try:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    if not in_finish_stop.wait(5.0):
+                        raise AssertionError("finish_stop was not reached")
+                    time.sleep(0.1)
+                    os.kill(os.getpid(), signal.SIGINT)
+                    release.wait(5.0)
+                    raise AttemptInterruptedError("late")
+                finally:
+                    finished.set()
+
+            runner.body = body
+            try:
+                outcome = run_endpoint(paths, store, runner)
+            finally:
+                release.set()
+            assert finished.wait(2.0)
+            assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+            job = store.get_job(job_id)
+            assert (job.status, job.attempt_count) == ("failed", 1)
+            assert "did not stop" in (job.last_error or "")
+            assert store.get_attempt(job_id, 1).status == "interrupted"
+            assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            assert signal.getsignal(signal.SIGTERM) is sentinel
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+
+
+def test_container_gate_does_not_refuse_a_late_job_when_old_proxies_are_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = SimpleNamespace(
+        id=1,
+        target_mode="container",
+        image_digest="sha256:" + "a" * 64,
+    )
+    monkeypatch.setattr(drain_module, "_job_refusal", lambda job, length: None)
+    monkeypatch.setattr(drain_module, "check_job_agent_network", lambda job: False)
+
+    def gate(old_proxies_gone: bool | None) -> Any:
+        return drain_module._ContainerJobGate(
+            store=SimpleNamespace(),
+            policy_checker=lambda job: (True, ("x",)),
+            context_length=None,
+            harbor_checked=True,
+            accepted=(),
+            package_proxy=True,
+            old_proxies_gone=old_proxies_gone,
+        )
+
+    assert gate(None)._check(job) is None
+    assert gate(True)._check(job) is None
+    assert gate(False)._check(job) == drain_module.OLD_PROXY_LEFT
 
 
 def test_endpoint_sigterm_after_all_jobs_finished_is_143(

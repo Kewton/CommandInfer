@@ -4125,11 +4125,8 @@ def reclaim_owned_docker_resources(
     env = _safe_child_env(extra_secret_envs)
     timeout = max(0.001, float(cleanup_timeout_s))
     failed = False
-    network_missing = ("no such",)
     project = meta.get("compose_project")
     if isinstance(project, str) and project.strip():
-        # What current Docker versions say about a network that does not exist.
-        network_missing = ("no such", "not found")
         process = meta.get("harbor_process")
         killed = False
         if process is not None:
@@ -4191,6 +4188,7 @@ def reclaim_owned_docker_resources(
     network_name = meta.get("network_name")
     if isinstance(network_name, str) and network_name.strip():
         network_name = network_name.strip()
+        network_missing = ("no such", f"network {network_name.lower()} not found")
         inspect_result = _run_docker_text(
             [
                 docker_bin,
@@ -4218,7 +4216,9 @@ def reclaim_owned_docker_resources(
                     env=env,
                     timeout=timeout,
                 )
-                if not network_rm.ok and not network_rm.missing("no such network"):
+                if not network_rm.ok and not network_rm.missing(
+                    "no such network", network_missing[1]
+                ):
                     failed = True
     raw_paths: list[str] = []
     for key in ("workspaces", "temp_dirs"):
