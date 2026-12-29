@@ -338,10 +338,11 @@ def _summary(run: _Run, run_name: str, rows: Sequence[Mapping[str, Any]]) -> dic
 
 
 def _refuse_parent_reference(out: Path) -> None:
-    if ".." in out.parts:
-        raise SwebenchExportError(
-            "--out must not contain '..'; give the new or empty output folder directly"
-        )
+    for index, part in enumerate(out.parts):
+        if part != "..":
+            continue
+        if not Path(*out.parts[:index]).is_dir():
+            raise SwebenchExportError("--out cannot use '..' after a folder that does not exist")
 
 
 def _refuse_used_folder(out: Path) -> None:
