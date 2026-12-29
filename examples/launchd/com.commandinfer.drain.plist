@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.commandinfer.drain</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__COMMANDINFER_BIN__</string>
+		<string>queue</string>
+		<string>drain</string>
+		<string>--provider</string>
+		<string>endpoint</string>
+		<string>--db</string>
+		<string>__QUEUE_DB__</string>
+		<string>--endpoint-url</string>
+		<string>__ENDPOINT_URL__</string>
+		<string>--destination-id</string>
+		<string>__DESTINATION_ID__</string>
+		<string>--served-model-name</string>
+		<string>__SERVED_MODEL_NAME__</string>
+		<string>--context-length</string>
+		<string>__CONTEXT_LENGTH__</string>
+	</array>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Hour</key>
+		<integer>2</integer>
+		<key>Minute</key>
+		<integer>15</integer>
+	</dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>COMMANDINFER_CONFIG_DIR</key>
+		<string>__CONFIG_DIR__</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>__LOG_DIR__/queue-drain.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>__LOG_DIR__/queue-drain.err.log</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>KeepAlive</key>
+	<false/>
+</dict>
+</plist>
