@@ -65,6 +65,8 @@ MAX_HEALTH_FAILURES = 3
 HEALTH_CHECK_INTERVAL_SECONDS = 15.0
 READY_POLL_SECONDS = 5.0
 HEALTH_REQUEST_TIMEOUT_SECONDS = 10.0
+# With time to spare, the first address does not use the whole wait before the next is tried.
+MIN_ADDRESS_CONNECT_SECONDS = 2.0
 # UTC is compared this often: the monotonic clock stops while a Mac sleeps.
 POLL_SECONDS = 2.0
 CONFIRM_TIMEOUT_SECONDS = 30.0
@@ -246,13 +248,16 @@ class _DeadlineHTTPSConnection(_PinnedHTTPSConnection):
     def connect(self) -> None:
         last_error: OSError | None = None
         raw: socket.socket | None = None
-        for address in self._pinned_addrs:
-            remaining = self._deadline.remaining()
-            if remaining <= 0:
+        addresses = self._pinned_addrs
+        for index, address in enumerate(addresses):
+            left = self._deadline.remaining()
+            if left <= 0:
                 raise TimeoutError("the health check timed out")
+            untried = len(addresses) - index
+            # A short remainder goes to the first address; a long wait is shared.
+            timeout = min(left, max(MIN_ADDRESS_CONNECT_SECONDS, left / untried))
             try:
-                # One address at a time, each with the time left for all of them.
-                raw = vllm_proxy._connect_pinned_socket((address,), remaining)
+                raw = vllm_proxy._connect_pinned_socket((address,), timeout)
                 break
             except OSError as exc:
                 last_error = exc
@@ -550,7 +555,7 @@ def _timestamp(value: datetime) -> str:
 
 
 def _escaped_secret_forms(secret: str) -> set[str]:
-    encoded = secret.encode("utf-8", "surrogateescape")
+    encoded = secret.encode("utf-8", "surrogatepass")
     forms = {
         secret,
         repr(secret),

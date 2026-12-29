@@ -964,12 +964,15 @@ def _skip_refused_jobs(
     runner_modes: Collection[str],
     gate: _ContainerJobGate | None,
     warn: Callable[[str], None],
+    warned: set[int] | None = None,
 ) -> Callable[[JobRecord], tuple[bool, tuple[str, ...]]]:
     """Check jobs that were added after the drain started, before they are claimed.
 
     Such a job stays queued: stopping here would interrupt the attempts that run.
+    ``warned`` may be shared with the drain's start so a job is named only once.
     """
-    warned: set[int] = set()
+    if warned is None:
+        warned = set()
 
     def checker(job: JobRecord) -> tuple[bool, tuple[str, ...]]:
         allowed, destination_ids = policy_checker(job)
@@ -2224,7 +2227,12 @@ def run_drain(
                     old_proxies_gone=old_proxies_gone,
                 )
             policy_checker = _skip_refused_jobs(
-                policy_checker, context_length, frozenset(runners), gate, warn
+                policy_checker,
+                context_length,
+                frozenset(runners),
+                gate,
+                warn,
+                warned_without_runner,
             )
 
             docker_runners = {

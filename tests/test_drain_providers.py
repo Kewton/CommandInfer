@@ -2050,3 +2050,93 @@ def test_a_late_job_without_a_runner_is_not_a_candidate(
     ]
     job = env.store.get_job(added[0])
     assert (job.status, job.attempt_count) == ("queued", 0)
+
+
+def test_request_status_tries_the_next_address_when_the_first_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeMonotonic()
+    endpoint = _FakeEndpoint(clock)
+    calls: list[tuple[str, float]] = []
+
+    def connect(
+        pinned_addrs: tuple[tuple[str, int], ...], timeout: float, *, lease: Any = None
+    ) -> Any:
+        del lease
+        ((address, _port),) = pinned_addrs
+        calls.append((address, timeout))
+        if address == "192.0.2.1":
+            clock.now += timeout
+            raise TimeoutError("connect timed out")
+        return endpoint
+
+    _fake_request_status(monkeypatch, clock, endpoint, connect)
+    target = SimpleNamespace(
+        host="pod1-8000.proxy.runpod.net",
+        port=443,
+        allowed_ips=("192.0.2.1", "192.0.2.2"),
+    )
+    assert provider_session.request_status(target, "/v1/models", {"X": "y"}, timeout=10.0) == 200
+    assert [address for address, _timeout in calls] == ["192.0.2.1", "192.0.2.2"]
+    assert calls[0][1] <= 5.0 + 1e-9
+    assert clock.now <= 10.0 + 1e-9
+
+
+def test_request_status_gives_the_first_address_the_time_left_when_it_is_short(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeMonotonic()
+    endpoint = _FakeEndpoint(clock)
+    calls: list[float] = []
+
+    def connect(
+        pinned_addrs: tuple[tuple[str, int], ...], timeout: float, *, lease: Any = None
+    ) -> Any:
+        del lease
+        ((address, _port),) = pinned_addrs
+        calls.append(timeout)
+        assert address == "192.0.2.1", "the healthy first address must be used"
+        if timeout < 0.75:
+            clock.now += timeout
+            raise TimeoutError("connect timed out")
+        clock.now += 0.75
+        return endpoint
+
+    _fake_request_status(monkeypatch, clock, endpoint, connect)
+    target = SimpleNamespace(
+        host="pod1-8000.proxy.runpod.net",
+        port=443,
+        allowed_ips=("192.0.2.1", "192.0.2.2"),
+    )
+    assert provider_session.request_status(target, "/v1/models", {"X": "y"}, timeout=1.0) == 200
+    assert calls == [pytest.approx(1.0)]
+    assert clock.now <= 1.0 + 1e-9
+
+
+def test_a_late_job_without_a_runner_is_warned_once_beside_a_runnable_job(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_plan_launch = drain_module.plan_launch
+    jobs: dict[str, int] = {}
+
+    def plan_launch(options: Any) -> Any:
+        if not jobs:
+            (jobs["repo"],) = add(env)
+            (jobs["image"],) = add(
+                env, target_mode="image", docker_image="i:t", workdir_in_container="/testbed"
+            )
+        return real_plan_launch(options)
+
+    monkeypatch.setattr(drain_module, "plan_launch", plan_launch)
+    outcome = drain(env)
+    assert (outcome.exit_code, outcome.processed) == (0, 1)
+    warnings = [
+        message for message in env.warnings if f"job {jobs['image']} is not claimed" in message
+    ]
+    assert len(warnings) == 1
+
+
+def test_redact_handles_an_unescapable_surrogate() -> None:
+    secret = "key-" + chr(0xD800) + "-end"
+    assert provider_session._redact(f"failed: {secret!r}", secret) == "failed: [REDACTED]"
+    assert provider_session._redact(f"raw: {secret}", secret) == "raw: [REDACTED]"
