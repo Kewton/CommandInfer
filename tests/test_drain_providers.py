@@ -1866,6 +1866,44 @@ def test_health_check_is_limited_by_the_stop_deadline() -> None:
     assert timeouts == [pytest.approx(3.0)]
 
 
+def test_a_third_health_failure_at_the_deadline_keeps_the_time_reason() -> None:
+    clock = SimpleNamespace(now=0.0)
+
+    class Deadline:
+        def elapsed(self) -> float:
+            return clock.now
+
+        def remaining(self) -> float:
+            return 121.0 - clock.now
+
+    def request_health(timeout: float) -> tuple[None, str]:
+        clock.now += timeout
+        return None, "timed out"
+
+    session = SimpleNamespace(
+        deadline=Deadline(),
+        plan=SimpleNamespace(
+            options=SimpleNamespace(termination_grace_seconds=120, idle_timeout_seconds=None)
+        ),
+        signals=SimpleNamespace(sigterm=False, sigint=False),
+        _idle_since=None,
+        _stop_reason=None,
+        _stop_elapsed=0.0,
+        _state_lock=threading.Lock(),
+        _health_failures=2,
+        _next_health=None,
+        instance_id="pod1",
+        limit_source="max_runtime",
+        _elapsed=lambda: clock.now,
+        _request_health=request_health,
+        _due_reason=lambda: ManagedSession._due_reason(session),
+        evaluate=lambda: ManagedSession.evaluate(session),
+        request_stop=lambda reason: ManagedSession.request_stop(session, reason),
+    )
+    ManagedSession._check_health(session)
+    assert (session._health_failures, session._stop_reason) == (3, "max_runtime")
+
+
 def test_poll_ready_recomputes_the_remaining_time_after_a_wait() -> None:
     class WaitClock:
         def __init__(self) -> None:
@@ -1899,11 +1937,55 @@ def test_poll_ready_recomputes_the_remaining_time_after_a_wait() -> None:
     with pytest.raises(HealthCheckTimeoutError):
         ManagedSession._poll_ready(session, 12.0)
     end = 12.0
-    assert requests
-    for started, timeout in requests:
-        assert started < end
-        assert timeout <= end - started + 1e-9
+    assert requests[:-1] == [
+        (pytest.approx(0.0), pytest.approx(10.0)),
+        (pytest.approx(5.0), pytest.approx(7.0)),
+        (pytest.approx(10.0), pytest.approx(2.0)),
+    ]
+    assert requests[-1][0] == pytest.approx(end)
+    assert requests[-1][1] == pytest.approx(1.0)
     assert clock.now == pytest.approx(end)
+
+
+def test_poll_ready_checks_once_more_when_a_pod_starts_during_the_last_wait() -> None:
+    class WaitClock:
+        def __init__(self) -> None:
+            self.now = 0.0
+            self.ready = False
+            self.waits: list[float] = []
+
+        def wait(self, wake: Any, timeout: float) -> bool:
+            del wake
+            self.waits.append(timeout)
+            self.now += timeout
+            if self.now >= 8.0 - 1e-9:
+                self.ready = True
+            return False
+
+    clock = WaitClock()
+    requests: list[tuple[float, float]] = []
+
+    def request_health(timeout: float) -> tuple[int, str]:
+        requests.append((clock.now, timeout))
+        if clock.ready:
+            return 200, "HTTP 200"
+        return 503, "HTTP 503"
+
+    session = SimpleNamespace(
+        clock=clock,
+        deadline=SimpleNamespace(remaining=lambda: 1000.0),
+        plan=SimpleNamespace(options=SimpleNamespace(termination_grace_seconds=0.0)),
+        _stop_reason=None,
+        _closing=threading.Event(),
+        _ready_wake=WakeSignal(),
+        instance_id="pod1",
+        _elapsed=lambda: clock.now,
+        _request_health=request_health,
+    )
+    assert ManagedSession._poll_ready(session, 8.0) is None
+    assert clock.waits == [pytest.approx(5.0), pytest.approx(3.0)]
+    assert requests[-1][0] == pytest.approx(8.0)
+    assert requests[-1][1] == pytest.approx(1.0)
 
 
 def test_poll_ready_is_limited_by_the_stop_deadline() -> None:
@@ -1983,9 +2065,12 @@ def test_redact_hides_escaped_secret_forms(shape: str) -> None:
         "bytes": repr(secret.encode("utf-8")),
         "json": json.dumps(secret),
     }[shape]
-    assert (
-        provider_session._redact(f"header failed: {escaped}", secret) == "header failed: [REDACTED]"
-    )
+    expected = {
+        "repr": "header failed: '[REDACTED]'",
+        "bytes": "header failed: b'[REDACTED]'",
+        "json": 'header failed: "[REDACTED]"',
+    }[shape]
+    assert provider_session._redact(f"header failed: {escaped}", secret) == expected
 
 
 @pytest.mark.parametrize("found", [False, True], ids=["none", "one"])
@@ -2138,5 +2223,11 @@ def test_a_late_job_without_a_runner_is_warned_once_beside_a_runnable_job(
 
 def test_redact_handles_an_unescapable_surrogate() -> None:
     secret = "key-" + chr(0xD800) + "-end"
-    assert provider_session._redact(f"failed: {secret!r}", secret) == "failed: [REDACTED]"
+    assert provider_session._redact(f"failed: {secret!r}", secret) == "failed: '[REDACTED]'"
     assert provider_session._redact(f"raw: {secret}", secret) == "raw: [REDACTED]"
+
+
+def test_redact_hides_a_surrogateescape_byte_form() -> None:
+    secret = "key-" + chr(0xDCFF) + "-end"
+    encoded = secret.encode("utf-8", "surrogateescape")
+    assert provider_session._redact(f"failed: {encoded!r}", secret) == "failed: b'[REDACTED]'"

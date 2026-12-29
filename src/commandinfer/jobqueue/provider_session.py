@@ -555,20 +555,19 @@ def _timestamp(value: datetime) -> str:
 
 
 def _escaped_secret_forms(secret: str) -> set[str]:
-    encoded = secret.encode("utf-8", "surrogatepass")
     forms = {
         secret,
-        repr(secret),
         repr(secret)[1:-1],
-        ascii(secret),
         ascii(secret)[1:-1],
-        repr(encoded),
-        repr(encoded)[2:-1],
-        json.dumps(secret),
         json.dumps(secret)[1:-1],
-        json.dumps(secret, ensure_ascii=False),
         json.dumps(secret, ensure_ascii=False)[1:-1],
     }
+    for errors in ("surrogateescape", "surrogatepass"):
+        try:
+            encoded = secret.encode("utf-8", errors)
+        except UnicodeEncodeError:
+            continue
+        forms.add(repr(encoded)[2:-1])
     return {form for form in forms if form}
 
 
@@ -918,6 +917,7 @@ class ManagedSession:
         if status == 200:
             self._health_failures = 0
         else:
+            self.evaluate()
             self._health_failures += 1
             if self._health_failures >= MAX_HEALTH_FAILURES:
                 self.request_stop(STOP_HEALTH)
@@ -1145,17 +1145,18 @@ class ManagedSession:
         detail = "no answer yet"
         grace = self.plan.options.termination_grace_seconds
 
-        def left() -> float:
-            return min(end - self._elapsed(), self.deadline.remaining() - grace)
+        def remaining() -> tuple[float, float]:
+            return end - self._elapsed(), self.deadline.remaining() - grace
 
         while self._stop_reason is None and not self._closing.is_set():
-            remaining = left()
-            if remaining <= 0:
+            startup_left, stop_left = remaining()
+            if stop_left <= 0:
                 raise HealthCheckTimeoutError(
                     f"instance {self.instance_id} did not become ready within {timeout:g}s "
                     f"(last error: {detail})"
                 )
-            status, detail = self._request_health(min(HEALTH_REQUEST_TIMEOUT_SECONDS, remaining))
+            request_timeout = min(HEALTH_REQUEST_TIMEOUT_SECONDS, max(1.0, startup_left), stop_left)
+            status, detail = self._request_health(request_timeout)
             if status == 200:
                 return
             if status in (401, 403):
@@ -1179,13 +1180,13 @@ class ManagedSession:
                     )
             else:
                 refused = 0
-            remaining = left()
-            if remaining <= 0:
+            startup_left, stop_left = remaining()
+            if startup_left <= 0 or stop_left <= 0:
                 raise HealthCheckTimeoutError(
                     f"instance {self.instance_id} did not become ready within {timeout:g}s "
                     f"(last error: {detail})"
                 )
-            self.clock.wait(self._ready_wake, min(READY_POLL_SECONDS, remaining))
+            self.clock.wait(self._ready_wake, min(READY_POLL_SECONDS, startup_left, stop_left))
 
     # --- instances.json ----------------------------------------------------------------
 
