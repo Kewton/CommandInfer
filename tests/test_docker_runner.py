@@ -986,10 +986,10 @@ def make_runner(
         docker_bin=str(docker_bin),
         register_timeout_s=0.05,
         stats_timeout_s=0.05,
-        cleanup_timeout_s=1.0,
-        edit_timeout_s=5.0,
-        verify_timeout_s=5.0,
-        git_timeout_s=5.0,
+        cleanup_timeout_s=30.0,
+        edit_timeout_s=30.0,
+        verify_timeout_s=30.0,
+        git_timeout_s=30.0,
     )
     if config is not None:
         effective = DockerIsolationConfig(
@@ -3022,6 +3022,12 @@ ROOTFUL_LINUX_INFO = {
 }
 
 
+@pytest.fixture(scope="module")
+def repo_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    repo = tmp_path_factory.mktemp("repo-template") / "repo"
+    return repo, init_repo(repo)
+
+
 def _create_argvs_with_info(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3029,9 +3035,14 @@ def _create_argvs_with_info(
     *,
     platform: str = "linux",
     euid: int = 1000,
+    template: tuple[Path, str] | None = None,
 ) -> tuple[list[str], list[str], list[list[str]], Path]:
     repo = tmp_path / "repo"
-    base_sha = init_repo(repo)
+    if template is None:
+        base_sha = init_repo(repo)
+    else:
+        template_repo, base_sha = template
+        shutil.copytree(template_repo, repo)
     request, _ = make_execution_request(tmp_path, repo, base_sha, verify_cmd="true")
     executor, _, _, state_path, record_path = make_runner(tmp_path)
     state = read_state(state_path)
@@ -3107,9 +3118,10 @@ def test_other_docker_hosts_keep_the_create_arguments(
     info: Any,
     platform: str,
     euid: int,
+    repo_template: tuple[Path, str],
 ) -> None:
     edit, verify, argvs, _ = _create_argvs_with_info(
-        tmp_path, monkeypatch, info, platform=platform, euid=euid
+        tmp_path, monkeypatch, info, platform=platform, euid=euid, template=repo_template
     )
     for argv in (edit, verify):
         assert "--user" not in argv

@@ -1478,6 +1478,60 @@ def test_the_output_folder_must_be_empty_and_real(
     assert summary["estimated_cost_usd"] is None and summary["wall_s"] is None
 
 
+@pytest.mark.parametrize("shape", ["link", "missing"])
+def test_an_out_with_a_missing_part_before_parent_reference_is_refused(
+    bench: Bench,
+    run: Run,
+    capsys: pytest.CaptureFixture[str],
+    shape: str,
+) -> None:
+    drain_id = run.drain()
+    run.attempt(drain_id, 1, "succeeded")
+    run.finish(drain_id)
+    if shape == "link":
+        target = bench.tmp_path / "elsewhere"
+        target.mkdir()
+        link = bench.tmp_path / "link"
+        link.symlink_to("elsewhere")
+        out = link / "missing" / ".."
+        before = sorted(path.name for path in bench.tmp_path.iterdir())
+        assert bench.run_export(out) == 2
+        error = capsys.readouterr().err
+        assert "--out" in error and ".." in error
+        assert list(target.iterdir()) == []
+        assert sorted(path.name for path in bench.tmp_path.iterdir()) == before
+    else:
+        parent = bench.tmp_path / "out"
+        parent.mkdir()
+        out = parent / "missing" / ".." / "export"
+        assert bench.run_export(out) == 2
+        error = capsys.readouterr().err
+        assert "--out" in error and ".." in error
+        assert list(parent.iterdir()) == []
+
+
+def test_parent_references_from_an_existing_folder_work(
+    bench: Bench, run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drain_id = run.drain()
+    run.attempt(drain_id, 1, "succeeded")
+    run.finish(drain_id)
+
+    above = bench.tmp_path / "above" / "work"
+    above.mkdir(parents=True)
+    monkeypatch.chdir(above)
+    assert bench.run_export(Path("../results")) == 0
+    rows, summary = read_export(bench.tmp_path / "above" / "results")
+    assert (set(rows), summary["completed_tasks"]) == ({ONE}, 1)
+
+    work = bench.tmp_path / "inside" / "work"
+    (work / "sub").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    assert bench.run_export(Path("sub/../results")) == 0
+    rows, summary = read_export(work / "results")
+    assert (set(rows), summary["completed_tasks"]) == ({ONE}, 1)
+
+
 @pytest.fixture
 def two_done(bench: Bench, run: Run) -> list[Path]:
     """Two finished tasks; returns the folders of their attempts."""

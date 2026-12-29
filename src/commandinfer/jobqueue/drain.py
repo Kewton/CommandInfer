@@ -964,12 +964,15 @@ def _skip_refused_jobs(
     runner_modes: Collection[str],
     gate: _ContainerJobGate | None,
     warn: Callable[[str], None],
+    warned: set[int] | None = None,
 ) -> Callable[[JobRecord], tuple[bool, tuple[str, ...]]]:
     """Check jobs that were added after the drain started, before they are claimed.
 
     Such a job stays queued: stopping here would interrupt the attempts that run.
+    ``warned`` may be shared with the drain's start so a job is named only once.
     """
-    warned: set[int] = set()
+    if warned is None:
+        warned = set()
 
     def checker(job: JobRecord) -> tuple[bool, tuple[str, ...]]:
         allowed, destination_ids = policy_checker(job)
@@ -2095,6 +2098,18 @@ def run_drain(
                 check_cache=check_cache,
                 dynamic_provider=dynamic_provider,
             )
+            warned_without_runner: set[int] = set()
+
+            def skip_without_runner(job: JobRecord) -> bool:
+                if job.target_mode in runners:
+                    return False
+                job_id = int(job.id)
+                if job_id not in warned_without_runner:
+                    warned_without_runner.add(job_id)
+                    reason = _late_job_refusal(job, runners)
+                    warn(f"job {job.id} is not claimed: {reason}")
+                return True
+
             preliminary_jobs: list[JobRecord] = []
             for job in store.list_jobs():
                 if (
@@ -2102,7 +2117,7 @@ def run_drain(
                     and job.attempt_count < job.max_attempts
                 ):
                     allowed, _destination_ids = preliminary_checker(job)
-                    if allowed:
+                    if allowed and not skip_without_runner(job):
                         preliminary_jobs.append(job)
             if not preliminary_jobs:
                 return DrainOutcome(exit_code=0, no_candidates=True)
@@ -2183,7 +2198,7 @@ def run_drain(
                     and job.attempt_count < job.max_attempts
                 ):
                     allowed, _destination_ids = policy_checker(job)
-                    if allowed:
+                    if allowed and not skip_without_runner(job):
                         candidate_jobs.append(job)
             if not candidate_jobs:
                 return DrainOutcome(exit_code=0, no_candidates=True)
@@ -2212,7 +2227,12 @@ def run_drain(
                     old_proxies_gone=old_proxies_gone,
                 )
             policy_checker = _skip_refused_jobs(
-                policy_checker, context_length, frozenset(runners), gate, warn
+                policy_checker,
+                context_length,
+                frozenset(runners),
+                gate,
+                warn,
+                warned_without_runner,
             )
 
             docker_runners = {

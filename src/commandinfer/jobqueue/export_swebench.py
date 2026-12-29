@@ -337,6 +337,14 @@ def _summary(run: _Run, run_name: str, rows: Sequence[Mapping[str, Any]]) -> dic
     }
 
 
+def _refuse_parent_reference(out: Path) -> None:
+    for index, part in enumerate(out.parts):
+        if part != "..":
+            continue
+        if not Path(*out.parts[:index]).is_dir():
+            raise SwebenchExportError("--out cannot use '..' after a folder that does not exist")
+
+
 def _refuse_used_folder(out: Path) -> None:
     try:
         fd = os.open(out, _DIR_FLAGS)
@@ -400,6 +408,7 @@ def _put_in_place(parent_fd: int, temporary: str, name: str) -> None:
 
 def _write_out(out: Path, fill: Callable[[_Folder, SignalGuard], None]) -> None:
     """Let ``fill`` write a new folder and put it at ``out``, or leave ``out`` as it was."""
+    _refuse_parent_reference(out)
     if out.name in ("", ".."):
         out = out.resolve()  # such as ".": the folder needs its name
     guard = SignalGuard(WakeSignal())
@@ -504,6 +513,7 @@ def export_run(
     warn: Callable[[str], None],
 ) -> dict[str, Any]:
     """Write the run below ``out`` and return the content of ``summary.json``."""
+    _refuse_parent_reference(out)
     _refuse_used_folder(out)
     run = _load_run(store, run_name)
     rows: list[dict[str, Any]] = []

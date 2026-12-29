@@ -7,6 +7,7 @@ so a Docker or SQLite call that never returns cannot keep a pod running (Issue #
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import logging
 import math
@@ -14,6 +15,8 @@ import os
 import secrets
 import shlex
 import signal
+import socket
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -24,7 +27,7 @@ from typing import Any
 
 import httpx
 
-from commandinfer import DEFAULT_USER_AGENT
+from commandinfer import DEFAULT_USER_AGENT, vllm_proxy
 from commandinfer.config import apply_vllm_overrides, load_model_config
 from commandinfer.jobqueue.lock import QueueLock, QueuePaths, require_queue_lock
 from commandinfer.jobqueue.policy import ConnectionTarget
@@ -62,6 +65,8 @@ MAX_HEALTH_FAILURES = 3
 HEALTH_CHECK_INTERVAL_SECONDS = 15.0
 READY_POLL_SECONDS = 5.0
 HEALTH_REQUEST_TIMEOUT_SECONDS = 10.0
+# With time to spare, the first address does not use the whole wait before the next is tried.
+MIN_ADDRESS_CONNECT_SECONDS = 2.0
 # UTC is compared this often: the monotonic clock stops while a Mac sleeps.
 POLL_SECONDS = 2.0
 CONFIRM_TIMEOUT_SECONDS = 30.0
@@ -150,6 +155,136 @@ class DrainClock:
         return wake.wait(timeout)
 
 
+class _Deadline:
+    """One monotonic deadline shared by every phase of a health request."""
+
+    def __init__(self, timeout: float) -> None:
+        self._expires = time.monotonic() + timeout
+
+    def remaining(self) -> float:
+        return self._expires - time.monotonic()
+
+    def socket_timeout(self) -> float:
+        remaining = self.remaining()
+        if remaining <= 0:
+            raise TimeoutError("the health check timed out")
+        return remaining
+
+
+def _close_quietly(sock: Any) -> None:
+    try:
+        sock.close()
+    except Exception:
+        pass
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    def __init__(self, sock: _DeadlineSocket) -> None:
+        self._sock = sock
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        return self._sock.recv_into(buffer)
+
+
+class _DeadlineSocket:
+    """A socket whose timeout is the remaining deadline before every send and read."""
+
+    def __init__(self, sock: Any, deadline: _Deadline) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def settimeout(self, timeout: float | None) -> None:
+        self._sock.settimeout(timeout)
+
+    def gettimeout(self) -> float | None:
+        return self._sock.gettimeout()
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        del flags
+        self._sock.settimeout(self._deadline.socket_timeout())
+        self._sock.sendall(data)
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._sock.settimeout(self._deadline.socket_timeout())
+        return self._sock.recv(bufsize, flags)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        self._sock.settimeout(self._deadline.socket_timeout())
+        if nbytes:
+            return self._sock.recv_into(buffer, nbytes, flags)
+        return self._sock.recv_into(buffer)
+
+    def makefile(self, mode: str = "rb", *args: Any, **kwargs: Any) -> Any:
+        if mode != "rb":
+            return self._sock.makefile(mode, *args, **kwargs)
+        return io.BufferedReader(_DeadlineRawIO(self))
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+class _DeadlineHTTPSConnection(_PinnedHTTPSConnection):
+    """A pinned HTTPS connection whose connect, TLS, send and receive share one deadline."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_addrs: tuple[tuple[str, int], ...],
+        timeout: float,
+        context: ssl.SSLContext,
+        deadline: _Deadline,
+    ) -> None:
+        super().__init__(host, port, pinned_addrs=pinned_addrs, timeout=timeout, context=context)
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        last_error: OSError | None = None
+        raw: socket.socket | None = None
+        addresses = self._pinned_addrs
+        for index, address in enumerate(addresses):
+            left = self._deadline.remaining()
+            if left <= 0:
+                raise TimeoutError("the health check timed out")
+            untried = len(addresses) - index
+            # A short remainder goes to the first address; a long wait is shared.
+            timeout = min(left, max(MIN_ADDRESS_CONNECT_SECONDS, left / untried))
+            try:
+                raw = vllm_proxy._connect_pinned_socket((address,), timeout)
+                break
+            except OSError as exc:
+                last_error = exc
+                if self._deadline.remaining() <= 0:
+                    raise
+        if raw is None:
+            if last_error is not None:
+                raise last_error
+            raise OSError("no approved upstream address")
+        try:
+            raw.settimeout(self._deadline.socket_timeout())
+            ssl_sock = self._context.wrap_socket(
+                raw, server_hostname=self.host, do_handshake_on_connect=False
+            )
+        except BaseException:
+            _close_quietly(raw)
+            raise
+        try:
+            ssl_sock.settimeout(self._deadline.socket_timeout())
+            ssl_sock.do_handshake()
+        except BaseException:
+            _close_quietly(ssl_sock)
+            self.sock = None
+            raise
+        self.sock = _DeadlineSocket(ssl_sock, self._deadline)
+
+
 def request_status(
     target: ConnectionTarget, path: str, headers: Mapping[str, str], *, timeout: float
 ) -> int:
@@ -157,20 +292,23 @@ def request_status(
 
     It connects only to the verified addresses, checks the certificate with the usual CAs
     against the host name, and follows neither a proxy from the environment nor a redirect.
-    The headers, which hold the key, are sent only after that check.
+    The headers, which hold the key, are sent only after that check.  Connecting, the TLS
+    handshake, sending and receiving all share one deadline.
     """
-    connection = _PinnedHTTPSConnection(
+    deadline = _Deadline(timeout)
+    connection = _DeadlineHTTPSConnection(
         target.host,
         target.port,
         pinned_addrs=tuple((address, target.port) for address in target.allowed_ips),
-        # Every address may be tried, so they share the time.
-        timeout=timeout / max(1, len(target.allowed_ips)),
+        timeout=timeout,
         context=httpx.create_ssl_context(),
+        deadline=deadline,
     )
     try:
         connection.connect()
-        connection.sock.settimeout(timeout)
+        connection.sock.settimeout(deadline.socket_timeout())
         connection.request("GET", path, headers=dict(headers))
+        connection.sock.settimeout(deadline.socket_timeout())
         return connection.getresponse().status
     finally:
         connection.close()
@@ -416,13 +554,37 @@ def _timestamp(value: datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _escaped_secret_forms(secret: str) -> set[str]:
+    forms = {
+        secret,
+        repr(secret)[1:-1],
+        ascii(secret)[1:-1],
+        json.dumps(secret)[1:-1],
+        json.dumps(secret, ensure_ascii=False)[1:-1],
+    }
+    for errors in ("surrogateescape", "surrogatepass"):
+        try:
+            encoded = secret.encode("utf-8", errors)
+        except UnicodeEncodeError:
+            continue
+        forms.add(repr(encoded)[2:-1])
+    return {form for form in forms if form}
+
+
 def _redact(value: Any, *extra: str | None) -> str:
     """Text of ``value`` without the keys of the environment and the ``extra`` ones."""
     text = str(value) or type(value).__name__
     known = [os.environ.get(name) for name in (*MANAGEMENT_SECRET_ENV_NAMES, "VLLM_API_KEY")]
     known.extend(extra)
-    for secret in sorted({item for item in known if item and item.strip()}, key=len)[::-1]:
-        text = text.replace(secret, "[REDACTED]").replace(secret.strip(), "[REDACTED]")
+    forms: set[str] = set()
+    for secret in known:
+        if not secret or not secret.strip():
+            continue
+        for base in dict.fromkeys((secret, secret.strip())):
+            if base:
+                forms.update(_escaped_secret_forms(base))
+    for form in sorted(forms, key=len, reverse=True):
+        text = text.replace(form, "[REDACTED]")
     return text
 
 
@@ -746,10 +908,16 @@ class ManagedSession:
             raise DrainStop(reason)
 
     def _check_health(self) -> None:
-        status, _ = self._request_health(HEALTH_REQUEST_TIMEOUT_SECONDS)
+        remaining = self.deadline.remaining() - self.plan.options.termination_grace_seconds
+        timeout = min(HEALTH_REQUEST_TIMEOUT_SECONDS, remaining)
+        if timeout <= 0:
+            self.evaluate()
+            return
+        status, _ = self._request_health(timeout)
         if status == 200:
             self._health_failures = 0
         else:
+            self.evaluate()
             self._health_failures += 1
             if self._health_failures >= MAX_HEALTH_FAILURES:
                 self.request_stop(STOP_HEALTH)
@@ -916,11 +1084,11 @@ class ManagedSession:
             self._adopt(found[0])
             raise DrainExecutionError(
                 f"{message}; instance {found[0]} was found by its ownership_ref and is terminated"
-            )
+            ) from None
         if found:
             detail = f"{len(found)} instances carry this ownership_ref: {', '.join(found)}"
         self._cleanup_error = self.redact(f"{message}; {detail}; nothing was terminated")
-        raise DrainExecutionError(self._cleanup_error)
+        raise DrainExecutionError(self._cleanup_error) from None
 
     def _adopt(self, instance_id: str) -> None:
         self.instance_id = instance_id
@@ -948,7 +1116,7 @@ class ManagedSession:
         self._target = target
         self.check()
         spare = self.deadline.remaining() - self.plan.options.termination_grace_seconds
-        timeout = max(1, int(min(self.plan.startup_timeout_seconds, spare)))
+        timeout = min(float(self.plan.startup_timeout_seconds), spare)
         results: list[BaseException | None] = []
 
         def work() -> None:
@@ -974,11 +1142,21 @@ class ManagedSession:
         """Ask until HTTP 200; give up early when the key is refused again and again."""
         end = self._elapsed() + timeout
         refused = 0
-        left = timeout
+        detail = "no answer yet"
+        grace = self.plan.options.termination_grace_seconds
+
+        def remaining() -> tuple[float, float]:
+            return end - self._elapsed(), self.deadline.remaining() - grace
+
         while self._stop_reason is None and not self._closing.is_set():
-            status, detail = self._request_health(
-                min(HEALTH_REQUEST_TIMEOUT_SECONDS, max(1.0, left))
-            )
+            startup_left, stop_left = remaining()
+            if stop_left <= 0:
+                raise HealthCheckTimeoutError(
+                    f"instance {self.instance_id} did not become ready within {timeout:g}s "
+                    f"(last error: {detail})"
+                )
+            request_timeout = min(HEALTH_REQUEST_TIMEOUT_SECONDS, max(1.0, startup_left), stop_left)
+            status, detail = self._request_health(request_timeout)
             if status == 200:
                 return
             if status in (401, 403):
@@ -1002,13 +1180,13 @@ class ManagedSession:
                     )
             else:
                 refused = 0
-            left = end - self._elapsed()
-            if left <= 0:
+            startup_left, stop_left = remaining()
+            if startup_left <= 0 or stop_left <= 0:
                 raise HealthCheckTimeoutError(
-                    f"instance {self.instance_id} did not become ready within {timeout}s "
+                    f"instance {self.instance_id} did not become ready within {timeout:g}s "
                     f"(last error: {detail})"
                 )
-            self.clock.wait(self._ready_wake, min(READY_POLL_SECONDS, left))
+            self.clock.wait(self._ready_wake, min(READY_POLL_SECONDS, startup_left, stop_left))
 
     # --- instances.json ----------------------------------------------------------------
 

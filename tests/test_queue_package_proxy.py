@@ -59,7 +59,9 @@ host = os.environ["http_proxy"].removeprefix("http://")
 for url in ({DEB_URL!r}, "http://user:pw@example.com/secret?token=1"):
     connection = http.client.HTTPConnection(host, timeout=10)
     connection.request("GET", url)
-    print(connection.getresponse().status)
+    response = connection.getresponse()
+    print(response.status)
+    response.read()
     connection.close()
 """
 AGENT = f"\"{sys.executable}\" -c '{FETCH.replace(chr(39), chr(34))}'"
