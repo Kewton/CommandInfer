@@ -59,6 +59,7 @@ from commandinfer.jobqueue.provider_session import (
     LaunchOptions,
     LaunchPlan,
     ManagedSession,
+    SignalGuard,
     WakeSignal,
     collect_orphans,
     forget_collected_instances,
@@ -879,7 +880,7 @@ class _ContainerJobGate:
         harbor_checked: bool,
         accepted: Iterable[int],
         package_proxy: bool = False,
-        old_proxies_gone: bool = True,
+        old_proxies_gone: bool | None = True,
     ) -> None:
         self._store = store
         self._policy_checker = policy_checker
@@ -888,7 +889,7 @@ class _ContainerJobGate:
         self._harbor_error: str | None = None
         # Whether this drain has the package-registry relay, which only its start can make.
         self._package_proxy = package_proxy
-        self._old_proxies_gone = old_proxies_gone
+        self._old_proxies_gone = True if old_proxies_gone is None else old_proxies_gone
         self._answers: dict[int, str | None] = {job_id: None for job_id in accepted}
         # Set when the drain pins images: checks the image and the binary of a job.
         self.pin: Callable[[JobRecord], PinnedImage] | None = None
@@ -1335,6 +1336,8 @@ class _AttemptScheduler:
         model_name: str | None = None,
         managed: ManagedSession | None = None,
         before_claim: Callable[[], None] | None = None,
+        signals: SignalGuard | None = None,
+        reconcile_policy: str = "requeue",
     ) -> None:
         self._store = store
         self._paths = paths
@@ -1347,7 +1350,15 @@ class _AttemptScheduler:
         # A billed instance has limits, so the waits end and the claims are checked.
         self._managed = managed
         self._before_claim = before_claim
-        self._wake = WakeSignal() if managed is None else managed.wake
+        self._signals = signals
+        self._reconcile_policy = reconcile_policy
+        self._endpoint_stop_reason: str | None = None
+        if managed is not None:
+            self._wake = managed.wake
+        elif signals is not None:
+            self._wake = signals.wake
+        else:
+            self._wake = WakeSignal()
         self._stopping = threading.Event()
         self._finished_before_stop: frozenset[tuple[int, int]] | None = None
         self._stop_deadline: float | None = None
@@ -1360,14 +1371,24 @@ class _AttemptScheduler:
         """Return how many attempts were processed, failed and claimed."""
         return len(self._finished), sum(self._finished.values()), len(self._claimed)
 
+    def note_stop_reason(self, reason: str | None) -> None:
+        """Remember why an endpoint drain was stopped, for interrupted attempts."""
+        self._endpoint_stop_reason = reason
+
+    def _check_endpoint_signal(self) -> None:
+        if self._signals is not None and self._signals.sigterm:
+            raise DrainStop(STOP_SIGTERM)
+
     def run(self) -> None:
         """Run until no job can be claimed and every worker has finished."""
         while True:
             while len(self._running) < self._limit:
+                self._check_endpoint_signal()
                 if self._before_claim is not None:
                     self._before_claim()
                 if self._managed is not None:
                     self._managed.check()
+                self._check_endpoint_signal()
                 attempt = self._store.claim_next_job(
                     drain_id=self._drain_id,
                     policy_checker=self._policy_checker,
@@ -1380,6 +1401,7 @@ class _AttemptScheduler:
                 return
             if self._managed is None:
                 self._wake.wait()
+                self._check_endpoint_signal()
             else:
                 self._managed.wait()
                 self._managed.check()
@@ -1562,20 +1584,55 @@ class _AttemptScheduler:
         last_error = "interrupted"
         if self._managed is not None and self._managed.stop_reason is not None:
             last_error = f"interrupted: {self._managed.stop_reason}"
+        worker_stopped = not entry.started or entry.done.is_set()
+        if not worker_stopped:
+            last_error = f"{last_error}; the worker did not stop before the deadline"
         metadata = self._runner_metadata(entry.key)
+        cleanup_confirmed = worker_stopped
         if metadata is not None and not self._reclaim_quietly(metadata):
+            cleanup_confirmed = False
             last_error = (
                 f"{last_error}; Docker cleanup was not confirmed "
                 f"(container {metadata.get('edit_container')}, "
                 f"network {metadata.get('network_name')})"
             )
-        self._store.complete_attempt(
-            *entry.key,
-            target_status="failed",
-            drain_id=self._drain_id,
-            attempt_status="interrupted",
-            last_error=last_error,
+        requeue = (
+            self._managed is None
+            and self._endpoint_stop_reason == STOP_SIGTERM
+            and self._reconcile_policy == "requeue"
+            and cleanup_confirmed
         )
+        if requeue:
+            job = self._store.get_job(entry.key[0])
+            requeue = int(job.attempt_count) < int(job.max_attempts)
+        timestamp = utc_now()
+        if requeue:
+            with self._store.write_transaction() as conn:
+                self._store.complete_attempt(
+                    *entry.key,
+                    target_status="failed",
+                    drain_id=self._drain_id,
+                    attempt_status="interrupted",
+                    last_error=last_error,
+                    now=timestamp,
+                )
+                cursor = conn.execute(
+                    "UPDATE jobs SET status = 'retry_pending', updated_at = ?"
+                    " WHERE id = ? AND status = 'failed' AND current_drain_id IS NULL"
+                    " AND attempt_count = ?",
+                    (timestamp, entry.key[0], entry.key[1]),
+                )
+                if cursor.rowcount != 1:
+                    raise QueueStoreError("interrupted job was not returned to retry_pending")
+        else:
+            self._store.complete_attempt(
+                *entry.key,
+                target_status="failed",
+                drain_id=self._drain_id,
+                attempt_status="interrupted",
+                last_error=last_error,
+                now=timestamp,
+            )
         self._running.pop(entry.key, None)
 
     def _runner_metadata(self, key: tuple[int, int]) -> Mapping[str, Any] | None:
@@ -1759,8 +1816,13 @@ def run_drain(
     lock = QueueLock(paths)
     lock.acquire()
     managed: ManagedSession | None = None
+    endpoint_signals: SignalGuard | None = None
+    drain_id: int | None = None
     counts = (0, 0, 0)
     try:
+        if launch is None:
+            endpoint_signals = SignalGuard(WakeSignal(), sigint=False)
+            endpoint_signals.install()
         proxy_session: Any = None
         plan: LaunchPlan | None = None
         launched_addresses: tuple[str, ...] = ()
@@ -1772,6 +1834,10 @@ def run_drain(
         # Whether no proxy of a drain that is gone is left; None until it was looked at.  It is
         # looked at once, and always before this drain starts its own proxies.
         old_proxies_gone: bool | None = None
+
+        def stop_if_signalled() -> None:
+            if endpoint_signals is not None and endpoint_signals.sigterm:
+                raise DrainStop(STOP_SIGTERM)
 
         def remove_old_proxies() -> bool:
             gone = _remove_marked_proxies(
@@ -2043,19 +2109,21 @@ def run_drain(
                     f"--reconcile-terminate-orphans has no effect with provider {provider_key!r}, "
                     "which is not billed"
                 )
+            stop_if_signalled()
             container_runner = runners.get("container")
+            has_container_jobs = any(job.target_mode == "container" for job in store.list_jobs())
             if (
                 old_proxies_gone is None
+                and has_container_jobs
                 and (
                     container_runner is None or getattr(container_runner, "requires_docker", False)
                 )
-                and any(job.target_mode == "container" for job in store.list_jobs())
             ):
                 # A killed drain leaves its proxies too, and that of the inference holds the key.
                 # They have to go even when the pod of that drain, or a job, stops this drain
                 # below.
                 old_proxies_gone = remove_old_proxies()
-            elif old_proxies_gone is None:
+            elif old_proxies_gone is None and has_container_jobs:
                 old_proxies_gone = True  # from here on, a proxy with the mark is this drain's
             if launch is not None and reconciled.unreclaimed_resources:
                 raise DrainExecutionError(
@@ -2349,7 +2417,7 @@ def run_drain(
                             api_key=upstream_api_key or "",
                             drain_id=None,
                             tag="queue",
-                            batch_id=_proxy_mark(paths) if "container" in runners else None,
+                            batch_id=_proxy_mark(paths),
                             proxy_image=pinned_proxy.digest,
                             config=effective_config,
                             approved_upstream_addrs=targets.approved_upstream_addrs,
@@ -2383,6 +2451,14 @@ def run_drain(
                             f"failed to start isolated proxy sidecar: {exc}"
                         ) from None
 
+                if old_proxies_gone is None:
+                    # Repo and image only: remove old marked proxies after the jobs were
+                    # accepted and before this drain starts its own proxy or preflight.
+                    try:
+                        old_proxies_gone = remove_old_proxies()
+                    except Exception:
+                        old_proxies_gone = False
+                        warn("it is not confirmed that the proxy of an earlier drain is gone")
                 proxy_started = False
                 try:
                     preflight: IsolationPreflight = _docker_symbol(
@@ -2398,6 +2474,7 @@ def run_drain(
                     proxy_session = make_session(secrets)
                     start_session(proxy_session)
                     proxy_started = True
+                    stop_if_signalled()
                     try:
                         preflight = _docker_symbol(
                             "preflight_strict_isolation", preflight_strict_isolation
@@ -2419,6 +2496,7 @@ def run_drain(
                         proxy_session.config = effective_config
                     except Exception:
                         pass
+                stop_if_signalled()
                 if dynamic_provider is not None and proxy_session is not None:
                     stop_proxy_quietly(proxy_session)
                     proxy_session = None
@@ -2561,11 +2639,13 @@ def run_drain(
                 if not proxy_started:
                     proxy_session.proxy_pids_limit = pids_limit
                     start_session(proxy_session)
+                    stop_if_signalled()
                 if package_session is not None:
                     package_session.config = effective_config
                     package_session.max_attempts = limit
                     # The pod is up: shut_down() ends it first and stops the relay after it.
                     start_session(package_session, stop_after_failure=False)
+                    stop_if_signalled()
             else:
                 try:
                     provider = create_provider()
@@ -2598,11 +2678,15 @@ def run_drain(
                         if callable(updater):
                             updater(merged_secrets)
 
+            if old_proxies_gone is None:
+                old_proxies_gone = True
+
             # Pin only now that nothing before the claim can stop this drain.
             for job in candidate_jobs:
                 pinned_image = pinned_by_job.get(int(job.id))
                 if pinned_image is not None and job.image_digest is None and job.attempt_count == 0:
                     store.update_job(int(job.id), image_digest=pinned_image.digest)
+            stop_if_signalled()
 
             if managed is not None:
                 assert managed.drain_id is not None
@@ -2625,10 +2709,13 @@ def run_drain(
                 model_name=model_name,
                 managed=managed,
                 before_claim=None if gate is None else gate.check_new_jobs,
+                signals=endpoint_signals,
+                reconcile_policy=reconcile_policy,
             )
             processed = failed = claimed = 0
             interrupted = False
             drain_error = False
+            endpoint_stop_reason: str | None = None
             try:
                 scheduler.run()
                 processed, failed, claimed = scheduler.counts()
@@ -2636,8 +2723,16 @@ def run_drain(
                     release_provider()
                     if managed.signals.sigterm:
                         raise DrainStop(STOP_SIGTERM)
+                elif endpoint_signals is not None and endpoint_signals.sigterm:
+                    raise DrainStop(STOP_SIGTERM)
             except BaseException as exc:
-                interrupted = isinstance(exc, KeyboardInterrupt)
+                endpoint_sigterm = (
+                    managed is None and isinstance(exc, DrainStop) and exc.reason == STOP_SIGTERM
+                )
+                if endpoint_sigterm:
+                    endpoint_stop_reason = STOP_SIGTERM
+                    scheduler.note_stop_reason(STOP_SIGTERM)
+                interrupted = isinstance(exc, KeyboardInterrupt) or endpoint_sigterm
                 drain_error = not interrupted
                 if managed is not None:
                     managed.note_exit(exc)
@@ -2694,6 +2789,9 @@ def run_drain(
                         "stop_reason": managed.stop_reason,
                         "total_cost_usd": managed.estimated_cost_usd(),
                     }
+                elif endpoint_stop_reason is not None:
+                    details["stop_reason"] = endpoint_stop_reason
+                    extra = {"stop_reason": endpoint_stop_reason}
 
                 def record_drain() -> None:
                     # A run that was cut may already have committed the row.
@@ -2727,7 +2825,7 @@ def run_drain(
             processed=processed,
             failed=failed,
             claimed=claimed,
-            drain_id=None if managed is None else managed.drain_id,
+            drain_id=managed.drain_id if managed is not None else drain_id,
             stop_reason=stop.reason,
         )
     finally:
@@ -2738,6 +2836,8 @@ def run_drain(
                     _retry_on_interrupt(managed.close)
                 finally:
                     _retry_on_interrupt(managed.signals.restore)
+            elif endpoint_signals is not None:
+                _retry_on_interrupt(endpoint_signals.restore)
         finally:
             lock.release()
 

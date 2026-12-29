@@ -8,8 +8,10 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,7 @@ from commandinfer.runners.base import (
     ExecutionRequest,
     VerifyExecution,
 )
+from commandinfer.runners.docker_base import AttemptInterruptedError
 from commandinfer.runners.local_repo import LocalRepoRunner
 
 DEST_URL = "http://127.0.0.1:8000"
@@ -2234,3 +2237,104 @@ def test_queue_drain_mocked_docker_vertical_default_runner_wiring(
     assert rc == 0
     assert "hello from container" in (worktree / "README.md").read_text(encoding="utf-8")
     assert (repo / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
+def test_queue_drain_endpoint_sigterm_returns_143_and_requeues_the_attempt(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from commandinfer.jobqueue import drain as drain_module
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    db = tmp_path / "queue.db"
+    write_destinations(isolate_commandinfer_config_dir)
+    for prompt in ("interrupted job", "second job"):
+        rc = run_queue(
+            [
+                "add",
+                "--db",
+                str(db),
+                "--repo",
+                str(repo),
+                "--prompt",
+                prompt,
+                "--verify-cmd",
+                "pytest -q",
+            ]
+        )
+        assert rc == 0
+    capsys.readouterr()
+    jobs = jobs_by_id(db)
+    first_id, second_id = sorted(jobs)
+
+    class SigtermOnceRunner(FakeJobRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stop_requested = threading.Event()
+            self.sent = False
+
+        def request_stop(self) -> None:
+            self.stop_requested.set()
+
+        def run_attempt(self, request: AttemptRequest) -> AttemptOutcome:
+            if not self.sent:
+                self.sent = True
+                os.kill(os.getpid(), signal.SIGTERM)
+                if not self.stop_requested.wait(2.0):
+                    raise AssertionError("the drain did not stop the attempt")
+                raise AttemptInterruptedError("cut")
+            return super().run_attempt(request)
+
+    previous = signal.getsignal(signal.SIGTERM)
+    received: list[int] = []
+
+    def sentinel(signum: int, frame: Any) -> None:
+        del frame
+        received.append(signum)
+
+    signal.signal(signal.SIGTERM, sentinel)
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 1.0)
+    try:
+        runner = SigtermOnceRunner()
+        rc = run_queue(
+            drain_args(db),
+            runner_factory=lambda mode: runner,
+            provider_factory=lambda **_: FakeEndpointProvider(),
+        )
+        assert rc == 143
+        assert received == []
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    capsys.readouterr()
+    paths = resolve_queue_paths(db)
+    with SqliteQueueStore(paths.db_path) as store:
+        first = store.get_job(first_id)
+        assert (first.status, first.attempt_count) == ("retry_pending", 1)
+        assert store.get_attempt(first_id, 1).status == "interrupted"
+        second = store.get_job(second_id)
+        assert (second.status, second.attempt_count) == ("queued", 0)
+        (record,) = store.list_drain_runs()
+        assert (record.status, record.stop_reason) == ("interrupted", "sigterm")
+        summary = json.loads(
+            (paths.drains_dir / str(record.id) / "summary.json").read_text(encoding="utf-8")
+        )
+        assert (summary["status"], summary["stop_reason"]) == ("interrupted", "sigterm")
+
+    runner = FakeJobRunner()
+    rc = run_queue(
+        drain_args(db),
+        runner_factory=lambda mode: runner,
+        provider_factory=lambda **_: FakeEndpointProvider(),
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert sorted(runner.calls[:2]) == [
+        (first_id, 2, "interrupted job"),
+        (second_id, 1, "second job"),
+    ]
+    assert jobs_by_id(db)[first_id].status == "verified_ready"
+    assert jobs_by_id(db)[second_id].status == "verified_ready"

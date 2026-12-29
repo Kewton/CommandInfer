@@ -23,7 +23,10 @@ import os
 import platform
 import secrets
 import shutil
+import signal
+import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1075,3 +1078,242 @@ with open("/workspace/README.md", "a", encoding="utf-8") as handle:
         assert json.loads(record.summary_json)["concurrency"] == PARALLEL_ATTEMPTS
     # The autouse guard asserts that no container and no network is left.
     assert list(paths.workspaces_dir.iterdir()) == []
+
+
+# A real drain process stopped by SIGTERM, and a SIGKILL recovered by the next drain.
+
+
+def _add_sleeping_job(
+    store: SqliteQueueStore, repo: Path, base_sha: str, script: str, prompt: str
+) -> int:
+    return store.create_job(
+        target_mode="repo",
+        repo_path=str(repo),
+        base_ref="HEAD",
+        base_sha=base_sha,
+        data_policy="local_only",
+        prompt=prompt,
+        agent_harness="generic",
+        harness_options_json={"command": ["python3", "-c", script]},
+        created_at=utc_now(),
+        updated_at=utc_now(),
+    )
+
+
+def _drain_command(db: Path, endpoint_url: str, task_image: str, *extra: str) -> list[str]:
+    return [
+        sys.executable,
+        "-c",
+        "from commandinfer.cli import main; raise SystemExit(main())",
+        "queue",
+        "drain",
+        "--db",
+        str(db),
+        "--provider",
+        "endpoint",
+        "--endpoint-url",
+        endpoint_url,
+        "--served-model-name",
+        "mock-model",
+        "--task-image",
+        task_image,
+        "--proxy-image",
+        task_image,
+        *extra,
+    ]
+
+
+def _start_drain_process(
+    db: Path, endpoint_url: str, task_image: str, log_path: Path, *extra: str
+) -> subprocess.Popen[Any]:
+    handle = log_path.open("wb")
+    try:
+        return subprocess.Popen(
+            _drain_command(db, endpoint_url, task_image, *extra),
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            env=os.environ.copy(),
+            cwd=str(db.parent),
+        )
+    finally:
+        handle.close()
+
+
+def _attempt_is_running(db: Path, job_id: int) -> bool:
+    if not db.exists():
+        return False
+    try:
+        connection = sqlite3.connect(str(db), timeout=5.0)
+    except sqlite3.Error:
+        return False
+    try:
+        row = connection.execute(
+            "SELECT j.status, a.status, a.runner_metadata_json"
+            " FROM jobs j JOIN job_attempts a"
+            " ON a.job_id = j.id AND a.attempt_no = j.attempt_count WHERE j.id = ?",
+            (job_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        connection.close()
+    if not (row and row[0] == "running" and row[1] == "running" and isinstance(row[2], str)):
+        return False
+    try:
+        metadata = json.loads(row[2])
+    except ValueError:
+        return False
+    if not isinstance(metadata, dict):
+        return False
+    edit_container = metadata.get("edit_container")
+    if not isinstance(edit_container, str) or not edit_container.strip():
+        return False
+    inspected = subprocess.run(
+        ["docker", "inspect", "--format", "{{.State.Running}}", edit_container.strip()],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return inspected.returncode == 0 and inspected.stdout.strip() == "true"
+
+
+def _wait_for_running_attempt(db: Path, job_id: int, timeout: float = 180.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _attempt_is_running(db, job_id):
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"job {job_id} did not reach a running attempt in {timeout:g}s")
+
+
+def test_queue_isolation_e2e_endpoint_drain_sigterm_stops_without_leftovers(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+) -> None:
+    _record_environment()
+    task_image = _pick_local_image()
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    db = tmp_path / "queue.db"
+    paths = resolve_queue_paths(db)
+    with _DummyUpstream() as upstream:
+        endpoint_url = f"http://127.0.0.1:{upstream.port}"
+        _write_destinations(isolate_commandinfer_config_dir, endpoint_url)
+        preflight_session, _ = _start_session(
+            task_image,
+            f"http://host.docker.internal:{upstream.port}/v1",
+            "e2e-sigterm-preflight",
+        )
+        preflight_session.stop()
+        with SqliteQueueStore(paths.db_path) as store:
+            job_id = _add_sleeping_job(
+                store, repo, base_sha, "import time; time.sleep(120)", "sigterm e2e"
+            )
+        before = _managed_resources()
+        log_path = tmp_path / "drain-sigterm.log"
+        process = _start_drain_process(db, endpoint_url, task_image, log_path)
+        try:
+            _wait_for_running_attempt(db, job_id)
+            process.send_signal(signal.SIGTERM)
+            returncode = process.wait(timeout=180)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=30)
+        log = log_path.read_text(encoding="utf-8", errors="replace")
+        assert returncode == 143, log
+        with SqliteQueueStore(paths.db_path) as store:
+            job = store.get_job(job_id)
+            assert (job.status, job.attempt_count) == ("retry_pending", 1), log
+            assert store.get_attempt(job_id, 1).status == "interrupted"
+            (record,) = store.list_drain_runs()
+            assert (record.status, record.stop_reason) == ("interrupted", "sigterm")
+        after = _managed_resources()
+        assert after[0] - before[0] == set(), (after, before)
+        assert after[1] - before[1] == set(), (after, before)
+    # The autouse guard also asserts that no managed container or network is left.
+
+
+def test_queue_isolation_e2e_sigkill_leaves_old_proxy_for_the_next_drain(
+    tmp_path: Path,
+    isolate_commandinfer_config_dir: Path,
+) -> None:
+    _record_environment()
+    task_image = _pick_local_image()
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    db = tmp_path / "queue.db"
+    paths = resolve_queue_paths(db)
+    with _DummyUpstream() as upstream:
+        endpoint_url = f"http://127.0.0.1:{upstream.port}"
+        _write_destinations(isolate_commandinfer_config_dir, endpoint_url)
+        preflight_session, _ = _start_session(
+            task_image,
+            f"http://host.docker.internal:{upstream.port}/v1",
+            "e2e-sigkill-preflight",
+        )
+        preflight_session.stop()
+        fast_script = r"""
+import json, os, urllib.request
+from pathlib import Path
+body = json.dumps({"model": "mock-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+req = urllib.request.Request(
+    os.environ["OPENAI_BASE_URL"] + "/chat/completions",
+    data=body,
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + os.environ["OPENAI_API_KEY"],
+    },
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=30) as resp:
+    assert resp.status == 200
+    resp.read()
+Path("/workspace/README.md").write_text("next drain\n")
+"""
+        with SqliteQueueStore(paths.db_path) as store:
+            killed_job = _add_sleeping_job(
+                store, repo, base_sha, "import time; time.sleep(120)", "sigkill e2e"
+            )
+            fast_job = _add_sleeping_job(
+                store,
+                repo,
+                base_sha,
+                fast_script,
+                "next drain e2e",
+            )
+        before = _managed_resources()
+        first_log = tmp_path / "drain-sigkill.log"
+        process = _start_drain_process(db, endpoint_url, task_image, first_log)
+        try:
+            _wait_for_running_attempt(db, killed_job)
+            process.kill()
+            process.wait(timeout=30)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=30)
+        left = _managed_resources()
+        assert left[0] - before[0], "the killed drain should have left a proxy container"
+        second_log = tmp_path / "drain-recover.log"
+        recovered = _start_drain_process(
+            db,
+            endpoint_url,
+            task_image,
+            second_log,
+            "--reconcile-policy",
+            "fail",
+        )
+        returncode = recovered.wait(timeout=240)
+        log = second_log.read_text(encoding="utf-8", errors="replace")
+        assert returncode == 0, log
+        after = _managed_resources()
+        assert after[0] - before[0] == set(), (after, before, left)
+        assert after[1] - before[1] == set(), (after, before, left)
+        with SqliteQueueStore(paths.db_path) as store:
+            assert store.get_job(killed_job).status == "failed"
+            assert store.get_job(fast_job).status == "review_ready"
+            attempt = store.get_attempt(fast_job, 1)
+            assert attempt.inference_requests is not None
+            assert attempt.inference_requests >= 1
+    # The autouse guard also asserts that no managed container or network is left.

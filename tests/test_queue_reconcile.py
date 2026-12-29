@@ -10,6 +10,8 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +21,7 @@ import httpx
 import pytest
 
 from commandinfer import cli as cli_module
+from commandinfer.jobqueue import drain as drain_module
 from commandinfer.jobqueue import lock as lock_module, store as store_module
 from commandinfer.jobqueue import provider_session
 from commandinfer.jobqueue.cli import cmd_queue
@@ -36,6 +39,7 @@ from commandinfer.jobqueue.provider_session import (
     DrainClock,
     LaunchOptions,
     ManagedSession,
+    WakeSignal,
     collect_orphans,
     plan_launch,
 )
@@ -55,6 +59,17 @@ from commandinfer.providers.base import (
     ProviderError,
     TerminationConfirmation,
 )
+from commandinfer.runners import docker_base
+from commandinfer.runners.base import AttemptOutcome, AttemptRequest
+from commandinfer.runners.docker_base import (
+    RUNNER_METADATA_PACKAGE_PROXY,
+    AttemptInterruptedError,
+    DockerIsolationConfig,
+    IsolationPreflight,
+    PinnedImage,
+)
+from test_drain import FailingRunner
+from test_drain_concurrency import success
 from test_runpod_recovery import (
     FakeRunPod,
     gql_list,
@@ -1685,3 +1700,871 @@ def test_the_option_warns_without_billing(cloud: Any) -> None:
     assert outcome.no_candidates
     assert "--reconcile-terminate-orphans has no effect" in cloud.warnings[0]
     assert cloud.pods.calls == []
+
+
+# --- endpoint SIGTERM, interrupted attempts, and old inference proxies (Issue #155) ---
+
+ENDPOINT_URL = "http://127.0.0.1:8000"
+
+
+@pytest.fixture
+def sigterm_sentinel() -> Any:
+    previous = signal.getsignal(signal.SIGTERM)
+    received: list[int] = []
+
+    def sentinel(signum: int, frame: Any) -> None:
+        del frame
+        received.append(signum)
+
+    signal.signal(signal.SIGTERM, sentinel)
+    try:
+        yield received, sentinel
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+class SignalRunner(FailingRunner):
+    """A repo runner whose attempt stops when the drain asks it to."""
+
+    def __init__(self, body: Any) -> None:
+        self.body = body
+        self.stop_requested = threading.Event()
+        self.keys: list[tuple[int, int]] = []
+        self.lock = threading.Lock()
+
+    def request_stop(self) -> None:
+        self.stop_requested.set()
+
+    def run_attempt(self, request: AttemptRequest) -> AttemptOutcome:
+        with self.lock:
+            self.keys.append((request.job.id, request.attempt.attempt_no))
+        return self.body(request)
+
+
+class DockerRunner(SignalRunner):
+    """A runner that makes the drain take the Docker-isolated path."""
+
+    requires_docker = True
+
+    def configure_docker(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+
+
+class FakeProxySession:
+    """Stands in for the real inference proxy session without Docker."""
+
+    created: list[FakeProxySession] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.init_kwargs = dict(kwargs)
+        self.config = kwargs.get("config")
+        self.extra_secret_envs = tuple(kwargs.get("extra_secret_envs") or ())
+        self.proxy_container_name = "ci-proxy-test"
+        self.started = False
+        self.stopped = False
+        type(self).created.append(self)
+
+    def start(self) -> Any:
+        self.started = True
+        return SimpleNamespace(container_name=self.proxy_container_name)
+
+    def stop(self) -> dict[str, bool]:
+        self.stopped = True
+        return {"container_removed": True, "network_removed": True}
+
+    def add_extra_secret_envs(self, names: Any) -> None:
+        del names
+
+
+def _endpoint_provider() -> Any:
+    return SimpleNamespace()
+
+
+def run_endpoint(paths: Any, store: SqliteQueueStore, runner: Any, **kwargs: Any) -> DrainOutcome:
+    return run_drain(
+        paths=paths,
+        store=store,
+        provider_key="endpoint",
+        provider_name="endpoint",
+        build_provider=_endpoint_provider,
+        runner_factory=lambda mode: runner,
+        endpoint_url=ENDPOINT_URL,
+        **kwargs,
+    )
+
+
+def _install_docker_drain(monkeypatch: pytest.MonkeyPatch) -> None:
+    pinned = PinnedImage(
+        image_ref="test-image:tag",
+        image_id="sha256:" + "a" * 64,
+        architecture="amd64",
+        os="linux",
+    )
+    FakeProxySession.created = []
+    monkeypatch.setattr(drain_module, "inspect_and_pin_image", lambda *a, **k: pinned)
+    monkeypatch.setattr(
+        drain_module,
+        "preflight_strict_isolation",
+        lambda **kwargs: IsolationPreflight(
+            method="gateway_mode_ipv4_isolated", gateway_mode_ipv4_isolated=True
+        ),
+    )
+    monkeypatch.setattr(drain_module, "_docker_total_memory", lambda config, secrets: None)
+    monkeypatch.setattr(drain_module, "_resolve_host_addresses", lambda host, port: ("127.0.0.1",))
+    monkeypatch.setattr(drain_module, "DrainProxySession", FakeProxySession)
+    monkeypatch.setattr(drain_module, "_remove_marked_proxies", lambda *a, **k: True)
+    monkeypatch.setattr(
+        docker_base,
+        "_run_docker_text",
+        lambda *a, **k: pytest.fail("unexpected Docker call"),
+    )
+
+
+def _stopped_after_signal(
+    runner: SignalRunner,
+    number: int,
+    *,
+    before_stop: Any = None,
+) -> Any:
+    def body(request: AttemptRequest) -> AttemptOutcome:
+        if before_stop is not None:
+            before_stop(request)
+        os.kill(os.getpid(), number)
+        if not runner.stop_requested.wait(2.0):
+            raise AssertionError("the drain did not stop the attempt")
+        raise AttemptInterruptedError("cut")
+
+    runner.body = body
+    return body
+
+
+def test_endpoint_sigterm_stops_claiming_and_requeues_the_interrupted_job(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    received, sentinel = sigterm_sentinel
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 1.0)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    reclaimed: list[str] = []
+    monkeypatch.setattr(
+        drain_module,
+        "reclaim_owned_docker_resources",
+        lambda metadata, **kwargs: reclaimed.append(metadata["ownership"]) or True,
+    )
+    with SqliteQueueStore(paths.db_path) as store:
+        first = create_job(store)
+        second = create_job(store)
+        runner = SignalRunner(lambda request: success(request))
+
+        def before_stop(request: AttemptRequest) -> None:
+            store.update_attempt_runtime(
+                request.job.id,
+                request.attempt.attempt_no,
+                runner_metadata_json={
+                    "ownership": "own-1",
+                    "edit_container": "ci-edit-1",
+                    "network_name": "ci-net-1",
+                },
+            )
+
+        _stopped_after_signal(runner, signal.SIGTERM, before_stop=before_stop)
+        outcome = run_endpoint(paths, store, runner)
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        assert (outcome.processed, outcome.failed, outcome.claimed) == (0, 0, 1)
+        assert runner.keys == [(first, 1)]
+        job = store.get_job(first)
+        assert (job.status, job.attempt_count) == ("retry_pending", 1)
+        assert store.get_attempt(first, 1).status == "interrupted"
+        assert store.get_job(second).status == "queued"
+        assert store.get_job(second).attempt_count == 0
+        assert reclaimed == ["own-1"]
+        (record,) = store.list_drain_runs()
+        assert (record.status, record.stop_reason) == ("interrupted", "sigterm")
+        summary = json.loads(
+            (paths.drains_dir / str(record.id) / "summary.json").read_text(encoding="utf-8")
+        )
+        assert (summary["status"], summary["stop_reason"]) == ("interrupted", "sigterm")
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+        assert received == []
+
+        next_runner = SignalRunner(success)
+        next_outcome = run_endpoint(paths, store, next_runner)
+        assert next_outcome.exit_code == 0
+        assert sorted(next_runner.keys) == [(first, 2), (second, 1)]
+        assert store.get_job(first).status == "review_ready"
+        assert store.get_job(second).status == "review_ready"
+
+
+@pytest.mark.parametrize("case", ["spent", "cleanup", "policy"])
+def test_endpoint_sigterm_fails_the_interrupted_job_in_three_cases(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+    case: str,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 1.0)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    if case == "cleanup":
+        monkeypatch.setattr(
+            drain_module, "reclaim_owned_docker_resources", lambda *args, **kwargs: False
+        )
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store, max_attempts=1 if case == "spent" else 2)
+        runner = SignalRunner(lambda request: success(request))
+
+        def before_stop(request: AttemptRequest) -> None:
+            if case == "cleanup":
+                store.update_attempt_runtime(
+                    request.job.id,
+                    request.attempt.attempt_no,
+                    runner_metadata_json={
+                        "ownership": "own-1",
+                        "edit_container": "ci-edit-1",
+                        "network_name": "ci-net-1",
+                    },
+                )
+
+        _stopped_after_signal(runner, signal.SIGTERM, before_stop=before_stop)
+        outcome = run_endpoint(
+            paths,
+            store,
+            runner,
+            reconcile_policy="fail" if case == "policy" else "requeue",
+        )
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        job = store.get_job(job_id)
+        assert (job.status, job.attempt_count) == ("failed", 1)
+        assert store.get_attempt(job_id, 1).status == "interrupted"
+        if case == "cleanup":
+            assert "Docker cleanup was not confirmed" in (job.last_error or "")
+        (record,) = store.list_drain_runs()
+        assert (record.status, record.stop_reason) == ("interrupted", "sigterm")
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_ctrl_c_still_fails_and_keeps_sigint(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    previous_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 1.0)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    try:
+        with SqliteQueueStore(paths.db_path) as store:
+            job_id = create_job(store, max_attempts=2)
+            runner = SignalRunner(lambda request: success(request))
+            during: list[Any] = []
+
+            def body(request: AttemptRequest) -> AttemptOutcome:
+                during.append(signal.getsignal(signal.SIGINT))
+                os.kill(os.getpid(), signal.SIGINT)
+                if not runner.stop_requested.wait(2.0):
+                    raise AssertionError("the drain did not stop the attempt")
+                raise AttemptInterruptedError("cut")
+
+            runner.body = body
+            with pytest.raises(KeyboardInterrupt):
+                run_endpoint(paths, store, runner)
+            assert during == [signal.default_int_handler]
+            job = store.get_job(job_id)
+            assert (job.status, job.attempt_count) == ("failed", 1)
+            assert store.get_attempt(job_id, 1).status == "interrupted"
+            assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            assert signal.getsignal(signal.SIGTERM) is sentinel
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+
+
+def test_endpoint_sigterm_just_before_waiting_is_not_missed(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 1.0)
+    sent: list[bool] = []
+    wait_calls: list[bool] = []
+    real_wait = WakeSignal.wait
+
+    def wait(self: WakeSignal, timeout: float | None = None) -> bool:
+        wait_calls.append(True)
+        if not sent:
+            sent.append(True)
+            signal.raise_signal(signal.SIGTERM)
+        return real_wait(self, timeout)
+
+    monkeypatch.setattr(WakeSignal, "wait", wait)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store, max_attempts=2)
+        runner = SignalRunner(lambda request: success(request))
+
+        def body(request: AttemptRequest) -> AttemptOutcome:
+            if not runner.stop_requested.wait(2.0):
+                raise AssertionError("the drain did not stop the attempt")
+            raise AttemptInterruptedError("cut")
+
+        runner.body = body
+        outcome = run_endpoint(paths, store, runner)
+        assert sent == [True] and wait_calls == [True]
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        assert store.get_job(job_id).status == "retry_pending"
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_sigterm_fails_a_worker_that_does_not_stop_before_the_deadline(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 0.1)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store, max_attempts=2)
+        release = threading.Event()
+        finished = threading.Event()
+        runner = SignalRunner(lambda request: success(request))
+
+        def body(request: AttemptRequest) -> AttemptOutcome:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                release.wait(5.0)
+                raise AttemptInterruptedError("late")
+            finally:
+                finished.set()
+
+        runner.body = body
+        try:
+            outcome = run_endpoint(paths, store, runner)
+        finally:
+            release.set()
+        assert finished.wait(2.0)
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        job = store.get_job(job_id)
+        assert (job.status, job.attempt_count) == ("failed", 1)
+        assert "did not stop" in (job.last_error or "")
+        assert store.get_attempt(job_id, 1).status == "interrupted"
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_sigterm_fails_when_ctrl_c_cuts_the_stop_deadline(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    previous_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 30.0)
+    in_finish_stop = threading.Event()
+    real_finish = drain_module._AttemptScheduler.finish_stop
+
+    def finish_stop(self: Any, timeout: float) -> None:
+        in_finish_stop.set()
+        real_finish(self, timeout)
+
+    monkeypatch.setattr(drain_module._AttemptScheduler, "finish_stop", finish_stop)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    try:
+        with SqliteQueueStore(paths.db_path) as store:
+            job_id = create_job(store, max_attempts=2)
+            release = threading.Event()
+            finished = threading.Event()
+            runner = SignalRunner(lambda request: success(request))
+
+            def body(request: AttemptRequest) -> AttemptOutcome:
+                try:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    if not in_finish_stop.wait(5.0):
+                        raise AssertionError("finish_stop was not reached")
+                    time.sleep(0.1)
+                    os.kill(os.getpid(), signal.SIGINT)
+                    release.wait(5.0)
+                    raise AttemptInterruptedError("late")
+                finally:
+                    finished.set()
+
+            runner.body = body
+            try:
+                outcome = run_endpoint(paths, store, runner)
+            finally:
+                release.set()
+            assert finished.wait(2.0)
+            assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+            job = store.get_job(job_id)
+            assert (job.status, job.attempt_count) == ("failed", 1)
+            assert "did not stop" in (job.last_error or "")
+            assert store.get_attempt(job_id, 1).status == "interrupted"
+            assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            assert signal.getsignal(signal.SIGTERM) is sentinel
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+
+
+def test_container_gate_does_not_refuse_a_late_job_when_old_proxies_are_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = SimpleNamespace(
+        id=1,
+        target_mode="container",
+        image_digest="sha256:" + "a" * 64,
+    )
+    monkeypatch.setattr(drain_module, "_job_refusal", lambda job, length: None)
+    monkeypatch.setattr(drain_module, "check_job_agent_network", lambda job: False)
+
+    def gate(old_proxies_gone: bool | None) -> Any:
+        return drain_module._ContainerJobGate(
+            store=SimpleNamespace(),
+            policy_checker=lambda job: (True, ("x",)),
+            context_length=None,
+            harbor_checked=True,
+            accepted=(),
+            package_proxy=True,
+            old_proxies_gone=old_proxies_gone,
+        )
+
+    assert gate(None)._check(job) is None
+    assert gate(True)._check(job) is None
+    assert gate(False)._check(job) == drain_module.OLD_PROXY_LEFT
+
+
+def test_endpoint_sigterm_after_all_jobs_finished_is_143(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    real_run = drain_module._AttemptScheduler.run
+
+    def run(self: Any) -> None:
+        real_run(self)
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(drain_module._AttemptScheduler, "run", run)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store)
+        runner = SignalRunner(success)
+        outcome = run_endpoint(paths, store, runner)
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        assert (outcome.processed, outcome.failed, outcome.claimed) == (1, 0, 1)
+        assert store.get_job(job_id).status == "review_ready"
+        (record,) = store.list_drain_runs()
+        assert (record.status, record.stop_reason) == ("interrupted", "sigterm")
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_sigterm_during_proxy_cleanup_is_not_cut(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    _install_docker_drain(monkeypatch)
+    real_stop = FakeProxySession.stop
+
+    def stop(self: FakeProxySession) -> dict[str, bool]:
+        result = real_stop(self)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return result
+
+    monkeypatch.setattr(FakeProxySession, "stop", stop)
+    monkeypatch.setattr(drain_module, "WORKER_STOP_TIMEOUT_SECONDS", 1.0)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store, docker_image="test-image:tag", max_attempts=2)
+        runner = DockerRunner(lambda request: success(request))
+        _stopped_after_signal(runner, signal.SIGTERM)
+        outcome = run_endpoint(
+            paths,
+            store,
+            runner,
+            docker_config=DockerIsolationConfig(docker_bin="missing-docker"),
+            proxy_image="test-image:tag",
+        )
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        (session,) = FakeProxySession.created
+        assert session.started and session.stopped
+        assert store.get_job(job_id).status == "retry_pending"
+        assert store.get_attempt(job_id, 1).status == "interrupted"
+        (record,) = store.list_drain_runs()
+        assert (record.status, record.stop_reason) == ("interrupted", "sigterm")
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_startup_sigterm_after_reconcile_stops_before_claim(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    real_reconcile = QueueLock.reconcile
+
+    def reconcile_after(self: QueueLock, store: SqliteQueueStore, **kwargs: Any) -> Any:
+        result = real_reconcile(self, store, **kwargs)
+        signal.raise_signal(signal.SIGTERM)
+        return result
+
+    monkeypatch.setattr(QueueLock, "reconcile", reconcile_after)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store)
+        runner = SignalRunner(success)
+        outcome = run_endpoint(paths, store, runner)
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        assert runner.keys == []
+        job = store.get_job(job_id)
+        assert (job.status, job.attempt_count) == ("queued", 0)
+        assert store.list_drain_runs() == []
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_startup_sigterm_during_proxy_start_cleans_the_proxy(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    _install_docker_drain(monkeypatch)
+    real_start = FakeProxySession.start
+
+    def start(self: FakeProxySession) -> Any:
+        result = real_start(self)
+        signal.raise_signal(signal.SIGTERM)
+        return result
+
+    monkeypatch.setattr(FakeProxySession, "start", start)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store, docker_image="test-image:tag")
+        runner = DockerRunner(success)
+        outcome = run_endpoint(
+            paths,
+            store,
+            runner,
+            docker_config=DockerIsolationConfig(docker_bin="missing-docker"),
+            proxy_image="test-image:tag",
+        )
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        (session,) = FakeProxySession.created
+        assert session.started and session.stopped
+        assert runner.keys == []
+        assert store.get_job(job_id).status == "queued"
+        assert store.list_drain_runs() == []
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_startup_sigterm_before_the_drain_row_cleans_the_proxy(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sigterm_sentinel: Any,
+) -> None:
+    _, sentinel = sigterm_sentinel
+    _install_docker_drain(monkeypatch)
+    real_update = SqliteQueueStore.update_job
+
+    def update_job(self: SqliteQueueStore, job_id: int, **fields: Any) -> Any:
+        result = real_update(self, job_id, **fields)
+        if "image_digest" in fields:
+            signal.raise_signal(signal.SIGTERM)
+        return result
+
+    monkeypatch.setattr(SqliteQueueStore, "update_job", update_job)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store, docker_image="test-image:tag", image_digest=None)
+        runner = DockerRunner(success)
+        outcome = run_endpoint(
+            paths,
+            store,
+            runner,
+            docker_config=DockerIsolationConfig(docker_bin="missing-docker"),
+            proxy_image="test-image:tag",
+        )
+        assert (outcome.exit_code, outcome.stop_reason) == (143, "sigterm")
+        (session,) = FakeProxySession.created
+        assert session.started and session.stopped
+        assert runner.keys == []
+        job = store.get_job(job_id)
+        assert (job.status, job.attempt_count) == ("queued", 0)
+        assert store.list_drain_runs() == []
+        assert signal.getsignal(signal.SIGTERM) is sentinel
+
+
+def test_endpoint_signal_is_not_installed_in_other_threads_or_when_ignored(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    previous = signal.getsignal(signal.SIGTERM)
+    sentinel = lambda signum, frame: None  # noqa: E731
+    signal.signal(signal.SIGTERM, sentinel)
+    try:
+        paths = resolve_queue_paths(tmp_path / "queue.db")
+        with SqliteQueueStore(paths.db_path) as store:
+            create_job(store)
+            seen: list[Any] = []
+
+            def body(request: AttemptRequest) -> AttemptOutcome:
+                seen.append(signal.getsignal(signal.SIGTERM))
+                return success(request)
+
+            runner = SignalRunner(body)
+            outcomes: list[DrainOutcome] = []
+            errors: list[BaseException] = []
+
+            def run_in_thread() -> None:
+                try:
+                    outcomes.append(run_endpoint(paths, store, runner))
+                except BaseException as exc:  # pragma: no cover - diagnostic path
+                    errors.append(exc)
+
+            thread = threading.Thread(target=run_in_thread)
+            thread.start()
+            thread.join(10.0)
+            assert not thread.is_alive() and not errors
+            assert outcomes[0].exit_code == 0
+            assert seen == [sentinel]
+            assert signal.getsignal(signal.SIGTERM) is sentinel
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        paths = resolve_queue_paths(tmp_path / "ignored.db")
+        with SqliteQueueStore(paths.db_path) as store:
+            create_job(store)
+            in_runner: list[Any] = []
+
+            def body_ignored(request: AttemptRequest) -> AttemptOutcome:
+                in_runner.append(signal.getsignal(signal.SIGTERM))
+                return success(request)
+
+            assert run_endpoint(paths, store, SignalRunner(body_ignored)).exit_code == 0
+            assert in_runner == [signal.SIG_IGN]
+            assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def test_remove_marked_proxies_removes_only_the_same_mark_and_managed_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mark = "queue-same"
+    managed = {"managed_by": "commandinfer"}
+    containers = {
+        "same": {**managed, "commandinfer.batch_id": mark},
+        "other": {**managed, "commandinfer.batch_id": "queue-other"},
+        "plain": {**managed},
+    }
+    networks = {
+        "net-same": {**managed, "commandinfer.batch_id": mark},
+        "net-other": {**managed, "commandinfer.batch_id": "queue-other"},
+        "net-plain": {**managed},
+    }
+
+    def run(argv: Any, *, env: Any, timeout: Any) -> Any:
+        del env, timeout
+        args = list(argv[1:])
+        if args[:2] == ["ps", "-a"]:
+            key, _, value = args[-1].removeprefix("label=").partition("=")
+            return docker_base._DockerResult(
+                0,
+                "\n".join(name for name, labels in containers.items() if labels.get(key) == value)
+                + "\n",
+            )
+        if args[:2] == ["network", "ls"]:
+            key, _, value = args[-1].removeprefix("label=").partition("=")
+            return docker_base._DockerResult(
+                0,
+                "\n".join(name for name, labels in networks.items() if labels.get(key) == value)
+                + "\n",
+            )
+        if args[0] == "inspect":
+            return docker_base._DockerResult(0, json.dumps(containers[args[-1]]) + "\n")
+        if args[:2] == ["network", "inspect"]:
+            return docker_base._DockerResult(0, json.dumps(networks[args[-1]]) + "\n")
+        if args[0] == "rm":
+            containers.pop(args[-1])
+            return docker_base._DockerResult(0, "")
+        if args[:2] == ["network", "rm"]:
+            networks.pop(args[-1])
+            return docker_base._DockerResult(0, "")
+        raise AssertionError(f"unexpected docker call: {argv}")
+
+    monkeypatch.setattr(docker_base, "_run_docker_text", run)
+    assert drain_module._remove_marked_proxies(mark, docker_bin="docker", env={}, timeout=1.0)
+    assert set(containers) == {"other", "plain"}
+    assert set(networks) == {"net-other", "net-plain"}
+
+
+def test_repo_only_drain_removes_old_proxies_once_before_its_own_proxy(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_docker_drain(monkeypatch)
+    events: list[tuple[str, int]] = []
+
+    def remove(mark: str, **kwargs: Any) -> bool:
+        del kwargs
+        assert mark == drain_module._proxy_mark(paths)
+        assert FakeProxySession.created == []
+        events.append((mark, len(FakeProxySession.created)))
+        return True
+
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    monkeypatch.setattr(drain_module, "_remove_marked_proxies", remove)
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store, docker_image="test-image:tag")
+        runner = DockerRunner(success)
+        outcome = run_endpoint(
+            paths,
+            store,
+            runner,
+            docker_config=DockerIsolationConfig(docker_bin="missing-docker"),
+            proxy_image="test-image:tag",
+        )
+        assert outcome.exit_code == 0
+        assert events == [(drain_module._proxy_mark(paths), 0)]
+        (session,) = FakeProxySession.created
+        assert session.init_kwargs["batch_id"] == events[0][0]
+        assert session.started and session.stopped
+        assert store.get_job(job_id).status == "review_ready"
+
+
+@pytest.mark.parametrize("failure", ["false", "error"])
+def test_repo_only_drain_warns_and_continues_when_removal_is_unconfirmed(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    _install_docker_drain(monkeypatch)
+    calls: list[str] = []
+
+    def remove(mark: str, **kwargs: Any) -> bool:
+        del kwargs
+        calls.append(mark)
+        if failure == "error":
+            raise OSError("no docker")
+        return False
+
+    monkeypatch.setattr(drain_module, "_remove_marked_proxies", remove)
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    warnings: list[str] = []
+    with SqliteQueueStore(paths.db_path) as store:
+        job_id = create_job(store, docker_image="test-image:tag")
+        runner = DockerRunner(success)
+        outcome = run_endpoint(
+            paths,
+            store,
+            runner,
+            docker_config=DockerIsolationConfig(docker_bin="missing-docker"),
+            proxy_image="test-image:tag",
+            on_warning=warnings.append,
+        )
+        assert outcome.exit_code == 0
+        assert calls == [drain_module._proxy_mark(paths)]
+        assert sum("proxy of an earlier drain" in message for message in warnings) == 1
+        assert store.get_job(job_id).status == "review_ready"
+        (session,) = FakeProxySession.created
+        assert session.started and session.stopped
+
+
+def test_a_drain_with_no_jobs_does_not_call_docker_for_old_proxies(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        drain_module,
+        "_remove_marked_proxies",
+        lambda *args, **kwargs: pytest.fail("Docker was called for an empty queue"),
+    )
+    monkeypatch.setattr(
+        docker_base,
+        "_run_docker_text",
+        lambda *args, **kwargs: pytest.fail("Docker was called for an empty queue"),
+    )
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        runner = SignalRunner(success)
+        outcome = run_endpoint(paths, store, runner)
+        assert outcome.exit_code == 0
+        assert outcome.no_candidates
+        assert store.list_drain_runs() == []
+
+
+def test_reclaim_hook_does_not_remove_proxies_after_own_proxy_started(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_docker_drain(monkeypatch)
+    removals: list[str] = []
+    cleaned: list[str] = []
+    monkeypatch.setattr(
+        drain_module,
+        "_remove_marked_proxies",
+        lambda mark, **kwargs: removals.append(mark) or True,
+    )
+    monkeypatch.setattr(
+        drain_module,
+        "reclaim_owned_docker_resources",
+        lambda metadata, **kwargs: cleaned.append(metadata["ownership"]) or True,
+    )
+    monkeypatch.setattr(
+        drain_module.vllm_proxy,
+        "disconnect_container_from_network",
+        lambda *args, **kwargs: True,
+    )
+    paths = resolve_queue_paths(tmp_path / "queue.db")
+    with SqliteQueueStore(paths.db_path) as store:
+        create_job(store, docker_image="test-image:tag")
+        runner = DockerRunner(success)
+
+        def body(request: AttemptRequest) -> AttemptOutcome:
+            store.update_attempt_runtime(
+                request.job.id,
+                request.attempt.attempt_no,
+                runner_metadata_json={
+                    "ownership": "own-1",
+                    "proxy_container": "ci-proxy-test",
+                    "network_name": "ci-net-1",
+                    RUNNER_METADATA_PACKAGE_PROXY: "pkg-1",
+                },
+            )
+            raise KeyboardInterrupt
+
+        runner.body = body
+        with pytest.raises(KeyboardInterrupt):
+            run_endpoint(
+                paths,
+                store,
+                runner,
+                docker_config=DockerIsolationConfig(docker_bin="missing-docker"),
+                proxy_image="test-image:tag",
+            )
+        assert removals == [drain_module._proxy_mark(paths)]
+        assert cleaned == ["own-1"]
+        (session,) = FakeProxySession.created
+        assert session.init_kwargs["batch_id"] == removals[0]
+        assert session.stopped
