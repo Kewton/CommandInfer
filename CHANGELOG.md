@@ -18,20 +18,21 @@ defaults.
 ### Added
 
 - Isolated execution of queue jobs (#90, #91, #92, #109). `repo` jobs run in a
-  temporary clone and `image` jobs in a prebuilt image. The agent reaches only
-  the inference proxy. Its patch is inspected and quarantined, and `--verify-cmd`
+  temporary clone and `image` jobs in a prebuilt image. The agents of these jobs
+  reach only the inference proxy. Their patch is inspected and quarantined, and `--verify-cmd`
   of a `repo` job runs in a separate container. Images must be local; nothing is
   pulled. When strict isolation cannot be proven, the drain exits 2 before it
   claims a job.
 - `queue drain --provider runpod` starts one pod, runs the jobs and terminates
-  the pod on every way out (#54). `--max-runtime` (default 3600 seconds) always
-  applies; `--max-budget-usd`, `--idle-timeout`, `--max-consecutive-errors` and
-  `--termination-grace-seconds` are optional. When the end of the pod is not
-  confirmed, the drain exits 1, keeps the record and refuses the next paid start
-  from the same database.
-- `queue drain --reconcile-terminate-orphans` collects a pod that an earlier
-  drain left (#117). The drain then goes on, so a waiting job for the cloud
-  starts a new pod.
+  the pod on every way out (#54). `--max-runtime` (default 3600 seconds),
+  `--termination-grace-seconds` (120, inside that time) and
+  `--max-consecutive-errors` (5) always have a value; `--max-budget-usd` and
+  `--idle-timeout` are optional. When the end of the pod is not confirmed, the
+  drain exits 1 and keeps the record, and later drains of the same database are
+  refused until the pod is collected.
+- `queue drain --provider runpod --reconcile-terminate-orphans` collects a pod
+  that an earlier drain left (#117). The drain then goes on, so a waiting job for
+  the cloud starts a new pod.
 - Destinations for pods in `destinations.yaml`, approved by provider instead of
   a fixed URL (#107).
 - Parallel attempts with `--concurrency` and `--docker-concurrency` (#104), and
