@@ -6,6 +6,7 @@ real time only bound a failure.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -37,10 +38,16 @@ from commandinfer.jobqueue.drain import (
     run_drain,
 )
 from commandinfer.jobqueue.lock import resolve_queue_paths
-from commandinfer.jobqueue.provider_session import DrainClock, LaunchOptions, WakeSignal
+from commandinfer.jobqueue.provider_session import (
+    DrainClock,
+    LaunchOptions,
+    ManagedSession,
+    WakeSignal,
+)
 from commandinfer.jobqueue.store import SqliteQueueStore, utc_now
 from commandinfer.providers.base import (
     AuthenticationError,
+    HealthCheckTimeoutError,
     InstanceInfo,
     InstanceStatus,
     OwnershipLookup,
@@ -1648,3 +1655,398 @@ def test_a_blank_key_does_not_hide_the_message(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("HF_TOKEN", " ")
     provider = make_provider(lambda request: httpx.Response(500))
     assert provider._redact("two words rp-secret-key") == "two words [REDACTED]"
+
+
+# --- the deadline of one health check and its callers ------------------------------------
+
+
+class _FakeMonotonic:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class _FakeSSLContext:
+    def __init__(self) -> None:
+        self.server_hostnames: list[str | None] = []
+
+    def wrap_socket(
+        self,
+        sock: Any,
+        *,
+        server_hostname: str | None = None,
+        do_handshake_on_connect: bool = True,
+    ) -> Any:
+        del do_handshake_on_connect
+        self.server_hostnames.append(server_hostname)
+        return sock
+
+
+class _FakeEndpoint:
+    def __init__(
+        self,
+        clock: _FakeMonotonic,
+        *,
+        handshake_delay: float = 0.0,
+        send_delay: float = 0.0,
+        byte_delay: float = 0.0,
+        response: bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+    ) -> None:
+        self.clock = clock
+        self.handshake_delay = handshake_delay
+        self.send_delay = send_delay
+        self.byte_delay = byte_delay
+        self.response = response
+        self.timeout = 0.0
+        self.timeouts: list[float] = []
+        self.connect_timeouts: list[float] = []
+        self.handshake_timeouts: list[float] = []
+        self.send_timeouts: list[float] = []
+        self.recv_timeouts: list[float] = []
+        self.sent = b""
+        self.closed = False
+        self._pos = 0
+
+    def settimeout(self, value: float | None) -> None:
+        self.timeout = float(value or 0.0)
+        self.timeouts.append(self.timeout)
+
+    def gettimeout(self) -> float:
+        return self.timeout
+
+    def _wait(self, delay: float, recorded: list[float]) -> None:
+        recorded.append(self.timeout)
+        if delay > self.timeout:
+            self.clock.now += self.timeout
+            raise TimeoutError("the health check timed out")
+        self.clock.now += delay
+
+    def do_handshake(self) -> None:
+        self._wait(self.handshake_delay, self.handshake_timeouts)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        del flags
+        self._wait(self.send_delay, self.send_timeouts)
+        self.sent += bytes(data)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        del flags
+        return self._read_one(buffer, nbytes or None)
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        del flags
+        holder = bytearray(min(1, bufsize))
+        return bytes(holder[: self._read_one(holder, None)])
+
+    def _read_one(self, buffer: Any, nbytes: int | None) -> int:
+        if self._pos >= len(self.response):
+            return 0
+        self.recv_timeouts.append(self.timeout)
+        if self.byte_delay > self.timeout:
+            self.clock.now += self.timeout
+            raise TimeoutError("the health check timed out")
+        self.clock.now += self.byte_delay
+        size = len(buffer) if nbytes is None else min(nbytes, len(buffer))
+        take = min(1, size, len(self.response) - self._pos)
+        memoryview(buffer)[:take] = self.response[self._pos : self._pos + take]
+        self._pos += take
+        return take
+
+    def makefile(self, mode: str = "rb", *args: Any, **kwargs: Any) -> Any:
+        del mode, args, kwargs
+        endpoint = self
+
+        class Raw(io.RawIOBase):
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, buffer: Any) -> int:
+                return endpoint._read_one(buffer, None)
+
+        return io.BufferedReader(Raw())
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _fake_request_status(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: _FakeMonotonic,
+    endpoint: _FakeEndpoint,
+    connect: Callable[..., Any],
+) -> _FakeSSLContext:
+    context = _FakeSSLContext()
+    monkeypatch.setattr(provider_session, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(provider_session.httpx, "create_ssl_context", lambda: context)
+    monkeypatch.setattr(vllm_proxy, "_connect_pinned_socket", connect)
+
+    def handshake(sock: Any, timeout: float, lease: Any = None) -> None:
+        del lease
+        sock.settimeout(timeout)
+        sock.do_handshake()
+
+    monkeypatch.setattr(vllm_proxy, "_tls_handshake_interruptible", handshake)
+    return context
+
+
+def test_request_status_keeps_the_remaining_time_for_the_first_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeMonotonic()
+    endpoint = _FakeEndpoint(clock)
+    calls: list[tuple[tuple[tuple[str, int], ...], float]] = []
+
+    def connect(
+        pinned_addrs: tuple[tuple[str, int], ...], timeout: float, *, lease: Any = None
+    ) -> Any:
+        del lease
+        calls.append((tuple(pinned_addrs), timeout))
+        assert len(pinned_addrs) == 1, "each verified address is tried with the time left"
+        return endpoint
+
+    context = _fake_request_status(monkeypatch, clock, endpoint, connect)
+    target = SimpleNamespace(
+        host="pod1-8000.proxy.runpod.net",
+        port=443,
+        allowed_ips=("192.0.2.1", "192.0.2.2"),
+    )
+    assert provider_session.request_status(target, "/v1/models", {"X": "y"}, timeout=1.0) == 200
+    assert len(calls) == 1
+    assert calls[0][0] == (("192.0.2.1", 443),)
+    assert calls[0][1] == pytest.approx(1.0)
+    assert context.server_hostnames == ["pod1-8000.proxy.runpod.net"]
+
+
+def test_request_status_shares_one_deadline_across_every_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeMonotonic()
+    endpoint = _FakeEndpoint(clock, handshake_delay=0.2, send_delay=0.1, byte_delay=0.5)
+
+    def connect(
+        pinned_addrs: tuple[tuple[str, int], ...], timeout: float, *, lease: Any = None
+    ) -> Any:
+        del pinned_addrs, lease
+        endpoint.connect_timeouts.append(timeout)
+        if 0.4 > timeout:
+            clock.now += timeout
+            raise TimeoutError("the health check timed out")
+        clock.now += 0.4
+        return endpoint
+
+    _fake_request_status(monkeypatch, clock, endpoint, connect)
+    target = SimpleNamespace(
+        host="pod1-8000.proxy.runpod.net", port=443, allowed_ips=("192.0.2.1",)
+    )
+    with pytest.raises(OSError):
+        provider_session.request_status(target, "/v1/models", {"X": "y"}, timeout=1.0)
+    assert clock.now == pytest.approx(1.0, abs=1e-6)
+    assert endpoint.connect_timeouts[0] == pytest.approx(1.0)
+    assert endpoint.handshake_timeouts[0] <= 0.6 + 1e-6
+    assert endpoint.send_timeouts[0] <= 0.4 + 1e-6
+    assert endpoint.recv_timeouts and endpoint.recv_timeouts[0] <= 0.3 + 1e-6
+
+
+def test_health_check_is_limited_by_the_stop_deadline() -> None:
+    timeouts: list[float] = []
+    clock = SimpleNamespace(now=0.0)
+    session = SimpleNamespace(
+        deadline=SimpleNamespace(remaining=lambda: 123.0),
+        plan=SimpleNamespace(options=SimpleNamespace(termination_grace_seconds=120)),
+        _health_failures=0,
+        _next_health=None,
+        _stop_reason=None,
+        instance_id="pod1",
+        _elapsed=lambda: clock.now,
+        _request_health=lambda timeout: timeouts.append(timeout) or (200, "HTTP 200"),
+    )
+    ManagedSession._check_health(session)
+    assert timeouts == [pytest.approx(3.0)]
+
+
+def test_poll_ready_recomputes_the_remaining_time_after_a_wait() -> None:
+    class WaitClock:
+        def __init__(self) -> None:
+            self.now = 0.0
+            self.waits: list[float] = []
+
+        def wait(self, wake: Any, timeout: float) -> bool:
+            del wake
+            self.waits.append(timeout)
+            self.now += timeout
+            return False
+
+    clock = WaitClock()
+    requests: list[tuple[float, float]] = []
+
+    def request_health(timeout: float) -> tuple[int, str]:
+        requests.append((clock.now, timeout))
+        return 503, "HTTP 503"
+
+    session = SimpleNamespace(
+        clock=clock,
+        deadline=SimpleNamespace(remaining=lambda: 1000.0),
+        plan=SimpleNamespace(options=SimpleNamespace(termination_grace_seconds=0.0)),
+        _stop_reason=None,
+        _closing=threading.Event(),
+        _ready_wake=WakeSignal(),
+        instance_id="pod1",
+        _elapsed=lambda: clock.now,
+        _request_health=request_health,
+    )
+    with pytest.raises(HealthCheckTimeoutError):
+        ManagedSession._poll_ready(session, 12.0)
+    end = 12.0
+    assert requests
+    for started, timeout in requests:
+        assert started < end
+        assert timeout <= end - started + 1e-9
+    assert clock.now == pytest.approx(end)
+
+
+def test_poll_ready_is_limited_by_the_stop_deadline() -> None:
+    class WaitClock:
+        def __init__(self) -> None:
+            self.now = 0.0
+
+        def wait(self, wake: Any, timeout: float) -> bool:
+            del wake
+            self.now += timeout
+            return False
+
+    clock = WaitClock()
+    requests: list[tuple[float, float]] = []
+
+    def request_health(timeout: float) -> tuple[int, str]:
+        requests.append((clock.now, timeout))
+        return 503, "HTTP 503"
+
+    session = SimpleNamespace(
+        clock=clock,
+        deadline=SimpleNamespace(remaining=lambda: max(8.0 - clock.now, 0.0)),
+        plan=SimpleNamespace(options=SimpleNamespace(termination_grace_seconds=0.0)),
+        _stop_reason=None,
+        _closing=threading.Event(),
+        _ready_wake=WakeSignal(),
+        instance_id="pod1",
+        _elapsed=lambda: clock.now,
+        _request_health=request_health,
+    )
+    with pytest.raises(HealthCheckTimeoutError):
+        ManagedSession._poll_ready(session, 50.0)
+    assert requests
+    for started, timeout in requests:
+        assert started + timeout <= 8.0 + 1e-9
+
+
+def test_wait_ready_limits_the_startup_wait_to_the_stop_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeouts: list[float] = []
+
+    class ImmediateThread:
+        def __init__(self, *, target: Any, name: Any = None, daemon: Any = None) -> None:
+            del name, daemon
+            self._target = target
+
+        def start(self) -> None:
+            self._target()
+
+    session = SimpleNamespace(
+        deadline=SimpleNamespace(remaining=lambda: 120.5),
+        plan=SimpleNamespace(
+            startup_timeout_seconds=300.0,
+            options=SimpleNamespace(termination_grace_seconds=120.0),
+        ),
+        _target=None,
+        _next_health=None,
+        check=lambda: None,
+        _poll_ready=lambda timeout: timeouts.append(timeout),
+        _raise_if_stopped=lambda: None,
+        wait=lambda: None,
+        _elapsed=lambda: 0.0,
+        note_running=lambda count: None,
+        wake=WakeSignal(),
+    )
+    monkeypatch.setattr(provider_session, "threading", SimpleNamespace(Thread=ImmediateThread))
+    ManagedSession.wait_ready(session, SimpleNamespace())
+    assert timeouts == [pytest.approx(0.5)]
+
+
+@pytest.mark.parametrize("shape", ["repr", "bytes", "json"])
+def test_redact_hides_escaped_secret_forms(shape: str) -> None:
+    secret = 'line one\n"quoted"\\key'
+    escaped = {
+        "repr": repr(secret),
+        "bytes": repr(secret.encode("utf-8")),
+        "json": json.dumps(secret),
+    }[shape]
+    assert (
+        provider_session._redact(f"header failed: {escaped}", secret) == "header failed: [REDACTED]"
+    )
+
+
+@pytest.mark.parametrize("found", [False, True], ids=["none", "one"])
+def test_a_lost_response_does_not_chain_the_original_error(found: bool) -> None:
+    cause = ProvisionOutcomeUnknownError("lost")
+    answers = iter([("found1",)] if found else [(), (), ()])
+
+    class Provider:
+        def find_instances_by_ownership_ref(self, ownership_ref: str) -> OwnershipLookup:
+            return OwnershipLookup(
+                ownership_ref=ownership_ref,
+                supported=True,
+                account_id="account-1",
+                routes=(
+                    OwnershipLookupRoute(
+                        name="rest", instance_ids=next(answers), ok=True, has_more=False
+                    ),
+                ),
+            )
+
+    adopted: list[str] = []
+    session = SimpleNamespace(
+        deadline=SimpleNamespace(remaining=lambda: 100.0),
+        clock=SimpleNamespace(sleep=lambda _seconds: None),
+        provider=Provider(),
+        ownership_ref="ref",
+        redact=lambda value: str(value),
+        _adopt=adopted.append,
+        _cleanup_error=None,
+    )
+    try:
+        raise cause
+    except ProvisionOutcomeUnknownError as raised:
+        with pytest.raises(DrainExecutionError) as caught:
+            ManagedSession._resolve_lost_response(session, raised)
+    assert caught.value.__suppress_context__ is True
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is cause
+
+
+def test_a_late_job_without_a_runner_is_not_a_candidate(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_plan_launch = drain_module.plan_launch
+    added: list[int] = []
+
+    def plan_launch(options: Any) -> Any:
+        if not added:
+            (job_id,) = add(
+                env, target_mode="image", docker_image="i:t", workdir_in_container="/testbed"
+            )
+            added.append(job_id)
+        return real_plan_launch(options)
+
+    monkeypatch.setattr(drain_module, "plan_launch", plan_launch)
+    outcome = drain(env)
+    assert (outcome.exit_code, outcome.no_candidates, outcome.processed) == (0, True, 0)
+    assert env.pods.calls == []
+    assert env.warnings == [
+        f"job {added[0]} is not claimed: this drain started without a runner for image jobs; "
+        "it waits for the next drain"
+    ]
+    job = env.store.get_job(added[0])
+    assert (job.status, job.attempt_count) == ("queued", 0)
