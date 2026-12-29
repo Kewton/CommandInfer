@@ -177,7 +177,7 @@ export HF_TOKEN="your-huggingface-token"          # 任意: gated モデル利�
 ```
 
 - モデル設定の探索順は「`--config` に渡した実在パス → 利用者の `configs/` → 同梱設定」です。利用者側に同名ファイルがある場合は、内容が壊れていても同梱へ切り替えず終了コード 2 で停止します。
-- `destinations.yaml` は `queue drain` が使う承認済みの送り先（`url`・`kind`・`locality`・`owner`・`route`・`admin_verified_local` など）の登録、`concurrency.yaml` は送り先・モデルごとの並列度の設定です。書き方は [docs/commandagent-integration.md](docs/commandagent-integration.md) と [examples/launchd/README.md](examples/launchd/README.md) を参照してください。
+- `destinations.yaml` は `queue drain` が使う承認済みの送り先（`url`・`kind`・`locality`・`owner`・`route`・`admin_verified_local` など）の登録、`concurrency.yaml` は送り先・モデルごとの並列度の設定です。書き方は送り先が [examples/launchd/README.md](examples/launchd/README.md)、送り先と並列度（`concurrency.yaml`）が [docs/swebench-evaluation.md](docs/swebench-evaluation.md) の 6.4 節にあります。
 - 読み込み元は `commandinfer config list` / `commandinfer config show <name>`、および `exec`・`batch` の標準エラー出力で確認できます（`batch` は `summary.json` の `config_source` にも記録します）。`config list` / `config show` はプロバイダの生成・コマンド実行・プロバイダモジュールの import を行わず、`env` の値・秘密らしいキー・`extra_args` の秘密オプション値は伏せて表示します。
 - モデル設定 YAML は従来形式（`hardware`・`runtime`・`vllm`・`env` が最上位）と新形式の両方に対応します。新形式では `model`、`serving.vllm`（`image`・`port`・`health_check_path`・`startup_timeout_seconds`・vLLM 引数・`env`）、`providers.runpod`（`recommended_gpu`・`fallback_gpus`・`min_vram_gb`・`container_disk_gb`・`volume_mount_path`）に分けて書けます。新旧を混在させる場合、同じ項目に異なる値や型があると矛盾として終了コード 2 になります。
 
@@ -271,9 +271,16 @@ python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8 --dry-run
 `import`・`import-swebench`・`import-terminal-bench`）、結果の確認は `status`・`list`・
 `show`、やり直しは `retry <job_id>`、適用は人が確認してから `apply` で行います。
 
+- `repo` のジョブは、`commandagent`・`git`・`pytest` を入れたローカルイメージを用意し、
+  `--image`（または `queue drain` の `--task-image`）で指定します（既定の
+  `python:3.12-slim` には入っていません）。`repo` では `--agent-bin-host-path` は使えず、
+  `.commandagent/config.toml` は `--base-ref` のコミットに含めます。詳細は
+  [docs/commandagent-integration.md](docs/commandagent-integration.md) を参照してください。
+
 ```bash
 # 1. ジョブを登録する（対象は repo / image / container）
 commandinfer queue add --db "$QUEUE_DB" --repo "$REPO" \
+  --image "$TASK_IMAGE" \
   --prompt "テストを実行して失敗箇所を修正してください" \
   --verify-cmd "pytest -q" --data-policy local_only
 

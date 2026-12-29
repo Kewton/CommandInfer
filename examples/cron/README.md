@@ -18,15 +18,16 @@ launchd の手順と同じく、登録前に置き換え後の値で実行し、
 
 ```bash
 commandinfer queue drain --provider endpoint \
-  --db "$QUEUE_DB" \
-  --endpoint-url "http://127.0.0.1:8000/v1" \
-  --destination-id local-inference \
-  --served-model-name "$SERVED_MODEL_NAME" \
-  --context-length 32768
+  --db "__QUEUE_DB__" \
+  --endpoint-url "__ENDPOINT_URL__" \
+  --destination-id "__DESTINATION_ID__" \
+  --served-model-name "__SERVED_MODEL_NAME__" \
+  --context-length "__CONTEXT_LENGTH__"
 ```
 
 `--served-model-name` の代わりに `--config` でモデル設定を渡すこともできます。どちらも
 なければ終了コード 2 です。`--context-length` はサーバーの実際の文脈長に合わせます。
+置き換える印は [examples/launchd/README.md](../launchd/README.md) の表と同じです。
 
 ## cron の環境
 
@@ -40,9 +41,13 @@ cron のプロセスは対話シェルの環境を引き継ぎません。次の
   `%` を使うときは `\%` とエスケープします。使わないのがいちばん安全です。
 - **1 行で書く**: crontab のコマンドは 1 行が 1 件です。行末の `\` で続けることはできません。
   長くなっても 1 行で書きます。
-- **標準出力・標準エラーと権限**: 出力はファイルへリダイレクトします。ログを他人から
-  読めないように、あらかじめログファイルを `0600` で作るか、行の中で `umask 077;` を
-  先に実行します。置き換える値は launchd の表と同じ `__...__` 形式です。
+- **標準出力・標準エラーと権限**: 標準出力と標準エラーは分けてファイルへリダイレクト
+  します。ログを他人から読めないように、あらかじめログファイルを `0600` で作るか、
+  行の中で `umask 077;` を先に実行します。置き換える値は launchd の表と同じ `__...__`
+  形式です。
+- **空白を含むパス**: 空白を含むパスは引用符で囲みます（例: `--db "__QUEUE_DB__"`）。
+  crontab の環境変数行は cron の実装で引用符の扱いが異なることがあるため、値に空白を
+  含めるときは `crontab -l` と動作で確かめてください。
 
 ```bash
 mkdir -p "$LOG_DIR"
@@ -60,10 +65,11 @@ chmod 600 "$LOG_DIR/queue-drain.out.log" "$LOG_DIR/queue-drain.err.log"
 ```text
 PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 COMMANDINFER_CONFIG_DIR=__CONFIG_DIR__
-15 2 * * * umask 077; __COMMANDINFER_BIN__ queue drain --provider endpoint --db __QUEUE_DB__ --endpoint-url http://127.0.0.1:8000/v1 --destination-id local-inference --served-model-name __SERVED_MODEL_NAME__ --context-length 32768 >> __LOG_DIR__/queue-drain.out.log 2>&1
+15 2 * * * umask 077; __COMMANDINFER_BIN__ queue drain --provider endpoint --db "__QUEUE_DB__" --endpoint-url "__ENDPOINT_URL__" --destination-id "__DESTINATION_ID__" --served-model-name "__SERVED_MODEL_NAME__" --context-length "__CONTEXT_LENGTH__" >> "__LOG_DIR__/queue-drain.out.log" 2>> "__LOG_DIR__/queue-drain.err.log"
 ```
 
 - 1 行のコマンドに `%` を書かないでください。書く必要があれば `\%` にします。
+- 標準出力は `queue-drain.out.log`、標準エラーは `queue-drain.err.log` に分かれます。
 - `crontab -l` で登録内容を確認し、`launchd` の事前準備と同じように手動実行とログで
   動作を確かめてから、予定を有効にします。
 - 予定を止めるときは `crontab -e` でその行を削除します。実行中の drain を止めるときは
@@ -102,7 +108,12 @@ __LOG_DIR__/queue-drain.out.log __LOG_DIR__/queue-drain.err.log {
 RunPod は定期実行のひな形を作らず、手動の節
 （[examples/launchd/README.md](../launchd/README.md) の「ローカル（$0）と RunPod の
 使い分け」）に従って手で実行します。`--reconcile-terminate-orphans` も定期実行には
-入れず、未回収の記録を確かめた後に `runpod` の drain で手動実行します。
+入れず、未回収の記録を確かめた後に `runpod` の drain で手動実行します。このコマンドは
+回収の後に通常の `runpod` の drain として続き、クラウド向けの実行待ちのジョブがあると
+新しい Pod を起動するので、先に `queue list` で実行待ちを確かめ、起動してよい場合も
+`--max-runtime` と `--max-budget-usd` を付けて実行します（詳細は
+[examples/launchd/README.md](../launchd/README.md) の「未回収の警告が出たとき」と
+[docs/design-zero-trust-queue.md](../../docs/design-zero-trust-queue.md) の 5.2 節）。
 
 翌朝の確認（`queue list --status verified_ready` → `queue show <job_id> --diff` →
 `queue apply <job_id> --create-branch ...`）と `verify_cmd` のないジョブが `review_ready`

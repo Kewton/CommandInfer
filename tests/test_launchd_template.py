@@ -12,6 +12,7 @@ import pytest
 
 from commandinfer.jobqueue import cli as queue_cli
 from commandinfer.jobqueue import drain as drain_module
+from commandinfer.jobqueue.apply import _target_selection_count
 from commandinfer.jobqueue.cli import _BILLED_ONLY_OPTIONS, _BUDGET_OPTIONS, cmd_queue
 from commandinfer.jobqueue.drain import BILLED_PROVIDERS, resolve_drain_provider
 from commandinfer.jobqueue.lock import QueueLock, resolve_queue_paths
@@ -169,10 +170,42 @@ def test_plist_arguments_survive_paths_with_spaces_and_parse(tmp_path: Path) -> 
 
 def _normalize_shell_text(text: str) -> str:
     text = re.sub(r"\\[ \t]*\r?\n", " ", text)
+    text = text.replace("__COMMANDINFER_BIN__", "commandinfer")
+    text = re.sub(r"__[A-Z0-9_]+__", "1", text)
     text = re.sub(r"\$\([^()\n]*\)", "1", text)
     text = re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", "1", text)
     text = re.sub(r"\$[A-Za-z_][A-Za-z0-9_]*", "1", text)
     return re.sub(r"<[^<>\s]+>", "1", text)
+
+
+def _skip_redirect_target(text: str, index: int) -> int:
+    length = len(text)
+    while index < length and text[index] in " \t":
+        index += 1
+    if index >= length or text[index] in "\r\n;&|()<>":
+        return index
+    quote: str | None = None
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            if char == "\\" and quote == '"' and index + 1 < length:
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char.isspace() or char in ";&|()<>":
+            break
+        index += 1
+    return index
 
 
 def _shell_segments(text: str) -> list[str]:
@@ -180,25 +213,20 @@ def _shell_segments(text: str) -> list[str]:
     segments: list[str] = []
     current: list[str] = []
     quote: str | None = None
-    skipping_redirect = False
     index = 0
 
     def end_segment() -> None:
-        nonlocal skipping_redirect
         segment = "".join(current).strip()
         if segment:
             segments.append(segment)
         current.clear()
-        skipping_redirect = False
 
     while index < len(text):
         char = text[index]
         if quote is not None:
-            if not skipping_redirect:
-                current.append(char)
+            current.append(char)
             if char == "\\" and quote == '"' and index + 1 < len(text):
-                if not skipping_redirect:
-                    current.append(text[index + 1])
+                current.append(text[index + 1])
                 index += 2
                 continue
             if char == quote:
@@ -206,35 +234,48 @@ def _shell_segments(text: str) -> list[str]:
             index += 1
             continue
         if char == "\\" and index + 1 < len(text):
-            if not skipping_redirect:
-                current.extend((char, text[index + 1]))
+            current.extend((char, text[index + 1]))
             index += 2
             continue
         if char in ("'", '"'):
             quote = char
-            if not skipping_redirect:
-                current.append(char)
+            current.append(char)
             index += 1
             continue
         if char == "#" and (index == 0 or text[index - 1] in " \t\r\n;|&()"):
             while index < len(text) and text[index] not in "\r\n":
                 index += 1
             continue
-        if not skipping_redirect and char in "<>":
+        if char == "&" and index + 1 < len(text) and text[index + 1] == ">":
+            index += 2
+            if index < len(text) and text[index] == ">":
+                index += 1
+            index = _skip_redirect_target(text, index)
+            continue
+        if char in "<>":
             prefix = re.sub(r"(?:^|\s)\d+$", "", "".join(current))
             current[:] = list(prefix)
-            skipping_redirect = True
             index += 1
-            while index < len(text) and text[index] in "<>&|":
+            if index < len(text) and text[index] == char:
                 index += 1
+            if index < len(text) and text[index] == "&":
+                index += 1
+                if index < len(text) and text[index] in "0123456789-":
+                    while index < len(text) and text[index] in "0123456789-":
+                        index += 1
+                else:
+                    index = _skip_redirect_target(text, index)
+            else:
+                index = _skip_redirect_target(text, index)
             continue
         if char in "\r\n;&|()":
             end_segment()
             index += 1
             continue
-        if not skipping_redirect:
-            current.append(char)
+        current.append(char)
         index += 1
+    if quote is not None:
+        raise AssertionError(f"unterminated quote in shell text: {text!r}")
     end_segment()
     return segments
 
@@ -245,25 +286,20 @@ def _tokens(segment: str) -> list[str]:
     lexer.commenters = ""
     try:
         return list(lexer)
-    except ValueError:
-        return []
+    except ValueError as exc:
+        raise AssertionError(f"cannot parse shell segment {segment!r}: {exc}") from exc
 
 
 def _extract_queue_commands(text: str) -> list[list[str]]:
     commands: list[list[str]] = []
     for segment in _shell_segments(text):
+        if "commandinfer" not in segment:
+            continue
         tokens = _tokens(segment)
-        index = 0
-        while index < len(tokens) and (
-            tokens[index] == "$" or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[index])
-        ):
-            index += 1
-        if (
-            index + 2 < len(tokens)
-            and tokens[index] == "commandinfer"
-            and tokens[index + 1] == "queue"
-        ):
-            commands.append(tokens[index + 2 :])
+        for index in range(len(tokens) - 2):
+            if tokens[index] == "commandinfer" and tokens[index + 1] == "queue":
+                commands.append(tokens[index + 2 :])
+                break
     return commands
 
 
@@ -297,27 +333,146 @@ def _parser_for(tokens: list[str]) -> tuple[Any, str | None]:
     return queue_cli._build_queue_parser(), None
 
 
+def _validate_document_commands(name: str, text: str) -> list[tuple[list[str], Any]]:
+    validated: list[tuple[list[str], Any]] = []
+    for tokens in _document_queue_commands(text):
+        parser, provider = _parser_for(tokens)
+        try:
+            parsed = parser.parse_args(tokens)
+        except SystemExit as exc:
+            raise AssertionError(
+                f"{name}: commandinfer queue {' '.join(tokens)!r} "
+                f"failed parse_args (exit {exc.code})"
+            ) from exc
+        assert parsed.queue_command == tokens[0], f"{name}: {tokens!r}"
+        if tokens[0] == "drain":
+            assert provider in ("endpoint", "runpod"), (
+                f"{name}: drain needs --provider: {' '.join(tokens)}"
+            )
+            if provider == "endpoint":
+                for attribute, option in (*_BILLED_ONLY_OPTIONS, *_BUDGET_OPTIONS):
+                    assert getattr(parsed, attribute) is None, (
+                        f"{name}: endpoint drain uses billed option {option}: {' '.join(tokens)}"
+                    )
+        if tokens[0] == "apply":
+            count = _target_selection_count(parsed.create_branch, parsed.worktree, parsed.in_place)
+            assert count == 1, f"{name}: apply needs exactly one target: {' '.join(tokens)}"
+        validated.append((tokens, parsed))
+    return validated
+
+
 def test_documented_queue_commands_parse_with_provider_parsers() -> None:
     counts: dict[str, int] = {}
     drain_providers: set[str] = set()
     for relative in DOC_PATHS:
         text = (ROOT / relative).read_text(encoding="utf-8")
-        commands = _document_queue_commands(text)
-        counts[relative] = len(commands)
-        for tokens in commands:
-            parser, provider = _parser_for(tokens)
-            if tokens[0] == "drain" and provider is not None:
-                drain_providers.add(provider)
-            try:
-                parsed = parser.parse_args(tokens)
-            except SystemExit as exc:
-                pytest.fail(
-                    f"{relative}: commandinfer queue {' '.join(tokens)!r} "
-                    f"failed parse_args (exit {exc.code})"
-                )
-            assert parsed.queue_command == tokens[0]
+        validated = _validate_document_commands(relative, text)
+        counts[relative] = len(validated)
+        for tokens, parsed in validated:
+            if tokens[0] == "drain":
+                drain_providers.add(parsed.provider)
     assert all(count > 0 for count in counts.values()), counts
     assert {"endpoint", "runpod"} <= drain_providers
+
+    cron_text = (ROOT / "examples" / "cron" / "README.md").read_text(encoding="utf-8")
+    assert "__COMMANDINFER_BIN__ queue drain" in cron_text
+    cron_drains = [
+        tokens
+        for tokens, parsed in _validate_document_commands("examples/cron/README.md", cron_text)
+        if tokens[0] == "drain" and parsed.provider == "endpoint"
+    ]
+    assert len(cron_drains) >= 2
+
+
+def test_cron_placeholder_binary_command_is_extracted() -> None:
+    assert _extract_queue_commands(
+        "__COMMANDINFER_BIN__ queue drain --provider endpoint --db __QUEUE_DB__"
+    ) == [["drain", "--provider", "endpoint", "--db", "1"]]
+
+
+def test_extraction_keeps_arguments_after_placeholders_and_redirects() -> None:
+    validated = _validate_document_commands(
+        "sample.md",
+        "```bash\n"
+        "commandinfer queue show <job_id> --db <db-path> --diff "
+        ">> out.log 2>&1 --verify-log\n"
+        "```\n",
+    )
+    assert len(validated) == 1
+    tokens, parsed = validated[0]
+    assert parsed.job_id == 1
+    assert parsed.diff is True
+    assert parsed.verify_log is True
+    assert "--verify-log" in tokens
+
+
+def test_extraction_rejects_unterminated_quotes() -> None:
+    with pytest.raises(AssertionError, match="unterminated quote"):
+        _validate_document_commands(
+            "bad.md",
+            '```bash\ncommandinfer queue show <job_id> --db "unterminated\n```\n',
+        )
+
+
+def test_document_validation_rejects_bad_examples() -> None:
+    bad_docs = {
+        "placeholder": (
+            "```text\n15 2 * * * __COMMANDINFER_BIN__ queue drain "
+            "--provider endpoint --not-a-real-option\n```\n"
+        ),
+        "redirect_arg": (
+            "```bash\ncommandinfer queue show <job_id> --db x > out.log --not-a-real-option\n```\n"
+        ),
+        "placeholder_arg": (
+            "```bash\ncommandinfer queue show <job_id> --db <x> --not-a-real-option\n```\n"
+        ),
+        "billed_option": (
+            "```bash\ncommandinfer queue drain --provider endpoint --db x "
+            "--endpoint-url http://127.0.0.1:8000/v1 --served-model-name m "
+            "--max-runtime 60\n```\n"
+        ),
+        "missing_provider": (
+            "```bash\ncommandinfer queue drain --db x "
+            "--endpoint-url http://127.0.0.1:8000/v1 --served-model-name m\n```\n"
+        ),
+        "apply_no_target": "```bash\ncommandinfer queue apply <job_id> --db x\n```\n",
+        "apply_two_targets": (
+            "```bash\ncommandinfer queue apply <job_id> --db x --create-branch b --in-place\n```\n"
+        ),
+    }
+    for name, text in bad_docs.items():
+        with pytest.raises(AssertionError):
+            _validate_document_commands(name, text)
+
+
+def test_orphan_recovery_warning_and_limits_are_near_the_command() -> None:
+    text = (ROOT / "examples" / "launchd" / "README.md").read_text(encoding="utf-8")
+    match = re.search(r"```bash\n(?P<body>[^`]*--reconcile-terminate-orphans[^`]*)```", text)
+    assert match is not None
+    body = match.group("body")
+    assert "--provider runpod" in body
+    assert "--max-runtime" in body
+    assert "--max-budget-usd" in body
+    prefix = text[: match.start()]
+    assert 'commandinfer queue list --db "$QUEUE_DB" --status queued' in prefix
+    assert 'commandinfer queue list --db "$QUEUE_DB" --status retry_pending' in prefix
+    nearby = prefix.rsplit("```", 1)[-1]
+    assert "**注意:" in nearby
+    assert "新しい Pod を起動します" in nearby
+    assert "5.2 節" in nearby
+
+    cron_text = (ROOT / "examples" / "cron" / "README.md").read_text(encoding="utf-8")
+    assert "新しい Pod を起動" in cron_text
+    assert "5.2 節" in cron_text
+
+
+def test_exit_codes_and_endpoint_rejected_options_are_documented() -> None:
+    launchd = (ROOT / "examples" / "launchd" / "README.md").read_text(encoding="utf-8")
+    integration = (ROOT / "docs" / "commandagent-integration.md").read_text(encoding="utf-8")
+    assert "Docker が起動していない" in launchd
+    assert "| 143 |" in launchd
+    assert "--termination-grace-seconds" in launchd
+    assert "--termination-grace-seconds" in integration
 
 
 @pytest.mark.parametrize("relative", ("examples/launchd/README.md", "examples/cron/README.md"))

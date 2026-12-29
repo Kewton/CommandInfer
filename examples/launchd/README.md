@@ -192,9 +192,13 @@ docker network ls \
 
 `commandinfer.role=vllm-proxy` のコンテナ（名前は `ci-proxy-queue-...`）と、`--internal` の
 ネットワーク（名前は `ci-net-queue-...`）が残っていれば、ラベルを確かめたうえで
-`docker rm -f <コンテナ>`、`docker network rm <ネットワーク>` で削除します。
+`docker rm -f <コンテナ>`、`docker network rm <ネットワーク>` で削除します。削除する前に、
+別の DB の drain が動いていないことを確かめてください（プロキシには DB を見分けるラベルが
+ないため。`ps` などで `queue drain` のプロセスを確認します）。
 `commandinfer.role=package-proxy` の中継が残っている場合も同じようにラベルを確かめて
-削除します。確かめられないものは消さずにログとラベルを照合してください。
+削除します。次の drain を動かさないときは、試行のコンテナとネットワークも残るので、
+必要なら同じくラベルを確かめて片付けます。確かめられないものは消さずにログとラベルを
+照合してください。
 
 ## 未回収の警告が出たとき
 
@@ -215,22 +219,46 @@ terminated` の警告・エラーが出たら、次の順で照合します。
    - `state_root/drains/<drain_id>/summary.json` の `provider.account_id` が起動した
      RunPod アカウント、`provider.instance_id` が Pod ID、`provider.ownership_ref` が
      起動時に付けた所有トークンです（`cleanup_error` もここに残ります）。
+   - **SIGKILL や電源断で drain が止まったときは `summary.json` がまだ書かれておらず、
+     `queue status --json` にも `account_id` は出ません。** その場合は
+     `queue status --json` の `provider_instance_id`（Pod ID。作成応答を受け取る前は
+     `null` のことがあります）と `ownership_ref` を手掛かりにします。Pod 名は
+     `ownership_ref` と同じで、Pod の環境変数 `COMMANDINFER_OWNERSHIP_REF` にも入ります。
+     起動に使った `RUNPOD_API_KEY` のアカウントの RunPod コンソールで、Pod ID または
+     `ownership_ref` と同じ名前の Pod を探します。
    - `state_root/instances.json` の同じ Pod ID の項目に `drain_id`・`ownership_ref` が
-     入っています。DB の記録と `drain_id`・`ownership_ref`・Pod ID が一致することを
-     確かめます。`state_root` は、既定の DB（`.commandinfer/queue.db`）ならそのフォルダ、
-     専用の DB なら `<db のパス>.state` です。DB が正本で、`instances.json` は補助です。
-     手で `instances.json` を書き換えず、一致しないときは原因を確かめます。
-   - 同じアカウントの RunPod コンソールで、Pod ID または `ownership_ref` と同じ名前の
-     Pod を探します。Pod が見つかればコンソールで終了するか、
+     入っています（SIGKILL や電源断の後も、起動済みなら記録が残ることがあります）。
+     DB の記録と `drain_id`・`ownership_ref`・Pod ID が一致することを確かめます。
+     `state_root` は、既定の DB（`.commandinfer/queue.db`）ならそのフォルダ、専用の DB なら
+     `<db のパス>.state` です。DB が正本で、`instances.json` は補助です。手で
+     `instances.json` を書き換えず、一致しないときは原因を確かめます。
+   - 見つけた Pod は、コンソールで終了するか
      `commandinfer down --provider runpod <pod ID>` で終了します。
 
 3. 確認後に手動で回収する。同じ DB に RunPod の Pod の未確認の記録が残っていると、
    `endpoint` の drain は毎回終了コード 1 で止まり、新しいジョブを取りません。
    アカウントを確認したうえで、そのアカウントの `RUNPOD_API_KEY` を使って手動で実行します。
+   まず、クラウド向けの実行待ちのジョブがないかを確かめます。
+
+   ```bash
+   commandinfer queue list --db "$QUEUE_DB" --status queued
+   commandinfer queue list --db "$QUEUE_DB" --status retry_pending
+   ```
+
+   **注意: `queue drain --provider runpod --reconcile-terminate-orphans` は、残った Pod を
+   回収した後に普通の drain として続くので、クラウド向けの実行待ちのジョブがあると
+   新しい Pod を起動します。** クラウド向けのジョブが実行待ちに残っていれば、このコマンドは
+   回収の後にそれらを実行して新しい Pod を起動します。新しい Pod を起動しないときは実行しません
+   （`--reconcile-terminate-orphans` だけで回収を止める方法はありません）。起動してよい
+   ときだけ、`--max-runtime` と `--max-budget-usd` で上限を付けて手動で実行します。
+   この注意は [docs/design-zero-trust-queue.md](../../docs/design-zero-trust-queue.md) の
+   5.2 節と同じです。
 
    ```bash
    commandinfer queue drain --db "$QUEUE_DB" \
      --provider runpod \
+     --max-runtime 1800 \
+     --max-budget-usd 2 \
      --reconcile-terminate-orphans
    ```
 
@@ -276,10 +304,10 @@ commandinfer queue drain --db "$QUEUE_DB" \
   うち最も高い単価で時間に換算し、`--fixed-cost-usd` を引いた金額で計算した時間と
   `--max-runtime` の短い方が効きます。安い GPU で起動しても期限は延びません。単価が
   分からない GPU では起動前に終了コード 2 になります。
-- `endpoint` では `--max-runtime`・`--max-consecutive-errors`・`--timeout`・`--gpu`・
-  `--max-model-len`・`--max-num-seqs`・`--idle-timeout` などの課金専用オプションは
-  終了コード 2 で拒否されます。`--max-budget-usd` と `--fixed-cost-usd` は警告だけで
-  無視されます。
+- `endpoint` では `--max-runtime`・`--max-consecutive-errors`・`--timeout`・
+  `--termination-grace-seconds`・`--gpu`・`--max-model-len`・`--max-num-seqs`・
+  `--idle-timeout` などの課金専用オプションは終了コード 2 で拒否されます。
+  `--max-budget-usd` と `--fixed-cost-usd` は警告だけで無視されます。
 - 実行中に Mac が眠る・電源が切れる・プロセスが強制終了されると、手元の監視は止まり
   課金を止められません。Pod が残った場合は、次の同じ DB の課金 drain が起動を拒否し、
   `endpoint` の drain も終了コード 1 で止まります。手動の実行は、画面の前で終了まで
@@ -304,7 +332,10 @@ commandinfer queue apply <job_id> --db "$QUEUE_DB" --create-branch <branch-name>
   `--logs`・`--json` も使えます。
 - `queue apply` は `--create-branch`（作業ツリーを変えずにブランチとコミットを作る）、
   `--worktree <パス>`（コミットせずに worktree へ適用）、`--in-place`（作業ツリーの
-  ファイルだけ変える）のどれか 1 つを指定します。自動の `apply` は行いません。
+  ファイルだけ変える）のどれか 1 つを指定します。`--in-place` は `HEAD` がジョブの
+  `base_sha` と一致し作業ツリーに変更がないときだけ、`--create-branch` は git の
+  `user.name` / `user.email` が設定されているときだけ使えます。自動の `apply` は
+  行いません。
 - 失敗したジョブをやり直すときは、原因を確認してから
   `commandinfer queue retry <job_id> --db "$QUEUE_DB"` で再実行待ちに戻します。
   `--extra-attempts` で追加の試行回数を指定できます。
@@ -315,10 +346,13 @@ commandinfer queue apply <job_id> --db "$QUEUE_DB" --create-branch <branch-name>
 | ---: | :--- | :--- |
 | 0 | 対象のジョブがない、または全ジョブ成功 | 対象のジョブがないときはサーバーと Docker を確かめずに終わります。 |
 | 1 | サーバーが起動していない・接続失敗、ジョブの失敗、未回収の記録が残っている等 | ログと `queue status` を確認します。未回収の記録は上の手順で照合します。 |
-| 2 | 設定・引数エラー（`--served-model-name` / `--config` がない、Docker が PATH にない、課金専用オプションを付けた、`destinations.yaml` と合わない等） | 設定を直します。同じ内容で自動再試行しても直りません。 |
+| 2 | 設定・引数エラー（`--served-model-name` / `--config` がない、Docker が PATH にない、Docker が起動していない（ジョブがあるとき）、課金専用オプションを付けた、`destinations.yaml` と合わない等） | 設定を直します。同じ内容で自動再試行しても直りません。 |
 | 3 | 同じ DB で別の drain が実行中（ロック競合） | 重複した起動なので、すぐに再試行しません。次の定時実行に任せます。 |
 | 130 | Ctrl-C（SIGINT）で中断 | 実行中の試行は中断として記録されます。必要なら `queue retry <job_id>` でやり直します。 |
+| 143 | RunPod の drain が SIGTERM を受けた | 終了処理の猶予の範囲で止まり、Pod を終了して確認したうえで終了コード 143 で終わります。 |
 
 - Docker が PATH にない場合は終了コード 2 です。plist の `PATH` に `docker` と `git` が
   見つかる場所が入っているか確認します。
-- 対象のジョブがないときは 0 で終わり、サーバーと Docker には接続しません。
+- Docker のデーモンが起動していない（`docker info` が失敗する）場合も、ジョブがあるときは
+  終了コード 2 です（strict 隔離の事前確認が `RunnerUnavailableError` になります）。
+  対象のジョブがないときは 0 で終わり、サーバーと Docker には接続しません。

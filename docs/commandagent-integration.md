@@ -270,11 +270,23 @@ CommandAgent に処理させる運用です。`drain` は 1 回で終了し、�
 
 `repo` ジョブは、元のリポジトリを変更せずに、指定した ref の複製を作って実行します。
 `verify_cmd` を付けると、検疫した差分を別のコンテナで独立に検証してから
-`verified_ready` にします。
+`verified_ready` にします。検証が通ってもエージェントの終了コードが 0 でない場合
+（CommandAgent が 1 で終わった場合など）は `review_ready` になります（0・1 以外や
+異常終了は `failed` です）。
+
+`repo` ジョブの作業用イメージには、`git`（差分抽出に使う）、CommandAgent の実行ファイル
+（既定は PATH 上の `commandagent`。別の場所なら `--harness-option bin=<パス>`）、
+`--verify-cmd` で使うツール（例: `pytest`）を入れたものを手元で用意します。既定の
+`python:3.12-slim` にはこれらは入っていません。イメージは `queue add` の `--image` で
+指定するか、省略時に `queue drain` の `--task-image` で指定します。`repo` では
+`--agent-bin-host-path` は使えません。CommandAgent は作業フォルダの
+`.commandagent/config.toml` を読むので、`repo` では `--base-ref` のコミットに
+`.commandagent/config.toml` を含めておきます（未コミットのファイルは複製に入りません）。
 
 ```bash
 commandinfer queue add --db "$QUEUE_DB" \
   --repo "$REPO" \
+  --image "$TASK_IMAGE" \
   --prompt-file "$PROMPT_FILE" \
   --verify-cmd "pytest -q" \
   --harness commandagent \
@@ -291,7 +303,9 @@ commandinfer queue add --db "$QUEUE_DB" \
   CommandAgent アダプターの設定で、`KEY=VALUE` の値は JSON として読めれば数値・配列・
   真偽値、読めなければ文字列になります。`preset`・`execution_mode`（`prompt` /
   `plan-run` / `ultra-plan-run`）・`chat_timeout_secs`・`extra_args`（配列）・
-  `bin`・`events_path` などが使えます。`config_toml` は image ジョブだけで使えます。
+  `bin`・`events_path` などが使えます。`config_toml` は image ジョブだけで使え、値は
+  `.commandagent/config.toml` として作業フォルダに置かれます（repo ジョブでは使えないので
+  リポジトリ側の `.commandagent/config.toml` を使います）。
   `--max-iterations` を指定すると `harness-option` の `max_iterations` より優先されます。
 - `--data-policy` は `local_only`（既定、`locality: local` かつ `admin_verified_local: true`
   の `direct` / `proxy` 宛先だけ）・`approved_endpoints`（`--approved-destination` で
@@ -301,16 +315,26 @@ commandinfer queue add --db "$QUEUE_DB" \
 
 `image` ジョブは、手元にあるイメージの中の作業フォルダで実行します。`--verify-cmd` は
 image ジョブでは使えず、独立検証をしないため成功時は `review_ready` になります。
-`--base-sha` を指定するとそのコミットを基準に差分を取り、`--agent-bin-host-path` で
-Linux 向けの CommandAgent バイナリをコンテナへマウントできます。
+`--base-sha` を指定するとそのコミットを基準に差分を取り（このときイメージに `git` も
+必要です）、`--agent-bin-host-path` で Linux 向けの CommandAgent バイナリをコンテナへ
+マウントできます。別の CPU 向けに作ったイメージ（例: Apple Silicon で動かす
+`linux/amd64` のイメージ）は `--docker-platform linux/amd64` を付けます。
+CommandAgent の設定は、設定ファイルの内容（例: `examples/commandagent/config.toml`）を
+環境変数 `COMMANDAGENT_CONFIG_TOML` などに入れて
+`--harness-option config_toml=...` で渡します。image ランナーがその内容を
+`.commandagent/config.toml` として作業フォルダに置きます。`preset` などの切り替えも
+`--harness-option` で渡します。
 
 ```bash
 commandinfer queue add --db "$QUEUE_DB" \
   --image "swebench-image:latest" \
+  --docker-platform linux/amd64 \
   --workdir /testbed \
   --base-sha <full-sha> \
   --prompt-file "$PROMPT_FILE" \
   --agent-bin-host-path "$COMMANDAGENT_LINUX_BIN" \
+  --harness-option config_toml="$COMMANDAGENT_CONFIG_TOML" \
+  --harness-option preset=commandinfer-nvfp4 \
   --data-policy local_only
 ```
 
@@ -332,8 +356,9 @@ commandinfer queue drain --db "$QUEUE_DB" \
   `runpod` で使えるオプションが異なります）。`--concurrency`・`--docker-concurrency`・
   `--proxy-image`・`--task-image`・`--reconcile-policy` も指定できます。
 - `endpoint` では、課金専用の `--max-runtime`・`--max-consecutive-errors`・`--timeout`・
-  `--gpu`・`--max-model-len`・`--max-num-seqs`・`--idle-timeout` を付けると終了コード 2 に
-  なります。`--max-budget-usd` と `--fixed-cost-usd` は警告だけで無視されます。
+  `--termination-grace-seconds`・`--gpu`・`--max-model-len`・`--max-num-seqs`・
+  `--idle-timeout` を付けると終了コード 2 になります。`--max-budget-usd` と
+  `--fixed-cost-usd` は警告だけで無視されます。
 - ジョブがないときはサーバーと Docker を確かめずに終了コード 0、別の drain が同じ DB を
   使っているときは終了コード 3 です。終了コードと、RunPod を手動で使うときの
   `--max-runtime` / `--max-budget-usd` の違いは
@@ -350,7 +375,9 @@ commandinfer queue apply <job_id> --db "$QUEUE_DB" --create-branch <branch-name>
 ```
 
 - `verify_cmd` を付けたジョブは、独立検証が通ると `verified_ready` になり、`verify_cmd` の
-  ないジョブは `review_ready` になります。失敗したジョブは `failed` です。
+  ないジョブは `review_ready` になります。ただし独立検証が通っても、エージェントの終了
+  コードが 0 でない場合（CommandAgent は 1 で終わることがあります）は `review_ready` に
+  なります（0・1 以外や異常終了は `failed` です）。
 - `queue show` は `--diff` のほか `--verify-log`・`--result`・`--logs`・`--json` で
   検疫された差分や検証ログを表示します。`queue logs <job_id>` でも試行ログを読めます。
 - `queue apply` は人が確認してから実行します。`verified_ready` のジョブはそのまま、
@@ -358,6 +385,12 @@ commandinfer queue apply <job_id> --db "$QUEUE_DB" --create-branch <branch-name>
   適用できます。適用先は `--create-branch <branch-name>`（作業ツリーを変えずにブランチと
   コミットを作る）、`--worktree <path>`（コミットせずに worktree へ適用）、
   `--in-place`（作業ツリーのファイルを変更）のどれか 1 つです。自動の `apply` は行いません。
+- `--in-place` は、元のリポジトリの `HEAD` がジョブの `base_sha` と一致し、作業ツリーに
+  変更（未追跡ファイルを含む）がないときだけ使えます。ファイルを変更し、コミットは
+  作りません。`--create-branch` は一時的な worktree でコミットを作るので元の作業ツリーを
+  変更しませんが、git の `user.name` と `user.email` が設定されている必要があります
+  （既存のブランチ名は使えません）。`--worktree <path>` は適用先がまだ存在せず、親フォルダが
+  ある必要があります。
 - `apply` できるのは `repo` ジョブだけです。
 
 ### 6.4 失敗したジョブをやり直す（`queue retry <job_id>`）
