@@ -65,6 +65,11 @@ CommandInfer/
 │   ├── config.py                       # 設定 YAML の正規化・探索・単価表・秘密情報の伏字
 │   ├── batch.py                        # ワーカープール並列バッチランナー（Docker 並列制御・自動掃除付き）
 │   ├── vllm_proxy.py                   # 隔離用リバースプロキシ（標準ライブラリのみ・コンテナへ単体でマウント）
+│   ├── package_proxy.py                # パッケージ取得を記録する中継（Harbor コンテナの任意設定向け）
+│   ├── jobqueue/                       # ジョブキューの CLI・SQLite ストア・排他ロック・drain・宛先ポリシー・apply・入出力
+│   ├── runners/                        # 実行ランナー（Docker 隔離、Harbor、イメージ、ローカルリポジトリ）
+│   ├── adapters/                       # エージェントハーネスのアダプター（commandagent / generic）
+│   ├── contracts/                      # result.json の契約と試行判定
 │   ├── download_models.py              # Network Volume へのモデル事前ダウンロード（python -m commandinfer.download_models）
 │   ├── providers/                      # クラウド別ライフサイクル制御（ComputeProvider 実装）
 │   │   ├── base.py                     # ComputeProvider 共通インターフェース・YAML 設定ローダ・vLLM 引数ビルダー
@@ -95,10 +100,17 @@ CommandInfer/
 │   └── evaluation_report_musubi.md     # Musubi Pack 131k 実機 E2E 評価レポート
 ├── docs/
 │   ├── commandagent-integration.md     # CommandAgent 連携ガイド
+│   ├── design-zero-trust-queue.md      # ゼロトラスト・ジョブキューの設計
 │   ├── providers.md                    # 実行環境の作り方（4 つの方法・費用の安全装置・契約テスト）
-│   └── swebench-evaluation.md          # SWE-bench 評価ガイド（Host vs Docker コンテナ実行モード）
+│   ├── swebench-evaluation.md          # SWE-bench 評価ガイド（Host vs Docker コンテナ実行モード）
+│   └── terminal-bench-evaluation.md    # Terminal-Bench 評価ガイド（Harbor コンテナ実行）
 ├── examples/
 │   ├── commandagent/config.toml        # CommandAgent 用 preset テンプレート
+│   ├── cron/
+│   │   └── README.md                   # Linux cron で queue drain を定期実行する手順
+│   ├── launchd/
+│   │   ├── com.commandinfer.drain.plist # macOS LaunchAgent のひな形
+│   │   └── README.md                   # launchd での設定・停止・回収手順
 │   └── providers/                      # YAML `command` プロバイダの雛形（example-cloud.yaml / .sh / README.md）
 ├── scripts/                            # 評価・開発用スクリプト（配布物には含めない）
 │   ├── swebench_eval.py                # SWE-bench 評価パイプライン CLI（prepare / pull / score / compare / analyze / cleanup）
@@ -159,10 +171,13 @@ export HF_TOKEN="your-huggingface-token"          # 任意: gated モデル利�
 ~/.config/commandinfer/          # または $COMMANDINFER_CONFIG_DIR
 ├── configs/                     # モデル設定 YAML（同名なら同梱設定より優先）
 ├── providers/                   # command プロバイダ定義 (<name>.yaml)
+├── destinations.yaml            # 承認済みの送り先（queue drain の data_policy 判定に使用）
+├── concurrency.yaml             # 送り先・モデルごとの並列度（任意）
 └── rates.yaml                   # GPU 単価表の上書き
 ```
 
 - モデル設定の探索順は「`--config` に渡した実在パス → 利用者の `configs/` → 同梱設定」です。利用者側に同名ファイルがある場合は、内容が壊れていても同梱へ切り替えず終了コード 2 で停止します。
+- `destinations.yaml` は `queue drain` が使う承認済みの送り先（`url`・`kind`・`locality`・`owner`・`route`・`admin_verified_local` など）の登録、`concurrency.yaml` は送り先・モデルごとの並列度の設定です。書き方は送り先が [examples/launchd/README.md](examples/launchd/README.md)、送り先と並列度（`concurrency.yaml`）が [docs/swebench-evaluation.md](docs/swebench-evaluation.md) の 6.4 節にあります。
 - 読み込み元は `commandinfer config list` / `commandinfer config show <name>`、および `exec`・`batch` の標準エラー出力で確認できます（`batch` は `summary.json` の `config_source` にも記録します）。`config list` / `config show` はプロバイダの生成・コマンド実行・プロバイダモジュールの import を行わず、`env` の値・秘密らしいキー・`extra_args` の秘密オプション値は伏せて表示します。
 - モデル設定 YAML は従来形式（`hardware`・`runtime`・`vllm`・`env` が最上位）と新形式の両方に対応します。新形式では `model`、`serving.vllm`（`image`・`port`・`health_check_path`・`startup_timeout_seconds`・vLLM 引数・`env`）、`providers.runpod`（`recommended_gpu`・`fallback_gpus`・`min_vram_gb`・`container_disk_gb`・`volume_mount_path`）に分けて書けます。新旧を混在させる場合、同じ項目に異なる値や型があると矛盾として終了コード 2 になります。
 
@@ -238,6 +253,7 @@ python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8 --dry-run
 | :--- | :--- |
 | `commandinfer exec` | オンデマンド起動 → `COMMANDINFER_*` 環境変数注入 → 任意コマンド実行 → 終了／中断時に必ず Terminate（`--reuse` / `--instance-id` で既存 Pod 再利用可、`--max-model-len` / `--max-num-seqs` 上書き対応） |
 | `commandinfer batch` | JSONL タスク群を固定並列ワーカープール（`--concurrency` / `--docker-concurrency`）で連続実行し、予算ガード・サーキットブレーカー・`/metrics` 差分集計・Docker 残存コンテナ掃除・自動 Terminate を一括管理 |
+| `commandinfer queue` | ローカルのジョブキューを操作（`add`・`import`・`list`・`show`・`logs`・`drain`・`apply`・`retry`・`cancel` など）。`drain` は Docker 隔離でジョブを実行し、検疫した差分を確認してから `apply` で適用 |
 | `commandinfer up` | GPU Pod を起動し `/v1/models` の準備完了まで待機、ローカル状態ファイル（`.commandinfer/instances.json`）に記録（`--max-model-len` / `--max-num-seqs` 上書き対応） |
 | `commandinfer status` | 追跡中 Pod の GPU 種別・推定累積コスト・OpenAI 互換 URL を表示 |
 | `commandinfer down` | 指定した Pod（1 台のみ追跡中なら ID 省略可、または `--all` で全件）を永久 Terminate（Stop しない）して状態から削除 |
@@ -246,6 +262,57 @@ python3 -m commandinfer.download_models --config qwen4-35b-a3b-fp8 --dry-run
 | `commandinfer provider check <name|path.py:Class> [--dry-run]` | `providers/<name>.yaml` の `command` / `python` プロバイダ定義、または `path.py:Class` の Python プロバイダを検査（誤りは終了コード 2）。`command` の `--dry-run` は差し込み後のコマンドを表示し、実行・通信はしない（`env` の値と秘密らしい引数は伏字）。`python` は読み込みとクラス検査のみで、`--dry-run` も同じ動作 |
 
 実行環境はプロバイダ登録制（`src/commandinfer/providers/registry.py`）で、既定は `runpod` です。`up`・`exec`・`batch`・`status`・`down` は `--provider <name>` で実行環境を選択でき、`bench` は `eval_throughput.py` 側で同じく `--provider` を受け付けます（未知の名前は候補一覧つきで終了コード 2）。利用者の `providers/<name>.yaml` に書いた `command` / `python` プロバイダも `--provider <name>` で選べます（同名の組み込みプロバイダがある場合は組み込みが優先され、`command` 定義は `--provider command:<name>` で指定します。`command:<name>` は `command` 定義専用で、`python` 定義には使えず終了コード 2 になります）。手元の Python ファイルは `--provider ./my_provider.py:MyProvider` でも直接指定できます。4 つの拡張方法の選び方と手引きは [docs/providers.md](docs/providers.md) にあります。状態ファイルには各レコードの `provider` を保存し、`status` / `down` はレコードごとにそのプロバイダで処理します（`provider` を持たない旧形式のレコードは `runpod` として扱います）。`exec` / `batch` の実行中レコードにはコマンド名とプロセス番号を残し、そのプロセスが生きている間は ID 省略の `--reuse`・`down` と `down --all` の対象から外して対象外 ID を表示します（ID を明示した `down` は停止し、`status` は使用中と表示します）。
+
+### ジョブキュー（`commandinfer queue`）で隔離実行する
+
+夜間に積んだエージェントのジョブを、Docker 隔離されたコンテナで実行し、検疫した差分を
+確認・検証してからリポジトリへ適用するためのローカルキューです。常駐デーモンは持たず、
+`queue drain` は 1 回の実行で対象ジョブを処理して終了します。登録は `add`（または
+`import`・`import-swebench`・`import-terminal-bench`）、結果の確認は `status`・`list`・
+`show`、やり直しは `retry <job_id>`、適用は人が確認してから `apply` で行います。
+
+- `repo` のジョブは、`commandagent`・`git`・`pytest` を入れたローカルイメージを用意し、
+  `--image`（または `queue drain` の `--task-image`）で指定します（既定の
+  `python:3.12-slim` には入っていません）。`repo` では `--agent-bin-host-path` は使えず、
+  `.commandagent/config.toml` は `--base-ref` のコミットに含めます。詳細は
+  [docs/commandagent-integration.md](docs/commandagent-integration.md) を参照してください。
+
+```bash
+# 1. ジョブを登録する（対象は repo / image / container）
+commandinfer queue add --db "$QUEUE_DB" --repo "$REPO" \
+  --image "$TASK_IMAGE" \
+  --prompt "テストを実行して失敗箇所を修正してください" \
+  --verify-cmd "pytest -q" --data-policy local_only
+
+# 2. 既存のローカル推論サーバーに対して drain で実行する
+#    （実際の推論サーバーと Docker、手元のイメージが必要）
+commandinfer queue drain --db "$QUEUE_DB" --provider endpoint \
+  --endpoint-url "http://127.0.0.1:8000/v1" \
+  --destination-id local-inference \
+  --served-model-name "$SERVED_MODEL_NAME" \
+  --context-length 32768
+
+# 3. 結果を確認し、差分を見てから適用する
+commandinfer queue list --db "$QUEUE_DB" --status verified_ready
+commandinfer queue show <job_id> --db "$QUEUE_DB" --diff
+commandinfer queue apply <job_id> --db "$QUEUE_DB" --create-branch <branch-name>
+```
+
+- 対象は `repo`（`--repo`、`--base-ref` は既定 `HEAD`）、`image`（`--image`・`--workdir`）、
+  `container`（Harbor タスク）の 3 種類です。`apply` でリポジトリへ適用できるのは `repo`
+  のジョブだけです。
+- `data_policy` は既定の `local_only`（`locality: local` かつ `admin_verified_local: true`
+  の `direct` / `proxy` 宛先だけ）、`approved_endpoints`（`--approved-destination` で
+  指定した宛先だけ、登録時に承認を固定）、`cloud_allowed`（承認した宛先、指定がなければ
+  登録済みすべて）から選びます。送り先は `destinations.yaml` に登録します。
+- `queue drain` が対応する provider は `endpoint` と `runpod` だけです。`endpoint` は
+  起動済みサーバーへ接続だけし、`runpod` は 1 回の drain で Pod を起動して終了時に
+  必ず Terminate します。`runpod` には `--max-runtime`・`--max-budget-usd` などの
+  上限があります。定期実行は [examples/launchd/README.md](examples/launchd/README.md) と
+  [examples/cron/README.md](examples/cron/README.md)、詳しい手順は
+  [docs/commandagent-integration.md](docs/commandagent-integration.md)・
+  [docs/swebench-evaluation.md](docs/swebench-evaluation.md)・
+  [docs/terminal-bench-evaluation.md](docs/terminal-bench-evaluation.md) を参照してください。
 
 ### CLI ワンショット実行（`commandinfer exec`・推奨）
 

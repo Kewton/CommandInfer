@@ -2,6 +2,10 @@
 
 CommandInfer の `commandinfer batch` と専用評価パイプライン（`scripts/swebench_eval.py` / `scripts/swebench_task_runner.py`）を使い、**Host 実行モード** と **Docker コンテナ実行モード（公式 `SWE-bench_Verified` `conda testbed` 環境）** の両方で `CommandAgent` を再現可能にベンチマークする手順書です。
 
+> **batch の経路とキューの経路の使い分け**
+> - **2〜5 章（batch の経路）**: `commandinfer batch` と `scripts/swebench_eval.py` による既存の計測手順です。従来のバッチ実行を再現・比較するときに使います。
+> - **6 章（キューの経路）**: `queue import-swebench` / `queue drain` / `queue export-swebench` でジョブキューに載せ、同じ採点・分析スクリプトへ渡します。隔離実行・検疫したパッチの確認・ジョブ単位のやり直しをキューで管理するときに使います。
+
 評価用スクリプト（`scripts/swebench_*.py`）は配布パッケージには含まれず、リポジトリのチェックアウトから実行します。隔離プロキシ `commandinfer.vllm_proxy`（`src/commandinfer/vllm_proxy.py`）を import するため、`uv sync` 済みのプロジェクト環境（`.venv` を有効化した `python3`、または `uv run python3 ...`）で実行してください。
 
 ---
@@ -458,7 +462,7 @@ commandinfer queue drain --db "$QUEUE_DB" \
 - 時間の目安は「問題数 ÷ 並列度 × 1 問の時間 ＋ 起動時間」です。**上の数値は例です。** 少ない問題数（`--limit`、別の計測名）で 1 問の時間を測ってから決めてください。
 - `--max-consecutive-errors`（既定 5）は続けて失敗した回数で止めます。キューでは空パッチとタイムアウトも失敗に数えるため、難しい問題が続くと計測の途中で止まることがあります。
 - コンテキスト予算（`--context-budget`、既定 65536）が送り先のコンテキスト長より大きいジョブがあると、Pod を起動せずに終了コード 2 で止まります。たとえば `qwen3.8-27b` の設定は 40960 なので、既定の予算では動きません。取り込み時の予算を下げるか、長いコンテキストの設定を使います。`verify_cmd` を持つイメージのジョブも同じく拒否します。実行中に追加された場合は、そのジョブだけを取り出さずに警告します。
-- 上限で止まったときは、残りの問題だけが次の `queue drain` で動きます。途中で切れた問題は自動ではやり直さず、書き出しでは `aborted` になります。やり直すときは `commandinfer queue retry` を使います。
+- 上限で止まったときは、残りの問題だけが次の `queue drain` で動きます。途中で切れた問題は自動ではやり直さず、書き出しでは `aborted` になります。やり直すときは `commandinfer queue retry <job_id>` を使います。
 - 終了後は `commandinfer queue status --db "$QUEUE_DB"` と RunPod のコンソールで、Pod が残っていないことを確認します。
 
 ### 6.6 書き出しと採点（GPU 課金 `$0`）
