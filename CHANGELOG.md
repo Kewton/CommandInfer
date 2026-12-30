@@ -19,9 +19,9 @@ defaults.
 
 - Isolated execution of queue jobs (#90, #91, #92, #109). `repo` jobs run in a
   temporary clone and `image` jobs in a prebuilt image. The agents of these jobs
-  reach only the inference proxy. Their patch is inspected and quarantined, and `--verify-cmd`
-  of a `repo` job runs in a separate container. Images must be local; nothing is
-  pulled. When strict isolation cannot be proven, the drain exits 2 before it
+  reach only the inference proxy. Their patch is inspected and quarantined, and
+  `--verify-cmd` of a `repo` job runs in a separate container. Images must be
+  local; nothing is pulled. When strict isolation cannot be proven, the drain exits 2 before it
   claims a job.
 - `queue drain --provider runpod` starts one pod, runs the jobs and terminates
   the pod on every way out (#54). `--max-runtime` (default 3600 seconds),
@@ -56,19 +56,20 @@ defaults.
 
 ### Changed
 
-- `queue drain` runs jobs; in 0.5.0 it always exited 2 before claiming one. It
-  needs Docker and local images for the jobs and the proxy.
+- `queue drain` runs jobs; in 0.5.0 it exited 2 before claiming one. When a job
+  can run, it needs Docker and local images for the jobs and the proxy.
 - An `endpoint` drain that gets SIGTERM cleans up and exits 143 (#155). Its
   interrupted jobs go back to the queue when attempts are left and the cleanup
-  is confirmed. After Ctrl-C (130) they are `failed`.
+  is confirmed, unless `--reconcile-policy fail` is given. After Ctrl-C (130)
+  they are `failed`.
 - RunPod (#106, #112): a create request whose result is unknown is not sent
   again and no other GPU is tried, because the first request may have started a
   pod. The REST fallback for termination uses API v2, and "not found" from a
   withdrawn API no longer counts as a termination.
 - Experimental Python providers (#79, #87, #89): `batch` stops new tasks at once
   when `get_cost_estimate()` changes the capabilities of the provider. `NaN` and
-  `-inf` estimates count as unknown, `+inf` as over budget, and `summary.json`
-  stays valid JSON.
+  `-inf` estimates count as unknown, `+inf` as over budget when
+  `--max-budget-usd` is given, and `summary.json` stays valid JSON.
 
 ### Fixed
 
