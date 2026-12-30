@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+`commandinfer queue drain` now runs jobs: in isolated Docker containers, in
+parallel, on a server that is already running or on a RunPod pod that the
+drain starts and terminates. SWE-bench and Terminal-Bench can be measured
+through the queue. `up`, `exec`, `batch` and `bench` keep their options and
+defaults.
+
+### Added
+
+- Isolated execution of queue jobs (#90, #91, #92, #109). `repo` jobs run in a
+  temporary clone and `image` jobs in a prebuilt image. The agents of these jobs
+  reach only the inference proxy. Their patch is inspected and quarantined, and
+  `--verify-cmd` of a `repo` job runs in a separate container. Images must be
+  local; nothing is pulled. When strict isolation cannot be proven, the drain exits 2 before it
+  claims a job.
+- `queue drain --provider runpod` starts one pod, runs the jobs and terminates
+  the pod on every way out (#54). `--max-runtime` (default 3600 seconds),
+  `--termination-grace-seconds` (120, inside that time) and
+  `--max-consecutive-errors` (5) always have a value; `--max-budget-usd` and
+  `--idle-timeout` are optional. When the end of the pod is not confirmed, the
+  drain exits 1 and keeps the record, and later drains of the same database are
+  refused until the pod is collected.
+- `queue drain --provider runpod --reconcile-terminate-orphans` collects a pod
+  that an earlier drain left (#117). The drain then goes on, so a waiting job for
+  the cloud starts a new pod.
+- Destinations for pods in `destinations.yaml`, approved by provider instead of
+  a fixed URL (#107).
+- Parallel attempts with `--concurrency` and `--docker-concurrency` (#104), and
+  defaults per destination and model in `concurrency.yaml` (#108). Without
+  either, one attempt runs at a time.
+- SWE-bench through the queue: `queue import-swebench` and `queue
+  export-swebench` (#55), with `--extra-arg` (#125) and `--agent-env` (#140).
+  Gold patches and tests are never kept from the dataset.
+- Terminal-Bench 2.1 and 4.1 through the queue: `queue import-terminal-bench`,
+  `queue export-terminal-bench` and, for 4.1, `queue prepare-terminal-bench`
+  (#132, #133, #134, #135, #144). The tasks are graded by Harbor 0.31.0, which
+  is installed separately. The results are not comparable with the official
+  leaderboard. Terminal-Bench 4.1 has not been measured with real tasks yet.
+- `queue import-terminal-bench --agent-network package-registries` lets agents
+  reach the Debian, Ubuntu and PyPI registries through a relay, and nothing else
+  (#146, #147). CommandAgent 0.1.27 does not pass the proxy settings on to the
+  commands that it runs, so `apt`, `pip` and `uv` do not use the relay yet.
+- A launchd template, cron examples and a guide for running the queue
+  unattended, and a description of the queue in the README and the CommandAgent
+  guide (#57).
+
+### Changed
+
+- `queue drain` runs jobs; in 0.5.0 it exited 2 before claiming one. When a job
+  can run, it needs Docker and local images for the jobs and the proxy.
+- An `endpoint` drain that gets SIGTERM cleans up and exits 143 (#155). Its
+  interrupted jobs go back to the queue when attempts are left and the cleanup
+  is confirmed, unless `--reconcile-policy fail` is given. After Ctrl-C (130)
+  they are `failed`.
+- RunPod (#106, #112): a create request whose result is unknown is not sent
+  again and no other GPU is tried, because the first request may have started a
+  pod. The REST fallback for termination uses API v2, and "not found" from a
+  withdrawn API no longer counts as a termination.
+- Experimental Python providers (#79, #87, #89): `batch` stops new tasks at once
+  when `get_cost_estimate()` changes the capabilities of the provider. `NaN` and
+  `-inf` estimates count as unknown, `+inf` as over budget when
+  `--max-budget-usd` is given, and `summary.json` stays valid JSON.
+
+### Fixed
+
+- `RUNPOD_API_KEY`, `HF_TOKEN` and other secrets are removed from the
+  environment of every `docker` command that starts or stops the isolated proxy
+  (#96).
+- The proxy no longer waits up to about 35 seconds for a reverse DNS lookup when
+  it starts on macOS (#122).
+- `queue logs -f` keeps the order of the logs and incomplete characters, and an
+  interrupt of a drain no longer loses or repeats the record of an attempt (#81,
+  #87, #89).
+- `--env` checks for reserved and secret names also cover
+  `harness_options.env` (#81).
+
 ## [0.5.0] - 2026-12-25
 
 The first part of the job queue is reachable from the CLI, and the
@@ -174,7 +251,8 @@ First release published to PyPI.
   User-Agents follow it (#40).
 - The shutdown hint reads `commandinfer down <id>` (#40).
 
-[Unreleased]: https://github.com/Kewton/CommandInfer/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Kewton/CommandInfer/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Kewton/CommandInfer/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Kewton/CommandInfer/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Kewton/CommandInfer/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Kewton/CommandInfer/compare/v0.2.0...v0.3.0
