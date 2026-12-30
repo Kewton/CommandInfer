@@ -87,7 +87,9 @@ def record(**entry):
 
 
 def save():
-    STATE.write_text(json.dumps(state))
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(tmp, STATE)
 
 
 def end(code=0, out="", err=""):
@@ -1848,6 +1850,29 @@ def test_the_host_can_read_and_remove_what_the_agent_wrote(env: Env, case: str) 
     opened = [entry["user"] for entry in env.records() if entry["kind"] == "open-output"]
     assert opened == ([None, "0"] if case == "other-user" else [None])
     env.assert_nothing_left()
+
+
+# The fake Docker
+
+
+def test_a_kill_in_the_middle_of_save_keeps_the_previous_state(env: Env) -> None:
+    before = env.state()
+    script = FAKE_DOCKER.replace(
+        "state = json.loads(STATE.read_text())",
+        "import signal\n"
+        "def empty_and_die(self, *args, **kwargs):\n"
+        "    with open(self, 'w'):\n"
+        "        pass\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+        "Path.write_text = empty_and_die\n"
+        "state = json.loads(STATE.read_text())",
+    )
+    write_program(env.here / "fake-docker-killed", script, env.here)
+    result = subprocess.run(
+        [str(env.here / "fake-docker-killed"), "info"], capture_output=True, check=False
+    )
+    assert result.returncode == -signal.SIGKILL
+    assert env.state() == before
 
 
 # The script that stops the agent
