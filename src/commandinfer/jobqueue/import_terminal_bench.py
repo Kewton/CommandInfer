@@ -376,6 +376,7 @@ def build_job_fields(
 ) -> dict[str, Any]:
     """Return the fields of one job; the caller adds policy, priority and attempts."""
     assert task.agent_timeout is not None
+    timeout = agent_timeout(task, selection.version)
     env = dict(settings.agent_env)
     harbor: dict[str, Any] = {
         "benchmark": BENCHMARK,
@@ -417,13 +418,13 @@ def build_job_fields(
             "execution_mode": settings.execution_mode,
             "preset": PRESET,
             "chat_timeout_secs": settings.chat_timeout_secs,
-            CONFIG_TOML_OPTION: build_config_toml(settings),
+            CONFIG_TOML_OPTION: build_config_toml(settings, step_wall_clock_cap_secs=timeout),
             **({"extra_args": list(settings.extra_args)} if settings.extra_args else {}),
         },
         "extra_env_json": env or None,
         "tags_json": tags,
         "max_iterations": settings.max_iterations,
-        "timeout_seconds": agent_timeout(task, selection.version),
+        "timeout_seconds": timeout,
     }
 
 

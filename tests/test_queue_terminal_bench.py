@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sqlite3
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1258,3 +1259,106 @@ def test_export_reports_too_many_digits_in_the_package_list_version(
     err = capsys.readouterr().err
     assert "does not state the network of its agent in one way" in err
     assert not three.out.exists()
+
+
+# --- the time limit passed to CommandAgent (Issue #161) ---------------------------------------
+
+
+def config_cap(job: Any) -> int:
+    options = json.loads(job.harness_options_json)
+    preset = tomllib.loads(options["config_toml"])["preset"][options["preset"]]
+    return preset["step_wall_clock_cap_secs"]
+
+
+def capture_agent(bench: Bench) -> Path:
+    """Put the recording agent in place of the CommandAgent binary of ``bench``."""
+    agent, seen = bench.tmp_path / "agent.py", bench.tmp_path / "seen.jsonl"
+    agent.write_text(AGENT % (str(seen), EVENTS), encoding="utf-8")
+    script = bench.fake.here / "fake-docker"
+    text, last = script.read_text(encoding="utf-8"), "    os.execvpe(args[0], args, env)\n"
+    assert text.count(last) == 1
+    swap = (
+        '    at = [i for i, arg in enumerate(args) if arg.endswith("/commandagent")]\n'
+        f"    if at:\n        args[at[0] : at[0] + 1] = [sys.executable, {str(agent)!r}]\n"
+    )
+    script.write_text(text.replace(last, swap + last), encoding="utf-8")
+    return seen
+
+
+def test_2_1_config_gives_each_task_its_own_limit(bench: Bench) -> None:
+    bench.write("alpha")
+    bench.write("beta", toml=TASK_TOML.replace("900.0", "1800.5"))
+    bench.commit()
+    assert bench.run_import() == 0
+    alpha, beta = bench.store.list_jobs()
+    assert (alpha.timeout_seconds, beta.timeout_seconds) == (900, 1801)
+    assert [config_cap(job) for job in (alpha, beta)] == [900, 1801]
+
+
+def test_41_config_gives_each_task_its_capped_limit(bench: Bench) -> None:
+    write_41_tasks(bench, "alpha")
+    write_41_tasks(bench, "beta", toml=TOML_41.replace("28800.0", "1800.5"))
+    commit = bench.commit()
+    bench.fake.docker(images={**images_of("alpha", commit), **images_of("beta", commit)})
+    assert bench.run_import("--version", "4.1") == 0
+    alpha, beta = bench.store.list_jobs()
+    assert (alpha.timeout_seconds, beta.timeout_seconds) == (3600, 1801)
+    assert [config_cap(job) for job in (alpha, beta)] == [3600, 1801]
+
+
+def test_extra_arg_and_agent_env_keep_the_task_limit(bench: Bench) -> None:
+    bench.write("alpha")
+    bench.write("beta", toml=TASK_TOML.replace("900.0", "1800.5"))
+    bench.commit()
+    seen_path = capture_agent(bench)
+    cap_arg = "--step-wall-clock-cap-secs=120"
+    cap_env = "COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS"
+    assert (
+        bench.run_import(
+            "--task-ids", "alpha,beta", f"--extra-arg={cap_arg}", f"--agent-env={cap_env}=120000"
+        )
+        == 0
+    )
+    jobs = bench.store.list_jobs()
+    assert [job.timeout_seconds for job in jobs] == [900, 1801]
+    assert [config_cap(job) for job in jobs] == [900, 1801]
+    outcome = bench.harbor.drain()
+    assert outcome.processed == 2, [job.last_error for job in jobs]
+    seen = [json.loads(line) for line in seen_path.read_text(encoding="utf-8").splitlines()]
+    assert len(seen) == 2
+    for item, limit in zip(seen, (900, 1801), strict=True):
+        config = tomllib.loads(item["config"])
+        assert config["preset"]["commandinfer-swebench"]["step_wall_clock_cap_secs"] == limit
+        argv = item["argv"]
+        assert argv[argv.index("--summary-json") + 1 :] == [cap_arg]
+        assert item["env"][cap_env] == "120000"
+
+
+@pytest.mark.parametrize("agent_env", [None, "once"])
+def test_a_full_2_1_run_with_different_limits_exports(
+    bench: Bench, capsys: pytest.CaptureFixture[str], agent_env: str | None
+) -> None:
+    names = [f"task-{number:02}" for number in range(87)]
+    bench.write(*names[:44])
+    bench.write(*names[44:], toml=TASK_TOML.replace("900.0", "1200.5"))
+    bench.write(*EXCLUDED)
+    bench.commit()
+    notice = "COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE"
+    options = [] if agent_env is None else ["--agent-env", f"{notice}={agent_env}"]
+    assert bench.run_import(*options) == 0
+    jobs = bench.store.list_jobs()
+    assert {config_cap(job) for job in jobs} == {900, 1201}
+    assert all(config_cap(job) == job.timeout_seconds for job in jobs)
+    drain_id = bench.start_drain()
+    bench.attempt(drain_id, 1, "correct")
+    bench.finish_drain(drain_id)
+    capsys.readouterr()
+    assert bench.run_export() == 0
+    error = capsys.readouterr().err
+    _rows, summary = bench.exported()
+    assert summary["scope"] == "full"
+    if agent_env is None:
+        assert "agent_env" not in summary
+    else:
+        assert summary["agent_env"] == {notice: agent_env}
+        assert "do not have the same --agent-env settings" not in error

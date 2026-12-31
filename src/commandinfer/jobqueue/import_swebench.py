@@ -259,7 +259,9 @@ def build_prompt(task: SwebenchTask, settings: AgentSettings) -> str:
     )
 
 
-def build_config_toml(settings: AgentSettings) -> str:
+def build_config_toml(
+    settings: AgentSettings, *, step_wall_clock_cap_secs: int | None = None
+) -> str:
     """``render_config_toml`` of ``scripts/swebench_eval.py`` as ``prepare`` calls it."""
     planner = (
         []
@@ -282,6 +284,8 @@ def build_config_toml(settings: AgentSettings) -> str:
         f"num_predict = {settings.num_predict}",
         f"chat_timeout_secs = {settings.chat_timeout_secs}",
     ]
+    if step_wall_clock_cap_secs is not None:
+        lines.append(f"step_wall_clock_cap_secs = {int(step_wall_clock_cap_secs)}")
     return "\n".join(lines) + "\n"
 
 

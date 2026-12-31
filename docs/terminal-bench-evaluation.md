@@ -53,6 +53,8 @@ TASKS="$EVAL_ROOT/terminal-bench-2-1/tasks"
 
 CommandAgent の musl バイナリと、proxy 用のイメージ（`pull --isolate-network` で取得）は、[swebench-evaluation.md](swebench-evaluation.md) の 4 章 Step 0 と同じです。
 
+CommandAgent は v0.1.8 以降が必要です。これより前の版は `config.toml` の `step_wall_clock_cap_secs` を知らないキーとして扱い、起動に失敗します。
+
 課題のイメージは、足りないものを一覧にしてから取得します。
 
 ```bash
@@ -85,7 +87,7 @@ commandinfer queue import-terminal-bench --db "$QUEUE_DB" \
 - **全体か一部か**: フォルダに 89 課題があり、除外の 2 課題を除く 87 課題を 1 回で取り込んだときだけ「全体」（`full`）です。それ以外は「一部」（`partial`）と記録し、全課題を分母にした成績は出ません。
 - **1 課題でも合わなければ、何も登録しません。** イメージの不足や platform の違い、動かせない課題（GPU・Compose など）、フォルダ名と `[task] name` の違い、同じ計測名への再登録などがあると、該当する ID と理由をすべて示して終了コード 2 で止まります。
 - 1 つの計測名に入るのは、1 つの版の 1 つのコミットと、1 つの通信の条件（`--agent-network`）だけです。やり直すときは計測名を変えます。
-- **制限時間**: エージェントの制限時間は、課題ごとの公式の値です（秒未満は切り上げ）。変える引数はありません。
+- **制限時間**: エージェントの制限時間は、課題ごとの公式の値です（秒未満は切り上げ）。同じ値を CommandAgent の時間の上限にも渡します（`config.toml` の `step_wall_clock_cap_secs`。段階のある実行モードでは各段階の上限）。`--extra-arg=--step-wall-clock-cap-secs=<秒>` か `--agent-env COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS=<ミリ秒>` で短くできます。CommandAgent の優先順位（コマンドの引数 → 環境変数 → `config.toml` → 既定）により、明示した値が勝ちます。ジョブの制限時間は延ばす引数はありません。以前の取り込みでは CommandAgent の既定の 900 秒で約 15 分に打ち切られていました。`summary.json` の `agent_timeout_seconds` は今と同じ値なので、記録だけでは新旧の取り込みを見分けられません。
 - **プロンプト**: 課題の `instruction.md` をそのまま使います。そのため `import-swebench` の `--prompt-style`・`--network-notice`・`--task-timeout` はありません。
 - `--context-budget`・`--num-predict`・`--max-iterations`・`--chat-timeout-secs`・`--execution-mode`・`--extra-arg` などの意味と既定値は `import-swebench` と同じです。`--max-iterations` の既定は 40 で、制限時間より先に効くことがあります。
 - `--agent-env NAME=VALUE` で、CommandAgent の設定を環境変数として渡せます（例: `--agent-env COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE=once`）。使える名前と意味は [swebench-evaluation.md](swebench-evaluation.md) の 6.3 節と同じです。端末の環境変数は渡りません。
@@ -104,7 +106,7 @@ commandinfer queue drain --db "$QUEUE_DB" \
   --max-consecutive-errors 20
 ```
 
-- **上の数値は例です。** `--max-runtime`（既定 3600 秒）は Pod の作成要求から消えるまでの上限、`--max-budget-usd` は候補 GPU の最高単価で時間に換算した上限で、短い方が効きます。課題の制限時間は 600〜12000 秒と幅が広いので、上限に当たると実行中の課題は中断になります。
+- **上の数値は例です。** `--max-runtime`（既定 3600 秒）は Pod の作成要求から消えるまでの上限、`--max-budget-usd` は候補 GPU の最高単価で時間に換算した上限で、短い方が効きます。課題の制限時間は 600〜12000 秒と幅が広いので、上限に当たると実行中の課題は中断になります。既定の `--max-runtime`（3600 秒）のままでは長い課題が途中で中断になるため、`--max-runtime` と `--max-budget-usd` は制限時間から見積もって付けてください。
 - 採点の間も Pod は動いています。課題のイメージの起動と採点の時間も、上限に含めて見積もってください。
 - `--max-consecutive-errors`（既定 5）には、採点まで進んだ不正解は数えません。エージェント・Pod・proxy・Harbor・採点の失敗を数えます。
 - 開始前に、Harbor の版・課題・イメージ・エージェントを調べ、合わないものがあれば Pod を起動せずに終了コード 2 で止まります。
@@ -210,7 +212,7 @@ commandinfer queue import-terminal-bench --db "$QUEUE_DB" --version 4.1 \
 - **除外**: GPU が要る 3 課題（`fp8-rmsnorm-gemm`・`jax-speedrun-gpu`・`math-eval-grader`）を、固定の一覧で実行しません。
 - **全体か一部か**: フォルダに 66 課題があり、除外の 3 課題を除く 63 課題を 1 回で取り込んだときだけ「全体」（`full`）です。
 - **イメージ**: 全サービスと verifier のイメージを、6.1 節の名前でローカルから調べ、それぞれの digest をジョブに記録します。1 つでも足りない・platform が違うものがあれば、1 件も登録せず、課題と役割をすべて示して終了コード 2 で止まります。`--list-missing-images` は 4.1 では使えません（6.1 節の `--list-only` を使います）。
-- **制限時間**: エージェントの制限時間は、課題ごとの公式の値（秒未満は切り上げ）と 1 時間の短い方です。公式の値は最大 8 時間なので、多くの課題で短縮になります。変える引数はありません。
+- **制限時間**: エージェントの制限時間は、課題ごとの公式の値（秒未満は切り上げ）と 1 時間の短い方です。公式の値は最大 8 時間なので、多くの課題で短縮になります。`config.toml` の `step_wall_clock_cap_secs` には、3600 秒の上限を適用した後の値が入ります。延ばす引数はありません。
 - **渡さない設定**: MCP サーバー・skills を使う課題（`medical-claims-processing`・`cumulative-layout-shift`）も除外しません。エージェントにはその設定を渡さず、渡していないことを結果に書きます。
 
 ### 6.3 推論と採点
