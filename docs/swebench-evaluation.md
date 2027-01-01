@@ -387,8 +387,9 @@ commandinfer queue import-swebench --db "$QUEUE_DB" \
 - `--task-timeout`（既定 1800 秒）は `batch` と同じ数え方で、エージェントはその 15 秒前に止まります。
 - `--extra-arg` は `prepare` の `--extra-arg` と同じく、CommandAgent へ追加の引数をそのまま渡します。`=` 形式で 1 要素ずつ書き、複数回指定できます（指定した順に渡ります）。例: `--offline --profile generic` を渡すときは `--extra-arg=--offline --extra-arg=--profile --extra-arg=generic`。過去の計測と比べるときは、そのときと同じ引数を指定します。
   - 全問に同じ引数が付きます。空文字、空白だけの値、改行か NUL を含む値は、イメージを調べる前に終了コード 2 で断り、1 問も登録しません。
+  - Bash コマンド 1 回の制限時間（既定 180 秒）は、CommandAgent v0.1.29 以降なら `--extra-arg=--bash-timeout-secs --extra-arg=<秒>` で渡せます。全問に同じ値が入ります。
   - `--extra-arg=--offline` を指定しても `--network-notice` は付きません。プロンプトに 1 行を加えるときは、`--network-notice` も指定します。隔離の設定も変わりません（指定の有無によらず、常に隔離されます）。
-- `--agent-env NAME=VALUE` は、CommandAgent の設定を環境変数として全問のコンテナに渡します（複数回指定できます）。渡せるのは次の 5 つだけです。既定は何も渡しません。
+- `--agent-env NAME=VALUE` は、CommandAgent の設定を環境変数として全問のコンテナに渡します（複数回指定できます）。渡せるのは次の 6 つだけです。既定は何も渡しません。
 
   | 名前 | 意味 |
   | :--- | :--- |
@@ -397,9 +398,11 @@ commandinfer queue import-swebench --db "$QUEUE_DB" \
   | `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | `once` で、最初の最終回答の前に、依頼の内容を満たしたかを 1 回見直す。`once_fresh` は、見直しを別の新しいセッションで行う |
   | `COMMANDAGENT_REQUIREMENT_PLAN` | `once` で、実装の前に短い要求の計画を書かせる（`COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW=once` と一緒に指定すると、エージェントが開始時に失敗する） |
   | `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` | ステップの時間の上限（ミリ秒） |
+  | `COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` | ツール呼び出しの無い返答が出力上限で切れたとき、直後の 1 回だけ、推論の強さをこの値にする。`none`・`minimal`・`low`・`medium`・`high`・`xhigh`・`max` のどれか |
 
+  - `COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` が効くのは、v0.1.29 以降の、OpenAI 互換の接続を使う実行役だけです。古い版はこの変数を無視し、エラーも出ません。通常の推論の強さ（`--reasoning-effort`）が `none` のときと、CommandAgent の実行予算（run budget）を使うときは効きません。
   - それ以外の名前、同じ名前の 2 回の指定、空の値、改行などの制御文字を含む値は、イメージを調べる前に終了コード 2 で断り、1 問も登録しません。`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` は `--reasoning-effort` で指定します。
-  - 値が正しいかどうかは調べません。使えない値の扱いは CommandAgent の版によるので、少ない問題数で確かめてください。
+  - 値の検査は `COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT` だけ行い、`none`・`minimal`・`low`・`medium`・`high`・`xhigh`・`max` のいずれかと完全に一致しない値（大文字、前後の空白、空、それ以外）は、イメージを調べる前に終了コード 2 で断り、1 問も登録しません。ほかの設定の値が正しいかどうかは調べません。また、モデルがその値に対応するかどうかも調べません。使えない値の扱いは CommandAgent の版やモデルによるので、少ない問題数で確かめてください。
   - 値は `summary.json` にそのまま残ります。鍵などの秘密を書かないでください。
 
 #### 過去の `batch` の計測と条件をそろえる
