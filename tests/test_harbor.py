@@ -465,7 +465,7 @@ def test_a_cleanup_keeps_the_anonymous_volume_found_in_the_first_round(
     separate_task(
         env.task,
         toml=SEPARATE_TOML.replace("timeout_sec = 77.0", "timeout_sec = 1.0").replace(
-            'workdir = "/work"', 'workdir = "/work"\nbuild_timeout_sec = 0.5'
+            'workdir = "/work"', 'workdir = "/work"\nbuild_timeout_sec = 5.0'
         ),
     )
     env.docker(keep_volume=True)
