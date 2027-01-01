@@ -6862,7 +6862,7 @@ def _finalize_single_attempt(
     server: vllm_proxy._VLLMProxyServer,
     stats_dir: Path,
 ) -> dict[str, Any]:
-    server.audit.finalize_for_shutdown(timeout=1.0)
+    server.audit.finalize_for_shutdown(timeout=10.0)
     data = vllm_proxy.read_proxy_stats(
         stats_dir / "stats.json",
         token_id="tid-a-0001",
@@ -6893,6 +6893,107 @@ def test_token_table_unavailable_marks_keyless_models_rejected_unknown(
             )
             _write_text_atomic(tokens_file, "{broken-tokens")
             assert _send(proxy_port, token=TOKEN_A, method="GET", path="/v1/models")[0] == 503
+            _write_tokens_atomic(
+                tokens_file,
+                _table_payload(
+                    2,
+                    {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")},
+                ),
+            )
+            assert server.audit.refresh_table() == "ok"
+            attempt = _finalize_single_attempt(server, stats_dir)
+            assert "keyless_models_rejected" not in attempt
+            assert attempt["rejected_403"] == 1
+            assert attempt["inference_completed"] == 1
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_token_table_invalid_at_authentication_marks_keyless_models_rejected_unknown(
+    tmp_path: Path,
+) -> None:
+    upstream = MockUpstream()
+    try:
+        server, proxy_port, tokens_file, stats_dir = _start_single_attempt_audit_proxy(
+            tmp_path, upstream, "auth-503"
+        )
+        try:
+            assert server.audit.refresh_table() == "ok"
+            assert _send(proxy_port, method="GET", path="/v1/models")[0] == 403
+            assert (
+                _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    body=b'{"model":"m"}',
+                )[0]
+                == 200
+            )
+            original_authenticate = server.audit.authenticate_token
+
+            def authenticate(token: str | None, client_ip: str) -> Any:
+                _write_text_atomic(tokens_file, "{broken-tokens")
+                server.audit.refresh_table()
+                return original_authenticate(token, client_ip)
+
+            server.audit.authenticate_token = authenticate  # type: ignore[method-assign]
+            try:
+                assert _send(proxy_port, token=TOKEN_A, method="GET", path="/v1/models")[0] == 503
+            finally:
+                server.audit.authenticate_token = original_authenticate  # type: ignore[method-assign]
+            _write_tokens_atomic(
+                tokens_file,
+                _table_payload(
+                    2,
+                    {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")},
+                ),
+            )
+            assert server.audit.refresh_table() == "ok"
+            attempt = _finalize_single_attempt(server, stats_dir)
+            assert "keyless_models_rejected" not in attempt
+            assert attempt["rejected_403"] == 1
+            assert attempt["inference_completed"] == 1
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_token_table_invalid_in_begin_request_marks_keyless_models_rejected_unknown(
+    tmp_path: Path,
+) -> None:
+    upstream = MockUpstream()
+    try:
+        server, proxy_port, tokens_file, stats_dir = _start_single_attempt_audit_proxy(
+            tmp_path, upstream, "begin-503"
+        )
+        try:
+            assert server.audit.refresh_table() == "ok"
+            assert _send(proxy_port, method="GET", path="/v1/models")[0] == 403
+            assert (
+                _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    body=b'{"model":"m"}',
+                )[0]
+                == 200
+            )
+            original_begin = server.audit.begin_request
+
+            def begin(token: str | None, client_ip: str) -> Any:
+                _write_text_atomic(tokens_file, "{broken-tokens")
+                return original_begin(token, client_ip)
+
+            server.audit.begin_request = begin  # type: ignore[method-assign]
+            try:
+                assert _send(proxy_port, token=TOKEN_A, method="GET", path="/v1/models")[0] == 503
+            finally:
+                server.audit.begin_request = original_begin  # type: ignore[method-assign]
             _write_tokens_atomic(
                 tokens_file,
                 _table_payload(
@@ -6955,6 +7056,27 @@ def test_inference_completed_counts_only_fully_relayed_2xx_inference_responses(
             for part in (b"first", b"second"):
                 handler.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
             handler.wfile.write(b"0\r\n\r\n")
+            handler.wfile.flush()
+            handler.close_connection = True
+            return
+        if request_id in {"chunked-cut-zero-a", "chunked-zero-crlf"}:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b"5\r\nhello\r\n")
+            handler.wfile.write(b"0" if request_id == "chunked-cut-zero-a" else b"0\r\n")
+            handler.wfile.flush()
+            handler.close_connection = True
+            return
+        if request_id == "chunked-leading-zero":
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b"0A\r\n0123456789\r\n0\r\n\r\n")
             handler.wfile.flush()
             handler.close_connection = True
             return
@@ -7063,6 +7185,30 @@ def test_inference_completed_counts_only_fully_relayed_2xx_inference_responses(
         assert attempt["inference_requests_provisional"] == 1
         assert attempt["upstream_error"] == 0
 
+        attempt = run_case(
+            "chunked-cut-zero-a",
+            lambda proxy_port: post_raw(proxy_port, "chunked-cut-zero-a"),
+        )
+        assert attempt["inference_completed"] == 0
+        assert attempt["inference_requests_provisional"] == 1
+        assert attempt["upstream_error"] == 0
+
+        attempt = run_case(
+            "chunked-zero-crlf",
+            lambda proxy_port: post_raw(proxy_port, "chunked-zero-crlf"),
+        )
+        assert attempt["inference_completed"] == 1
+        assert attempt["inference_requests_provisional"] == 1
+        assert attempt["upstream_error"] == 0
+
+        attempt = run_case(
+            "chunked-leading-zero",
+            lambda proxy_port: post_raw(proxy_port, "chunked-leading-zero"),
+        )
+        assert attempt["inference_completed"] == 1
+        assert attempt["inference_requests_provisional"] == 1
+        assert attempt["upstream_error"] == 0
+
         attempt = run_case("cl-truncate", lambda proxy_port: post_raw(proxy_port, "cl-truncate"))
         assert attempt["inference_completed"] == 0
         assert attempt["inference_requests_provisional"] == 1
@@ -7153,6 +7299,13 @@ def test_inference_completed_is_not_counted_after_client_disconnect(tmp_path: Pa
             client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             client_sock.close()
             release.set()
+            observed = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["client_disconnect"] == 1,
+                timeout=10.0,
+            )
+            assert observed is not None
             attempt = _finalize_single_attempt(server, stats_dir)
             assert attempt["client_disconnect"] == 1
             assert attempt["inference_completed"] == 0

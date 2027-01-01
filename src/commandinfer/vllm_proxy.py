@@ -1116,6 +1116,28 @@ class _RequestCancelled(ConnectionAbortedError):
     """Raised internally when an in-flight request is interrupted by revocation."""
 
 
+class _ChunkedLineObserver:
+    """Forward a binary stream and remember how its last non-empty line ended."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._last_nonempty_line: bytes | None = None
+
+    def readline(self, *args: Any, **kwargs: Any) -> bytes:
+        line = self._stream.readline(*args, **kwargs)
+        if line:
+            self._last_nonempty_line = line
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    @property
+    def last_line_ended_with_crlf(self) -> bool:
+        line = self._last_nonempty_line
+        return line is not None and line.endswith(b"\r\n")
+
+
 def _is_ipv6_pair(pair: tuple[str, int]) -> bool:
     return ":" in pair[0]
 
@@ -3047,6 +3069,17 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 return
             phase = "stream"
 
+            chunk_line_observer: _ChunkedLineObserver | None = None
+            if (
+                resp.chunked
+                and lease is not None
+                and 200 <= resp.status < 300
+                and not is_kev
+                and self._is_inference_route()
+            ):
+                chunk_line_observer = _ChunkedLineObserver(resp.fp)
+                resp.fp = chunk_line_observer
+
             aborted = False
             upstream_body_bytes = 0
             if use_chunked:
@@ -3171,6 +3204,13 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 and self._is_inference_route()
                 and upstream_body_bytes >= 1
                 and (resp.chunked or content_length_raw is not None)
+                and (
+                    not resp.chunked
+                    or (
+                        chunk_line_observer is not None
+                        and chunk_line_observer.last_line_ended_with_crlf
+                    )
+                )
             ):
                 lease.count_optional_once("inference_completed")
 
