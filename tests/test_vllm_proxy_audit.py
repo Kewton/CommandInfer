@@ -6831,6 +6831,8 @@ def _start_single_attempt_audit_proxy(
     tmp_path: Path,
     upstream: MockUpstream,
     name: str,
+    *,
+    max_body_bytes: int = vllm_proxy.DEFAULT_MAX_REQUEST_BODY_BYTES,
 ) -> tuple[vllm_proxy._VLLMProxyServer, int, Path, Path]:
     case_dir = tmp_path / name
     tokens_file = case_dir / "ctrl" / "tokens.json"
@@ -6847,6 +6849,7 @@ def _start_single_attempt_audit_proxy(
         f"http://127.0.0.1:{upstream.port}/v1",
         api_key=REAL_API_KEY,
         allow_local_http=True,
+        max_body_bytes=max_body_bytes,
     )
     audit = vllm_proxy.ProxyAuditConfig(
         tokens_file=tokens_file,
@@ -7002,6 +7005,43 @@ def test_token_table_invalid_in_begin_request_marks_keyless_models_rejected_unkn
                 ),
             )
             assert server.audit.refresh_table() == "ok"
+            attempt = _finalize_single_attempt(server, stats_dir)
+            assert "keyless_models_rejected" not in attempt
+            assert attempt["rejected_403"] == 1
+            assert attempt["inference_completed"] == 1
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_body_too_large_marks_keyless_models_rejected_unknown(tmp_path: Path) -> None:
+    upstream = MockUpstream()
+    try:
+        server, proxy_port, _tokens_file, stats_dir = _start_single_attempt_audit_proxy(
+            tmp_path, upstream, "body-413", max_body_bytes=32
+        )
+        try:
+            assert _send(proxy_port, method="GET", path="/v1/models")[0] == 403
+            assert (
+                _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    body=b'{"model":"m"}',
+                )[0]
+                == 200
+            )
+            raw = _raw_http_until_close(
+                proxy_port,
+                _raw_post_request(
+                    TOKEN_A,
+                    [b"Content-Length: 100", b"X-Request-Id: too-big"],
+                    body=b"x" * 100,
+                ),
+            )
+            assert _raw_status(raw) == 413
             attempt = _finalize_single_attempt(server, stats_dir)
             assert "keyless_models_rejected" not in attempt
             assert attempt["rejected_403"] == 1
@@ -7247,6 +7287,8 @@ def test_inference_completed_is_not_counted_after_client_disconnect(tmp_path: Pa
     upstream = MockUpstream()
     started = threading.Event()
     release = threading.Event()
+    release_timed_out = threading.Event()
+    first_chunk = b'data: {"delta":"first"}\n\n'
 
     def _responder(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
         if rec["request_id"] != "disconnect":
@@ -7257,11 +7299,13 @@ def test_inference_completed_is_not_counted_after_client_disconnect(tmp_path: Pa
         handler.send_header("Transfer-Encoding", "chunked")
         handler.send_header("Connection", "close")
         handler.end_headers()
-        first = b'data: {"delta":"first"}\n\n'
-        handler.wfile.write(f"{len(first):x}\r\n".encode("ascii") + first + b"\r\n")
+        handler.wfile.write(f"{len(first_chunk):x}\r\n".encode("ascii") + first_chunk + b"\r\n")
         handler.wfile.flush()
         started.set()
-        release.wait(timeout=5.0)
+        if not release.wait(timeout=5.0):
+            release_timed_out.set()
+            handler.close_connection = True
+            return
         try:
             second = b'data: {"delta":"second"}\n\n'
             handler.wfile.write(f"{len(second):x}\r\n".encode("ascii") + second + b"\r\n")
@@ -7287,18 +7331,20 @@ def test_inference_completed_is_not_counted_after_client_disconnect(tmp_path: Pa
                 f"Content-Length: {len(body)}\r\n"
                 "Connection: keep-alive\r\n\r\n"
             ).encode("ascii") + body
-            client_sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=5.0)
+            client_sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10.0)
             client_sock.sendall(request)
             partial = b""
-            while b"data:" not in partial:
+            while first_chunk not in partial:
                 data = client_sock.recv(4096)
                 if not data:
                     break
                 partial += data
-            assert started.wait(timeout=3.0)
+            assert first_chunk in partial
+            assert started.wait(timeout=10.0)
             client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             client_sock.close()
             release.set()
+            assert not release_timed_out.is_set()
             observed = _wait_for_attempt(
                 stats_dir,
                 "tid-a-0001",

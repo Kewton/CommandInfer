@@ -2002,14 +2002,20 @@ class ProxyAuditController:
                 self._increment_optional_locked(target, "keyless_models_rejected", 1)
             self._write_stats_locked()
 
+    def _mark_keyless_models_unknown_locked(self, target: _AttemptRecord | None) -> None:
+        if target is None or target.finalized:
+            return
+        target.optional_counters["keyless_models_rejected"] = None
+        self._dirty = True
+        self._write_stats_locked()
+
     def mark_keyless_models_unknown(self, client_ip: str) -> None:
         with self._lock:
-            target = self._find_rejection_target_locked(client_ip)
-            if target is None or target.finalized:
-                return
-            target.optional_counters["keyless_models_rejected"] = None
-            self._dirty = True
-            self._write_stats_locked()
+            self._mark_keyless_models_unknown_locked(self._find_rejection_target_locked(client_ip))
+
+    def mark_keyless_models_unknown_for_record(self, record: _AttemptRecord) -> None:
+        with self._lock:
+            self._mark_keyless_models_unknown_locked(record)
 
     def _increment_locked(
         self,
@@ -2779,6 +2785,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             if err_status is not None or body is None:
+                audit.mark_keyless_models_unknown_for_record(lease.record)
                 self._send_json_error(err_status or 400, err_msg or "bad request")
                 return
             is_kev = reason == "ok_kev" and self.server.kev_upstream is not None
