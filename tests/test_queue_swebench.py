@@ -448,30 +448,22 @@ def test_retry_reasoning_effort_reaches_the_job(bench: Bench, value: str) -> Non
 
 
 @pytest.mark.parametrize(
-    ("value", "echoed"),
-    [
-        ("LOW", "LOW"),
-        (" low", None),
-        ("low ", "low "),
-        (" low ", " low "),
-        ("", None),
-        (" \t ", "\t"),
-        ("hidden-level", "hidden-level"),
-        ("low\x1b", "low\x1b"),
-    ],
+    "value", ["LOW", " low", "low ", " low ", "", " \t ", "hidden-level", "low\x1b"]
 )
 def test_retry_reasoning_effort_refuses_other_values(
-    bench: Bench, capsys: pytest.CaptureFixture[str], value: str, echoed: str | None
+    bench: Bench, capsys: pytest.CaptureFixture[str], value: str
 ) -> None:
     bench.add_task(ONE)
     before = bench.record_path.read_bytes()
+    capsys.readouterr()
     assert bench.run_import(f"--agent-env={RETRY}={value}") == 2
-    error = capsys.readouterr().err
-    assert RETRY in error
-    for accepted in RETRY_VALUES:
-        assert accepted in error
-    if echoed is not None:
-        assert echoed not in error
+    output = capsys.readouterr()
+    # The whole message: a part of it such as ", low" would hide a value that was echoed.
+    assert output.err == (
+        f"[queue import-swebench] ERROR: --agent-env: {RETRY} must be one of: "
+        "none, minimal, low, medium, high, xhigh, max\n"
+    )
+    assert output.out == ""
     assert bench.record_path.read_bytes() == before and not bench.db.exists()
 
 

@@ -747,27 +747,22 @@ def test_retry_reasoning_effort_reaches_the_job(three: Bench, value: str) -> Non
 
 
 @pytest.mark.parametrize(
-    ("value", "echoed"),
-    [
-        ("LOW", "LOW"),
-        (" low", None),
-        ("low ", "low "),
-        (" low ", " low "),
-        ("", None),
-        (" \t ", "\t"),
-        ("hidden-level", "hidden-level"),
-        ("low\x1b", "low\x1b"),
-    ],
+    "value", ["LOW", " low", "low ", " low ", "", " \t ", "hidden-level", "low\x1b"]
 )
 def test_retry_reasoning_effort_refuses_other_values(
-    three: Bench, capsys: pytest.CaptureFixture[str], value: str, echoed: str | None
+    three: Bench, capsys: pytest.CaptureFixture[str], value: str
 ) -> None:
-    error = refused(three, capsys, "--task-ids=alpha", f"--agent-env={RETRY}={value}")
-    assert RETRY in error
-    for accepted in RETRY_VALUES:
-        assert accepted in error
-    if echoed is not None:
-        assert echoed not in error
+    before = len(three.store.list_jobs())
+    capsys.readouterr()
+    assert three.run_import("--task-ids=alpha", f"--agent-env={RETRY}={value}") == 2
+    output = capsys.readouterr()
+    # The whole message: a part of it such as ", low" would hide a value that was echoed.
+    assert output.err == (
+        f"[queue import-terminal-bench] ERROR: --agent-env: {RETRY} must be one of: "
+        "none, minimal, low, medium, high, xhigh, max\n"
+    )
+    assert output.out == ""
+    assert len(three.store.list_jobs()) == before
 
 
 def test_retry_reasoning_effort_is_recorded_in_the_summary(three: Bench) -> None:
