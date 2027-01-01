@@ -1980,6 +1980,15 @@ class ProxyAuditController:
                 self._increment_optional_locked(target, "keyless_models_rejected", 1)
             self._write_stats_locked()
 
+    def mark_keyless_models_unknown(self, client_ip: str) -> None:
+        with self._lock:
+            target = self._find_rejection_target_locked(client_ip)
+            if target is None or target.finalized:
+                return
+            target.optional_counters["keyless_models_rejected"] = None
+            self._dirty = True
+            self._write_stats_locked()
+
     def _increment_locked(
         self,
         target: _AttemptRecord | None,
@@ -2309,6 +2318,8 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         return token or None
 
     def _is_keyless_models_request(self) -> bool:
+        if self.headers.defects:
+            return False
         if self.headers.get_all("Authorization"):
             return False
         parts = self.requestline.split()
@@ -2666,6 +2677,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         client_ip = self._client_ip()
         state = audit.refresh_table()
         if audit.is_shutting_down() or state != "ok":
+            audit.mark_keyless_models_unknown(client_ip)
             self.log_message(
                 "REJECT 503 table_state=%s method=%s path=%s",
                 "shutting_down" if audit.is_shutting_down() else state,
@@ -2679,6 +2691,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         auth_status, record = audit.authenticate_token(token, client_ip)
         if auth_status != "ok" or record is None:
             if auth_status in {"table_error", "shutting_down"}:
+                audit.mark_keyless_models_unknown(client_ip)
                 self._send_json_error(503, "token table unavailable")
                 return
             audit.record_rejection(
@@ -2721,6 +2734,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         begin_status, lease = audit.begin_request(token, client_ip)
         if begin_status != "ok" or lease is None:
             if begin_status in {"table_error", "shutting_down"}:
+                audit.mark_keyless_models_unknown(client_ip)
                 self._send_json_error(503, "token table unavailable")
                 return
             audit.record_rejection(client_ip)

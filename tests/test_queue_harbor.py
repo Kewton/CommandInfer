@@ -963,7 +963,12 @@ def test_a_timeout_between_keyless_failures_keeps_the_failure_count(bench: Bench
         "inference_completed": 1,
         "upstream_error": 1,
     }
-    timeout = TIMED_OUT
+    timeout = {
+        **TIMED_OUT,
+        "rejected_403": 1,
+        "keyless_models_rejected": 1,
+        "inference_completed": 1,
+    }
     for _ in range(5):
         bench.add(image_digest=DIGEST_A)
     runner = CallbackRunner(
