@@ -567,6 +567,31 @@ def test_wrong_answers_do_not_stop_the_drain(bench: Bench, monkeypatch: pytest.M
     assert {bench.job(job_id).status for job_id in jobs} == {"failed"}
 
 
+def _wrong_answer_stats_with_keyless_probe(token_id: str) -> dict[str, Any]:
+    stats = make_stats(token_id, counts={"inference_requests": 2, "rejected_403": 1})
+    attempt = stats["attempts"][token_id]
+    attempt["keyless_models_rejected"] = 1
+    attempt["inference_completed"] = 1
+    return stats
+
+
+def test_a_keyless_models_probe_with_completed_inference_does_not_stop_wrong_answers(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        RecordingDrainSession,
+        "finalize_stats",
+        lambda self, token_id, *a, **k: _wrong_answer_stats_with_keyless_probe(token_id),
+    )
+    bench.fake.set(rewards={"reward": 0})
+    jobs = [bench.add() for _ in range(4)]
+    outcome = bench.drain(options={"max_consecutive_errors": 2})
+    assert (outcome.stop_reason, outcome.processed, outcome.failed) == (None, 4, 4)
+    assert outcome.exit_code == 1
+    assert {bench.job(job_id).status for job_id in jobs} == {"failed"}
+    assert bench.billed.pods.alive == set()
+
+
 @pytest.mark.parametrize("mode", ["verifier-timeout", "crash", "broken-result"])
 def test_failures_of_harbor_and_of_the_grading_stop_the_drain(bench: Bench, mode: str) -> None:
     bench.fake.set(mode=mode)
@@ -582,6 +607,13 @@ def wrong(request: AttemptRequest, **changes: Any) -> AttemptOutcome:
         ("upstream_error", "upstream_timeout", "rejected_redirect", "rejected_403"), 0
     )
     counters.update({name: changes.pop(name) for name in list(changes) if name in counters})
+    optional: dict[str, Any] = {}
+    for name in ("keyless_models_rejected", "inference_completed"):
+        if name in changes:
+            value = changes.pop(name)
+            if value is not None:
+                optional[name] = value
+    stop_reason = changes.pop("stop_reason", None)
     outcome = success(request)
     measured = MeasuredOutcome(
         **{
@@ -595,7 +627,17 @@ def wrong(request: AttemptRequest, **changes: Any) -> AttemptOutcome:
             **changes,
         }
     )
-    return replace(outcome, result=replace(outcome.result, measured=measured), **counters)
+    if stop_reason is None:
+        result = replace(outcome.result, measured=measured)
+    else:
+        report = AgentReport(schema_version=RESULT_SCHEMA_VERSION, stop_reason=stop_reason)
+        result = build_result(report, measured)
+    return replace(
+        outcome,
+        result=result,
+        optional_counters=optional or None,
+        **counters,
+    )
 
 
 @pytest.mark.parametrize(
@@ -704,6 +746,242 @@ def test_what_a_graded_wrong_answer_means_for_the_count(
         job: Any = SimpleNamespace(target_mode=mode)
         assert drain_module._attempt_succeeded(job, outcome, "failed") is meaning
         assert drain_module._attempt_succeeded(job, outcome, "review_ready") is True
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        # One keyless GET /v1/models probe is allowed when inference was completed.
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "exit_code": 0,
+            },
+            True,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 2,
+                "exit_code": 1,
+            },
+            True,
+        ),
+        # Only a timeout measured by the runner leaves the count alone.
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "deadline_exceeded": True,
+                "exit_code": 124,
+            },
+            None,
+        ),
+        (TIMED_OUT, None),
+        # Either value unknown, or not the one keyless rejection, counts as an error.
+        ({"rejected_403": 1, "inference_completed": 1}, False),
+        ({"rejected_403": 1, "keyless_models_rejected": 1}, False),
+        (
+            {"rejected_403": 1, "keyless_models_rejected": True, "inference_completed": 1},
+            False,
+        ),
+        (
+            {"rejected_403": 1, "keyless_models_rejected": 1, "inference_completed": True},
+            False,
+        ),
+        (
+            {
+                "rejected_403": 2,
+                "keyless_models_rejected": 2,
+                "inference_completed": 1,
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 2,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 0,
+                "inference_completed": 1,
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 0,
+            },
+            False,
+        ),
+        # A completed inference does not hide another failure or an abnormal end.
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "upstream_error": 1,
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "upstream_timeout": 1,
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "rejected_redirect": 1,
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "oom": True,
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "exit_code": 2,
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "exit_code": 137,
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "exit_code": 137,
+                "stop_reason": "wall_clock",
+            },
+            False,
+        ),
+        (
+            {
+                "rejected_403": 1,
+                "keyless_models_rejected": 1,
+                "inference_completed": 1,
+                "exit_code": 137,
+                "deadline_exceeded": True,
+            },
+            None,
+        ),
+    ],
+)
+def test_the_keyless_probe_exception_for_a_graded_wrong_answer(
+    changes: dict[str, Any], expected: bool | None
+) -> None:
+    key = SimpleNamespace(id=1, attempt_no=1)
+    outcome = wrong(SimpleNamespace(job=key, attempt=key), **changes)  # type: ignore[arg-type]
+    job: Any = SimpleNamespace(target_mode="container")
+    assert drain_module._attempt_succeeded(job, outcome, "failed") is expected
+
+
+FAILURES_WITH_KEYLESS_PROBE = [
+    {
+        "rejected_403": 1,
+        "keyless_models_rejected": 1,
+        "inference_completed": 0,
+    },
+    {
+        "rejected_403": 1,
+        "keyless_models_rejected": 1,
+        "inference_completed": 1,
+        "upstream_error": 1,
+    },
+    {
+        "rejected_403": 1,
+        "keyless_models_rejected": 1,
+        "inference_completed": 1,
+        "exit_code": 2,
+    },
+    {
+        "rejected_403": 1,
+        "keyless_models_rejected": 1,
+        "inference_completed": 1,
+        "exit_code": 137,
+        "stop_reason": "wall_clock",
+    },
+]
+
+
+@pytest.mark.parametrize("failure", FAILURES_WITH_KEYLESS_PROBE)
+def test_real_failures_with_a_keyless_probe_still_stop_the_drain(
+    bench: Bench, failure: dict[str, Any]
+) -> None:
+    for _ in range(4):
+        bench.add(image_digest=DIGEST_A)
+    runner = CallbackRunner(lambda request: wrong(request, **failure))
+    runner.target_modes = frozenset({"container"})  # type: ignore[misc]
+    outcome = billed_drain(bench.billed, runner, options={"max_consecutive_errors": 2})
+    assert (outcome.stop_reason, outcome.processed, outcome.failed) == (
+        "max_consecutive_errors",
+        2,
+        2,
+    )
+    assert bench.billed.pods.alive == set()
+
+
+def test_a_timeout_between_keyless_failures_keeps_the_failure_count(bench: Bench) -> None:
+    failure = {
+        "rejected_403": 1,
+        "keyless_models_rejected": 1,
+        "inference_completed": 1,
+        "upstream_error": 1,
+    }
+    timeout = {
+        **TIMED_OUT,
+        "rejected_403": 1,
+        "keyless_models_rejected": 1,
+        "inference_completed": 1,
+    }
+    for _ in range(5):
+        bench.add(image_digest=DIGEST_A)
+    runner = CallbackRunner(
+        lambda request: wrong(request, **(timeout if request.job.id == 2 else failure))
+    )
+    runner.target_modes = frozenset({"container"})  # type: ignore[misc]
+    outcome = billed_drain(bench.billed, runner, options={"max_consecutive_errors": 3})
+    assert (outcome.stop_reason, outcome.processed, outcome.failed) == (
+        "max_consecutive_errors",
+        4,
+        4,
+    )
+    assert bench.billed.pods.alive == set()
 
 
 # What a killed drain left

@@ -114,6 +114,10 @@ AUDIT_COUNTER_FIELDS: tuple[str, ...] = (
     "bytes_in",
     "bytes_out",
 )
+OPTIONAL_ATTEMPT_FIELDS: tuple[str, ...] = (
+    "keyless_models_rejected",
+    "inference_completed",
+)
 _AUDIT_ONCE_FIELDS: frozenset[str] = frozenset(
     field_name for field_name in AUDIT_COUNTER_FIELDS if field_name not in {"bytes_in", "bytes_out"}
 )
@@ -404,6 +408,10 @@ class TokenTableError(ValueError):
 
 def _empty_counters() -> dict[str, int]:
     return {name: 0 for name in AUDIT_COUNTER_FIELDS}
+
+
+def _empty_optional_attempt_fields() -> dict[str, int | None]:
+    return {name: 0 for name in OPTIONAL_ATTEMPT_FIELDS}
 
 
 def _is_int_not_bool(value: Any) -> bool:
@@ -1108,6 +1116,28 @@ class _RequestCancelled(ConnectionAbortedError):
     """Raised internally when an in-flight request is interrupted by revocation."""
 
 
+class _ChunkedLineObserver:
+    """Forward a binary stream and remember how its last non-empty line ended."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._last_nonempty_line: bytes | None = None
+
+    def readline(self, *args: Any, **kwargs: Any) -> bytes:
+        line = self._stream.readline(*args, **kwargs)
+        if line:
+            self._last_nonempty_line = line
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    @property
+    def last_line_ended_with_crlf(self) -> bool:
+        line = self._last_nonempty_line
+        return line is not None and line.endswith(b"\r\n")
+
+
 def _is_ipv6_pair(pair: tuple[str, int]) -> bool:
     return ":" in pair[0]
 
@@ -1414,6 +1444,7 @@ class _AttemptRecord:
     container_ip: str
     generation: int
     counters: dict[str, int] = field(default_factory=_empty_counters)
+    optional_counters: dict[str, int | None] = field(default_factory=_empty_optional_attempt_fields)
     finalized: bool = False
     finalized_generation: int | None = None
     active: bool = False
@@ -1446,6 +1477,15 @@ class _ActiveRequest:
                 return
             self._counted.add(field_name)
         self.audit._lease_increment(self, field_name, 1)
+
+    def count_optional_once(self, field_name: str) -> None:
+        if field_name not in OPTIONAL_ATTEMPT_FIELDS:
+            raise ValueError(f"{field_name} is not an optional attempt counter")
+        with self._counted_lock:
+            if field_name in self._counted:
+                return
+            self._counted.add(field_name)
+        self.audit._lease_increment_optional(self, field_name, 1)
 
     def add_bytes(self, field_name: str, amount: int) -> None:
         if field_name not in {"bytes_in", "bytes_out"} or amount <= 0:
@@ -1699,7 +1739,14 @@ class ProxyAuditController:
                 provisional = raw_attempt.get("inference_requests_provisional")
                 if _is_int_not_bool(provisional) and provisional >= 0:
                     record.counters["inference_requests"] = int(provisional)
-            record.finalized = raw_attempt.get("finalized") is True
+            finalized = raw_attempt.get("finalized") is True
+            for field_name in OPTIONAL_ATTEMPT_FIELDS:
+                value = raw_attempt.get(field_name)
+                if finalized and _is_int_not_bool(value) and value >= 0:
+                    record.optional_counters[field_name] = int(value)
+                else:
+                    record.optional_counters[field_name] = None
+            record.finalized = finalized
             finalized_generation = raw_attempt.get("finalized_generation")
             record.finalized_generation = (
                 int(finalized_generation) if _is_int_not_bool(finalized_generation) else None
@@ -1937,6 +1984,7 @@ class ProxyAuditController:
         client_ip: str,
         *,
         record_hint: _AttemptRecord | None = None,
+        keyless_models_request: bool = False,
     ) -> None:
         with self._lock:
             target: _AttemptRecord | None = None
@@ -1950,7 +1998,24 @@ class ProxyAuditController:
             else:
                 target = self._find_rejection_target_locked(client_ip)
             self._increment_locked(target, "rejected_403", 1)
+            if keyless_models_request:
+                self._increment_optional_locked(target, "keyless_models_rejected", 1)
             self._write_stats_locked()
+
+    def _mark_keyless_models_unknown_locked(self, target: _AttemptRecord | None) -> None:
+        if target is None or target.finalized:
+            return
+        target.optional_counters["keyless_models_rejected"] = None
+        self._dirty = True
+        self._write_stats_locked()
+
+    def mark_keyless_models_unknown(self, client_ip: str) -> None:
+        with self._lock:
+            self._mark_keyless_models_unknown_locked(self._find_rejection_target_locked(client_ip))
+
+    def mark_keyless_models_unknown_for_record(self, record: _AttemptRecord) -> None:
+        with self._lock:
+            self._mark_keyless_models_unknown_locked(record)
 
     def _increment_locked(
         self,
@@ -1966,11 +2031,33 @@ class ProxyAuditController:
             target.counters[field_name] = target.counters.get(field_name, 0) + int(amount)
         self._dirty = True
 
+    def _increment_optional_locked(
+        self,
+        target: _AttemptRecord | None,
+        field_name: str,
+        amount: int,
+    ) -> None:
+        if target is None or target.finalized:
+            return
+        current = target.optional_counters.get(field_name)
+        if not _is_int_not_bool(current) or current < 0:
+            return
+        target.optional_counters[field_name] = int(current) + int(amount)
+        self._dirty = True
+
     def _lease_increment(self, lease: _ActiveRequest, field_name: str, amount: int) -> None:
         with self._lock:
             if lease.cancelled and field_name not in {"bytes_in", "bytes_out"}:
                 return
             self._increment_locked(lease.record, field_name, amount)
+
+    def _lease_increment_optional(
+        self, lease: _ActiveRequest, field_name: str, amount: int
+    ) -> None:
+        with self._lock:
+            if lease.cancelled or not lease.is_active():
+                return
+            self._increment_optional_locked(lease.record, field_name, amount)
 
     def _finalize_record_locked(
         self,
@@ -2095,6 +2182,10 @@ class ProxyAuditController:
                 payload["inference_requests_provisional"] = record.counters[field_name]
             else:
                 payload[field_name] = record.counters[field_name]
+        for field_name in OPTIONAL_ATTEMPT_FIELDS:
+            value = record.optional_counters.get(field_name)
+            if _is_int_not_bool(value) and value >= 0:
+                payload[field_name] = int(value)
         return payload
 
     def _build_stats_payload_locked(self) -> dict[str, Any]:
@@ -2253,6 +2344,27 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             return None
         token = token.strip()
         return token or None
+
+    def _is_keyless_models_request(self) -> bool:
+        if self.headers.defects:
+            return False
+        if self.headers.get_all("Authorization"):
+            return False
+        parts = self.requestline.split()
+        if len(parts) < 2:
+            return False
+        method, raw_path = parts[0], parts[1]
+        if method != "GET" or raw_path != "/v1/models":
+            return False
+        host_headers = self.headers.get_all("Host") or []
+        ok, _reason = validate_inbound_request(
+            method=method,
+            raw_path=raw_path,
+            host_headers=host_headers,
+            allowed_hosts=self.server.allowed_hosts,
+            allow_kev_routes=False,
+        )
+        return ok
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep logging minimal and guaranteed secret-free on stderr.
@@ -2593,6 +2705,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         client_ip = self._client_ip()
         state = audit.refresh_table()
         if audit.is_shutting_down() or state != "ok":
+            audit.mark_keyless_models_unknown(client_ip)
             self.log_message(
                 "REJECT 503 table_state=%s method=%s path=%s",
                 "shutting_down" if audit.is_shutting_down() else state,
@@ -2606,9 +2719,15 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         auth_status, record = audit.authenticate_token(token, client_ip)
         if auth_status != "ok" or record is None:
             if auth_status in {"table_error", "shutting_down"}:
+                audit.mark_keyless_models_unknown(client_ip)
                 self._send_json_error(503, "token table unavailable")
                 return
-            audit.record_rejection(client_ip)
+            audit.record_rejection(
+                client_ip,
+                keyless_models_request=(
+                    auth_status == "missing_token" and self._is_keyless_models_request()
+                ),
+            )
             self.log_message(
                 "REJECT 403 reason=%s method=%s path=%s",
                 auth_status,
@@ -2643,6 +2762,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
         begin_status, lease = audit.begin_request(token, client_ip)
         if begin_status != "ok" or lease is None:
             if begin_status in {"table_error", "shutting_down"}:
+                audit.mark_keyless_models_unknown(client_ip)
                 self._send_json_error(503, "token table unavailable")
                 return
             audit.record_rejection(client_ip)
@@ -2665,6 +2785,7 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             if err_status is not None or body is None:
+                audit.mark_keyless_models_unknown_for_record(lease.record)
                 self._send_json_error(err_status or 400, err_msg or "bad request")
                 return
             is_kev = reason == "ok_kev" and self.server.kev_upstream is not None
@@ -2955,6 +3076,17 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                 return
             phase = "stream"
 
+            chunk_line_observer: _ChunkedLineObserver | None = None
+            if (
+                resp.chunked
+                and lease is not None
+                and 200 <= resp.status < 300
+                and not is_kev
+                and self._is_inference_route()
+            ):
+                chunk_line_observer = _ChunkedLineObserver(resp.fp)
+                resp.fp = chunk_line_observer
+
             aborted = False
             upstream_body_bytes = 0
             if use_chunked:
@@ -3071,6 +3203,23 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                     aborted = True
             if aborted:
                 return
+
+            if (
+                lease is not None
+                and 200 <= resp.status < 300
+                and not is_kev
+                and self._is_inference_route()
+                and upstream_body_bytes >= 1
+                and (resp.chunked or content_length_raw is not None)
+                and (
+                    not resp.chunked
+                    or (
+                        chunk_line_observer is not None
+                        and chunk_line_observer.last_line_ended_with_crlf
+                    )
+                )
+            ):
+                lease.count_optional_once("inference_completed")
 
             if (
                 is_kev
