@@ -6575,3 +6575,713 @@ def test_upstream_connects_to_ipv4_addresses_first(monkeypatch: pytest.MonkeyPat
     )
     resolved = vllm_proxy._resolve_pinned_addrs(local, None, field_name="upstream")
     assert [ip for ip, _ in resolved] == ["192.168.65.254", "fdc4::1"]
+
+
+def _optional_stats_attempt(
+    token_id: str,
+    *,
+    finalized: bool = True,
+    optional: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    attempt: dict[str, Any] = {
+        "token_id": token_id,
+        "job_id": f"job-{token_id}",
+        "attempt": 1,
+        "container_ip": "127.0.0.1",
+        "generation": 3,
+        "finalized": finalized,
+        "finalized_generation": 3 if finalized else None,
+        "inference_requests": 1 if finalized else None,
+        "inference_requests_provisional": 1,
+    }
+    for field_name in vllm_proxy.AUDIT_COUNTER_FIELDS:
+        attempt[field_name] = 0
+    if not finalized:
+        attempt["inference_requests"] = None
+    if optional:
+        attempt.update(optional)
+    return attempt
+
+
+def _optional_stats_payload(attempts: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    counters = {field_name: 0 for field_name in vllm_proxy.AUDIT_COUNTER_FIELDS}
+    return {
+        "schema_version": vllm_proxy.STATS_SCHEMA_VERSION,
+        "loaded_generation": 3,
+        "table_state": "ok",
+        "totals": counters,
+        "unattributed": dict(counters),
+        "attempts": attempts,
+        "finalized": all(attempt["finalized"] for attempt in attempts.values()),
+        "finalized_generation": (
+            3 if all(attempt["finalized"] for attempt in attempts.values()) else None
+        ),
+    }
+
+
+def test_keyless_models_rejected_counts_only_bare_get_models_from_a_known_attempt(
+    tmp_path: Path,
+) -> None:
+    upstream = MockUpstream()
+    try:
+        tokens_file = tmp_path / "ctrl" / "tokens.json"
+        stats_dir = tmp_path / "stats"
+        tokens_file.parent.mkdir(parents=True, exist_ok=True)
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(
+                1,
+                {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")},
+            ),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=0.02,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            initial = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: (
+                    att.get("keyless_models_rejected") == 0 and att.get("inference_completed") == 0
+                ),
+            )
+            assert initial is not None
+
+            upstream_hits = len(upstream.hits)
+            status, _, _, _ = _send(proxy_port, method="GET", path="/v1/models")
+            assert status == 403
+            first = _wait_for_stats(
+                stats_dir,
+                lambda data: (
+                    data["attempts"]["tid-a-0001"].get("rejected_403") == 1
+                    and data["attempts"]["tid-a-0001"].get("keyless_models_rejected") == 1
+                ),
+            )
+            assert first is not None
+            rejected = 1
+
+            duplicate_auth = (
+                b"GET /v1/models HTTP/1.1\r\n"
+                b"Host: ci-vllm-proxy\r\n"
+                + f"Authorization: Bearer {TOKEN_A}\r\n".encode("ascii")
+                + f"Authorization: Bearer {TOKEN_A}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+            )
+            assert _raw_status(_raw_http(proxy_port, duplicate_auth)) == 403
+            rejected += 1
+
+            status, _, _, _ = _send(
+                proxy_port,
+                method="GET",
+                path="/v1/models",
+                headers={"Authorization": "NotBearer value"},
+            )
+            assert status == 403
+            rejected += 1
+
+            status, _, _, _ = _send(
+                proxy_port,
+                method="GET",
+                path="/v1/models",
+                headers={"Authorization": "Bearer "},
+            )
+            assert status == 403
+            rejected += 1
+
+            status, _, _, _ = _send(proxy_port, token=TOKEN_B, method="GET", path="/v1/models")
+            assert status == 403
+            rejected += 1
+
+            assert (
+                _raw_status(
+                    _raw_http(
+                        proxy_port,
+                        _raw_request_bytes("GET", "/v1/models", host="evil.example"),
+                    )
+                )
+                == 403
+            )
+            rejected += 1
+
+            assert (
+                _raw_status(_raw_http(proxy_port, _raw_request_bytes("GET", "//v1/models"))) == 403
+            )
+            rejected += 1
+
+            assert (
+                _raw_status(
+                    _raw_http(
+                        proxy_port,
+                        _raw_request_bytes("GET", "/v1/models?x=1"),
+                    )
+                )
+                == 403
+            )
+            rejected += 1
+
+            status, _, _, _ = _send(proxy_port, method="POST", path="/v1/models")
+            assert status == 403
+            rejected += 1
+
+            duplicate_host = (
+                b"GET /v1/models HTTP/1.1\r\n"
+                b"Host: ci-vllm-proxy\r\n"
+                b"Host: ci-vllm-proxy\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            assert _raw_status(_raw_http(proxy_port, duplicate_host)) == 403
+            rejected += 1
+
+            lowercase_get = (
+                b"get /v1/models HTTP/1.1\r\nHost: ci-vllm-proxy\r\nConnection: close\r\n\r\n"
+            )
+            assert _raw_status(_raw_http(proxy_port, lowercase_get)) == 403
+            rejected += 1
+
+            stats = _wait_for_stats(
+                stats_dir,
+                lambda data: (
+                    data["attempts"]["tid-a-0001"].get("rejected_403") == rejected
+                    and data["attempts"]["tid-a-0001"].get("keyless_models_rejected") == 1
+                ),
+            )
+            assert stats is not None
+            assert len(upstream.hits) == upstream_hits
+
+            status, _, _, _ = _send(proxy_port, method="GET", path="/v1/models")
+            assert status == 403
+            stats = _wait_for_stats(
+                stats_dir,
+                lambda data: (
+                    data["attempts"]["tid-a-0001"].get("rejected_403") == rejected + 1
+                    and data["attempts"]["tid-a-0001"].get("keyless_models_rejected") == 2
+                ),
+            )
+            assert stats is not None
+            assert stats["attempts"]["tid-a-0001"]["inference_completed"] == 0
+            assert len(upstream.hits) == upstream_hits
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_keyless_models_rejected_is_not_counted_without_a_known_attempt(tmp_path: Path) -> None:
+    upstream = MockUpstream()
+    try:
+        tokens_file = tmp_path / "ctrl" / "tokens.json"
+        stats_dir = tmp_path / "stats"
+        tokens_file.parent.mkdir(parents=True, exist_ok=True)
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(
+                1,
+                {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "10.0.0.9")},
+            ),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=0.02,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            status, _, _, _ = _send(proxy_port, method="GET", path="/v1/models")
+            assert status == 403
+            stats = _wait_for_stats(
+                stats_dir,
+                lambda data: data.get("unattributed", {}).get("rejected_403") == 1,
+            )
+            assert stats is not None
+            assert "keyless_models_rejected" not in stats["unattributed"]
+            assert stats["attempts"]["tid-a-0001"]["keyless_models_rejected"] == 0
+            assert len(upstream.hits) == 0
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_inference_completed_counts_only_fully_relayed_2xx_inference_responses(
+    tmp_path: Path,
+) -> None:
+    upstream = MockUpstream()
+
+    def _responder(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+        request_id = rec["request_id"]
+        if request_id == "chunked-full":
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            for part in (b"first", b"second"):
+                handler.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+            handler.wfile.write(b"0\r\n\r\n")
+            handler.wfile.flush()
+            handler.close_connection = True
+            return
+        if request_id == "cl-truncate":
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", "100")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b"short")
+            handler.wfile.flush()
+            handler.close_connection = True
+            return
+        if request_id == "chunked-truncate":
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b"5\r\nhello\r\n")
+            handler.wfile.flush()
+            handler.close_connection = True
+            return
+        if request_id == "status-400":
+            payload = b'{"error":"bad"}'
+            handler.send_response(400)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(payload)
+            handler.wfile.flush()
+            handler.close_connection = True
+            return
+        if request_id == "no-end":
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b'{"ok":true}')
+            handler.wfile.flush()
+            handler.close_connection = True
+            return
+        _default_responder(handler, rec)
+
+    upstream.responder = _responder
+    try:
+        tokens_file = tmp_path / "ctrl" / "tokens.json"
+        stats_dir = tmp_path / "stats"
+        tokens_file.parent.mkdir(parents=True, exist_ok=True)
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(
+                1,
+                {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")},
+            ),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=0.02,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            body = b'{"model":"m"}'
+
+            assert (
+                _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    headers={"X-Request-Id": "cl-full"},
+                    body=body,
+                )[0]
+                == 200
+            )
+            stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["allowed_requests"] == 1,
+            )
+            assert stats is not None
+            assert stats["attempts"]["tid-a-0001"]["inference_completed"] == 1
+
+            assert (
+                _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/responses",
+                    headers={"X-Request-Id": "chunked-full"},
+                    body=body,
+                )[0]
+                == 200
+            )
+            stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["allowed_requests"] == 2,
+            )
+            assert stats is not None
+            assert stats["attempts"]["tid-a-0001"]["inference_completed"] == 2
+
+            raw = _raw_http_until_close(
+                proxy_port,
+                _raw_post_request(
+                    TOKEN_A,
+                    [b"Content-Length: 13", b"X-Request-Id: cl-truncate"],
+                    body=body,
+                ),
+            )
+            assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200")
+            stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["allowed_requests"] == 3 and att["upstream_error"] == 1,
+            )
+            assert stats is not None
+            assert stats["attempts"]["tid-a-0001"]["inference_completed"] == 2
+
+            raw = _raw_http_until_close(
+                proxy_port,
+                _raw_post_request(
+                    TOKEN_A,
+                    [b"Content-Length: 13", b"X-Request-Id: chunked-truncate"],
+                    body=body,
+                ),
+            )
+            assert raw.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 200")
+            stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["allowed_requests"] == 4 and att["upstream_error"] == 2,
+            )
+            assert stats is not None
+            assert stats["attempts"]["tid-a-0001"]["inference_completed"] == 2
+
+            assert (
+                _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    headers={"X-Request-Id": "status-400"},
+                    body=body,
+                )[0]
+                == 400
+            )
+            stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["allowed_requests"] == 5,
+            )
+            assert stats is not None
+            assert stats["attempts"]["tid-a-0001"]["inference_completed"] == 2
+
+            assert (
+                _send(
+                    proxy_port,
+                    token=TOKEN_A,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    headers={"X-Request-Id": "no-end"},
+                    body=body,
+                )[0]
+                == 200
+            )
+            stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["allowed_requests"] == 6,
+            )
+            assert stats is not None
+            assert stats["attempts"]["tid-a-0001"]["inference_completed"] == 2
+
+            assert _send(proxy_port, token=TOKEN_A, method="GET", path="/v1/models")[0] == 200
+            stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["allowed_requests"] == 7,
+            )
+            assert stats is not None
+            attempt = stats["attempts"]["tid-a-0001"]
+            assert attempt["inference_completed"] == 2
+            assert attempt["inference_requests_provisional"] == 5
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_inference_completed_is_not_counted_after_client_disconnect(tmp_path: Path) -> None:
+    upstream = MockUpstream()
+    started = threading.Event()
+    release = threading.Event()
+
+    def _responder(handler: BaseHTTPRequestHandler, rec: dict[str, Any]) -> None:
+        if rec["request_id"] != "disconnect":
+            _default_responder(handler, rec)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        first = b'data: {"delta":"first"}\n\n'
+        handler.wfile.write(f"{len(first):x}\r\n".encode("ascii") + first + b"\r\n")
+        handler.wfile.flush()
+        started.set()
+        release.wait(timeout=5.0)
+        try:
+            second = b'data: {"delta":"second"}\n\n'
+            handler.wfile.write(f"{len(second):x}\r\n".encode("ascii") + second + b"\r\n")
+            handler.wfile.write(b"0\r\n\r\n")
+            handler.wfile.flush()
+        except OSError:
+            pass
+        handler.close_connection = True
+
+    upstream.responder = _responder
+    try:
+        tokens_file = tmp_path / "ctrl" / "tokens.json"
+        stats_dir = tmp_path / "stats"
+        tokens_file.parent.mkdir(parents=True, exist_ok=True)
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(
+                1,
+                {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")},
+            ),
+        )
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=0.02,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            body = b'{"model":"m","stream":true}'
+            request = (
+                "POST /v1/chat/completions HTTP/1.1\r\n"
+                "Host: ci-vllm-proxy\r\n"
+                f"Authorization: Bearer {TOKEN_A}\r\n"
+                "X-Request-Id: disconnect\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: keep-alive\r\n\r\n"
+            ).encode("ascii") + body
+            client_sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=5.0)
+            client_sock.sendall(request)
+            partial = b""
+            while b"data:" not in partial:
+                data = client_sock.recv(4096)
+                if not data:
+                    break
+                partial += data
+            assert started.wait(timeout=3.0)
+            client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            client_sock.close()
+            release.set()
+            stats = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["client_disconnect"] == 1,
+                timeout=3.0,
+            )
+            assert stats is not None
+            attempt = stats["attempts"]["tid-a-0001"]
+            assert attempt["inference_completed"] == 0
+            assert attempt["inference_requests_provisional"] == 1
+        finally:
+            release.set()
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_read_proxy_stats_accepts_missing_and_invalid_optional_attempt_fields(
+    tmp_path: Path,
+) -> None:
+    stats_path = tmp_path / "stats.json"
+    attempts = {
+        "tid-valid": _optional_stats_attempt(
+            "tid-valid",
+            optional={"keyless_models_rejected": 1, "inference_completed": 3},
+        ),
+        "tid-missing": _optional_stats_attempt("tid-missing"),
+        "tid-wrong-types": _optional_stats_attempt(
+            "tid-wrong-types",
+            optional={"keyless_models_rejected": True, "inference_completed": "many"},
+        ),
+        "tid-negative": _optional_stats_attempt(
+            "tid-negative",
+            optional={"keyless_models_rejected": -1, "inference_completed": -2},
+        ),
+        "tid-null": _optional_stats_attempt(
+            "tid-null",
+            optional={"keyless_models_rejected": None, "inference_completed": None},
+        ),
+    }
+    _write_text_atomic(stats_path, json.dumps(_optional_stats_payload(attempts)))
+    assert vllm_proxy.read_proxy_stats(stats_path) is not None
+    for token_id in attempts:
+        assert vllm_proxy.read_proxy_stats(stats_path, token_id=token_id) is not None
+
+
+def test_restart_preserves_finalized_optional_counters_and_omits_unknown(
+    tmp_path: Path,
+) -> None:
+    upstream = MockUpstream()
+    try:
+        tokens_file = tmp_path / "ctrl" / "tokens.json"
+        stats_dir = tmp_path / "stats"
+        tokens_file.parent.mkdir(parents=True, exist_ok=True)
+        vllm_proxy.ensure_proxy_stats_dir(stats_dir)
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(
+                2,
+                {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")},
+            ),
+        )
+        attempts = {
+            "tid-old-valid": _optional_stats_attempt(
+                "tid-old-valid",
+                optional={"keyless_models_rejected": 1, "inference_completed": 3},
+            ),
+            "tid-old-missing": _optional_stats_attempt("tid-old-missing"),
+            "tid-old-invalid": _optional_stats_attempt(
+                "tid-old-invalid",
+                optional={"keyless_models_rejected": True, "inference_completed": -1},
+            ),
+        }
+        previous_stats = _optional_stats_payload(attempts)
+        previous_stats["loaded_generation"] = 1
+        previous_stats["finalized_generation"] = 1
+        _write_text_atomic(stats_dir / "stats.json", json.dumps(previous_stats))
+        os.chmod(stats_dir / "stats.json", 0o600)
+
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=0.02,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            assert _send(proxy_port, token=TOKEN_A, method="GET", path="/v1/models")[0] == 200
+            current = _wait_for_attempt(
+                stats_dir,
+                "tid-a-0001",
+                lambda att: att["allowed_requests"] == 1,
+            )
+            assert current is not None
+            server.audit.finalize_for_shutdown(timeout=0.5)
+            raw = _read_raw_stats(stats_dir)
+            assert raw is not None
+            old_valid = raw["attempts"]["tid-old-valid"]
+            assert old_valid["keyless_models_rejected"] == 1
+            assert old_valid["inference_completed"] == 3
+            for name in ("tid-old-missing", "tid-old-invalid"):
+                old = raw["attempts"][name]
+                assert "keyless_models_rejected" not in old
+                assert "inference_completed" not in old
+            current_attempt = raw["attempts"]["tid-a-0001"]
+            assert current_attempt["keyless_models_rejected"] == 0
+            assert current_attempt["inference_completed"] == 0
+            data = vllm_proxy.read_proxy_stats(stats_dir / "stats.json", expected_generation=2)
+            assert data is not None
+            assert data["attempts"]["tid-old-valid"]["keyless_models_rejected"] == 1
+            assert data["attempts"]["tid-old-valid"]["inference_completed"] == 3
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()
+
+
+def test_restart_keeps_unfinalized_attempt_unfinalized_and_drops_optional_counters(
+    tmp_path: Path,
+) -> None:
+    upstream = MockUpstream()
+    try:
+        tokens_file = tmp_path / "ctrl" / "tokens.json"
+        stats_dir = tmp_path / "stats"
+        tokens_file.parent.mkdir(parents=True, exist_ok=True)
+        vllm_proxy.ensure_proxy_stats_dir(stats_dir)
+        _write_tokens_atomic(
+            tokens_file,
+            _table_payload(
+                2,
+                {TOKEN_A: _entry("tid-a-0001", "job-a-0001", 1, "127.0.0.1")},
+            ),
+        )
+        previous_attempt = _optional_stats_attempt(
+            "tid-a-0001",
+            finalized=False,
+            optional={"keyless_models_rejected": 1, "inference_completed": 2},
+        )
+        previous_attempt["job_id"] = "job-a-0001"
+        previous_stats = _optional_stats_payload({"tid-a-0001": previous_attempt})
+        previous_stats["loaded_generation"] = 1
+        _write_text_atomic(stats_dir / "stats.json", json.dumps(previous_stats))
+        os.chmod(stats_dir / "stats.json", 0o600)
+
+        upstream_cfg = vllm_proxy.parse_upstream_url(
+            f"http://127.0.0.1:{upstream.port}/v1",
+            api_key=REAL_API_KEY,
+            allow_local_http=True,
+        )
+        audit = vllm_proxy.ProxyAuditConfig(
+            tokens_file=tokens_file,
+            stats_dir=stats_dir,
+            table_poll_seconds=0.02,
+            approved_upstream_addrs=[f"127.0.0.1:{upstream.port}"],
+        )
+        server, _proxy_port = _start_proxy(upstream_cfg, audit=audit)
+        try:
+            server.audit.finalize_for_shutdown(timeout=0.2)
+            raw = _read_raw_stats(stats_dir)
+            assert raw is not None
+            attempt = raw["attempts"]["tid-a-0001"]
+            assert attempt["finalized"] is False
+            assert attempt["finalized_generation"] is None
+            assert attempt["inference_requests"] is None
+            assert "keyless_models_rejected" not in attempt
+            assert "inference_completed" not in attempt
+            assert vllm_proxy.read_proxy_stats(stats_dir / "stats.json") is None
+            assert (
+                vllm_proxy.read_proxy_stats(stats_dir / "stats.json", token_id="tid-a-0001") is None
+            )
+        finally:
+            _stop_proxy(server)
+    finally:
+        upstream.close()

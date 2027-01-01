@@ -37,6 +37,11 @@ AUDIT_COUNTER_FIELDS = (
     "bytes_out",
 )
 
+OPTIONAL_ATTEMPT_FIELDS = (
+    "keyless_models_rejected",
+    "inference_completed",
+)
+
 
 class RunnerError(RuntimeError):
     """Base exception for job runner failures."""
@@ -115,6 +120,7 @@ class AgentExecution:
     patch_extracted: bool = True
     container_owned: bool = False
     audit_counters: Mapping[str, int | None] | None = None
+    optional_counters: Mapping[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +173,7 @@ class AttemptOutcome:
     bytes_out: int | None = None
     container_owned: bool = False
     audit_counters: Mapping[str, int | None] | None = None
+    optional_counters: Mapping[str, int] | None = None
 
 
 @runtime_checkable
@@ -278,6 +285,7 @@ class RunnerStepLog:
 
 __all__ = [
     "AUDIT_COUNTER_FIELDS",
+    "OPTIONAL_ATTEMPT_FIELDS",
     "CONTAINER_EVENTS_PATH",
     "CONTAINER_WORKDIR",
     "EVENT_AGENT_STARTED",

@@ -114,6 +114,10 @@ AUDIT_COUNTER_FIELDS: tuple[str, ...] = (
     "bytes_in",
     "bytes_out",
 )
+OPTIONAL_ATTEMPT_FIELDS: tuple[str, ...] = (
+    "keyless_models_rejected",
+    "inference_completed",
+)
 _AUDIT_ONCE_FIELDS: frozenset[str] = frozenset(
     field_name for field_name in AUDIT_COUNTER_FIELDS if field_name not in {"bytes_in", "bytes_out"}
 )
@@ -404,6 +408,10 @@ class TokenTableError(ValueError):
 
 def _empty_counters() -> dict[str, int]:
     return {name: 0 for name in AUDIT_COUNTER_FIELDS}
+
+
+def _empty_optional_attempt_fields() -> dict[str, int | None]:
+    return {name: 0 for name in OPTIONAL_ATTEMPT_FIELDS}
 
 
 def _is_int_not_bool(value: Any) -> bool:
@@ -1414,6 +1422,7 @@ class _AttemptRecord:
     container_ip: str
     generation: int
     counters: dict[str, int] = field(default_factory=_empty_counters)
+    optional_counters: dict[str, int | None] = field(default_factory=_empty_optional_attempt_fields)
     finalized: bool = False
     finalized_generation: int | None = None
     active: bool = False
@@ -1446,6 +1455,15 @@ class _ActiveRequest:
                 return
             self._counted.add(field_name)
         self.audit._lease_increment(self, field_name, 1)
+
+    def count_optional_once(self, field_name: str) -> None:
+        if field_name not in OPTIONAL_ATTEMPT_FIELDS:
+            raise ValueError(f"{field_name} is not an optional attempt counter")
+        with self._counted_lock:
+            if field_name in self._counted:
+                return
+            self._counted.add(field_name)
+        self.audit._lease_increment_optional(self, field_name, 1)
 
     def add_bytes(self, field_name: str, amount: int) -> None:
         if field_name not in {"bytes_in", "bytes_out"} or amount <= 0:
@@ -1699,7 +1717,14 @@ class ProxyAuditController:
                 provisional = raw_attempt.get("inference_requests_provisional")
                 if _is_int_not_bool(provisional) and provisional >= 0:
                     record.counters["inference_requests"] = int(provisional)
-            record.finalized = raw_attempt.get("finalized") is True
+            finalized = raw_attempt.get("finalized") is True
+            for field_name in OPTIONAL_ATTEMPT_FIELDS:
+                value = raw_attempt.get(field_name)
+                if finalized and _is_int_not_bool(value) and value >= 0:
+                    record.optional_counters[field_name] = int(value)
+                else:
+                    record.optional_counters[field_name] = None
+            record.finalized = finalized
             finalized_generation = raw_attempt.get("finalized_generation")
             record.finalized_generation = (
                 int(finalized_generation) if _is_int_not_bool(finalized_generation) else None
@@ -1937,6 +1962,7 @@ class ProxyAuditController:
         client_ip: str,
         *,
         record_hint: _AttemptRecord | None = None,
+        keyless_models_request: bool = False,
     ) -> None:
         with self._lock:
             target: _AttemptRecord | None = None
@@ -1950,6 +1976,8 @@ class ProxyAuditController:
             else:
                 target = self._find_rejection_target_locked(client_ip)
             self._increment_locked(target, "rejected_403", 1)
+            if keyless_models_request:
+                self._increment_optional_locked(target, "keyless_models_rejected", 1)
             self._write_stats_locked()
 
     def _increment_locked(
@@ -1966,11 +1994,33 @@ class ProxyAuditController:
             target.counters[field_name] = target.counters.get(field_name, 0) + int(amount)
         self._dirty = True
 
+    def _increment_optional_locked(
+        self,
+        target: _AttemptRecord | None,
+        field_name: str,
+        amount: int,
+    ) -> None:
+        if target is None or target.finalized:
+            return
+        current = target.optional_counters.get(field_name)
+        if not _is_int_not_bool(current) or current < 0:
+            return
+        target.optional_counters[field_name] = int(current) + int(amount)
+        self._dirty = True
+
     def _lease_increment(self, lease: _ActiveRequest, field_name: str, amount: int) -> None:
         with self._lock:
             if lease.cancelled and field_name not in {"bytes_in", "bytes_out"}:
                 return
             self._increment_locked(lease.record, field_name, amount)
+
+    def _lease_increment_optional(
+        self, lease: _ActiveRequest, field_name: str, amount: int
+    ) -> None:
+        with self._lock:
+            if lease.cancelled or not lease.is_active():
+                return
+            self._increment_optional_locked(lease.record, field_name, amount)
 
     def _finalize_record_locked(
         self,
@@ -2095,6 +2145,10 @@ class ProxyAuditController:
                 payload["inference_requests_provisional"] = record.counters[field_name]
             else:
                 payload[field_name] = record.counters[field_name]
+        for field_name in OPTIONAL_ATTEMPT_FIELDS:
+            value = record.optional_counters.get(field_name)
+            if _is_int_not_bool(value) and value >= 0:
+                payload[field_name] = int(value)
         return payload
 
     def _build_stats_payload_locked(self) -> dict[str, Any]:
@@ -2253,6 +2307,25 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             return None
         token = token.strip()
         return token or None
+
+    def _is_keyless_models_request(self) -> bool:
+        if self.headers.get_all("Authorization"):
+            return False
+        parts = self.requestline.split()
+        if len(parts) < 2:
+            return False
+        method, raw_path = parts[0], parts[1]
+        if method != "GET" or raw_path != "/v1/models":
+            return False
+        host_headers = self.headers.get_all("Host") or []
+        ok, _reason = validate_inbound_request(
+            method=method,
+            raw_path=raw_path,
+            host_headers=host_headers,
+            allowed_hosts=self.server.allowed_hosts,
+            allow_kev_routes=False,
+        )
+        return ok
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep logging minimal and guaranteed secret-free on stderr.
@@ -2608,7 +2681,12 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
             if auth_status in {"table_error", "shutting_down"}:
                 self._send_json_error(503, "token table unavailable")
                 return
-            audit.record_rejection(client_ip)
+            audit.record_rejection(
+                client_ip,
+                keyless_models_request=(
+                    auth_status == "missing_token" and self._is_keyless_models_request()
+                ),
+            )
             self.log_message(
                 "REJECT 403 reason=%s method=%s path=%s",
                 auth_status,
@@ -3071,6 +3149,16 @@ class VLLMProxyRequestHandler(BaseHTTPRequestHandler):
                     aborted = True
             if aborted:
                 return
+
+            if (
+                lease is not None
+                and 200 <= resp.status < 300
+                and not is_kev
+                and self._is_inference_route()
+                and upstream_body_bytes >= 1
+                and (resp.chunked or content_length_raw is not None)
+            ):
+                lease.count_optional_once("inference_completed")
 
             if (
                 is_kev

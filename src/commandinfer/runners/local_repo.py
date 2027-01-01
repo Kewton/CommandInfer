@@ -31,6 +31,7 @@ from commandinfer.jobqueue.store import AttemptRecord, JobRecord, PolicyViolatio
 from commandinfer.providers.registry import child_secret_env_names
 from commandinfer.runners.base import (
     AUDIT_COUNTER_FIELDS,
+    OPTIONAL_ATTEMPT_FIELDS,
     CONTAINER_EVENTS_PATH,
     CONTAINER_WORKDIR,
     AgentExecution,
@@ -375,6 +376,19 @@ def _resolve_audit_counters(edit: AgentExecution) -> dict[str, int | None]:
                 raise RunnerExecutionError(f"{field} must be a non-negative integer or null")
         resolved[field] = value
     return resolved
+
+
+def _resolve_optional_counters(edit: AgentExecution) -> dict[str, int] | None:
+    mapping = edit.optional_counters
+    if not isinstance(mapping, Mapping):
+        return None
+    resolved: dict[str, int] = {}
+    for field in OPTIONAL_ATTEMPT_FIELDS:
+        value = mapping.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            continue
+        resolved[field] = value
+    return resolved or None
 
 
 def _refuse_agent_network(job: Any) -> None:
@@ -965,6 +979,7 @@ class LocalRepoRunner:
                 stop_reason=edit.stop_reason,
             )
         audit_counters = _resolve_audit_counters(edit)
+        optional_counters = _resolve_optional_counters(edit)
         measured = MeasuredOutcome(
             exit_code=edit.exit_code,
             patch_extracted=patch_extracted,
@@ -1034,6 +1049,7 @@ class LocalRepoRunner:
             bytes_out=audit_counters.get("bytes_out"),
             container_owned=edit.container_owned,
             audit_counters=audit_counters,
+            optional_counters=optional_counters,
         )
 
     def collect_verify(

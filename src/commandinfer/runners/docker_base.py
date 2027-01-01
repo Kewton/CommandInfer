@@ -70,6 +70,7 @@ from commandinfer.jobqueue.policy import kev_enabled_from_env
 from commandinfer.providers.registry import child_secret_env_names
 from commandinfer.runners.base import (
     AUDIT_COUNTER_FIELDS,
+    OPTIONAL_ATTEMPT_FIELDS,
     CONTAINER_EVENTS_PATH,
     CONTAINER_WORKDIR,
     AgentExecution,
@@ -1027,6 +1028,27 @@ def _extract_audit_counters(
     if not isinstance(attempt, Mapping) or attempt.get("finalized") is not True:
         return counters
     for name in AUDIT_COUNTER_FIELDS:
+        value = attempt.get(name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            continue
+        counters[name] = value
+    return counters
+
+
+def _extract_optional_counters(
+    stats: Mapping[str, Any] | None,
+    token_id: str,
+) -> dict[str, int]:
+    counters: dict[str, int] = {}
+    if not isinstance(stats, Mapping):
+        return counters
+    attempts = stats.get("attempts")
+    if not isinstance(attempts, Mapping):
+        return counters
+    attempt = attempts.get(token_id)
+    if not isinstance(attempt, Mapping) or attempt.get("finalized") is not True:
+        return counters
+    for name in OPTIONAL_ATTEMPT_FIELDS:
         value = attempt.get(name)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             continue
@@ -3162,7 +3184,10 @@ class DockerAttemptExecutor:
             time.sleep(min(0.02, remaining))
             if generation is None:
                 generation = self._revoke_token(reg)
-        return _extract_audit_counters(stats if isinstance(stats, Mapping) else None, token_id)
+        available = stats if isinstance(stats, Mapping) else None
+        counters = _extract_audit_counters(available, token_id)
+        counters.update(_extract_optional_counters(available, token_id))
+        return counters
 
     def _register_attempt_token(
         self, state: _EditState, request: ExecutionRequest, container_ip: str
@@ -3221,6 +3246,15 @@ class DockerAttemptExecutor:
         *,
         oom: bool,
     ) -> AgentExecution:
+        audit_counters = {name: counters.get(name) for name in AUDIT_COUNTER_FIELDS}
+        optional_counters = {
+            name: value
+            for name in OPTIONAL_ATTEMPT_FIELDS
+            if (value := counters.get(name)) is not None
+            and not isinstance(value, bool)
+            and isinstance(value, int)
+            and value >= 0
+        }
         return AgentExecution(
             exit_code=exec_result.exit_code,
             report=report,
@@ -3235,8 +3269,9 @@ class DockerAttemptExecutor:
             proxy_token_id=state.token_id,
             patch_extracted=True,
             container_owned=True,
-            audit_counters=counters,
-            **{name: counters.get(name) for name in AUDIT_COUNTER_FIELDS},
+            audit_counters=audit_counters,
+            optional_counters=optional_counters or None,
+            **audit_counters,
         )
 
     def _exec_agent(

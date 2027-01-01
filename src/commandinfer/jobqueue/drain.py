@@ -1006,11 +1006,23 @@ def _attempt_succeeded(job: JobRecord, outcome: AttemptOutcome, status: str) -> 
     the grading worked.  It is an error when the attempt shows that one of them, or the
     agent, broke; a counter that is not known shows it too.  When only the time ran out,
     a pod that does not answer looks the same as a long task, so that says nothing.
+    One keyless ``GET /v1/models`` rejection is the agent's startup probe when an
+    inference response was relayed to its end and the agent ended normally or timed out.
     """
     if status not in ("failed", "retry_pending"):
         return True
     result = outcome.result
     measured = result.measured
+    optional_raw = getattr(outcome, "optional_counters", None)
+    optional = optional_raw if isinstance(optional_raw, Mapping) else {}
+
+    def known_non_negative(value: Any) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
+    keyless_models_rejected = known_non_negative(optional.get("keyless_models_rejected"))
+    inference_completed = known_non_negative(optional.get("inference_completed"))
     if not (
         job.target_mode == "container"
         and measured.verify_executed is True
@@ -1024,7 +1036,16 @@ def _attempt_succeeded(job: JobRecord, outcome: AttemptOutcome, status: str) -> 
         and outcome.upstream_error == 0
         and outcome.upstream_timeout == 0
         and outcome.rejected_redirect == 0
-        and outcome.rejected_403 == 0
+        and (
+            outcome.rejected_403 == 0
+            or (
+                outcome.rejected_403 == 1
+                and keyless_models_rejected == 1
+                and inference_completed is not None
+                and inference_completed >= 1
+                and (measured.deadline_exceeded or measured.exit_code in (0, 1))
+            )
+        )
         and result.stop_class not in ("offline", "stream")
     ):
         return False

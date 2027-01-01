@@ -3331,3 +3331,104 @@ def test_host_probe_listener_starts_without_a_reverse_lookup(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _stats_with_optional_values(token_id: str, **optional: Any) -> dict[str, Any]:
+    stats = make_stats(token_id)
+    attempt = stats["attempts"][token_id]
+    for name, value in optional.items():
+        attempt[name] = value
+    return stats
+
+
+def test_executor_carries_finalized_optional_counters_to_agent_execution(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, _paths = make_execution_request(tmp_path, repo, base_sha, script="echo ok\n")
+    stats = _stats_with_optional_values(
+        "1:1",
+        keyless_models_rejected=1,
+        inference_completed=2,
+    )
+    executor, _session, _, _, _ = make_runner(tmp_path, stats=stats)
+    execution = executor.run_agent(request)
+    assert execution.optional_counters == {
+        "keyless_models_rejected": 1,
+        "inference_completed": 2,
+    }
+    assert execution.audit_counters is not None
+    assert set(execution.audit_counters) == set(AUDIT_COUNTER_FIELDS)
+    assert "keyless_models_rejected" not in execution.audit_counters
+    assert "inference_completed" not in execution.audit_counters
+    assert execution.inference_requests == 2
+    assert execution.rejected_403 == 1
+    executor.collect_patch(request)
+
+
+def test_revoke_and_finalize_stays_a_mapping_with_optional_counters(tmp_path: Path) -> None:
+    stats = _stats_with_optional_values(
+        "1:1",
+        keyless_models_rejected=1,
+        inference_completed=2,
+    )
+    executor, _session, _, _, _ = make_runner(tmp_path, stats=stats)
+    counters = executor._revoke_and_finalize(SimpleNamespace(token=RAW_TOKEN, token_id="1:1"))
+    assert counters.get("inference_requests") == 2
+    assert counters.get("keyless_models_rejected") == 1
+    assert counters.get("inference_completed") == 2
+
+
+@pytest.mark.parametrize(
+    ("case", "optional", "expected"),
+    [
+        ("missing", {}, None),
+        ("bool", {"keyless_models_rejected": True, "inference_completed": True}, None),
+        ("negative", {"keyless_models_rejected": -1, "inference_completed": -2}, None),
+        ("string", {"keyless_models_rejected": "1", "inference_completed": "2"}, None),
+        (
+            "mixed",
+            {"keyless_models_rejected": 1, "inference_completed": "bad"},
+            {"keyless_models_rejected": 1},
+        ),
+    ],
+)
+def test_executor_treats_missing_or_invalid_optional_counters_as_unknown(
+    tmp_path: Path,
+    case: str,
+    optional: dict[str, Any],
+    expected: dict[str, int] | None,
+) -> None:
+    del case
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, _paths = make_execution_request(tmp_path, repo, base_sha, script="echo ok\n")
+    stats = _stats_with_optional_values("1:1", **optional)
+    executor, _session, _, _, _ = make_runner(tmp_path, stats=stats)
+    execution = executor.run_agent(request)
+    assert execution.optional_counters == expected
+    assert execution.audit_counters is not None
+    assert "keyless_models_rejected" not in execution.audit_counters
+    assert "inference_completed" not in execution.audit_counters
+    executor.collect_patch(request)
+
+
+def test_executor_treats_unfinalized_optional_counters_as_unknown(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = init_repo(repo)
+    request, _paths = make_execution_request(tmp_path, repo, base_sha, script="echo ok\n")
+    stats = _stats_with_optional_values(
+        "1:1",
+        keyless_models_rejected=1,
+        inference_completed=2,
+    )
+    attempt = stats["attempts"]["1:1"]
+    attempt["finalized"] = False
+    attempt["finalized_generation"] = None
+    attempt["inference_requests"] = None
+    executor, _session, _, _, _ = make_runner(tmp_path, stats=stats)
+    execution = executor.run_agent(request)
+    assert execution.optional_counters is None
+    assert execution.audit_counters is not None
+    assert "keyless_models_rejected" not in execution.audit_counters
+    assert "inference_completed" not in execution.audit_counters
+    executor.collect_patch(request)
