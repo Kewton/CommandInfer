@@ -44,6 +44,8 @@ DEFAULT_PLATFORM = "linux/amd64"
 PRESET = "commandinfer-swebench"
 PROMPT_STYLES = ("minimal", "thorough")
 REASONING_EFFORT_ENV = "COMMANDAGENT_COMPATIBLE_REASONING_EFFORT"
+RETRY_REASONING_EFFORT_ENV = "COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT"
+RETRY_REASONING_EFFORT_VALUES = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 # The CommandAgent settings that ``--agent-env`` may pass.  None of them holds a key, chooses a
 # destination or changes the isolation; a new name must meet the same condition.
 AGENT_ENV_NAMES = (
@@ -52,6 +54,7 @@ AGENT_ENV_NAMES = (
     "COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW",
     "COMMANDAGENT_REQUIREMENT_PLAN",
     "COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS",
+    RETRY_REASONING_EFFORT_ENV,
 )
 # What scripts/swebench_task_runner.py sets in every task container.
 CONTAINER_ENV: Mapping[str, str] = {
@@ -325,6 +328,10 @@ def check_agent_env(items: Sequence[str]) -> tuple[tuple[str, str], ...]:
             )
         if name in settings:
             raise SwebenchImportError(f"--agent-env gives {name} more than once")
+        if name == RETRY_REASONING_EFFORT_ENV and value not in RETRY_REASONING_EFFORT_VALUES:
+            raise SwebenchImportError(
+                f"--agent-env: {name} must be one of: {', '.join(RETRY_REASONING_EFFORT_VALUES)}"
+            )
         if not value.strip():
             raise SwebenchImportError(f"--agent-env: the value of {name} is blank")
         # Refuses line breaks and other control characters, and bytes that are not UTF-8.

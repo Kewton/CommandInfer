@@ -360,6 +360,8 @@ def test_extra_args_reach_the_agent_as_in_batch(
 
 
 NOTICE, CAP = "COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE", "COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS"
+RETRY = "COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT"
+RETRY_VALUES = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def test_agent_env_reaches_the_agent_and_the_summary(
@@ -435,6 +437,50 @@ def test_agent_env_is_checked_before_docker(
         error = capsys.readouterr().err
         assert message in error and "hidden" not in error
     assert bench.record_path.read_bytes() == before and not bench.db.exists()
+
+
+@pytest.mark.parametrize("value", RETRY_VALUES)
+def test_retry_reasoning_effort_reaches_the_job(bench: Bench, value: str) -> None:
+    bench.add_task(ONE)
+    assert bench.run_import(f"--agent-env={RETRY}={value}") == 0
+    (job,) = bench.jobs()
+    assert json.loads(job.extra_env_json)[RETRY] == value
+
+
+@pytest.mark.parametrize(
+    ("value", "echoed"),
+    [
+        ("LOW", "LOW"),
+        (" low", None),
+        ("low ", "low "),
+        (" low ", " low "),
+        ("", None),
+        (" \t ", "\t"),
+        ("hidden-level", "hidden-level"),
+        ("low\x1b", "low\x1b"),
+    ],
+)
+def test_retry_reasoning_effort_refuses_other_values(
+    bench: Bench, capsys: pytest.CaptureFixture[str], value: str, echoed: str | None
+) -> None:
+    bench.add_task(ONE)
+    before = bench.record_path.read_bytes()
+    assert bench.run_import(f"--agent-env={RETRY}={value}") == 2
+    error = capsys.readouterr().err
+    assert RETRY in error
+    for accepted in RETRY_VALUES:
+        assert accepted in error
+    if echoed is not None:
+        assert echoed not in error
+    assert bench.record_path.read_bytes() == before and not bench.db.exists()
+
+
+def test_retry_reasoning_effort_is_recorded_in_the_summary(bench: Bench) -> None:
+    bench.add_task(ONE)
+    assert bench.run_import(f"--agent-env={RETRY}=xhigh") == 0
+    out = bench.tmp_path / "export"
+    assert bench.run_export(out) == 0
+    assert read_export(out)[1]["agent_env"] == {RETRY: "xhigh"}
 
 
 def test_registered_fields(bench: Bench) -> None:

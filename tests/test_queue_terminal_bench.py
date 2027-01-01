@@ -42,6 +42,8 @@ from test_queue_harbor import Bench as HarborBench
 from test_queue_harbor import bench as harbor  # noqa: F401  (fixture)
 
 RUN = "tb-1"
+RETRY = "COMMANDAGENT_COMPATIBLE_RETRY_REASONING_EFFORT"
+RETRY_VALUES = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 SENTINELS = (SOLUTION_SENTINEL, TESTS_SENTINEL, GRADING_SENTINEL)
 EXCLUDED = sorted(EXCLUDED_TASKS["2.1"])
 TURN = {"event": "provider_turn_duration", "prompt_eval_count": 100, "eval_count": 7}
@@ -735,6 +737,46 @@ def test_agent_env_is_registered_and_recorded(
     three.out = three.tmp_path / "export-2"
     assert three.run_export("tb-2") == 0
     assert "agent_env" not in three.exported()[1]
+
+
+@pytest.mark.parametrize("value", RETRY_VALUES)
+def test_retry_reasoning_effort_reaches_the_job(three: Bench, value: str) -> None:
+    assert three.run_import("--task-ids=alpha", f"--agent-env={RETRY}={value}") == 0
+    (job,) = three.store.list_jobs()
+    assert json.loads(job.extra_env_json) == {RETRY: value}
+
+
+@pytest.mark.parametrize(
+    ("value", "echoed"),
+    [
+        ("LOW", "LOW"),
+        (" low", None),
+        ("low ", "low "),
+        (" low ", " low "),
+        ("", None),
+        (" \t ", "\t"),
+        ("hidden-level", "hidden-level"),
+        ("low\x1b", "low\x1b"),
+    ],
+)
+def test_retry_reasoning_effort_refuses_other_values(
+    three: Bench, capsys: pytest.CaptureFixture[str], value: str, echoed: str | None
+) -> None:
+    error = refused(three, capsys, "--task-ids=alpha", f"--agent-env={RETRY}={value}")
+    assert RETRY in error
+    for accepted in RETRY_VALUES:
+        assert accepted in error
+    if echoed is not None:
+        assert echoed not in error
+
+
+def test_retry_reasoning_effort_is_recorded_in_the_summary(three: Bench) -> None:
+    assert three.run_import("--task-ids=alpha", f"--agent-env={RETRY}=xhigh") == 0
+    drain_id = three.start_drain()
+    three.attempt(drain_id, 1, "correct")
+    three.finish_drain(drain_id)
+    assert three.run_export() == 0
+    assert three.exported()[1]["agent_env"] == {RETRY: "xhigh"}
 
 
 # --- export ------------------------------------------------------------------------------
