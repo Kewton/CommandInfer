@@ -26,7 +26,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -704,6 +704,8 @@ def export_run(
     """Write the run below ``out`` and return the content of ``summary.json``."""
     _refuse_used_folder(out)
     run = _load_run(store, run_name, run_tag=RUN_TAG, task_tag=TASK_TAG)
+    # By ID, not by job number: the jobs are registered by their time limits.
+    run = replace(run, tasks=tuple(sorted(run.tasks, key=lambda task: task.instance_id)))
     identity = _identity(run, run_name)
     collected = _collect(paths, run, identity)
     if collected.problems:

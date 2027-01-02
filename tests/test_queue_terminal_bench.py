@@ -1327,7 +1327,7 @@ def test_2_1_config_gives_each_task_its_own_limit(bench: Bench) -> None:
     bench.write("beta", toml=TASK_TOML.replace("900.0", "1800.5"))
     bench.commit()
     assert bench.run_import() == 0
-    alpha, beta = bench.store.list_jobs()
+    beta, alpha = bench.store.list_jobs()
     assert (alpha.timeout_seconds, beta.timeout_seconds) == (900, 1801)
     assert [config_cap(job) for job in (alpha, beta)] == [900, 1801]
 
@@ -1357,13 +1357,13 @@ def test_extra_arg_and_agent_env_keep_the_task_limit(bench: Bench) -> None:
         == 0
     )
     jobs = bench.store.list_jobs()
-    assert [job.timeout_seconds for job in jobs] == [900, 1801]
-    assert [config_cap(job) for job in jobs] == [900, 1801]
+    assert [job.timeout_seconds for job in jobs] == [1801, 900]
+    assert [config_cap(job) for job in jobs] == [1801, 900]
     outcome = bench.harbor.drain()
     assert outcome.processed == 2, [job.last_error for job in jobs]
     seen = [json.loads(line) for line in seen_path.read_text(encoding="utf-8").splitlines()]
     assert len(seen) == 2
-    for item, limit in zip(seen, (900, 1801), strict=True):
+    for item, limit in zip(seen, (1801, 900), strict=True):
         config = tomllib.loads(item["config"])
         assert config["preset"]["commandinfer-swebench"]["step_wall_clock_cap_secs"] == limit
         argv = item["argv"]
@@ -1387,7 +1387,7 @@ def test_a_full_2_1_run_with_different_limits_exports(
     assert {config_cap(job) for job in jobs} == {900, 1201}
     assert all(config_cap(job) == job.timeout_seconds for job in jobs)
     drain_id = bench.start_drain()
-    bench.attempt(drain_id, 1, "correct")
+    bench.attempt(drain_id, next(j.id for j in jobs if j.timeout_seconds == 900), "correct")
     bench.finish_drain(drain_id)
     capsys.readouterr()
     assert bench.run_export() == 0
@@ -1399,3 +1399,81 @@ def test_a_full_2_1_run_with_different_limits_exports(
     else:
         assert summary["agent_env"] == {notice: agent_env}
         assert "do not have the same --agent-env settings" not in error
+
+
+# --- the order of the jobs: longest time limit first (Issue #164) -----------------------------
+
+
+def claim_order(bench: Bench) -> list[str]:
+    """The tasks in the order in which the store gives them to a drain."""
+    drain_id = bench.start_drain()
+    names = []
+    while attempt := bench.store.claim_next_job(
+        drain_id=drain_id,
+        policy_checker=lambda job: (True, ("local-inference",)),
+        kev_enabled=False,
+        model_name="served",
+    ):
+        job = bench.store.get_job(attempt.job_id)
+        names.append(json.loads(job.harness_options_json)["harbor"]["task"])
+    return names
+
+
+def write_limits(bench: Bench, **limits: float) -> None:
+    for name, limit in limits.items():
+        bench.write(name, toml=TASK_TOML.replace("900.0", str(limit)))
+    bench.commit()
+
+
+def test_2_1_jobs_start_with_the_longest_limit_then_by_id(bench: Bench) -> None:
+    write_limits(bench, alpha=900.0, beta=1800.0, delta=1800.0, gamma=3600.0)
+    assert bench.run_import("--priority", "7") == 0
+    assert {job.priority for job in bench.store.list_jobs()} == {7}
+    assert claim_order(bench) == ["gamma", "beta", "delta", "alpha"]
+
+
+def test_41_jobs_are_ordered_by_the_capped_limit(bench: Bench) -> None:
+    for name, limit in (("alpha", "1800.0"), ("beta", "7200.0"), ("gamma", "28800.0")):
+        write_41_tasks(bench, name, toml=TOML_41.replace("28800.0", limit))
+    commit = bench.commit()
+    names = ("alpha", "beta", "gamma")
+    bench.fake.docker(images={k: v for name in names for k, v in images_of(name, commit).items()})
+    assert bench.run_import("--version", "4.1", "--priority", "7") == 0
+    assert {job.priority for job in bench.store.list_jobs()} == {7}
+    # beta and gamma are both cut to the cap, so their own limits do not count.
+    assert claim_order(bench) == ["beta", "gamma", "alpha"]
+
+
+def test_the_limit_counts_by_id_before_the_jobs_are_ordered(bench: Bench) -> None:
+    write_limits(bench, alpha=900.0, beta=1200.0, gamma=3600.0)
+    assert bench.run_import("--limit", "2") == 0
+    assert claim_order(bench) == ["beta", "alpha"]
+
+
+def test_the_export_does_not_depend_on_the_order_of_registration(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_limits(bench, alpha=900.0, beta=900.0, gamma=900.0)
+    assert bench.run_import(run="forward") == 0
+    register = import_terminal_bench.register_run
+    monkeypatch.setattr(
+        import_terminal_bench,
+        "register_run",
+        lambda store, jobs, **kwargs: register(store, jobs[::-1], **kwargs),
+    )
+    assert bench.run_import(run="backward") == 0
+    assert bench.ids()[3:] == bench.ids()[:3][::-1]
+    drain_id = bench.start_drain()
+    for job_id, task_id in enumerate(bench.ids(), start=1):
+        bench.attempt(drain_id, job_id, "correct" if task_id == "beta" else "incorrect")
+    bench.finish_drain(drain_id)
+    found = []
+    for run_name in ("forward", "backward"):
+        bench.out = bench.tmp_path / f"export-{run_name}"
+        assert bench.run_export(run_name) == 0
+        rows, summary = bench.exported()
+        names = ("scope", "total_manifest_tasks", "completed_tasks", "succeeded", "failed")
+        scores = ("score_without_excluded", "score_all_tasks")
+        found.append((list(rows), {name: summary[name] for name in (*names, *scores)}))
+    assert found[0][0] == ["alpha", "beta", "gamma"]
+    assert found[0] == found[1]

@@ -487,7 +487,21 @@ def prepare_jobs(
         _check(task_id, fields, problems, data_policy)
         jobs.append(fields)
     _refuse(sorted(problems))
-    return jobs
+    return _longest_first(jobs)
+
+
+def _longest_first(jobs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The order of registration, and so of the start: the longest time limit first, then the ID.
+
+    A long task that starts last would keep the pod up for itself alone.
+    """
+    return sorted(
+        jobs,
+        key=lambda job: (
+            -job["timeout_seconds"],
+            job["harness_options_json"][HARBOR_OPTION]["task"],
+        ),
+    )
 
 
 def _check(task_id: str, fields: Mapping[str, Any], problems: list[str], data_policy: str) -> None:
@@ -543,7 +557,7 @@ def _prepare_pinned_jobs(
         jobs.append(fields)
     hint = ["make the missing images with queue prepare-terminal-bench"] * bool(image_problems)
     _refuse([*sorted(problems), *hint])
-    return jobs
+    return _longest_first(jobs)
 
 
 def register_run(
